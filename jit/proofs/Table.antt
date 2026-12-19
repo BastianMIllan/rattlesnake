@@ -1,0 +1,270 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The reference's table: the loops that check it, the one that reads the regions out of it, and
+-- the loads and stores that go through it.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Table {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.jit.crate.needs use
+    word-returns-goal, load_m-returns-goal, load_m-returns-clause-holds-goal,
+    store_m-put_bytes-requires-goal, store_m-returns-goal, store_m-returns-clause-puts-goal,
+    cut-bytes-preserved-goal, memory_of-regions-preserved-goal, rows_fit-returns-then-at-total-goal,
+    heads_ok-heads-preserved-goal, entries_ok-returns-then-g-r-goal, entries_ok-entries-preserved-goal
+from Rattle.jit.crate.proofs.Rows {𝓁} use by-bool, fit-head, fit-total, load-ok, store-ok
+from Rattle.jit.specs.Native use
+    cut, entries_ok, heads_ok, laid_out, memory_of, pick, row_region, row_word, rows_fit, rows_from,
+    sees, word_at
+from Rattle.vm.types use Region
+from Rattle.vm.specs.Spec use put, width
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+either : {A B C : Type 0} → A ⊎ B → (A → C) → (B → C) → C
+either (inl a) f _ = f a
+either (inr b) _ g = g b
+
+-- The number at k of a list that the code read.
+elem : (xs : List ℕ) (k v : ℕ) → get_elem? xs k ≡ some v → k < length xs → v ≡ get_or xs k 0
+elem xs k v is lt = some-injective v (get_or xs k 0) (sym is ∙ get_elem?-eq-get_or xs 0 lt)
+
+either-nat : (P : ℕ → Type 0) (b : Bool) (x y : ℕ) → P x → P y → P (cond b x y)
+either-nat _ true _ _ px _ = px
+either-nat _ false _ _ _ py = py
+
+pub width-pos : (opc : ℕ) → 0 < width opc
+width-pos opc =
+    either-nat (λ n. 0 < n) (eqb (opc / 8 % 4) 0) 4 _ (omega)
+      (either-nat (λ n. 0 < n) (eqb (opc / 8 % 4) 1) 2 _ (omega)
+        (either-nat (λ n. 0 < n) (eqb (opc / 8 % 4) 2) 1 8 (omega) (omega)))
+
+-- The table checks the list only for its length.
+pub laid-length : (a b rows g : List ℕ) → length a ≡ length b → laid_out a rows g ≡ laid_out b rows g
+laid-length a b rows g same = grind (same)
+
+-- ## Growing the cut and the regions one at a time
+
+cut-snoc : (fm : List ℕ) (o i t : ℕ) → t ≡ o + i → cut fm o (suc i) ≡ cut fm o i ++ [ get_or fm t 0 ]
+cut-snoc fm o zero t e = let ot : o ≡ t = omega e in ap (λ x. get_or fm x 0 ∷ []) ot
+cut-snoc fm o (suc i) t e =
+    let e2 : t ≡ suc o + i = omega e in
+    ap (λ xs. get_or fm o 0 ∷ xs) (cut-snoc fm (suc o) i t e2)
+
+rows_from-snoc : (rows fm : List ℕ) (j c t : ℕ) → t ≡ j + c
+    → rows_from rows fm j (suc c) ≡ rows_from rows fm j c ++ [ row_region rows fm t ]
+rows_from-snoc rows fm j zero t e = let jt : j ≡ t = omega e in ap (λ x. row_region rows fm x ∷ []) jt
+rows_from-snoc rows fm j (suc c) t e =
+    let e2 : t ≡ suc j + c = omega e in
+    ap (λ xs. row_region rows fm j ∷ xs) (rows_from-snoc rows fm (suc j) c t e2)
+
+abbrev mk : ℕ → List ℕ → Bool → Region
+mk s b w = record { start = s; bytes = b; writable = w }
+
+mk-eq : (s s' : ℕ) (b b' : List ℕ) (w w' : Bool) → s ≡ s' → b ≡ b' → w ≡ w' → mk s b w ≡ mk s' b' w'
+mk-eq s s' b b' w w' es eb ew = ap (λ x. mk x b w) es ∙ ap (λ y. mk s' y w) eb ∙ ap (λ z. mk s' b' z) ew
+
+-- ## The loops
+
+pub word-returns : word-returns-goal {𝓁}
+word-returns known =
+    grind (get_or-eq_default known.args.xs.now 0 {n = known.args.i}, known.if-i-len.is,
+           known.len.ensures.value)
+
+pub cut-bytes-preserved : cut-bytes-preserved-goal {𝓁}
+cut-bytes-preserved known =
+    let fm = known.args.mem.now in
+    let o = known.args.off in
+    let i = known.bytes.i in
+    let inv = known.bytes.invariant in
+    let snoc = cut-snoc fm o i known.k.result known.k.is in
+    let ii : known.i.result ≡ suc i = omega known.i.is in
+    let grow = ap (λ m. cut fm o m) ii in
+    either known.if-k-len.branch
+      (λ w.
+        let lt : known.k.result < length fm = omega (w.if-k-len.is, known.len.ensures.value) in
+        let b = elem fm known.k.result w.element-mem.value w.element-mem.is lt in
+        grind (inv.0, inv.1, snoc, grow, b, w.push.ensures.value, w.out-is, known.i.is,
+               known.bytes-test.is))
+      (λ w.
+        grind (inv.0, inv.1, snoc, grow, get_or-eq_default fm 0 {n = known.k.result},
+               w.if-k-len.is, known.len.ensures.value, w.push-else-k-len.ensures.value, w.out-is,
+               known.i.is, known.bytes-test.is))
+
+pub memory_of-regions-preserved : memory_of-regions-preserved-goal {𝓁}
+memory_of-regions-preserved known =
+    let rows = known.args.rows.now in
+    let fm = known.args.mem.now in
+    let k = known.regions.k in
+    let inv = known.regions.invariant in
+    let snoc = rows_from-snoc rows fm 0 k k (omega) in
+    let kk : known.k.result ≡ suc k = omega known.k.is in
+    let at : known.at.result ≡ 8 * k = known.at.is in
+    let w0 : known.word-start.result ≡ row_word rows k 0 = grind (known.word-start.ensures.value, at) in
+    let w1 : known.word-end.result ≡ row_word rows k 1 = grind (known.word-end.ensures.value, at) in
+    let w3 : known.word.result ≡ row_word rows k 3 = grind (known.word.ensures.value, at) in
+    let w4 : known.word-2.result ≡ row_word rows k 4 = grind (known.word-2.ensures.value, at) in
+    let off : known.wrapping_add-off.result ≡ (row_word rows k 3 + row_word rows k 0) % 2 ^ 64 =
+        grind (known.wrapping_add-off.ensures.value, w0, w3) in
+    let len : known.if-end-start.value ≡ row_word rows k 1 - row_word rows k 0 =
+        either known.if-end-start.branch
+          (λ w. grind (w.value-is, w0, w1))
+          (λ w. grind (w.value-is, w.if-end-start.is, w0, w1)) in
+    let bytes : known.cut.result
+        ≡ cut fm ((row_word rows k 3 + row_word rows k 0) % 2 ^ 64) (row_word rows k 1 - row_word rows k 0) =
+        known.cut.ensures.value ∙ ap (λ x. cut fm x known.if-end-start.value) off
+        ∙ ap (λ y. cut fm ((row_word rows k 3 + row_word rows k 0) % 2 ^ 64) y) len in
+    let reg : mk known.word-start.result known.cut.result (eqb known.word-2.result 1) ≡ row_region rows fm k =
+        mk-eq _ _ _ _ _ _ w0 bytes (ap (λ x. eqb x 1) w4) in
+    grind (inv.0, inv.1, inv.2, snoc, ap (λ m. rows_from rows fm 0 m) kk, known.push.ensures.value, reg,
+           known.regions-test.is, known.k.is)
+
+pub rows_fit-returns-then-at-total : rows_fit-returns-then-at-total-goal {𝓁}
+rows_fit-returns-then-at-total known =
+    let rows = known.args.rows.now in
+    let T = known.args.total in
+    let j = known.rows.j in
+    let at = known.rows.at in
+    let inv = known.rows.invariant in
+    let l = known.rows.left - 1 in
+    let ll : known.rows.left ≡ suc l = omega known.rows-test.is in
+    let w0 : known.word-start.result ≡ row_word rows j 0 = grind (known.word-start.ensures.value) in
+    let w1 : known.word-end.result ≡ row_word rows j 1 = grind (known.word-end.ensures.value) in
+    by-bool (rows_fit rows 0 known.args.count 0 T)
+      (λ yes.
+        let here : rows_fit rows j (suc l) at T ≡ true =
+            sym (ap (λ m. rows_fit rows j m at T) ll) ∙ sym inv.0 ∙ yes in
+        let h = fit-head rows j l at T here in
+        let tot = fit-total rows l (suc j) (at + (row_word rows j 1 - row_word rows j 0)) T h.1 in
+        absurd (omega (tot, known.at.is, known.if-at-total.is, w0, w1)))
+      (λ no. sym no)
+
+pub heads_ok-heads-preserved : heads_ok-heads-preserved-goal {𝓁}
+heads_ok-heads-preserved known =
+    let g = known.args.g.now in
+    let h = known.heads.h in
+    let inv = known.heads.invariant in
+    let c = 4 - h in
+    let e5 : 5 - h ≡ suc c = omega known.heads-test.is in
+    let o : known.at.result ≡ get_or g (2 * h) 0 = grind (known.at.is, known.word.ensures.value) in
+    let n : known.count.result ≡ get_or g (2 * h + 1) 0 = grind (known.count.is, known.word-2.ensures.value) in
+    let step : heads_ok g h (suc c) ≡ heads_ok g (suc h) c =
+        grind (o, n, known.if-at-lt10.is, known.if-at-len.is, known.len.ensures.value,
+               known.if-count-gt524288.is) in
+    let hh : known.h.result ≡ suc h = omega known.h.is in
+    let e4 : 5 - known.h.result ≡ c = omega (known.h.is, known.heads-test.is) in
+    grind (inv.0, inv.1, ap (λ m. heads_ok g h m) e5, step,
+           ap (λ x. heads_ok g x (5 - known.h.result)) hh, ap (λ m. heads_ok g (suc h) m) e4,
+           known.heads-test.is, known.h.is)
+
+pub entries_ok-returns-then-g-r : entries_ok-returns-then-g-r-goal {𝓁}
+entries_ok-returns-then-g-r known =
+    let g = known.args.g.now in
+    let r = known.args.r in
+    let i = known.entries.i in
+    let inv = known.entries.invariant in
+    let c = length g - i - 1 in
+    let lt : i < length g = omega (known.entries-test.is, known.len.ensures.value) in
+    let e : length g - i ≡ suc c = omega lt in
+    let v = elem g i known.element-g.value known.element-g.is lt in
+    grind (inv.0, ap (λ m. entries_ok g i m r) e, v, known.if-g-r.is)
+
+pub entries_ok-entries-preserved : entries_ok-entries-preserved-goal {𝓁}
+entries_ok-entries-preserved known =
+    let g = known.args.g.now in
+    let r = known.args.r in
+    let i = known.entries.i in
+    let inv = known.entries.invariant in
+    let c = length g - i - 1 in
+    let lt : i < length g = omega (known.entries-test.is, known.len.ensures.value) in
+    let e : length g - i ≡ suc c = omega lt in
+    let v = elem g i known.element-g.value known.element-g.is lt in
+    let step : entries_ok g i (suc c) r ≡ entries_ok g (suc i) c r = grind (v, known.if-g-r.is) in
+    let ii : known.i.result ≡ suc i = omega known.i.is in
+    let e2 : length g - known.i.result ≡ c = omega (known.i.is, lt) in
+    grind (inv.0, inv.1, inv.2, ap (λ m. entries_ok g i m r) e, step,
+           ap (λ x. entries_ok g x (length g - known.i.result) r) ii, ap (λ m. entries_ok g (suc i) m r) e2,
+           lt, known.i.is)
+
+-- ## Loads and stores through the table
+
+pub load_m-returns : load_m-returns-goal {𝓁}
+load_m-returns known =
+    let fm = known.args.mem.now in
+    let rows = known.args.rows.now in
+    let g = known.args.g.now in
+    let a = known.args.a in
+    let opc = known.args.opc in
+    let seen : sees rows g a (width opc) false ≡ true =
+        grind (known.sees.ensures.value, known.width.ensures.value, known.if-not-sees.is) in
+    let small : length fm < 2 ^ 64 = omega (known.ranges.mem-length, known.wide_words.address_space) in
+    let ok = load-ok fm rows g a (width opc) known.requires seen (width-pos opc) small in
+    grind (seen, ok.0)
+
+pub load_m-returns-clause-holds : load_m-returns-clause-holds-goal {𝓁}
+load_m-returns-clause-holds known =
+    let fm = known.args.mem.now in
+    let rows = known.args.rows.now in
+    let g = known.args.g.now in
+    let a = known.args.a in
+    let opc = known.args.opc in
+    let seen : sees rows g a (width opc) false ≡ true =
+        grind (known.sees.ensures.value, known.width.ensures.value, known.if-not-sees.is) in
+    let small : length fm < 2 ^ 64 = omega (known.ranges.mem-length, known.wide_words.address_space) in
+    let ok = load-ok fm rows g a (width opc) known.requires seen (width-pos opc) small in
+    let w3 : known.word.result ≡ row_word rows (pick rows g a) 3 =
+        known.word.ensures.value ∙ ap (λ t. word_at rows (8 * t + 3)) known.pick-k.ensures.value in
+    λ _. grind (known.end-v, known.read-v.ensures.value, known.wrapping_add.ensures.value, w3, ok.1)
+
+pub store_m-put_bytes-requires : store_m-put_bytes-requires-goal {𝓁}
+store_m-put_bytes-requires known =
+    let fm = known.args.mem.old in
+    let rows = known.args.rows.now in
+    let g = known.args.g.now in
+    let a = known.args.a in
+    let opc = known.args.opc in
+    let seen : sees rows g a (width opc) true ≡ true =
+        grind (known.sees.ensures.value, known.width.ensures.value, known.if-not-sees.is) in
+    let small : length fm < 2 ^ 64 = omega (known.ranges.mem-length, known.wide_words.address_space) in
+    let ok = store-ok fm rows g a (width opc) known.args.v known.requires seen (width-pos opc) small in
+    let w3 : known.word.result ≡ row_word rows (pick rows g a) 3 =
+        known.word.ensures.value ∙ ap (λ t. word_at rows (8 * t + 3)) known.pick-k.ensures.value in
+    grind (known.wrapping_add.ensures.value, w3, ok.1)
+
+pub store_m-returns : store_m-returns-goal {𝓁}
+store_m-returns known =
+    let fm = known.args.mem.old in
+    let rows = known.args.rows.now in
+    let g = known.args.g.now in
+    let a = known.args.a in
+    let opc = known.args.opc in
+    let seen : sees rows g a (width opc) true ≡ true =
+        grind (known.sees.ensures.value, known.width.ensures.value, known.if-not-sees.is) in
+    let small : length fm < 2 ^ 64 = omega (known.ranges.mem-length, known.wide_words.address_space) in
+    let ok = store-ok fm rows g a (width opc) known.args.v known.requires seen (width-pos opc) small in
+    grind (seen, ok.0)
+
+pub store_m-returns-clause-puts : store_m-returns-clause-puts-goal {𝓁}
+store_m-returns-clause-puts known =
+    let fm = known.args.mem.old in
+    let rows = known.args.rows.now in
+    let g = known.args.g.now in
+    let a = known.args.a in
+    let opc = known.args.opc in
+    let seen : sees rows g a (width opc) true ≡ true =
+        grind (known.sees.ensures.value, known.width.ensures.value, known.if-not-sees.is) in
+    let small : length fm < 2 ^ 64 = omega (known.ranges.mem-length, known.wide_words.address_space) in
+    let ok = store-ok fm rows g a (width opc) known.args.v known.requires seen (width-pos opc) small in
+    let w3 : known.word.result ≡ row_word rows (pick rows g a) 3 =
+        known.word.ensures.value ∙ ap (λ t. word_at rows (8 * t + 3)) known.pick-k.ensures.value in
+    let K_is : known.wrapping_add.result ≡ (row_word rows (pick rows g a) 3 + a) % 2 ^ 64 =
+        grind (known.wrapping_add.ensures.value, w3) in
+    ap (λ m. memory_of rows m)
+      (known.end-mem ∙ known.put_bytes.ensures.value ∙ ap (λ k. put fm k (width opc) known.args.v) K_is)
+    ∙ ok.2

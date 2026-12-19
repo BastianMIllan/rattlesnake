@@ -11,18 +11,22 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from RattleAssembly.Body use IsValid, Kind, array, passed, shared_slice, unique, unique_slice, unsigned
 from RattleAssembly.Calls use Entry, IsEntry, Passed, area_at, found_in, registers_at
 from RattleAssembly.Machine use Instruction
-from RattleAssembly.Notation use at, below, cmp, equal, imm, jcc, jmp, mov, store_imm, sub
+from RattleAssembly.Notation use
+    above, add, and, at, below, cmp, equal, imm, indexed, jcc, jmp, lea, mem, minus, mov, movzx, not, reg,
+    sbb, store_imm, sub
+from RattleAssembly.Operands use invert
+from Prim.Native.Nat use bit_and
 from RattleAssembly.Scalar use flags_of
 from RattleAssembly.Operands use wrap
 from RattleAssembly.Proofs.Running use
     areas_in,
     Block, Contents, Finishes, From, Job, job, run, stored, with_area, within
 from RattleAssembly.State use
-    Flags, Register, Registers, lane, rax, rbp, rbx, rcx, rdi, rdx, rsi, rsp, r8, r9, r11, r12, r13,
+    Flags, Register, Registers, lane, rax, rbp, rbx, rcx, rdi, rdx, rsi, rsp, r8, r9, r10, r11, r12, r13,
     r14, r15, number, set_flags, set_general, size64, size8
 from Rattle.jit.specs.Native use
     dispatch, state_of, block_at, block_body, block_code, blocks, code_of, form_at, len_of, run_block, run_len, stops,
-    then_of, regions, block_label, branch_code, cmp_ok, go_on, alu_code, alu_ok, low_code, jstep, val, value_of, xreg, array_of, block_len, compile, each, epilogue, exit_label, kept, slots, stop_at, stop_label,
+    then_of, block_label, branch_code, cmp_ok, go_on, alu_code, alu_ok, low_code, jstep, val, value_of, xreg, array_of, block_len, compile, each, epilogue, exit_label, kept, slots, stop_at, stop_label,
     refund_label
 from Rattle.jit.crate.proofs.Labels {𝓁} use at-block, at-exit, at-refund, at-stop, exit_code
 from Rattle.jit.crate.proofs.Regs {𝓁} use Holds, facts, holds-other, holds-set, keeps, keeps-home
@@ -30,6 +34,12 @@ from Rattle.jit.crate.proofs.Forms {𝓁} use Bytes, FormOk, SrcOk, either-cpu, 
 from Rattle.vm.types use Cmp, Ja, Jeq, Jgt, Jge, Jset, Jne, Jsgt, Jsge, Jlt, Jle, Jslt, Jsle
 from Rattle.vm.types use AluOp, Add, Sub, Mul, Div, Or, And, Lsh, Rsh, Neg, Mod, Xor, Mov, Arsh
 from Rattle.jit.specs.Native use Cpu
+from Rattle.jit.specs.Native use
+    aend, idx_ok, laid_out, look, mem_at, memory_of, page_row, pick, row_count, row_word, rows_fit,
+    sees
+from Rattle.jit.crate.proofs.Rows {𝓁} use
+    Flat, flat-load, flat-of, flat-put, flat-start, flatten, head-at, hit, miss-end, miss-last,
+    miss-slot, miss-start, page-row-le, pick-le, rows-long
 from Rattle.jit.types use Source, InReg, Fixed, Alu, Low, Branch, Const, Read, Write, Stop, Form
 from Rattle.jit.specs.Native use bytes_at, holds_at, load_address, load_size, read_code, put_at, writes_at
 from RattleAssembly.Proofs.Running use IsAt, loaded
@@ -69,6 +79,9 @@ St = array (unsigned size64) 14
 
 abbrev pub Byte : Kind
 Byte = unsigned size8
+
+abbrev pub Word : Kind
+Word = unsigned size64
 
 -- ## Lists
 
@@ -183,6 +196,14 @@ upto4 _ _ _ p2 _ (suc (suc zero)) _ = p2
 upto4 _ _ _ _ p3 (suc (suc (suc zero))) _ = p3
 upto4 _ _ _ _ _ (suc (suc (suc (suc _)))) never = absurd (omega never)
 
+upto5 : (P : ℕ → Type 0) → P 0 → P 1 → P 2 → P 3 → P 4 → (i : ℕ) → i < 5 → P i
+upto5 _ p0 _ _ _ _ (zero) _ = p0
+upto5 _ _ p1 _ _ _ (suc zero) _ = p1
+upto5 _ _ _ p2 _ _ (suc (suc zero)) _ = p2
+upto5 _ _ _ _ p3 _ (suc (suc (suc zero))) _ = p3
+upto5 _ _ _ _ _ p4 (suc (suc (suc (suc zero)))) _ = p4
+upto5 _ _ _ _ _ _ (suc (suc (suc (suc (suc _))))) never = absurd (omega never)
+
 upto11 : (P : ℕ → Type 0) → P 0 → P 1 → P 2 → P 3 → P 4 → P 5 → P 6 → P 7 → P 8 → P 9 → P 10
     → (i : ℕ) → i < 11 → P i
 upto11 _ p0 _ _ _ _ _ _ _ _ _ _ (zero) _ = p0
@@ -238,21 +259,23 @@ low-val-fits Arsh a b _ = wider _ (sar32-fits (a % 2 ^ 32) (b % 32) (omega))
 self-eqb : (x : Register) → eqb (number x) (number x) ≡ true
 self-eqb x = (eqb-eq-true_iff (number x) (number x)).1 refl
 
-pick : (b : Bool) (w v n m : ℕ) → m ≡ cond b v n → cond b w m ≡ cond b w n
-pick true _ _ _ _ _ = refl
-pick false _ _ _ _ e = e
+pick-same : (b : Bool) (w v n m : ℕ) → m ≡ cond b v n → cond b w m ≡ cond b w n
+pick-same true _ _ _ _ _ = refl
+pick-same false _ _ _ _ e = e
 
 twice : (x : Register) (v w : ℕ) (g h : Register → ℕ)
     → ((r : Register) → g r ≡ cond (eqb (number r) (number x)) v (h r))
     → (r : Register)
     → cond (eqb (number r) (number x)) w (g r) ≡ cond (eqb (number r) (number x)) w (h r)
-twice x v w g h same r = pick (eqb (number r) (number x)) w v (h r) (g r) (same r)
+twice x v w g h same r = pick-same (eqb (number r) (number x)) w v (h r) (g r) (same r)
 
-pub record Good (st : Cpu) : Type 0 where
+pub record Good (rows g : List ℕ) (L : ℕ) (st : Cpu) : Type 0 where
   size : length st.regs ≡ 11
   fit : (i : ℕ) → i < 11 → get_or st.regs i 0 < 2 ^ 64
   pc_fits : st.pc < 2 ^ 64
-  pub bytes : (k i : ℕ) → get_or (region st.mem k).bytes i 0 < 256
+  pub flat : Flat rows g L st.mem
+  pub rows_is : st.rows ≡ rows
+  pub guide_is : st.guide ≡ g
 
 -- ## Loads
 
@@ -282,7 +305,7 @@ bytes_at-fits m a opc ok =
     width-fits (region m (find m a (width opc))).bytes (a - (region m (find m a (width opc))).start)
       opc (ok (find m a (width opc)))
 
-byte-under : (b : List ℕ) → IsValid (array (unsigned size8) (length b)) b → (i : ℕ) (e : Bool)
+pub byte-under : (b : List ℕ) → IsValid (array (unsigned size8) (length b)) b → (i : ℕ) (e : Bool)
     → ltb i (length b) ≡ e → get_or b i 0 < 256
 byte-under b valid i true is =
     let inside : i < length b = (ltb-eq-true_iff i (length b)).0 is in
@@ -290,20 +313,6 @@ byte-under b valid i true is =
 byte-under b valid i false is =
     let out : length b ≤ i = (ltb-eq-false_iff i (length b)).0 is in
     grind (get_or-eq_default b 0 out)
-
--- The bytes of the four regions, when the code was handed valid ones.
-pub regions-bytes : (ro stack heap input : List ℕ)
-    → IsValid (array (unsigned size8) (length ro)) ro
-    → IsValid (array (unsigned size8) (length stack)) stack
-    → IsValid (array (unsigned size8) (length heap)) heap
-    → IsValid (array (unsigned size8) (length input)) input
-    → (k i : ℕ) → get_or (region (regions ro stack heap input) k).bytes i 0 < 256
-regions-bytes ro _ _ _ v0 _ _ _ zero i = byte-under ro v0 i (ltb i (length ro)) refl
-regions-bytes _ stack _ _ _ v1 _ _ (suc zero) i = byte-under stack v1 i (ltb i (length stack)) refl
-regions-bytes _ _ heap _ _ _ v2 _ (suc (suc zero)) i = byte-under heap v2 i (ltb i (length heap)) refl
-regions-bytes _ _ _ input _ _ _ v3 (suc (suc (suc zero))) i =
-    byte-under input v3 i (ltb i (length input)) refl
-regions-bytes _ _ _ _ _ _ _ _ (suc (suc (suc (suc _)))) _ = omega
 
 -- ## Loads: what the code reads
 
@@ -377,7 +386,8 @@ width-le opc =
 -- A load that no region holds: the block stops there, with nothing changed.
 pub run_block-stuck : (k : ℕ) (v3 : Bool) (prog : List ℕ) (s : Cpu) (opc d src x : ℕ)
     → ¬ (k ≡ 0) → form_at v3 prog s.pc ≡ Read opc d src x
-    → holds_at s.mem (load_address s.regs src x) (width opc) ≡ false
+    → (sees s.rows s.guide (load_address s.regs src x) (width opc) false
+        && holds_at s.mem (load_address s.regs src x) (width opc)) ≡ false
     → run_block k v3 prog s ≡ s
 run_block-stuck zero _ _ _ _ _ _ _ nz _ _ = absurd (nz refl)
 run_block-stuck (suc k) v3 prog s opc d src x _ is stops =
@@ -386,259 +396,23 @@ run_block-stuck (suc k) v3 prog s opc d src x _ is stops =
 
 pub run_block-stuck-write : (k : ℕ) (v3 : Bool) (prog : List ℕ) (s : Cpu) (opc d : ℕ) (src : Source)
     (x : ℕ) → ¬ (k ≡ 0) → form_at v3 prog s.pc ≡ Write opc d src x
-    → writes_at s.mem (load_address s.regs d x) (width opc) ≡ false
+    → (sees s.rows s.guide (load_address s.regs d x) (width opc) true
+        && writes_at s.mem (load_address s.regs d x) (width opc)) ≡ false
     → run_block k v3 prog s ≡ s
 run_block-stuck-write zero _ _ _ _ _ _ _ nz _ _ = absurd (nz refl)
 run_block-stuck-write (suc k) v3 prog s opc d src x _ is stops =
     ap (λ g. then_of g (run_block k v3 prog) s) is
     ∙ ap (λ b. cond b (run_block k v3 prog (jstep (Write opc d src x) s)) s) stops
 
--- ## Loads, as the code checks them: region k starts at (k + 1) 2 ^ 32 and is shorter than 2 ^ 32,
--- so an address's high half picks the one region that can hold it.
-
-abbrev pub Short : (b0 b1 b2 b3 : List ℕ) → Type 0
-Short b0 b1 b2 b3 = (k : ℕ) → k < 4 → length (region (regions b0 b1 b2 b3) k).bytes < 2 ^ 32
-
-row0-holds : (b0 b1 b2 b3 : List ℕ) (a n : ℕ) → a / 2 ^ 32 ≡ 0 → holds_at (regions b0 b1 b2 b3) a n ≡ false
-row0-holds _ _ _ _ a n hi = grind (hi)
-
-high-holds : (b0 b1 b2 b3 : List ℕ) (a n : ℕ) → Short b0 b1 b2 b3 → 4 < a / 2 ^ 32
-    → holds_at (regions b0 b1 b2 b3) a n ≡ false
-high-holds _ _ _ _ a n short hi = grind (hi, short 0 (omega), short 1 (omega), short 2 (omega), short 3 (omega))
-
--- In row k + 1, region k holds the bytes when they end within it, and no other region does.
-row-find : (b0 b1 b2 b3 : List ℕ) (k a n : ℕ) → Short b0 b1 b2 b3 → k < 4 → a / 2 ^ 32 ≡ suc k
-    → a % 2 ^ 32 + n ≤ length (region (regions b0 b1 b2 b3) k).bytes → find (regions b0 b1 b2 b3) a n ≡ k
-row-find _ _ _ _ zero a n short _ hi fits = grind (hi, fits, short 0 (omega), short 1 (omega), short 2 (omega), short 3 (omega))
-row-find _ _ _ _ (suc zero) a n short _ hi fits = grind (hi, fits, short 0 (omega), short 1 (omega), short 2 (omega), short 3 (omega))
-row-find _ _ _ _ (suc (suc zero)) a n short _ hi fits = grind (hi, fits, short 0 (omega), short 1 (omega), short 2 (omega), short 3 (omega))
-row-find _ _ _ _ (suc (suc (suc zero))) a n short _ hi fits = grind (hi, fits, short 0 (omega), short 1 (omega), short 2 (omega), short 3 (omega))
-row-find _ _ _ _ (suc (suc (suc (suc _)))) _ _ _ never _ _ = absurd (omega never)
-
-row-miss : (b0 b1 b2 b3 : List ℕ) (k a n : ℕ) → Short b0 b1 b2 b3 → k < 4 → a / 2 ^ 32 ≡ suc k
-    → length (region (regions b0 b1 b2 b3) k).bytes < a % 2 ^ 32 + n → holds_at (regions b0 b1 b2 b3) a n ≡ false
-row-miss _ _ _ _ zero a n short _ hi over = grind (hi, over, short 0 (omega), short 1 (omega), short 2 (omega), short 3 (omega))
-row-miss _ _ _ _ (suc zero) a n short _ hi over = grind (hi, over, short 0 (omega), short 1 (omega), short 2 (omega), short 3 (omega))
-row-miss _ _ _ _ (suc (suc zero)) a n short _ hi over = grind (hi, over, short 0 (omega), short 1 (omega), short 2 (omega), short 3 (omega))
-row-miss _ _ _ _ (suc (suc (suc zero))) a n short _ hi over = grind (hi, over, short 0 (omega), short 1 (omega), short 2 (omega), short 3 (omega))
-row-miss _ _ _ _ (suc (suc (suc (suc _)))) _ _ _ never _ _ = absurd (omega never)
-
-row-start : (b0 b1 b2 b3 : List ℕ) (k : ℕ) → k < 4 → (region (regions b0 b1 b2 b3) k).start ≡ suc k * 2 ^ 32
-row-start _ _ _ _ zero _ = omega
-row-start _ _ _ _ (suc zero) _ = omega
-row-start _ _ _ _ (suc (suc zero)) _ = omega
-row-start _ _ _ _ (suc (suc (suc zero))) _ = omega
-row-start _ _ _ _ (suc (suc (suc (suc _)))) never = absurd (omega never)
-
-row-bytes : (b0 b1 b2 b3 : List ℕ) (k a n : ℕ) → Short b0 b1 b2 b3 → k < 4 → a / 2 ^ 32 ≡ suc k
-    → a % 2 ^ 32 + n ≤ length (region (regions b0 b1 b2 b3) k).bytes
-    → bytes_at (regions b0 b1 b2 b3) a n ≡ le_bytes (region (regions b0 b1 b2 b3) k).bytes (a % 2 ^ 32) n
-row-bytes b0 b1 b2 b3 k a n short is_k hi fits =
-    let start = row-start b0 b1 b2 b3 k is_k in
-    let off : a - (region (regions b0 b1 b2 b3) k).start ≡ a % 2 ^ 32 = omega in
-    ap (λ j. le_bytes (region (regions b0 b1 b2 b3) j).bytes (a - (region (regions b0 b1 b2 b3) j).start) n)
-      (row-find b0 b1 b2 b3 k a n short is_k hi fits)
-    ∙ ap (λ o. le_bytes (region (regions b0 b1 b2 b3) k).bytes o n) off
-
-pub regions-short : (ro stack heap input : List ℕ) → length ro < 2 ^ 32 → length stack < 2 ^ 32
-    → length heap < 2 ^ 32 → length input < 2 ^ 32
-    → (k : ℕ) → k < 4 → length (region (regions ro stack heap input) k).bytes < 2 ^ 32
-regions-short _ _ _ _ s0 _ _ _ zero _ = s0
-regions-short _ _ _ _ _ s1 _ _ (suc zero) _ = s1
-regions-short _ _ _ _ _ _ s2 _ (suc (suc zero)) _ = s2
-regions-short _ _ _ _ _ _ _ s3 (suc (suc (suc zero))) _ = s3
-regions-short _ _ _ _ _ _ _ _ (suc (suc (suc (suc _)))) never = absurd (omega never)
-
-value-fits : (st : Cpu) (src : Source) → SrcOk src → Good st → value_of st src < 2 ^ 64
+value-fits : {rows g : List ℕ} {L : ℕ} (st : Cpu) (src : Source) → SrcOk src → Good rows g L st
+    → value_of st src < 2 ^ 64
 value-fits st (InReg r) is_r good = good.fit r is_r
 value-fits st (Fixed k) small _ = small
 
 
--- ## Memory: a store keeps the four regions where they are, as long as they were, and ro as it
--- was.
-
 by-bool : {P : Type 0} (b : Bool) → (b ≡ true → P) → (b ≡ false → P) → P
 by-bool true t _ = t refl
 by-bool false _ f = f refl
-
-pub record Keeps (ro : List ℕ) (m0 m : List Region) : Type 0 where
-  pub shape : m ≡ regions ro (region m 1).bytes (region m 2).bytes (region m 3).bytes
-  pub sizes : (k : ℕ) → length (region m k).bytes ≡ length (region m0 k).bytes
-
-pub keeps-start : (ro stack heap input : List ℕ)
-    → Keeps ro (regions ro stack heap input) (regions ro stack heap input)
-keeps-start _ _ _ _ = record { shape = refl; sizes = λ _. refl; }
-
-pub length-put : (n : ℕ) (b : List ℕ) (k v : ℕ) → length (put b k n v) ≡ length b
-length-put zero _ _ _ = refl
-length-put (suc n) b k v =
-    length-put n (set b k (v % 256)) (suc k) (v / 256) ∙ length-set b k (v % 256)
-
-set-bytes : (b : List ℕ) (k x : ℕ) → ((i : ℕ) → get_or b i 0 < 256) → x < 256
-    → (i : ℕ) → get_or (set b k x) i 0 < 256
-set-bytes b k x ok small i =
-    by-bool (eqb k i)
-      (λ same.
-        let ki : k ≡ i = grind (same) in
-        by-bool (ltb k (length b))
-          (λ inside.
-            let e = get_or-set_same b k x 0 (grind (inside)) in
-            subst (λ j. get_or (set b k x) j 0 < 256) ki (omega (e, small)))
-          (λ outside.
-            let e = set_of_length-le b k x (grind (outside)) in
-            let o = ok i in
-            grind (e, o)))
-      (λ ne.
-        let e = get_or-set-ne b k i x 0 (λ same. grind (same, ne)) in
-        let o = ok i in
-        omega (e, o))
-
-pub put-bytes : (n : ℕ) (b : List ℕ) (k v : ℕ) → ((i : ℕ) → get_or b i 0 < 256)
-    → (i : ℕ) → get_or (put b k n v) i 0 < 256
-put-bytes zero _ _ _ ok i = ok i
-put-bytes (suc n) b k v ok i =
-    put-bytes n (set b k (v % 256)) (suc k) (v / 256) (set-bytes b k (v % 256) ok (omega)) i
-
--- A store leaves every byte of memory under 256.
-pub put_at-bytes : (m : List Region) (a n v : ℕ) → ((k i : ℕ) → get_or (region m k).bytes i 0 < 256)
-    → (k i : ℕ) → get_or (region (put_at m a n v) k).bytes i 0 < 256
-put_at-bytes m a n v ok k i =
-    let j = find m a n in
-    let r = record (region m j) { bytes = put (region m j).bytes (a - (region m j).start) n v } in
-    by-bool (eqb j k)
-      (λ same.
-        let jk : j ≡ k = grind (same) in
-        by-bool (ltb j (length m))
-          (λ inside.
-            let e = get_or-set_same m j r nowhere (grind (inside)) in
-            let p = put-bytes n (region m j).bytes (a - (region m j).start) v (ok j) i in
-            let here : get_or (get_or (set m j r) j nowhere).bytes i 0 < 256 =
-                subst⁻¹ (λ q. get_or q.bytes i 0 < 256) e p in
-            subst (λ y. get_or (get_or (set m j r) y nowhere).bytes i 0 < 256) jk here)
-          (λ outside.
-            let e = set_of_length-le m j r (grind (outside)) in
-            subst⁻¹ (λ q. get_or (get_or q k nowhere).bytes i 0 < 256) e (ok k i)))
-      (λ ne.
-        let e = get_or-set-ne m j k r nowhere (λ same. grind (same, ne)) in
-        subst⁻¹ (λ q. get_or q.bytes i 0 < 256) e (ok k i))
-
-sizes1 : (ro b1 b2 b3 x : List ℕ) (m0 : List Region) → length x ≡ length b1
-    → ((k : ℕ) → length (region (regions ro b1 b2 b3) k).bytes ≡ length (region m0 k).bytes)
-    → (k : ℕ) → length (region (regions ro x b2 b3) k).bytes ≡ length (region m0 k).bytes
-sizes1 _ _ _ _ _ _ _ sizes zero = sizes 0
-sizes1 _ _ _ _ _ _ same sizes (suc zero) = same ∙ sizes 1
-sizes1 _ _ _ _ _ _ _ sizes (suc (suc k)) = sizes (suc (suc k))
-
-sizes2 : (ro b1 b2 b3 x : List ℕ) (m0 : List Region) → length x ≡ length b2
-    → ((k : ℕ) → length (region (regions ro b1 b2 b3) k).bytes ≡ length (region m0 k).bytes)
-    → (k : ℕ) → length (region (regions ro b1 x b3) k).bytes ≡ length (region m0 k).bytes
-sizes2 _ _ _ _ _ _ _ sizes zero = sizes 0
-sizes2 _ _ _ _ _ _ _ sizes (suc zero) = sizes 1
-sizes2 _ _ _ _ _ _ same sizes (suc (suc zero)) = same ∙ sizes 2
-sizes2 _ _ _ _ _ _ _ sizes (suc (suc (suc k))) = sizes (suc (suc (suc k)))
-
-sizes3 : (ro b1 b2 b3 x : List ℕ) (m0 : List Region) → length x ≡ length b3
-    → ((k : ℕ) → length (region (regions ro b1 b2 b3) k).bytes ≡ length (region m0 k).bytes)
-    → (k : ℕ) → length (region (regions ro b1 b2 x) k).bytes ≡ length (region m0 k).bytes
-sizes3 _ _ _ _ _ _ _ sizes zero = sizes 0
-sizes3 _ _ _ _ _ _ _ sizes (suc zero) = sizes 1
-sizes3 _ _ _ _ _ _ _ sizes (suc (suc zero)) = sizes 2
-sizes3 _ _ _ _ _ _ same sizes (suc (suc (suc zero))) = same ∙ sizes 3
-sizes3 _ _ _ _ _ _ _ sizes (suc (suc (suc (suc k)))) = sizes (suc (suc (suc (suc k))))
-
--- A store in region j: 1 to 3, the writable ones.
-set-keeps : (ro b1 b2 b3 : List ℕ) (m0 : List Region) (j off n v : ℕ)
-    → (ltb j 4 && (region (regions ro b1 b2 b3) j).writable) ≡ true
-    → ((k : ℕ) → length (region (regions ro b1 b2 b3) k).bytes ≡ length (region m0 k).bytes)
-    → Keeps ro m0
-        (set (regions ro b1 b2 b3) j
-          (record (region (regions ro b1 b2 b3) j) {
-            bytes = put (region (regions ro b1 b2 b3) j).bytes off n v }))
-set-keeps _ _ _ _ _ zero _ _ _ bad _ = absurd (grind (bad))
-set-keeps ro b1 b2 b3 m0 (suc zero) off n v _ sizes = record {
-    shape = refl;
-    sizes = sizes1 ro b1 b2 b3 (put b1 off n v) m0 (length-put n b1 off v) sizes;
-  }
-set-keeps ro b1 b2 b3 m0 (suc (suc zero)) off n v _ sizes = record {
-    shape = refl;
-    sizes = sizes2 ro b1 b2 b3 (put b2 off n v) m0 (length-put n b2 off v) sizes;
-  }
-set-keeps ro b1 b2 b3 m0 (suc (suc (suc zero))) off n v _ sizes = record {
-    shape = refl;
-    sizes = sizes3 ro b1 b2 b3 (put b3 off n v) m0 (length-put n b3 off v) sizes;
-  }
-set-keeps _ _ _ _ _ (suc (suc (suc (suc _)))) _ _ _ bad _ = absurd (grind (bad))
-
-put-keeps-at : (ro b1 b2 b3 : List ℕ) (m0 : List Region) (a n v j : ℕ)
-    → find (regions ro b1 b2 b3) a n ≡ j
-    → writes_at (regions ro b1 b2 b3) a n ≡ true
-    → ((k : ℕ) → length (region (regions ro b1 b2 b3) k).bytes ≡ length (region m0 k).bytes)
-    → Keeps ro m0 (put_at (regions ro b1 b2 b3) a n v)
-put-keeps-at ro b1 b2 b3 m0 a n v j is w sizes =
-    subst⁻¹
-      (λ x. Keeps ro m0
-        (set (regions ro b1 b2 b3) x
-          (record (region (regions ro b1 b2 b3) x) {
-            bytes = put (region (regions ro b1 b2 b3) x).bytes
-              (a - (region (regions ro b1 b2 b3) (find (regions ro b1 b2 b3) a n)).start) n v })))
-      is
-      (set-keeps ro b1 b2 b3 m0 j _ n v
-        (subst (λ x. (ltb x 4 && (region (regions ro b1 b2 b3) x).writable) ≡ true) is w) sizes)
-
-pub put_at-keeps : (ro : List ℕ) (m0 m : List Region) (a n v : ℕ) → Keeps ro m0 m
-    → writes_at m a n ≡ true → Keeps ro m0 (put_at m a n v)
-put_at-keeps ro m0 m a n v kp w =
-    let b1 = (region m 1).bytes in
-    let b2 = (region m 2).bytes in
-    let b3 = (region m 3).bytes in
-    subst⁻¹ (λ x. writes_at x a n ≡ true
-        → ((k : ℕ) → length (region x k).bytes ≡ length (region m0 k).bytes)
-        → Keeps ro m0 (put_at x a n v))
-      kp.shape
-      (λ w' sizes'. put-keeps-at ro b1 b2 b3 m0 a n v (find (regions ro b1 b2 b3) a n) refl w' sizes')
-      w kp.sizes
-
-then-keeps : (ro : List ℕ) (m0 : List Region) (g : Form) (k : ℕ) (v3 : Bool) (prog : List ℕ)
-    (c : Cpu) → Keeps ro m0 c.mem
-    → ((c' : Cpu) → Keeps ro m0 c'.mem → Keeps ro m0 (run_block k v3 prog c').mem)
-    → Keeps ro m0 (then_of g (run_block k v3 prog) c).mem
-then-keeps _ _ (Alu op d src) _ _ _ c kp ih = ih (jstep (Alu op d src) c) kp
-then-keeps _ _ (Low op d src) _ _ _ c kp ih = ih (jstep (Low op d src) c) kp
-then-keeps _ _ (Branch _ _ _ _) _ _ _ _ kp _ = kp
-then-keeps _ _ (Const _ _) _ _ _ _ kp _ = kp
-then-keeps ro m0 (Read opc d src x) k v3 prog c kp ih =
-    either-cpu (λ r. Keeps ro m0 r.mem) (holds_at c.mem (load_address c.regs src x) (width opc))
-      (run_block k v3 prog (jstep (Read opc d src x) c)) c
-      (λ _. ih (jstep (Read opc d src x) c) kp) (λ _. kp)
-then-keeps ro m0 (Write opc d src x) k v3 prog c kp ih =
-    either-cpu (λ r. Keeps ro m0 r.mem) (writes_at c.mem (load_address c.regs d x) (width opc))
-      (run_block k v3 prog (jstep (Write opc d src x) c)) c
-      (λ w. ih (jstep (Write opc d src x) c)
-        (put_at-keeps ro m0 c.mem (load_address c.regs d x) (width opc) (value_of c src) kp w))
-      (λ _. kp)
-then-keeps _ _ Stop _ _ _ _ kp _ = kp
-
-pub run_block-keeps : (ro : List ℕ) (m0 : List Region) (k : ℕ) (v3 : Bool) (prog : List ℕ)
-    (c : Cpu) → Keeps ro m0 c.mem → Keeps ro m0 (run_block k v3 prog c).mem
-run_block-keeps _ _ zero _ _ _ kp = kp
-run_block-keeps ro m0 (suc k) v3 prog c kp =
-    then-keeps ro m0 (form_at v3 prog c.pc) k v3 prog c kp (run_block-keeps ro m0 k v3 prog)
-
-keeps-step : (ro : List ℕ) (m0 : List Region) (v3 : Bool) (prog : List ℕ) (budget f : ℕ) (c : Cpu)
-    (b : Bool) → Keeps ro m0 c.mem
-    → ((c' : Cpu) → Keeps ro m0 c'.mem → Keeps ro m0 (blocks f v3 prog budget c').mem)
-    → Keeps ro m0 (cond b (blocks f v3 prog budget (run_block (slots prog) v3 prog c)) c).mem
-keeps-step ro m0 v3 prog budget f c true kp ih =
-    ih (run_block (slots prog) v3 prog c) (run_block-keeps ro m0 (slots prog) v3 prog c kp)
-keeps-step _ _ _ _ _ _ _ false kp _ = kp
-
-pub blocks-keeps : (ro : List ℕ) (m0 : List Region) (v3 : Bool) (prog : List ℕ) (budget f : ℕ)
-    (c : Cpu) → Keeps ro m0 c.mem → Keeps ro m0 (blocks f v3 prog budget c).mem
-blocks-keeps _ _ _ _ _ zero _ kp = kp
-blocks-keeps ro m0 v3 prog budget (suc f) c kp =
-    keeps-step ro m0 v3 prog budget f c
-      (ltb 0 (block_len v3 prog c.pc) && leb (c.used + block_len v3 prog c.pc) budget) kp
-      (blocks-keeps ro m0 v3 prog budget f)
 
 -- ## Stores, byte by byte
 
@@ -739,93 +513,38 @@ const-value : (opc n v : ℕ) → n ≡ v → wrap (load_size opc) n ≡ v % 2 ^
 const-value opc n v is =
     ap (λ y. y % 2 ^ (8 * bytes (load_size opc))) is ∙ ap (λ b. v % 2 ^ (8 * b)) (load-bytes opc)
 
-holds-writes : (m : List Region) (a n : ℕ) → holds_at m a n ≡ false → writes_at m a n ≡ false
-holds-writes m a n h = ap (λ b. b && (region m (find m a n)).writable) h
+-- What a load or a store needs to go through: true for the other forms.
+abbrev pub guard_of : Form → Cpu → Bool
+guard_of (Alu _ _ _) _ = true
+guard_of (Low _ _ _) _ = true
+guard_of (Branch _ _ _ _) _ = true
+guard_of (Const _ _) _ = true
+guard_of (Read opc d src x) s =
+    sees s.rows s.guide (load_address s.regs src x) (width opc) false
+      && holds_at s.mem (load_address s.regs src x) (width opc)
+guard_of (Write opc d src x) s =
+    sees s.rows s.guide (load_address s.regs d x) (width opc) true
+      && writes_at s.mem (load_address s.regs d x) (width opc)
+guard_of Stop _ = true
 
--- Row 1 is ro's: no store goes there.
-row1-writes : (b0 b1 b2 b3 : List ℕ) (a n : ℕ) → Short b0 b1 b2 b3 → a / 2 ^ 32 ≡ 1
-    → writes_at (regions b0 b1 b2 b3) a n ≡ false
-row1-writes b0 b1 b2 b3 a n short hi =
-    by-bool (leb (a % 2 ^ 32 + n) (length b0))
-      (λ le.
-        let fits : a % 2 ^ 32 + n ≤ length (region (regions b0 b1 b2 b3) 0).bytes = grind (le) in
-        ap (λ j. ltb j (length (regions b0 b1 b2 b3)) && (region (regions b0 b1 b2 b3) j).writable)
-          (row-find b0 b1 b2 b3 0 a n short (omega) hi fits))
-      (λ gt.
-        let over : length (region (regions b0 b1 b2 b3) 0).bytes < a % 2 ^ 32 + n = grind (gt) in
-        holds-writes (regions b0 b1 b2 b3) a n (row-miss b0 b1 b2 b3 0 a n short (omega) hi over))
-
-writable-row : (b0 b1 b2 b3 : List ℕ) (k : ℕ) → 1 ≤ k → k < 4
-    → (ltb k (length (regions b0 b1 b2 b3)) && (region (regions b0 b1 b2 b3) k).writable) ≡ true
-writable-row _ _ _ _ zero bad _ = absurd (omega bad)
-writable-row _ _ _ _ (suc zero) _ _ = refl
-writable-row _ _ _ _ (suc (suc zero)) _ _ = refl
-writable-row _ _ _ _ (suc (suc (suc zero))) _ _ = refl
-writable-row _ _ _ _ (suc (suc (suc (suc _)))) _ bad = absurd (omega bad)
-
-row-writes : (b0 b1 b2 b3 : List ℕ) (k a n : ℕ) → Short b0 b1 b2 b3 → 1 ≤ k → k < 4
-    → a / 2 ^ 32 ≡ suc k → a % 2 ^ 32 + n ≤ length (region (regions b0 b1 b2 b3) k).bytes
-    → writes_at (regions b0 b1 b2 b3) a n ≡ true
-row-writes b0 b1 b2 b3 k a n short lo is_k hi fits =
-    ap (λ j. ltb j (length (regions b0 b1 b2 b3)) && (region (regions b0 b1 b2 b3) j).writable)
-      (row-find b0 b1 b2 b3 k a n short is_k hi fits)
-    ∙ writable-row b0 b1 b2 b3 k lo is_k
-
-abbrev pub set_row : (b0 b1 b2 b3 : List ℕ) (k : ℕ) (x : List ℕ) → List Region
-set_row b0 b1 b2 b3 k x =
-    set (regions b0 b1 b2 b3) k (record (region (regions b0 b1 b2 b3) k) { bytes = x })
-
-put_at-row : (b0 b1 b2 b3 : List ℕ) (k a n v : ℕ) → Short b0 b1 b2 b3 → k < 4
-    → a / 2 ^ 32 ≡ suc k → a % 2 ^ 32 + n ≤ length (region (regions b0 b1 b2 b3) k).bytes
-    → put_at (regions b0 b1 b2 b3) a n v
-      ≡ set_row b0 b1 b2 b3 k (put (region (regions b0 b1 b2 b3) k).bytes (a % 2 ^ 32) n v)
-put_at-row b0 b1 b2 b3 k a n v short is_k hi fits =
-    let start = row-start b0 b1 b2 b3 k is_k in
-    let off : a - (region (regions b0 b1 b2 b3) k).start ≡ a % 2 ^ 32 = omega in
-    ap (λ j. set (regions b0 b1 b2 b3) j (record (region (regions b0 b1 b2 b3) j) {
-          bytes = put (region (regions b0 b1 b2 b3) j).bytes
-            (a - (region (regions b0 b1 b2 b3) j).start) n v }))
-      (row-find b0 b1 b2 b3 k a n short is_k hi fits)
-    ∙ ap (λ o. set_row b0 b1 b2 b3 k (put (region (regions b0 b1 b2 b3) k).bytes o n v)) off
-
-region-set : (m : List Region) (k j : ℕ) (r : Region) → k < length m
-    → region (set m k r) j ≡ cond (eqb k j) r (region m j)
-region-set m k j r inside =
-    by-bool (eqb k j)
-      (λ same.
-        let kj : k ≡ j = grind (same) in
-        let e : get_or (set m k r) k nowhere ≡ r = get_or-set_same m k r nowhere inside in
-        grind (e, kj, same))
-      (λ ne.
-        let e : get_or (set m k r) j nowhere ≡ get_or m j nowhere =
-            get_or-set-ne m k j r nowhere (λ x. grind (x, ne)) in
-        grind (e, ne))
-
-set-shape : (b0 b1 b2 b3 : List ℕ) (k : ℕ) (x : List ℕ) → 1 ≤ k → k < 4
-    → set_row b0 b1 b2 b3 k x
-      ≡ regions (region (set_row b0 b1 b2 b3 k x) 0).bytes (region (set_row b0 b1 b2 b3 k x) 1).bytes
-          (region (set_row b0 b1 b2 b3 k x) 2).bytes (region (set_row b0 b1 b2 b3 k x) 3).bytes
-set-shape _ _ _ _ zero _ bad _ = absurd (omega bad)
-set-shape _ _ _ _ (suc zero) _ _ _ = refl
-set-shape _ _ _ _ (suc (suc zero)) _ _ _ = refl
-set-shape _ _ _ _ (suc (suc (suc zero))) _ _ _ = refl
-set-shape _ _ _ _ (suc (suc (suc (suc _)))) _ _ bad = absurd (omega bad)
-
--- The model keeps 14 words of 64 bits, from any start. Nothing here looks at the machine.
--- Bytes the code left in region k, valid as the bytes that it was handed.
-pub bytes-valid : (b : List ℕ) (m : List Region) (k : ℕ) → length (region m k).bytes ≡ length b
-    → ((i : ℕ) → get_or (region m k).bytes i 0 < 256)
-    → IsValid (array (unsigned size8) (length b)) (region m k).bytes
-bytes-valid b m k same ok = (same, λ i _. ok i)
-
-mod _ (v3 : Bool) (prog : List ℕ) (start : List ℕ) (memory : List Region) (ans : Cpu) where
+-- The model keeps 14 words of 64 bits, and memory laid out by the rows. Nothing here looks at
+-- the machine.
+mod _ (v3 : Bool) (prog : List ℕ) (start mem0 rows idx : List ℕ) (ans : Cpu)
+    (short : length mem0 < 2 ^ 64) where
   abbrev pub cap : ℕ
   cap = get_or start 13 0
 
+  -- A guard that the code checks, on the rows and the index that the run started with.
+  sees-here : (st : Cpu) (a n : ℕ) (w : Bool) → Good rows idx (length mem0) st
+      → sees st.rows st.guide a n w ≡ true → sees rows idx a n w ≡ true
+  sees-here st a n w good seen =
+      subst (λ r. sees r idx a n w ≡ true) good.rows_is
+        (subst (λ g. sees st.rows g a n w ≡ true) good.guide_is seen)
 
   jstep-good : (g : Form) (st : Cpu) → FormOk g (slots prog) st.pc → slots prog < 2 ^ 32
-      → Good st → Good (jstep g st)
-  jstep-good (Alu op d src) st ok small good =
+      → Good rows idx (length mem0) st → guard_of g st ≡ true
+      → Good rows idx (length mem0) (jstep g st)
+  jstep-good (Alu op d src) st ok small good _ =
       let v =
           alu-val-fits op (get_or st.regs d 0) (value_of st src) ok.0 (good.fit d ok.1)
             (value-fits st src ok.2 good) in
@@ -837,9 +556,11 @@ mod _ (v3 : Bool) (prog : List ℕ) (start : List ℕ) (memory : List Region) (a
             let was = good.fit i is_i in
             grind (was, v, size, length-set, get_or-set_same, get_or-set-ne);
         pc_fits = omega;
-        bytes = good.bytes;
+        flat = good.flat;
+        rows_is = good.rows_is;
+        guide_is = good.guide_is;
       }
-  jstep-good (Low op d src) st ok small good =
+  jstep-good (Low op d src) st ok small good _ =
       let v = low-val-fits op (get_or st.regs d 0) (value_of st src) ok.0 in
       let size = good.size in
       let lt = ok.3 in
@@ -849,16 +570,25 @@ mod _ (v3 : Bool) (prog : List ℕ) (start : List ℕ) (memory : List Region) (a
             let was = good.fit i is_i in
             grind (was, v, size, length-set, get_or-set_same, get_or-set-ne);
         pc_fits = omega;
-        bytes = good.bytes;
+        flat = good.flat;
+        rows_is = good.rows_is;
+        guide_is = good.guide_is;
       }
-  jstep-good (Branch c d src t) st ok small good =
+  jstep-good (Branch c d src t) st ok small good _ =
       let t_in = ok.3 in
       let next_in = ok.4 in
       let lt =
           cond-lt (taken c (get_or st.regs d 0) (value_of st src)) t (suc st.pc) (slots prog) t_in
             next_in in
-      record { size = good.size; fit = good.fit; pc_fits = omega; bytes = good.bytes; }
-  jstep-good (Const d v) st ok small good =
+      record {
+        size = good.size;
+        fit = good.fit;
+        pc_fits = omega;
+        flat = good.flat;
+        rows_is = good.rows_is;
+        guide_is = good.guide_is;
+      }
+  jstep-good (Const d v) st ok small good _ =
       let size = good.size in
       let fits = ok.1 in
       let far = ok.2 in
@@ -868,10 +598,19 @@ mod _ (v3 : Bool) (prog : List ℕ) (start : List ℕ) (memory : List Region) (a
             let was = good.fit i is_i in
             grind (was, fits, size, length-set, get_or-set_same, get_or-set-ne);
         pc_fits = omega;
-        bytes = good.bytes;
+        flat = good.flat;
+        rows_is = good.rows_is;
+        guide_is = good.guide_is;
       }
-  jstep-good (Read opc d src x) st ok small good =
-      let v = bytes_at-fits st.mem (load_address st.regs src x) opc good.bytes in
+  jstep-good (Read opc d src x) st ok small good gt =
+      let a = load_address st.regs src x in
+      let n = width opc in
+      let seen0 : sees st.rows st.guide a n false ≡ true = grind (gt) in
+      let seen = sees-here st a n false good seen0 in
+      let fl = flat-load rows idx (length mem0) st.mem a n good.flat seen (width-pos opc) short in
+      let K = (row_word rows (pick rows idx a) 3 + a) % 2 ^ 64 in
+      let v0 = width-fits (flatten st.mem) K opc good.flat.bytes in
+      let v : bytes_at st.mem a n < 2 ^ 64 = subst⁻¹ (λ y. y < 2 ^ 64) fl.1 v0 in
       let size = good.size in
       let lt = ok.3 in
       record {
@@ -880,41 +619,55 @@ mod _ (v3 : Bool) (prog : List ℕ) (start : List ℕ) (memory : List Region) (a
             let was = good.fit i is_i in
             grind (was, v, size, length-set, get_or-set_same, get_or-set-ne);
         pc_fits = omega;
-        bytes = good.bytes;
+        flat = good.flat;
+        rows_is = good.rows_is;
+        guide_is = good.guide_is;
       }
-  jstep-good (Write opc d src x) st ok small good =
+  jstep-good (Write opc d src x) st ok small good gt =
+      let a = load_address st.regs d x in
+      let n = width opc in
+      let seen0 : sees st.rows st.guide a n true ≡ true = grind (gt) in
+      let seen = sees-here st a n true good seen0 in
+      let fp =
+          flat-put rows idx (length mem0) st.mem a n (value_of st src) good.flat seen (width-pos opc)
+            short in
       let lt = ok.3 in
       record {
         size = good.size;
         fit = good.fit;
         pc_fits = omega;
-        bytes = put_at-bytes st.mem (load_address st.regs d x) (width opc) (value_of st src) good.bytes;
+        flat = fp.3;
+        rows_is = good.rows_is;
+        guide_is = good.guide_is;
       }
-  jstep-good Stop _ _ _ good = good
+  jstep-good Stop _ _ _ good _ = good
 
   then-good : (g : Form) (k : ℕ) (st : Cpu) → FormOk g (slots prog) st.pc → slots prog < 2 ^ 32
-      → Good st → ((st' : Cpu) → Good st' → Good (run_block k v3 prog st'))
-      → Good (then_of g (run_block k v3 prog) st)
+      → Good rows idx (length mem0) st
+      → ((st' : Cpu) → Good rows idx (length mem0) st'
+          → Good rows idx (length mem0) (run_block k v3 prog st'))
+      → Good rows idx (length mem0) (then_of g (run_block k v3 prog) st)
   then-good (Alu op d src) k st ok small good ih =
-      ih (jstep (Alu op d src) st) (jstep-good (Alu op d src) st ok small good)
+      ih (jstep (Alu op d src) st) (jstep-good (Alu op d src) st ok small good refl)
   then-good (Low op d src) k st ok small good ih =
-      ih (jstep (Low op d src) st) (jstep-good (Low op d src) st ok small good)
-  then-good (Branch c d src t) _ st ok small good _ = jstep-good (Branch c d src t) st ok small good
-  then-good (Const d v) _ st ok small good _ = jstep-good (Const d v) st ok small good
+      ih (jstep (Low op d src) st) (jstep-good (Low op d src) st ok small good refl)
+  then-good (Branch c d src t) _ st ok small good _ =
+      jstep-good (Branch c d src t) st ok small good refl
+  then-good (Const d v) _ st ok small good _ = jstep-good (Const d v) st ok small good refl
   then-good (Read opc d src x) k st ok small good ih =
-      either-cpu Good (holds_at st.mem (load_address st.regs src x) (width opc))
+      either-cpu (Good rows idx (length mem0)) (guard_of (Read opc d src x) st)
         (run_block k v3 prog (jstep (Read opc d src x) st)) st
-        (λ _. ih (jstep (Read opc d src x) st) (jstep-good (Read opc d src x) st ok small good))
+        (λ gt. ih (jstep (Read opc d src x) st) (jstep-good (Read opc d src x) st ok small good gt))
         (λ _. good)
   then-good (Write opc d src x) k st ok small good ih =
-      either-cpu Good (writes_at st.mem (load_address st.regs d x) (width opc))
+      either-cpu (Good rows idx (length mem0)) (guard_of (Write opc d src x) st)
         (run_block k v3 prog (jstep (Write opc d src x) st)) st
-        (λ _. ih (jstep (Write opc d src x) st) (jstep-good (Write opc d src x) st ok small good))
+        (λ gt. ih (jstep (Write opc d src x) st) (jstep-good (Write opc d src x) st ok small good gt))
         (λ _. good)
   then-good Stop _ _ _ _ good _ = good
 
-  run_block-good : (k : ℕ) (st : Cpu) → slots prog < 2 ^ 32 → Bytes prog → Good st
-      → Good (run_block k v3 prog st)
+  run_block-good : (k : ℕ) (st : Cpu) → slots prog < 2 ^ 32 → Bytes prog
+      → Good rows idx (length mem0) st → Good rows idx (length mem0) (run_block k v3 prog st)
   run_block-good zero _ _ _ good = good
   run_block-good (suc k) st small byte_ok good =
       then-good (form_at v3 prog st.pc) k st (form-ok v3 prog st.pc byte_ok) small good
@@ -930,12 +683,12 @@ mod _ (v3 : Bool) (prog : List ℕ) (start : List ℕ) (memory : List Region) (a
   then-bound (Const _ _) _ st _ = omega
   then-bound (Read opc d src x) k st ih =
       either-cpu (λ r. r.used ≤ st.used + suc (run_len k v3 prog (suc st.pc)))
-        (holds_at st.mem (load_address st.regs src x) (width opc))
+        (guard_of (Read opc d src x) st)
         (run_block k v3 prog (jstep (Read opc d src x) st)) st
         (λ _. let step = ih (jstep (Read opc d src x) st) in omega) (λ _. omega)
   then-bound (Write opc d src x) k st ih =
       either-cpu (λ r. r.used ≤ st.used + suc (run_len k v3 prog (suc st.pc)))
-        (writes_at st.mem (load_address st.regs d x) (width opc))
+        (guard_of (Write opc d src x) st)
         (run_block k v3 prog (jstep (Write opc d src x) st)) st
         (λ _. let step = ih (jstep (Write opc d src x) st) in omega) (λ _. omega)
   then-bound Stop _ st _ = omega
@@ -945,12 +698,15 @@ mod _ (v3 : Bool) (prog : List ℕ) (start : List ℕ) (memory : List Region) (a
   run_block-bound zero st = omega
   run_block-bound (suc k) st = then-bound (form_at v3 prog st.pc) k st (run_block-bound k)
 
-  good-step : (f : ℕ) (st : Cpu) → slots prog < 2 ^ 32 → Bytes prog → Good st → st.used ≤ cap
+  good-step : (f : ℕ) (st : Cpu) → slots prog < 2 ^ 32 → Bytes prog
+      → Good rows idx (length mem0) st → st.used ≤ cap
       → (b : Bool)
       → (ltb 0 (block_len v3 prog st.pc) && leb (st.used + block_len v3 prog st.pc) cap) ≡ b
-      → ((st' : Cpu) → slots prog < 2 ^ 32 → Bytes prog → Good st' → st'.used ≤ cap
-          → Good (blocks f v3 prog cap st') × (blocks f v3 prog cap st').used ≤ cap)
-      → Good (cond b (blocks f v3 prog cap (run_block (slots prog) v3 prog st)) st)
+      → ((st' : Cpu) → slots prog < 2 ^ 32 → Bytes prog → Good rows idx (length mem0) st'
+          → st'.used ≤ cap
+          → Good rows idx (length mem0) (blocks f v3 prog cap st')
+            × (blocks f v3 prog cap st').used ≤ cap)
+      → Good rows idx (length mem0) (cond b (blocks f v3 prog cap (run_block (slots prog) v3 prog st)) st)
         × (cond b (blocks f v3 prog cap (run_block (slots prog) v3 prog st)) st).used ≤ cap
   good-step f st small byte_ok good under true is_b ih =
       let fits : st.used + block_len v3 prog st.pc ≤ cap = grind (is_b) in
@@ -959,22 +715,23 @@ mod _ (v3 : Bool) (prog : List ℕ) (start : List ℕ) (memory : List Region) (a
         (run_block-good (slots prog) st small byte_ok good) (omega)
   good-step _ _ _ _ good under false _ _ = (good, under)
 
-  pub blocks-good : (f : ℕ) (st : Cpu) → slots prog < 2 ^ 32 → Bytes prog → Good st
-      → st.used ≤ cap
-      → Good (blocks f v3 prog cap st) × (blocks f v3 prog cap st).used ≤ cap
+  pub blocks-good : (f : ℕ) (st : Cpu) → slots prog < 2 ^ 32 → Bytes prog
+      → Good rows idx (length mem0) st → st.used ≤ cap
+      → Good rows idx (length mem0) (blocks f v3 prog cap st) × (blocks f v3 prog cap st).used ≤ cap
   blocks-good zero _ _ _ good under = (good, under)
   blocks-good (suc f) st small byte_ok good under =
       good-step f st small byte_ok good under
         (ltb 0 (block_len v3 prog st.pc) && leb (st.used + block_len v3 prog st.pc) cap) refl
         (blocks-good f)
 
-  pub start-good : IsValid (array (unsigned size64) 14) start
-      → ((k i : ℕ) → get_or (region memory k).bytes i 0 < 256) → Good (state_of start memory)
-  start-good valid bytes_ok =
+  pub start-good : IsValid (array (unsigned size64) 14) start → laid_out mem0 rows idx ≡ true
+      → ((i : ℕ) → get_or mem0 i 0 < 256)
+      → Good rows idx (length mem0) (state_of start (memory_of rows mem0) rows idx)
+  start-good valid laid bytes_ok =
       record {
         size = refl;
         fit = λ i is_i.
-            upto11 (λ i. get_or (state_of start memory).regs i 0 < 2 ^ 64)
+            upto11 (λ i. get_or (state_of start (memory_of rows mem0) rows idx).regs i 0 < 2 ^ 64)
               (valid.1 0 (omega))
               (valid.1 1 (omega))
               (valid.1 2 (omega))
@@ -988,10 +745,12 @@ mod _ (v3 : Bool) (prog : List ℕ) (start : List ℕ) (memory : List Region) (a
               (valid.1 10 (omega))
               i is_i;
         pc_fits = valid.1 11 (omega);
-        bytes = bytes_ok;
+        flat = flat-start mem0 rows idx laid bytes_ok;
+        rows_is = refl;
+        guide_is = refl;
       }
 
-  pub final-valid : Good ans → ans.used ≤ cap → cap < 2 ^ 64
+  pub final-valid : Good rows idx (length mem0) ans → ans.used ≤ cap → cap < 2 ^ 64
       → IsValid (array (unsigned size64) 14) (array_of ans cap)
   final-valid good under fits =
       (refl,
@@ -1011,46 +770,20 @@ mod _ (v3 : Bool) (prog : List ℕ) (start : List ℕ) (memory : List Region) (a
             good.pc_fits (omega) fits
             i is_i)
 
+  -- The bytes that the run leaves, valid as the ones it was handed.
+  pub flat-valid : (st : Cpu) → Good rows idx (length mem0) st
+      → IsValid (array (unsigned size8) (length mem0)) (flatten st.mem)
+  flat-valid st good = (good.flat.len, λ i _. good.flat.bytes i)
 
-mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack heap input : List ℕ)
-    (ans : Cpu)
-    (bytes_ok : (k i : ℕ) → get_or (region (regions ro stack heap input) k).bytes i 0 < 256)
-    (short : (k : ℕ) → k < 4 → length (region (regions ro stack heap input) k).bytes < 2 ^ 32) where
-  abbrev pub memory : List Region
-  memory = regions ro stack heap input
 
-  -- Memory as the code holds it: the runner's four regions, each the size it was handed, of
-  -- bytes, with region k in area k + 1.
+mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start mem0 rows idx : List ℕ) (ans : Cpu) where
+  abbrev pub first_cpu : Cpu
+  first_cpu = state_of start (memory_of rows mem0) rows idx
+
+  -- Memory as the code holds it: `mem`'s bytes in area 1, which the rows lay out.
   pub record MemOk (m : List Region) (c : Contents) : Type 0 where
-    shape : m ≡ regions (region m 0).bytes (region m 1).bytes (region m 2).bytes (region m 3).bytes
-    sizes : (k : ℕ) → k < 4 → length (region m k).bytes ≡ length (region memory k).bytes
-    bytes : (k i : ℕ) → get_or (region m k).bytes i 0 < 256
-    mem : (k : ℕ) → k < 4 → (i : ℕ) → c (suc k) i ≡ get_or (region m k).bytes i 0
-
-  -- The same facts, read on the four regions that m is.
-  pub record Rows (b0 b1 b2 b3 : List ℕ) (c : Contents) : Type 0 where
-    under32 : Short b0 b1 b2 b3
-    sizes : (k : ℕ) → k < 4
-        → length (region (regions b0 b1 b2 b3) k).bytes ≡ length (region memory k).bytes
-    bytes : (k i : ℕ) → get_or (region (regions b0 b1 b2 b3) k).bytes i 0 < 256
-    mem : (k : ℕ) → k < 4 → (i : ℕ) → c (suc k) i ≡ get_or (region (regions b0 b1 b2 b3) k).bytes i 0
-
-  rows : (m : List Region) (c : Contents) → MemOk m c
-      → Rows (region m 0).bytes (region m 1).bytes (region m 2).bytes (region m 3).bytes c
-  rows m c ok =
-      let sizes : (k : ℕ) → k < 4
-          → length (region (regions (region m 0).bytes (region m 1).bytes (region m 2).bytes
-              (region m 3).bytes) k).bytes ≡ length (region memory k).bytes =
-          subst (λ x. (k : ℕ) → k < 4 → length (region x k).bytes ≡ length (region memory k).bytes)
-            ok.shape ok.sizes in
-      record {
-        under32 = λ k is_k. let e = sizes k is_k in let s0 = short k is_k in omega;
-        sizes = sizes;
-        bytes = subst (λ x. (k i : ℕ) → get_or (region x k).bytes i 0 < 256) ok.shape ok.bytes;
-        mem = subst (λ x. (k : ℕ) → k < 4 → (i : ℕ) → c (suc k) i ≡ get_or (region x k).bytes i 0)
-            ok.shape ok.mem;
-      }
-
+    pub flat : Flat rows idx (length mem0) m
+    pub mem : (i : ℕ) → c 1 i ≡ get_or (flatten m) i 0
 
   abbrev pub budget : ℕ
   budget = get_or start 13 0
@@ -1061,9 +794,8 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
   abbrev pub arguments : List Passed
   arguments =
       passed
-        [ unique St start, shared_slice Byte ro, unique_slice Byte stack, unique_slice Byte heap,
-          unique_slice Byte input ]
-        (final, ((region ans.mem 1).bytes, ((region ans.mem 2).bytes, ((region ans.mem 3).bytes, tt))))
+        [ unique St start, unique_slice Byte mem0, shared_slice Word rows, shared_slice Word idx ]
+        (final, (flatten ans.mem, tt))
 
   abbrev pub this : Job
   this = job (compile v3 prog) arguments none entry
@@ -1077,17 +809,19 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
     rsp_fits : entry.general rsp < 2 ^ 64
     budget_is : c 0 13 ≡ budget
     budget_fits : budget < 2 ^ 64
-    frame : (i : ℕ) → i < 6 → c 5 (127 - i) ≡ entry.general (kept i)
-    -- The table of regions that the loads look in: row 0 has length 0, row k + 1 is region k's.
-    lens0 : c 5 104 ≡ 0
-    lens : (k : ℕ) → k < 4 → c 5 (105 + k) ≡ length (region memory k).bytes
-    bases : (k : ℕ) → k < 4 → c 5 (113 + k) ≡ (area_at (areas_in this) (suc k)).start
-    ends : (k : ℕ) → k < 4
-        → (area_at (areas_in this) (suc k)).start + length (region memory k).bytes < 2 ^ 64
-    -- The lengths that stores check: rows 0 and 1, ro's, have length 0.
-    wlens0 : c 5 96 ≡ 0
-    wlens1 : c 5 97 ≡ 0
-    wlens : (k : ℕ) → 1 ≤ k → k < 4 → c 5 (97 + k) ≡ length (region memory k).bytes
+    frame : (i : ℕ) → i < 6 → c 4 (127 - i) ≡ entry.general (kept i)
+    -- Where `mem` and the rows are, and for each slot of the index, the end of its pages and
+    -- where its entries are, less 8 h 2 ^ 19.
+    mem_ptr : c 4 120 ≡ entry.general rsi
+    rows_ptr : c 4 119 ≡ entry.general rcx
+    aends : (h : ℕ) → h < 5 → c 4 (112 + h) ≡ aend idx h
+    entries : (h : ℕ) → h < 5
+        → c 4 (104 + h) ≡ (entry.general r9 + 8 * get_or idx (2 * h) 0 + 2 ^ 64 - h * 2 ^ 22) % 2 ^ 64
+    rows_are : (i : ℕ) → c 2 i ≡ get_or rows i 0
+    idx_are : (i : ℕ) → c 3 i ≡ get_or idx i 0
+    mem_end : entry.general rsi + length mem0 < 2 ^ 64
+    rows_end : entry.general rcx + 8 * length rows < 2 ^ 64
+    idx_end : entry.general r9 + 8 * length idx < 2 ^ 64
 
   -- The registers hold st, and r15 the units left, less `pending` that a block has taken.
   pub record Holding (st : Cpu) (pending : ℕ) (s : Registers) (c : Contents) : Type 0 where
@@ -1095,9 +829,11 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
     size : length st.regs ≡ 11
     fit : (i : ℕ) → i < 11 → get_or st.regs i 0 < 2 ^ 64
     left : s.general r15 + st.used + pending ≡ budget
+    rows_is : st.rows ≡ rows
+    guide_is : st.guide ≡ idx
     memok : MemOk st.mem c
 
-  -- A store to the frame or to `st` leaves memory's areas as they were.
+  -- A store to `st` leaves memory's area as it was.
   area0-holding : {c : Contents} (st : Cpu) (p : ℕ) (s : Registers) (e : ℕ → ℕ) → Holding st p s c
       → Holding st p s (with_area 0 e c)
   area0-holding st p s e holding = record {
@@ -1105,11 +841,11 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
     size = holding.size;
     fit = holding.fit;
     left = holding.left;
+    rows_is = holding.rows_is;
+    guide_is = holding.guide_is;
     memok = record {
-      shape = holding.memok.shape;
-      sizes = holding.memok.sizes;
-      bytes = holding.memok.bytes;
-      mem = λ k is_k i. let w = holding.memok.mem k is_k i in grind (w);
+      flat = holding.memok.flat;
+      mem = λ i. let w = holding.memok.mem i in grind (w);
     };
   }
 
@@ -1141,7 +877,7 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
       let f3 = at.frame 3 omega in
       let f4 = at.frame 4 omega in
       let f5 = at.frame 5 omega in
-      run (within 0 0 omega (within 0 1 omega (within 0 2 omega (within 0 3 omega (within 0 4 omega (within 0 5 omega (within 0 6 omega (within 0 7 omega (within 0 8 omega (within 0 9 omega (within 0 10 omega (within 0 13 omega (within 0 12 omega (within 5 127 omega (within 5 126 omega (within 5 125 omega (within 5 124 omega (within 5 123 omega (within 5 122 omega ((λ j. [ rsp_is j, f0 j, f1 j, f2 j, f3 j, f4 j, f5 j ]), tt,
+      run (within 0 0 omega (within 0 1 omega (within 0 2 omega (within 0 3 omega (within 0 4 omega (within 0 5 omega (within 0 6 omega (within 0 7 omega (within 0 8 omega (within 0 9 omega (within 0 10 omega (within 0 13 omega (within 0 12 omega (within 4 127 omega (within 4 126 omega (within 4 125 omega (within 4 124 omega (within 4 123 omega (within 4 122 omega ((λ j. [ rsp_is j, f0 j, f1 j, f2 j, f3 j, f4 j, f5 j ]), tt,
             (upto14 _
               (word-reg 0 _ (regs 0 omega) (fit 0 omega) refl)
               (word-reg 1 _ (regs 1 omega) (fit 1 omega) refl)
@@ -1157,9 +893,7 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
               pc_is
               (grind (budget_is, left, budget_fits))
               budget_is,
-            ((λ index _. holding.memok.mem 1 (omega) index),
-              ((λ index _. holding.memok.mem 2 (omega) index),
-                ((λ index _. holding.memok.mem 3 (omega) index), tt))))))))))))))))))))))))
+            ((λ index _. holding.memok.mem index), tt))))))))))))))))))))))
 
   -- The stop at pc: pc goes into `st`, then on to the exit.
   stop-run : (pc : ℕ) (rest : List Instruction) (s : Registers) (c : Contents) → Place s c
@@ -1183,13 +917,15 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
               budget_is = at.budget_is;
               budget_fits = at.budget_fits;
               frame = at.frame;
-              lens0 = at.lens0;
-              lens = at.lens;
-              bases = at.bases;
-              ends = at.ends;
-              wlens0 = at.wlens0;
-              wlens1 = at.wlens1;
-              wlens = at.wlens;
+              mem_ptr = at.mem_ptr;
+              rows_ptr = at.rows_ptr;
+              aends = at.aends;
+              entries = at.entries;
+              rows_are = at.rows_are;
+              idx_are = at.idx_are;
+              mem_end = at.mem_end;
+              rows_end = at.rows_end;
+              idx_end = at.idx_end;
             })
             (area0-holding ans 0 s _ holding) (grind (pc_is, small)))))
 
@@ -1205,11 +941,12 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
   pub refund-ok : (pc n : ℕ) (s : Registers) (c : Contents) → Place s c
       → Holds s ans.regs → length ans.regs ≡ 11
       → ((i : ℕ) → i < 11 → get_or ans.regs i 0 < 2 ^ 64) → MemOk ans.mem c
+      → ans.rows ≡ rows → ans.guide ≡ idx
       → (s.general r15 + n) % 2 ^ 64 + ans.used ≡ budget
       → n ≡ block_len v3 prog pc → n < 2 ^ 64
       → ans.pc ≡ pc → pc ≤ slots prog → pc < 2 ^ 64
       → From this (refund_label pc) s c
-  refund-ok pc n s c at holds size fit memok back is_n small_n pc_is inside small =
+  refund-ok pc n s c at holds size fit memok rows_is guide_is back is_n small_n pc_is inside small =
       subst⁻¹ (λ xs. Finishes this xs s c) (at-refund v3 prog pc (slots prog - pc) omega)
         (run
           (stop-run pc (each (suc pc) (slots prog - pc) (stop_at v3 prog) epilogue) _ c
@@ -1222,19 +959,23 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
               budget_is = at.budget_is;
               budget_fits = at.budget_fits;
               frame = at.frame;
-              lens0 = at.lens0;
-              lens = at.lens;
-              bases = at.bases;
-              ends = at.ends;
-              wlens0 = at.wlens0;
-              wlens1 = at.wlens1;
-              wlens = at.wlens;
+              mem_ptr = at.mem_ptr;
+              rows_ptr = at.rows_ptr;
+              aends = at.aends;
+              entries = at.entries;
+              rows_are = at.rows_are;
+              idx_are = at.idx_are;
+              mem_end = at.mem_end;
+              rows_end = at.rows_end;
+              idx_end = at.idx_end;
             })
             (record {
               regs = holds-other s ans.regs r15 _ (λ i is_i. (facts i is_i).3) holds;
               size = size;
               fit = fit;
               left = grind (back, is_n, small_n);
+              rows_is = rows_is;
+              guide_is = guide_is;
               memok = memok;
             })
             pc_is small))
@@ -1254,13 +995,15 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
     budget_is = at.budget_is;
     budget_fits = at.budget_fits;
     frame = at.frame;
-    lens0 = at.lens0;
-    lens = at.lens;
-    bases = at.bases;
-    ends = at.ends;
-    wlens0 = at.wlens0;
-    wlens1 = at.wlens1;
-    wlens = at.wlens;
+    mem_ptr = at.mem_ptr;
+    rows_ptr = at.rows_ptr;
+    aends = at.aends;
+    entries = at.entries;
+    rows_are = at.rows_are;
+    idx_are = at.idx_are;
+    mem_end = at.mem_end;
+    rows_end = at.rows_end;
+    idx_end = at.idx_end;
   }
 
   alu-holding : {c : Contents} (op : AluOp) (d : ℕ) (src : Source) (st : Cpu) (pending : ℕ) (s s' : Registers)
@@ -1284,6 +1027,8 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
             let was = holding.fit i is_i in
             grind (was, is_v, fits, size, length-set, get_or-set_same, get_or-set-ne);
         left = omega;
+        rows_is = holding.rows_is;
+        guide_is = holding.guide_is;
         memok = holding.memok;
       }
 
@@ -1492,6 +1237,8 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
             let was = holding.fit i is_i in
             grind (was, is_v, fits, size, length-set, get_or-set_same, get_or-set-ne);
         left = omega;
+        rows_is = holding.rows_is;
+        guide_is = holding.guide_is;
         memok = holding.memok;
       }
 
@@ -1657,6 +1404,8 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
             let was = holding.fit i is_i in
             grind (was, is_v, fits, size, length-set, get_or-set_same, get_or-set-ne);
         left = omega;
+        rows_is = holding.rows_is;
+        guide_is = holding.guide_is;
         memok = holding.memok;
       }
 
@@ -1683,13 +1432,15 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
     budget_is = at.budget_is;
     budget_fits = at.budget_fits;
     frame = at.frame;
-    lens0 = at.lens0;
-    lens = at.lens;
-    bases = at.bases;
-    ends = at.ends;
-    wlens0 = at.wlens0;
-    wlens1 = at.wlens1;
-    wlens = at.wlens;
+    mem_ptr = at.mem_ptr;
+    rows_ptr = at.rows_ptr;
+    aends = at.aends;
+    entries = at.entries;
+    rows_are = at.rows_are;
+    idx_are = at.idx_are;
+    mem_end = at.mem_end;
+    rows_end = at.rows_end;
+    idx_end = at.idx_end;
   }
 
   branch-holding : {c : Contents} (cmp : Cmp) (d : ℕ) (src : Source) (t : ℕ) (st : Cpu) (s s' : Registers)
@@ -1697,7 +1448,8 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
       → Holding (jstep (Branch cmp d src t) st) 0 s' c
   branch-holding cmp d src t st s s' holding holds kept =
       let left = holding.left in
-      record { regs = holds; size = holding.size; fit = holding.fit; left = omega; memok = holding.memok; }
+      record { regs = holds; size = holding.size; fit = holding.fit; left = omega; rows_is = holding.rows_is; guide_is = holding.guide_is;
+        memok = holding.memok; }
 
   -- After the flags: on to the block at n, by a jump or by falling into it.
   go-on-step : (n : ℕ) (falls : Bool) (rest : List Instruction) (s : Registers) (c : Contents)
@@ -1944,211 +1696,235 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
         ((ltb-eq-true_iff 0 (block_len v3 prog st.pc)).1 some_len)
         ((leb-eq-true_iff (st.used + block_len v3 prog st.pc) budget).1 fits)
 
-  -- ## Loads, as the code checks them
+  -- ## Loads and stores, as the code checks them
 
-  region-size : (k : ℕ) → k < 4 → (area_at (areas_in this) (suc k)).size ≡ size8
-  region-size zero _ = refl
-  region-size (suc zero) _ = refl
-  region-size (suc (suc zero)) _ = refl
-  region-size (suc (suc (suc zero))) _ = refl
-  region-size (suc (suc (suc (suc _)))) never = absurd (omega never)
-
-  region-isat : (k : ℕ) → k < 4 → (lo total address : ℕ)
-      → address ≡ (area_at (areas_in this) (suc k)).start + lo
-      → lo + total ≤ length (region memory k).bytes
-      → IsAt (area_at (areas_in this) (suc k)) lo address total
-  region-isat zero _ lo total address is fits = (omega, omega, omega)
-  region-isat (suc zero) _ lo total address is fits = (omega, omega, omega)
-  region-isat (suc (suc zero)) _ lo total address is fits = (omega, omega, omega)
-  region-isat (suc (suc (suc zero))) _ lo total address is fits = (omega, omega, omega)
-  region-isat (suc (suc (suc (suc _)))) never _ _ _ _ _ = absurd (omega never)
-
-  -- What the code loads from region k is the spec's bytes there.
-  region-value : (b0 b1 b2 b3 : List ℕ) (c : Contents) (k a opc : ℕ) → k < 4 → Short b0 b1 b2 b3
-      → ((i : ℕ) → c (suc k) i ≡ get_or (region (regions b0 b1 b2 b3) k).bytes i 0)
-      → ((i : ℕ) → get_or (region (regions b0 b1 b2 b3) k).bytes i 0 < 256)
-      → a / 2 ^ 32 ≡ suc k → a % 2 ^ 32 + width opc ≤ length (region (regions b0 b1 b2 b3) k).bytes
-      → loaded (area_at (areas_in this) (suc k)).size (a % 2 ^ 32)
-          (bytes (load_size opc) / bytes (area_at (areas_in this) (suc k)).size) (c (suc k))
-        ≡ bytes_at (regions b0 b1 b2 b3) a (width opc)
-  region-value b0 b1 b2 b3 c k a opc is_k short same ok hi fits =
-      let one : bytes (load_size opc) / bytes size8 ≡ width opc = grind (load-bytes opc) in
-      ap (λ z. loaded z (a % 2 ^ 32) (bytes (load_size opc) / bytes z) (c (suc k)))
-        (region-size k is_k)
-      ∙ ap (λ t. loaded size8 (a % 2 ^ 32) t (c (suc k))) one
-      ∙ loaded-le (region (regions b0 b1 b2 b3) k).bytes (c (suc k)) (a % 2 ^ 32) opc same ok
-      ∙ sym (row-bytes b0 b1 b2 b3 k a (width opc) short is_k hi fits)
-
-  -- One load: in a region, the next slot; else back to the refund, with nothing changed.
-  read-step : (opc d src x pc : ℕ) (rest : List Instruction) (st : Cpu) (pending : ℕ)
-      (s : Registers) (c : Contents)
-      → d < 11 → src < 11 → Place s c → Holding st (suc pending) s c
-      → (h : ℕ) → load_address st.regs src x / 2 ^ 32 ≡ h
-      → (holds_at st.mem (load_address st.regs src x) (width opc) ≡ false
-          → (s' : Registers) → Place s' c → Holds s' st.regs → s'.general r15 ≡ s.general r15
-          → From this (refund_label pc) s' c)
-      → (holds_at st.mem (load_address st.regs src x) (width opc) ≡ true
-          → (s' : Registers) → Place s' c → Holding (jstep (Read opc d src x) st) pending s' c
-          → Block this rest s' c)
-      → Block this (read_code opc d src x pc ++ rest) s c
-  read-step opc d src x pc rest st pending s c is_d is_src pl holding zero hi stops goes =
-      let a = load_address st.regs src x in
-      let n = width opc in
-      let was = holding.regs src is_src in
-      let a_is : effective (at (xreg src) x) s ≡ a = grind (was) in
-      let pos = width-pos opc in
-      let ok = holding.memok in
-      let b0 = (region st.mem 0).bytes in
-      let b1 = (region st.mem 1).bytes in
-      let b2 = (region st.mem 2).bytes in
-      let b3 = (region st.mem 3).bytes in
-      let rw = rows st.mem c ok in
-      let to_mm : holds_at st.mem a n ≡ holds_at (regions b0 b1 b2 b3) a n =
-          ap (λ m. holds_at m a n) ok.shape in
-      let row0 : holds_at st.mem a n ≡ false = to_mm ∙ row0-holds b0 b1 b2 b3 a n hi in
-      (λ _.
-        stops row0 _ (regs-place s _ c refl refl pl)
-          (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holding.regs i is_i)) refl,
-       λ _.
-        within 5 104 (grind (pl.rsp_is, pl.low, pl.rsp_fits, a_is, hi), omega, omega)
-          (λ _.
-            stops row0 _ (regs-place s _ c refl refl pl)
-              (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holding.regs i is_i)) refl,
-           λ n2.
-            let bad : n ≤ 0 = grind (n2, a_is, hi, pl.lens0) in
-            absurd (omega (bad, pos))))
-  read-step opc d src x pc rest st pending s c is_d is_src pl holding (suc k) hi stops goes =
-      let a = load_address st.regs src x in
-      let n = width opc in
-      let was = holding.regs src is_src in
-      let a_is : effective (at (xreg src) x) s ≡ a = grind (was) in
-      let pos = width-pos opc in
-      let ok = holding.memok in
-      let b0 = (region st.mem 0).bytes in
-      let b1 = (region st.mem 1).bytes in
-      let b2 = (region st.mem 2).bytes in
-      let b3 = (region st.mem 3).bytes in
-      let rw = rows st.mem c ok in
-      let to_mm : holds_at st.mem a n ≡ holds_at (regions b0 b1 b2 b3) a n =
-          ap (λ m. holds_at m a n) ok.shape in
-      let le8 = width-le opc in
-      (λ t1.
-        let big : 4 < a / 2 ^ 32 = grind (t1, a_is) in
-        stops (to_mm ∙ high-holds b0 b1 b2 b3 a n rw.under32 big) _ (regs-place s _ c refl refl pl)
-          (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holding.regs i is_i)) refl,
-       λ n1.
-        let k_lt : k < 4 = grind (n1, a_is, hi) in
-        let row_len = pl.lens k k_lt in
-        let row_base = pl.bases k k_lt in
-        let end = pl.ends k k_lt in
-        let size_k = rw.sizes k k_lt in
-        within 5 (105 + k) (grind (pl.rsp_is, pl.low, pl.rsp_fits, a_is, hi, k_lt), omega, omega)
-          (λ t2.
-            let over : length (region (regions b0 b1 b2 b3) k).bytes < a % 2 ^ 32 + n =
-                grind (t2, a_is, hi, row_len, size_k) in
-            stops (to_mm ∙ row-miss b0 b1 b2 b3 k a n rw.under32 k_lt hi over) _
-              (regs-place s _ c refl refl pl)
-              (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holding.regs i is_i)) refl,
-           λ n2.
-            let fits : a % 2 ^ 32 + n ≤ length (region (regions b0 b1 b2 b3) k).bytes =
-                grind (n2, a_is, hi, row_len, size_k) in
-            let total = load-bytes opc in
-            within 5 (113 + k) (grind (pl.rsp_is, pl.low, pl.rsp_fits, a_is, hi, k_lt), omega, omega)
-              (within (suc k) (a % 2 ^ 32)
-                (region-isat k k_lt (a % 2 ^ 32) (bytes (load_size opc)) _
-                  (grind (row_base, end, a_is, hi, fits, total, size_k)) (grind (fits, total, size_k)))
-                (let v_is =
-                     region-value b0 b1 b2 b3 c k a opc k_lt rw.under32 (rw.mem k k_lt) (rw.bytes k) hi
-                       fits in
-                 let goes_true : holds_at st.mem a n ≡ true =
-                     to_mm
-                     ∙ ap (λ j. ltb j (length (regions b0 b1 b2 b3)))
-                         (row-find b0 b1 b2 b3 k a n rw.under32 k_lt hi fits)
-                     ∙ grind (k_lt) in
-                 let vv_fits = bytes_at-fits st.mem a opc ok.bytes in
-                 let v_st = v_is ∙ ap (λ m. bytes_at m a n) (sym ok.shape) in
-                 let fd = facts d is_d in
-                 goes goes_true _
-                   (regs-place s _ c (grind (fd.1)) (grind (fd.2)) pl)
-                   (record {
-                     regs = λ i is_i.
-                         let fi = facts i is_i in
-                         let w = holding.regs i is_i in
-                         grind (fi.0, fd.0, fi.4, fi.5, w, v_st, holding.size, get_or-set_same,
-                                get_or-set-ne);
-                     size = grind (holding.size, length-set);
-                     fit = λ i is_i.
-                         let w = holding.fit i is_i in
-                         grind (w, vv_fits, holding.size, length-set, get_or-set_same, get_or-set-ne);
-                     left = grind (holding.left, fd.3);
-                     memok = holding.memok;
-                   })))))
-
-  -- ## Stores, as the code checks them
-
-  -- A store to region k - 1's area leaves the frame and `st` as they were.
-  place-area : (s : Registers) (c : Contents) (j : ℕ) (e : ℕ → ℕ) → 1 < j → j < 5 → Place s c
-      → Place s (with_area j e c)
-  place-area s c j e lo hi at = record {
+  -- A store to `mem`'s area leaves the frame, the rows and the index as they were.
+  place-mem : (s : Registers) (c : Contents) (e : ℕ → ℕ) → Place s c → Place s (with_area 1 e c)
+  place-mem s c e at = record {
     rdi_is = at.rdi_is;
     rsp_is = at.rsp_is;
     room = at.room;
     low = at.low;
     rsp_fits = at.rsp_fits;
-    budget_is = let w = at.budget_is in grind (w, lo);
+    budget_is = at.budget_is;
     budget_fits = at.budget_fits;
-    frame = λ i is_i. let w = at.frame i is_i in grind (w, hi);
-    lens0 = let w = at.lens0 in grind (w, hi);
-    lens = λ k is_k. let w = at.lens k is_k in grind (w, hi);
-    bases = λ k is_k. let w = at.bases k is_k in grind (w, hi);
-    ends = at.ends;
-    wlens0 = let w = at.wlens0 in grind (w, hi);
-    wlens1 = let w = at.wlens1 in grind (w, hi);
-    wlens = λ k k_lo k_hi. let w = at.wlens k k_lo k_hi in grind (w, hi);
+    frame = at.frame;
+    mem_ptr = at.mem_ptr;
+    rows_ptr = at.rows_ptr;
+    aends = at.aends;
+    entries = at.entries;
+    rows_are = at.rows_are;
+    idx_are = at.idx_are;
+    mem_end = at.mem_end;
+    rows_end = at.rows_end;
+    idx_end = at.idx_end;
   }
 
-  -- Memory after a store in region k, 1 to 3, with what the area holds there.
-  store-memok : (b0 b1 b2 b3 : List ℕ) (c : Contents) (k a n v : ℕ) (e : ℕ → ℕ)
-      → MemOk (regions b0 b1 b2 b3) c → Short b0 b1 b2 b3 → 1 ≤ k → k < 4
-      → a / 2 ^ 32 ≡ suc k → a % 2 ^ 32 + n ≤ length (region (regions b0 b1 b2 b3) k).bytes
-      → ((i : ℕ) → e i ≡ cond (leb (a % 2 ^ 32) i && ltb i (a % 2 ^ 32 + n))
-          (v / 2 ^ (8 * (i - a % 2 ^ 32)) % 256) (c (suc k) i))
-      → MemOk (put_at (regions b0 b1 b2 b3) a n v) (with_area (suc k) e c)
-  store-memok b0 b1 b2 b3 c k a n v e ok short lo is_k hi fits e_is =
-      let lo32 = a % 2 ^ 32 in
-      let bk = (region (regions b0 b1 b2 b3) k).bytes in
-      let x = put bk lo32 n v in
-      let r = record (region (regions b0 b1 b2 b3) k) { bytes = x } in
-      let is_m : put_at (regions b0 b1 b2 b3) a n v ≡ set_row b0 b1 b2 b3 k x =
-          put_at-row b0 b1 b2 b3 k a n v short is_k hi fits in
-      let inside : k < length (regions b0 b1 b2 b3) = grind (is_k) in
-      let ok' : MemOk (set_row b0 b1 b2 b3 k x) (with_area (suc k) e c) = record {
-        shape = set-shape b0 b1 b2 b3 k x lo is_k;
-        sizes = λ j is_j.
-            let rs = region-set (regions b0 b1 b2 b3) k j r inside in
-            let lp = length-put n bk lo32 v in
-            let was = ok.sizes j is_j in
-            let wk = ok.sizes k is_k in
-            by-bool (eqb k j)
-              (λ same. let kj : k ≡ j = grind (same) in grind (rs, lp, wk, kj, same))
-              (λ ne. grind (rs, was, ne));
-        bytes = λ j i.
-            subst (λ q. get_or (region q j).bytes i 0 < 256) is_m
-              (put_at-bytes (regions b0 b1 b2 b3) a n v ok.bytes j i);
-        mem = λ j is_j i.
-            let rs = region-set (regions b0 b1 b2 b3) k j r inside in
-            by-bool (eqb k j)
-              (λ same.
-                let kj : k ≡ j = grind (same) in
-                let gp = get_or-put n bk lo32 v i (grind (fits)) in
-                let old = ok.mem k is_k i in
-                let ei = e_is i in
-                grind (rs, gp, old, ei, kj, same))
-              (λ ne.
-                let old = ok.mem j is_j i in
-                grind (rs, old, ne));
-      } in
-      subst⁻¹ (λ q. MemOk q (with_area (suc k) e c)) is_m ok'
+  -- `sbb r11, r11; not r11; and r11, 64`: 0 if the carry was set, else 64.
+  mask-of : (a : ℕ) (b : Bool)
+      → bit_and (invert size64 (wrap size64 (a + 2 ^ 64 - (a + cond b 1 0)))) 64 ≡ cond b 0 64
+  mask-of a true =
+      let e : wrap size64 (a + 2 ^ 64 - (a + cond true 1 0)) ≡ 2 ^ 64 - 1 = omega in
+      ap (λ v. bit_and (invert size64 v) 64) e
+  mask-of a false =
+      let e : wrap size64 (a + 2 ^ 64 - (a + cond false 1 0)) ≡ 0 = omega in
+      ap (λ v. bit_and (invert size64 v) 64) e
+
+  -- r10 at the row that `pick` takes, from the row of a's page.
+  pick-at : (base e : ℕ) (b : Bool) → base + 64 * suc e < 2 ^ 64
+      → (base + 64 * e + cond b 0 64) % 2 ^ 64 ≡ base + 64 * cond b e (suc e)
+  pick-at base e true fits = omega
+  pick-at base e false fits = omega
+
+  -- Where the code finds a's page's entry: the slot's entries, less 8 h 2 ^ 19, plus 8 (a / 8192).
+  entry-math : (a base off L : ℕ) → a / 2 ^ 32 ≤ 4 → off + a % 2 ^ 32 / 8192 < L
+      → base + 8 * L < 2 ^ 64
+      → (a / 2 ^ 13 * 2 ^ 3 % 2 ^ 64
+          + (base + 8 * off + 2 ^ 64 - a / 2 ^ 32 * 2 ^ 22) % 2 ^ 64) % 2 ^ 64
+        ≡ base + 8 * (off + a % 2 ^ 32 / 8192)
+  entry-math a base off L h4 inside fits = omega
+
+  -- What a comparison's carry says, once both sides are known.
+  ltb-at : (v a w b : ℕ) → v ≡ a → w ≡ b → ltb v w ≡ true → a < b
+  ltb-at v a w b e1 e2 t = grind only (e1, e2, t)
+
+  ltb-at-not : (v a w b : ℕ) → v ≡ a → w ≡ b → ltb v w ≡ false → b ≤ a
+  ltb-at-not v a w b e1 e2 t = grind only (e1, e2, t)
+
+  -- The lookup that loads and stores share. r10 ends at the row that `sees` picks for the address
+  -- a, and r11 with a; else the refund, with st's registers and r15 as they were.
+  look-ok : (src x pc : ℕ) (rest : List Instruction) (regs fm : List ℕ) (s : Registers) (c : Contents)
+      (a : ℕ) → src < 11 → Place s c → Holds s regs → laid_out fm rows idx ≡ true
+      → effective (at (xreg src) x) s ≡ a
+      → (((n : ℕ) (w : Bool) → sees rows idx a n w ≡ false)
+          → (s' : Registers) → Place s' c → Holds s' regs → s'.general r15 ≡ s.general r15
+          → From this (refund_label pc) s' c)
+      → ((s' : Registers) → Place s' c → Holds s' regs → s'.general r15 ≡ s.general r15
+          → s'.general r11 ≡ a → s'.general r10 ≡ entry.general rcx + 64 * pick rows idx a
+          → a / 2 ^ 32 ≤ 4 → a < aend idx (a / 2 ^ 32) → row_word rows (pick rows idx a) 0 ≤ a
+          → Block this rest s' c)
+      → Block this (look (xreg src) x pc rest) s c
+  look-ok src x pc rest regs fm s c a is_src pl holds laid a_is miss hit =
+      let fs = facts src is_src in
+      let r = row_count rows in
+      let iok : idx_ok idx r ≡ true = grind (laid) in
+      let rl : 8 * (r + 2) ≡ length rows = rows-long fm rows idx laid in
+      let rcx_end = pl.rows_end in
+      let r9_end = pl.idx_end in
+      (λ t1.
+        let big : 4 < a / 2 ^ 32 = grind (t1, a_is) in
+        miss (λ n w. miss-slot rows idx a n w big) _ (regs-place s _ c refl refl pl)
+          (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holds i is_i)) refl,
+       λ n1.
+        let h4 : a / 2 ^ 32 ≤ 4 = grind (n1, a_is) in
+        let ae : c 4 (112 + a / 2 ^ 32) ≡ aend idx (a / 2 ^ 32) = pl.aends (a / 2 ^ 32) (omega h4) in
+        within 4 (112 + a / 2 ^ 32) (grind (pl.rsp_is, pl.low, pl.rsp_fits, a_is, h4), omega h4, omega)
+          (λ t2.
+            let past : aend idx (a / 2 ^ 32) ≤ a = grind (t2, a_is, ae) in
+            miss (λ n w. miss-end rows idx a n w past) _ (regs-place s _ c refl refl pl)
+              (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holds i is_i)) refl,
+           λ n2.
+            let inside : a < aend idx (a / 2 ^ 32) = grind (n2, a_is, ae) in
+            let hd = head-at idx r (a / 2 ^ 32) iok (omega h4) in
+            let off = get_or idx (2 * (a / 2 ^ 32)) 0 in
+            let j = off + a % 2 ^ 32 / 8192 in
+            let j_lt : j < length idx = omega (inside, hd.0) in
+            let en = pl.entries (a / 2 ^ 32) (omega h4) in
+            let em = entry-math a (entry.general r9) off (length idx) h4 j_lt r9_end in
+            within 4 (104 + a / 2 ^ 32) (grind (pl.rsp_is, pl.low, pl.rsp_fits, a_is, h4), omega h4, omega)
+              (within 3 j (grind (a_is, en, em), omega j_lt, omega)
+                (let e = page_row idx a in
+                 let e_le : e ≤ r = page-row-le idx r a iok h4 in
+                 let ve : c 3 j ≡ e = pl.idx_are j in
+                 let rp = pl.rows_ptr in
+                 within 4 119 (grind (pl.rsp_is, pl.low, pl.rsp_fits), omega, omega)
+                   (within 2 (8 * suc e + 0) (grind (ve, rp, rcx_end, rl, e_le), omega (rl, e_le), omega)
+                     (let nx : c 2 (8 * suc e + 0) ≡ row_word rows (suc e) 0 = pl.rows_are (8 * suc e + 0) in
+                      let p = pick rows idx a in
+                      let p_le : p ≤ suc e = pick-le rows idx a in
+                      let b = ltb a (row_word rows (suc e) 0) in
+                      let mk = mask-of a b in
+                      let pa = pick-at (entry.general rcx) e b (omega (rl, e_le, rcx_end)) in
+                      let r10_is : wrap size64 (wrap size64 (wrap size64 (c 3 j * 2 ^ 6) + c 4 119)
+                            + bit_and (invert size64 (wrap size64 (a + 2 ^ 64 - (a + cond b 1 0)))) 64)
+                          ≡ entry.general rcx + 64 * p =
+                          grind (ve, rp, mk, pa, rl, e_le, rcx_end) in
+                      within 2 (8 * p + 0)
+                        (grind (r10_is, nx, ve, rp, fs.4, fs.5, a_is, rl, e_le, p_le, rcx_end),
+                         omega (rl, e_le, p_le), omega)
+                        (let st0 : c 2 (8 * p + 0) ≡ row_word rows p 0 = pl.rows_are (8 * p + 0) in
+                         (λ t3.
+                           let early : a < row_word rows p 0 =
+                               ltb-at _ a _ (row_word rows p 0) (grind (a_is, fs.4, fs.5)) st0 t3 in
+                           miss (λ n w. miss-start rows idx a n w early) _
+                             (regs-place s _ c refl refl pl)
+                             (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holds i is_i)) refl,
+                          λ n3.
+                           let late : row_word rows p 0 ≤ a =
+                               ltb-at-not _ a _ (row_word rows p 0) (grind (a_is, fs.4, fs.5)) st0 n3 in
+                           hit _ (regs-place s _ c refl refl pl)
+                             (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holds i is_i)) refl
+                             (grind (a_is, fs.4, fs.5))
+                             (grind (r10_is, nx, ve, rp, fs.4, fs.5, a_is))
+                             h4 inside late))))))))
+
+  -- What the code loads from `mem`'s area is the spec's bytes there.
+  mem-value : (c : Contents) (m : List Region) (K opc : ℕ) → MemOk m c
+      → loaded (area_at (areas_in this) 1).size K
+          (bytes (load_size opc) / bytes (area_at (areas_in this) 1).size) (c 1)
+        ≡ le_bytes (flatten m) K (width opc)
+  mem-value c m K opc mo =
+      let one : bytes (load_size opc) / bytes size8 ≡ width opc = grind (load-bytes opc) in
+      ap (λ t. loaded size8 K t (c 1)) one ∙ loaded-le (flatten m) (c 1) K opc mo.mem mo.flat.bytes
+
+  -- One load: in a row that holds it, the next slot; else back to the refund, with nothing
+  -- changed.
+  read-step : (opc d src x pc : ℕ) (rest : List Instruction) (st : Cpu) (pending : ℕ)
+      (s : Registers) (c : Contents)
+      → d < 11 → src < 11 → Place s c → Holding st (suc pending) s c
+      → (guard_of (Read opc d src x) st ≡ false
+          → (s' : Registers) → Place s' c → Holds s' st.regs → s'.general r15 ≡ s.general r15
+          → From this (refund_label pc) s' c)
+      → (guard_of (Read opc d src x) st ≡ true
+          → (s' : Registers) → Place s' c → Holding (jstep (Read opc d src x) st) pending s' c
+          → Block this rest s' c)
+      → Block this (read_code opc d src x pc ++ rest) s c
+  read-step opc d src x pc rest st pending s c is_d is_src pl holding stops goes =
+      let a = load_address st.regs src x in
+      let n = width opc in
+      let was = holding.regs src is_src in
+      let a_is : effective (at (xreg src) x) s ≡ a = grind (was) in
+      let pos = width-pos opc in
+      let le8 = width-le opc in
+      let mo = holding.memok in
+      let fl = mo.flat in
+      let short : length mem0 < 2 ^ 64 = omega (pl.mem_end) in
+      let to_rows : sees st.rows st.guide a n false ≡ sees rows idx a n false =
+          ap (λ q. sees q st.guide a n false) holding.rows_is
+          ∙ ap (λ g. sees rows g a n false) holding.guide_is in
+      let fd = facts d is_d in
+      look-ok src x pc
+        ([ add r11 (imm (width opc)), cmp r11 (mem (at r10 8)), jcc above (refund_label pc),
+           mov r10 (mem (at r10 24)), add r10 (mem mem_at),
+           movzx (load_size opc) (xreg d) (mem (indexed r10 r11 size8 (minus (width opc)))) ]
+          ++ rest)
+        st.regs (flatten st.mem) s c a is_src pl holding.regs fl.laid a_is
+        (λ no s' pl' holds' r15'.
+          stops (ap (λ q. q && holds_at st.mem a n) (to_rows ∙ no n false)) s' pl' holds' r15')
+        (λ s4 pl4 holds4 r15_4 r11_is r10_is h4 inside late.
+          let p = pick rows idx a in
+          let p_le = pick-le rows idx a in
+          let r = row_count rows in
+          let rl : 8 * (r + 2) ≡ length rows = rows-long (flatten st.mem) rows idx fl.laid in
+          let e_le : page_row idx a ≤ r =
+              page-row-le idx r a (grind (fl.laid)) h4 in
+          let rcx_end = pl4.rows_end in
+          let ae = h4 in
+          within 2 (8 * p + 1) (grind (r10_is, rl, e_le, p_le, rcx_end), omega (rl, e_le, p_le), omega)
+            (let lst : c 2 (8 * p + 1) ≡ row_word rows p 1 = pl4.rows_are (8 * p + 1) in
+             (λ t1.
+               let over : row_word rows p (cond false 2 1) < a + n = grind (t1, r11_is, lst, le8) in
+               stops (ap (λ q. q && holds_at st.mem a n) (to_rows ∙ miss-last rows idx a n false over))
+                 _ (regs-place s4 _ c refl refl pl4)
+                 (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holds4 i is_i)) r15_4,
+              λ n1.
+               let fits : a + n ≤ row_word rows p (cond false 2 1) = grind (n1, r11_is, lst, le8) in
+               let seen : sees rows idx a n false ≡ true = hit rows idx a n false h4 inside late fits in
+               let fload = flat-load rows idx (length mem0) st.mem a n fl seen pos short in
+               let K = (row_word rows p 3 + a) % 2 ^ 64 in
+               let gt : guard_of (Read opc d src x) st ≡ true =
+                   grind (to_rows, seen, fload.0) in
+               within 2 (8 * p + 3) (grind (r10_is, rl, e_le, p_le, rcx_end), omega (rl, e_le, p_le), omega)
+                 (let bias : c 2 (8 * p + 3) ≡ row_word rows p 3 = pl4.rows_are (8 * p + 3) in
+                  let mp = pl4.mem_ptr in
+                  let mend = pl4.mem_end in
+                  let lk = fload.2 in
+                  let total = load-bytes opc in
+                  within 4 120 (grind (pl4.rsp_is, pl4.low, pl4.rsp_fits), omega, omega)
+                    (within 1 K
+                      (grind (bias, mp, r11_is, lk, mend, total, le8, fl.len),
+                       grind (lk, total, fl.len), grind (total))
+                      (let v_is = mem-value c st.mem K opc mo ∙ sym fload.1 in
+                       let v0 = width-fits (flatten st.mem) K opc fl.bytes in
+                       let vv_fits : bytes_at st.mem a n < 2 ^ 64 = subst⁻¹ (λ y. y < 2 ^ 64) fload.1 v0 in
+                       goes gt _
+                         (regs-place s4 _ c (grind (fd.1)) (grind (fd.2)) pl4)
+                         (record {
+                           regs = λ i is_i.
+                               let fi = facts i is_i in
+                               let w = holds4 i is_i in
+                               grind (fi.0, fd.0, fi.4, fi.5, w, v_is, holding.size, get_or-set_same,
+                                      get_or-set-ne);
+                           size = grind (holding.size, length-set);
+                           fit = λ i is_i.
+                               let w = holding.fit i is_i in
+                               grind (w, vv_fits, holding.size, length-set, get_or-set_same,
+                                      get_or-set-ne);
+                           left = grind (holding.left, fd.3, r15_4);
+                           rows_is = holding.rows_is;
+                           guide_is = holding.guide_is;
+                           memok = holding.memok;
+                         })))))))
 
   -- A store's value, as the code has it: a register's, or the constant.
   abbrev SrcIs : Source → Registers → ℕ → Type 0
@@ -2162,168 +1938,113 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
   src-is (InReg r) st s s' is_r holds same fit = (same r is_r ∙ holds r is_r, fit r is_r)
   src-is (Fixed k) _ _ _ _ _ _ _ = refl
 
-  -- The store itself, in region k's area, which takes stores.
-  store-at : (opc : ℕ) (src : Source) (k lo v : ℕ) (addr : Address) (s : Registers) (c : Contents)
-      (rest : List Instruction) → 1 ≤ k → k < 4 → SrcIs src s v
-      → IsAt (area_at (areas_in this) (suc k)) lo (effective addr s) (bytes (load_size opc))
+  -- The store itself, in `mem`'s area, which takes stores.
+  store-at : (opc : ℕ) (src : Source) (lo v : ℕ) (addr : Address) (s : Registers) (c : Contents)
+      (rest : List Instruction) → SrcIs src s v
+      → IsAt (area_at (areas_in this) 1) lo (effective addr s) (bytes (load_size opc))
       → ((val : ℕ) → val ≡ v % 2 ^ (8 * width opc)
           → Block this rest s
-              (with_area (suc k) (stored size8 lo (bytes (load_size opc) / bytes size8) val (c (suc k)))
-                c))
+              (with_area 1 (stored size8 lo (bytes (load_size opc) / bytes size8) val (c 1)) c))
       → Block this (put_value (load_size opc) addr src ∷ rest) s c
-  store-at _ _ zero _ _ _ _ _ _ bad _ _ _ _ = absurd (omega bad)
-  store-at opc (InReg r) (suc zero) lo v addr s c rest _ _ is isat cont =
-      within 2 lo isat
+  store-at opc (InReg r) lo v addr s c rest is isat cont =
+      within 1 lo isat
         (cont (low_part (load_size opc) (xreg r) s) (reg-value opc v (xreg r) s is.0 is.1))
-  store-at opc (InReg r) (suc (suc zero)) lo v addr s c rest _ _ is isat cont =
-      within 3 lo isat
-        (cont (low_part (load_size opc) (xreg r) s) (reg-value opc v (xreg r) s is.0 is.1))
-  store-at opc (InReg r) (suc (suc (suc zero))) lo v addr s c rest _ _ is isat cont =
-      within 4 lo isat
-        (cont (low_part (load_size opc) (xreg r) s) (reg-value opc v (xreg r) s is.0 is.1))
-  store-at opc (Fixed n) (suc zero) lo v addr s c rest _ _ is isat cont =
-      within 2 lo isat (cont (wrap (load_size opc) n) (const-value opc n v is))
-  store-at opc (Fixed n) (suc (suc zero)) lo v addr s c rest _ _ is isat cont =
-      within 3 lo isat (cont (wrap (load_size opc) n) (const-value opc n v is))
-  store-at opc (Fixed n) (suc (suc (suc zero))) lo v addr s c rest _ _ is isat cont =
-      within 4 lo isat (cont (wrap (load_size opc) n) (const-value opc n v is))
-  store-at _ _ (suc (suc (suc (suc _)))) _ _ _ _ _ _ _ bad _ _ _ = absurd (omega bad)
+  store-at opc (Fixed n) lo v addr s c rest is isat cont =
+      within 1 lo isat (cont (wrap (load_size opc) n) (const-value opc n v is))
 
-  -- One store: in a writable region, the next slot; else back to the refund, with nothing changed.
+  -- One store: in a row that takes it, the next slot; else back to the refund, with nothing
+  -- changed.
   write-step : (opc d : ℕ) (src : Source) (x pc : ℕ) (rest : List Instruction) (st : Cpu)
       (pending : ℕ) (s : Registers) (c : Contents)
       → d < 11 → SrcOk src → Place s c → Holding st (suc pending) s c
-      → (h : ℕ) → load_address st.regs d x / 2 ^ 32 ≡ h
-      → (writes_at st.mem (load_address st.regs d x) (width opc) ≡ false
+      → (guard_of (Write opc d src x) st ≡ false
           → (s' : Registers) → Place s' c → Holds s' st.regs → s'.general r15 ≡ s.general r15
           → From this (refund_label pc) s' c)
-      → (writes_at st.mem (load_address st.regs d x) (width opc) ≡ true
+      → (guard_of (Write opc d src x) st ≡ true
           → (s' : Registers) (c' : Contents) → Place s' c'
           → Holding (jstep (Write opc d src x) st) pending s' c' → Block this rest s' c')
       → Block this (write_code opc d src x pc ++ rest) s c
-  write-step opc d src x pc rest st pending s c is_d is_src pl holding zero hi stops goes =
+  write-step opc d src x pc rest st pending s c is_d is_src pl holding stops goes =
       let a = load_address st.regs d x in
       let n = width opc in
       let was = holding.regs d is_d in
       let a_is : effective (at (xreg d) x) s ≡ a = grind (was) in
       let pos = width-pos opc in
-      let ok = holding.memok in
-      let b0 = (region st.mem 0).bytes in
-      let b1 = (region st.mem 1).bytes in
-      let b2 = (region st.mem 2).bytes in
-      let b3 = (region st.mem 3).bytes in
-      let to_mh : holds_at st.mem a n ≡ holds_at (regions b0 b1 b2 b3) a n =
-          ap (λ m. holds_at m a n) ok.shape in
-      let w_no : writes_at st.mem a n ≡ false =
-          holds-writes st.mem a n (to_mh ∙ row0-holds b0 b1 b2 b3 a n hi) in
-      (λ _.
-        stops w_no _ (regs-place s _ c refl refl pl)
-          (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holding.regs i is_i)) refl,
-       λ _.
-        within 5 96 (grind (pl.rsp_is, pl.low, pl.rsp_fits, a_is, hi), omega, omega)
-          (λ _.
-            stops w_no _ (regs-place s _ c refl refl pl)
-              (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holding.regs i is_i)) refl,
-           λ n2.
-            let bad : n ≤ 0 = grind (n2, a_is, hi, pl.wlens0) in
-            absurd (omega (bad, pos))))
-  write-step opc d src x pc rest st pending s c is_d is_src pl holding (suc zero) hi stops goes =
-      let a = load_address st.regs d x in
-      let n = width opc in
-      let was = holding.regs d is_d in
-      let a_is : effective (at (xreg d) x) s ≡ a = grind (was) in
-      let pos = width-pos opc in
-      let ok = holding.memok in
-      let b0 = (region st.mem 0).bytes in
-      let b1 = (region st.mem 1).bytes in
-      let b2 = (region st.mem 2).bytes in
-      let b3 = (region st.mem 3).bytes in
-      let rw = rows st.mem c ok in
-      let to_mw : writes_at st.mem a n ≡ writes_at (regions b0 b1 b2 b3) a n =
-          ap (λ m. writes_at m a n) ok.shape in
-      let w_no : writes_at st.mem a n ≡ false = to_mw ∙ row1-writes b0 b1 b2 b3 a n rw.under32 hi in
-      (λ _.
-        stops w_no _ (regs-place s _ c refl refl pl)
-          (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holding.regs i is_i)) refl,
-       λ _.
-        within 5 97 (grind (pl.rsp_is, pl.low, pl.rsp_fits, a_is, hi), omega, omega)
-          (λ _.
-            stops w_no _ (regs-place s _ c refl refl pl)
-              (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holding.regs i is_i)) refl,
-           λ n2.
-            let bad : n ≤ 0 = grind (n2, a_is, hi, pl.wlens1) in
-            absurd (omega (bad, pos))))
-  write-step opc d src x pc rest st pending s c is_d is_src pl holding (suc (suc k')) hi stops goes =
-      let a = load_address st.regs d x in
-      let n = width opc in
-      let was = holding.regs d is_d in
-      let a_is : effective (at (xreg d) x) s ≡ a = grind (was) in
-      let pos = width-pos opc in
-      let ok = holding.memok in
-      let b0 = (region st.mem 0).bytes in
-      let b1 = (region st.mem 1).bytes in
-      let b2 = (region st.mem 2).bytes in
-      let b3 = (region st.mem 3).bytes in
-      let rw = rows st.mem c ok in
-      let to_mw : writes_at st.mem a n ≡ writes_at (regions b0 b1 b2 b3) a n =
-          ap (λ m. writes_at m a n) ok.shape in
-      let to_mh : holds_at st.mem a n ≡ holds_at (regions b0 b1 b2 b3) a n =
-          ap (λ m. holds_at m a n) ok.shape in
       let le8 = width-le opc in
-      (λ t1.
-        let big : 4 < a / 2 ^ 32 = grind (t1, a_is) in
-        stops (holds-writes st.mem a n (to_mh ∙ high-holds b0 b1 b2 b3 a n rw.under32 big)) _
-          (regs-place s _ c refl refl pl)
-          (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holding.regs i is_i)) refl,
-       λ n1.
-        let k_lt : suc k' < 4 = grind (n1, a_is, hi) in
-        let k_ge : 1 ≤ suc k' = omega in
-        let row_len = pl.wlens (suc k') k_ge k_lt in
-        let row_base = pl.bases (suc k') k_lt in
-        let end = pl.ends (suc k') k_lt in
-        let size_k = rw.sizes (suc k') k_lt in
-        within 5 (98 + k') (grind (pl.rsp_is, pl.low, pl.rsp_fits, a_is, hi, k_lt), omega, omega)
-          (λ t2.
-            let over : length (region (regions b0 b1 b2 b3) (suc k')).bytes < a % 2 ^ 32 + n =
-                grind (t2, a_is, hi, row_len, size_k) in
-            stops
-              (holds-writes st.mem a n
-                (to_mh ∙ row-miss b0 b1 b2 b3 (suc k') a n rw.under32 k_lt hi over)) _
-              (regs-place s _ c refl refl pl)
-              (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holding.regs i is_i)) refl,
-           λ n2.
-            let fits : a % 2 ^ 32 + n ≤ length (region (regions b0 b1 b2 b3) (suc k')).bytes =
-                grind (n2, a_is, hi, row_len, size_k) in
-            let total = load-bytes opc in
-            let goes_true : writes_at st.mem a n ≡ true =
-                to_mw ∙ row-writes b0 b1 b2 b3 (suc k') a n rw.under32 k_ge k_lt hi fits in
-            let v = value_of st src in
-            within 5 (114 + k') (grind (pl.rsp_is, pl.low, pl.rsp_fits, a_is, hi, k_lt), omega, omega)
-              (store-at opc src (suc k') (a % 2 ^ 32) v _ _ c rest k_ge k_lt
-                (src-is src st s _ is_src holding.regs
-                  (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5)) holding.fit)
-                (region-isat (suc k') k_lt (a % 2 ^ 32) (bytes (load_size opc)) _
-                  (grind (row_base, end, a_is, hi, fits, total, size_k)) (grind (fits, total, size_k)))
-                (λ val val_is.
-                  let e = stored size8 (a % 2 ^ 32) (bytes (load_size opc) / bytes size8) val
-                      (c (suc (suc k'))) in
-                  let c' = with_area (suc (suc k')) e c in
-                  let e_is =
-                      stored-bytes (a % 2 ^ 32) (bytes (load_size opc)) n v val (c (suc (suc k')))
-                        total val_is in
-                  let mo : MemOk (put_at (regions b0 b1 b2 b3) a n v) c' =
-                      store-memok b0 b1 b2 b3 c (suc k') a n v e
-                        (subst (λ m. MemOk m c) ok.shape ok) rw.under32 k_ge k_lt hi fits e_is in
-                  goes goes_true _ c'
-                    (place-area _ c (suc (suc k')) e (omega) (omega) (regs-place s _ c refl refl pl))
-                    (record {
-                      regs = λ i is_i.
-                          let fi = facts i is_i in grind (fi.4, fi.5, holding.regs i is_i);
-                      size = holding.size;
-                      fit = holding.fit;
-                      left = grind (holding.left);
-                      memok = subst⁻¹ (λ m. MemOk (put_at m a n v) c') ok.shape mo;
-                    })))))
+      let mo = holding.memok in
+      let fl = mo.flat in
+      let short : length mem0 < 2 ^ 64 = omega (pl.mem_end) in
+      let to_rows : sees st.rows st.guide a n true ≡ sees rows idx a n true =
+          ap (λ q. sees q st.guide a n true) holding.rows_is
+          ∙ ap (λ g. sees rows g a n true) holding.guide_is in
+      look-ok d x pc
+        ([ add r11 (imm (width opc)), cmp r11 (mem (at r10 16)), jcc above (refund_label pc),
+           mov r10 (mem (at r10 24)), add r10 (mem mem_at),
+           put_value (load_size opc) (indexed r10 r11 size8 (minus (width opc))) src ]
+          ++ rest)
+        st.regs (flatten st.mem) s c a is_d pl holding.regs fl.laid a_is
+        (λ no s' pl' holds' r15'.
+          stops (ap (λ q. q && writes_at st.mem a n) (to_rows ∙ no n true)) s' pl' holds' r15')
+        (λ s4 pl4 holds4 r15_4 r11_is r10_is h4 inside late.
+          let p = pick rows idx a in
+          let p_le = pick-le rows idx a in
+          let r = row_count rows in
+          let rl : 8 * (r + 2) ≡ length rows = rows-long (flatten st.mem) rows idx fl.laid in
+          let e_le : page_row idx a ≤ r =
+              page-row-le idx r a (grind (fl.laid)) h4 in
+          let rcx_end = pl4.rows_end in
+          within 2 (8 * p + 2) (grind (r10_is, rl, e_le, p_le, rcx_end), omega (rl, e_le, p_le), omega)
+            (let wst : c 2 (8 * p + 2) ≡ row_word rows p 2 = pl4.rows_are (8 * p + 2) in
+             (λ t1.
+               let over : row_word rows p (cond true 2 1) < a + n = grind (t1, r11_is, wst, le8) in
+               stops (ap (λ q. q && writes_at st.mem a n) (to_rows ∙ miss-last rows idx a n true over))
+                 _ (regs-place s4 _ c refl refl pl4)
+                 (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holds4 i is_i)) r15_4,
+              λ n1.
+               let fits : a + n ≤ row_word rows p (cond true 2 1) = grind (n1, r11_is, wst, le8) in
+               let seen : sees rows idx a n true ≡ true = hit rows idx a n true h4 inside late fits in
+               let v = value_of st src in
+               let fput = flat-put rows idx (length mem0) st.mem a n v fl seen pos short in
+               let K = (row_word rows p 3 + a) % 2 ^ 64 in
+               let gt : guard_of (Write opc d src x) st ≡ true =
+                   grind (to_rows, seen, fput.0) in
+               within 2 (8 * p + 3) (grind (r10_is, rl, e_le, p_le, rcx_end), omega (rl, e_le, p_le), omega)
+                 (let bias : c 2 (8 * p + 3) ≡ row_word rows p 3 = pl4.rows_are (8 * p + 3) in
+                  let mp = pl4.mem_ptr in
+                  let mend = pl4.mem_end in
+                  let lk = fput.2 in
+                  let total = load-bytes opc in
+                  within 4 120 (grind (pl4.rsp_is, pl4.low, pl4.rsp_fits), omega, omega)
+                    (store-at opc src K v _ _ c rest
+                      (src-is src st s _ is_src holding.regs
+                        (λ i is_i. let fi = facts i is_i in grind (fi.4, fi.5, holds4 i is_i, holding.regs i is_i))
+                        holding.fit)
+                      (grind (bias, mp, r11_is, lk, mend, total, le8, fl.len),
+                       grind (lk, total, fl.len), grind (total))
+                      (λ val val_is.
+                        let e = stored size8 K (bytes (load_size opc) / bytes size8) val (c 1) in
+                        let c' = with_area 1 e c in
+                        let mo' : MemOk (put_at st.mem a n v) c' = record {
+                          flat = fput.3;
+                          mem = λ i.
+                              let sb = stored-bytes K (bytes (load_size opc)) n v val (c 1) total val_is i in
+                              let gp = get_or-put n (flatten st.mem) K v i (omega (lk, fl.len)) in
+                              let old = mo.mem i in
+                              let fp1 = ap (λ l. get_or l i 0) fput.1 in
+                              grind (sb, gp, old, fp1);
+                        } in
+                        goes gt _ c'
+                          (place-mem _ c e (regs-place s4 _ c refl refl pl4))
+                          (record {
+                            regs = λ i is_i.
+                                let fi = facts i is_i in grind (fi.4, fi.5, holds4 i is_i);
+                            size = holding.size;
+                            fit = holding.fit;
+                            left = grind (holding.left, r15_4);
+                            rows_is = holding.rows_is;
+                            guide_is = holding.guide_is;
+                            memok = mo';
+                          })))))))
 
   -- The units of a block from pc are the same for any fuel that reaches the end.
   run_len-enough : (k j pc : ℕ) → slots prog ≤ pc + k → slots prog ≤ pc + j
@@ -2356,6 +2077,7 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
   refund-from : (pc n : ℕ) (st : Cpu) (s : Registers) (c : Contents) → st ≡ ans → Place s c
       → Holds s st.regs → length st.regs ≡ 11
       → ((i : ℕ) → i < 11 → get_or st.regs i 0 < 2 ^ 64) → MemOk st.mem c
+      → st.rows ≡ rows → st.guide ≡ idx
       → (s.general r15 + n) % 2 ^ 64 + st.used ≡ budget
       → n ≡ block_len v3 prog pc → n < 2 ^ 64
       → st.pc ≡ pc → pc ≤ slots prog → pc < 2 ^ 64
@@ -2364,6 +2086,7 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
       subst
         (λ x. Holds s x.regs → length x.regs ≡ 11
           → ((i : ℕ) → i < 11 → get_or x.regs i 0 < 2 ^ 64) → MemOk x.mem c
+          → x.rows ≡ rows → x.guide ≡ idx
           → (s.general r15 + n) % 2 ^ 64 + x.used ≡ budget
           → n ≡ block_len v3 prog pc → n < 2 ^ 64
           → x.pc ≡ pc → pc ≤ slots prog → pc < 2 ^ 64
@@ -2448,7 +2171,6 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
         (block_code k v3 prog first (suc cur.pc)
           ++ each (suc first) later (block_at v3 prog) (stops v3 prog))
         cur (run_len k v3 prog (suc cur.pc)) s c ok.0 ok.1 pl holding
-        (load_address cur.regs d x / 2 ^ 32) refl
         (λ stuck s' pl' holds' r15_same.
           let same_then : then_of (Write opc d src x) (run_block k v3 prog) cur ≡ cur =
               ap (λ b. cond b (run_block k v3 prog (jstep (Write opc d src x) cur)) cur) stuck in
@@ -2463,7 +2185,7 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
           let l = holding.left in
           let bf = pl'.budget_fits in
           refund-from cur.pc (block_len v3 prog cur.pc) cur s' c same pl' holds' holding.size
-            holding.fit holding.memok (omega) refl (omega) refl (omega) (omega))
+            holding.fit holding.memok holding.rows_is holding.guide_is (omega) refl (omega) refl (omega) (omega))
         (λ goes s' c' pl' holding'.
           let model' : blocks f v3 prog budget (run_block k v3 prog (jstep (Write opc d src x) cur)) ≡ ans =
               ap (blocks f v3 prog budget)
@@ -2477,7 +2199,6 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
         (block_code k v3 prog first (suc cur.pc)
           ++ each (suc first) later (block_at v3 prog) (stops v3 prog))
         cur (run_len k v3 prog (suc cur.pc)) s c ok.0 ok.1 pl holding
-        (load_address cur.regs src x / 2 ^ 32) refl
         (λ stuck s' pl' holds' r15_same.
           let same_then : then_of (Read opc d src x) (run_block k v3 prog) cur ≡ cur =
               ap (λ b. cond b (run_block k v3 prog (jstep (Read opc d src x) cur)) cur) stuck in
@@ -2492,7 +2213,7 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
           let l = holding.left in
           let bf = pl'.budget_fits in
           refund-from cur.pc (block_len v3 prog cur.pc) cur s' c same pl' holds' holding.size
-            holding.fit holding.memok (omega) refl (omega) refl (omega) (omega))
+            holding.fit holding.memok holding.rows_is holding.guide_is (omega) refl (omega) refl (omega) (omega))
         (λ goes s' pl' holding'.
           let model' : blocks f v3 prog budget (run_block k v3 prog (jstep (Read opc d src x) cur)) ≡ ans =
               ap (blocks f v3 prog budget)
@@ -2565,7 +2286,7 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
             (holds-other s st.regs r15
               (wrap size64 (s.general r15 + 2 ^ 64 - wrap size64 (block_len v3 prog st.pc)))
               (λ i is_i. (facts i is_i).3) holding.regs)
-            holding.size holding.fit holding.memok (grind (m, left)) refl n_small refl (omega) (omega),
+            holding.size holding.fit holding.memok holding.rows_is holding.guide_is (grind (m, left)) refl n_small refl (omega) (omega),
         λ no.
           let ge =
               (ltb-eq-false_iff (s.general r15) (block_len v3 prog st.pc % 2 ^ 64)).0 no in
@@ -2581,6 +2302,8 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
               size = holding.size;
               fit = holding.fit;
               left = grind (m, left);
+              rows_is = holding.rows_is;
+              guide_is = holding.guide_is;
               memok = holding.memok;
             })
             (omega) (omega) (omega) (omega)
@@ -2606,6 +2329,8 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
     size = holding.size;
     fit = holding.fit;
     left = holding.left;
+    rows_is = holding.rows_is;
+    guide_is = holding.guide_is;
     memok = holding.memok;
   }
 
@@ -2636,50 +2361,54 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
 
   -- Into the block at st's pc.
   into-ok : (c : Contents) → slots prog < 2 ^ 32 → Bytes prog
-      → blocks (suc budget) v3 prog budget (state_of start memory) ≡ ans
-      → (q : ℕ) (s : Registers) → Place s c → Holding (state_of start memory) 0 s c
-      → (state_of start memory).pc ≡ q → q < slots prog → From this (block_label q) s c
+      → blocks (suc budget) v3 prog budget (first_cpu) ≡ ans
+      → (q : ℕ) (s : Registers) → Place s c → Holding (first_cpu) 0 s c
+      → (first_cpu).pc ≡ q → q < slots prog → From this (block_label q) s c
   into-ok c small byte_ok model q s at holding same lt =
       subst (λ x. From this (block_label x) s c) same
-        (block-ok small byte_ok (suc budget) c (state_of start memory) s at holding (omega) (omega) model)
+        (block-ok small byte_ok (suc budget) c (first_cpu) s at holding (omega) (omega) model)
 
   -- Past the last block: straight to the exit.
   out-ok : (c : Contents) (rest : List Instruction)
-      → blocks (suc budget) v3 prog budget (state_of start memory) ≡ ans → c 0 11 ≡ get_or start 11 0
-      → (s : Registers) → Place s c → Holding (state_of start memory) 0 s c
-      → slots prog ≤ (state_of start memory).pc → Block this (jmp exit_label ∷ rest) s c
+      → blocks (suc budget) v3 prog budget (first_cpu) ≡ ans → c 0 11 ≡ get_or start 11 0
+      → (s : Registers) → Place s c → Holding (first_cpu) 0 s c
+      → slots prog ≤ (first_cpu).pc → Block this (jmp exit_label ∷ rest) s c
   out-ok c rest model pc_is s at holding past =
-      let same : state_of start memory ≡ ans =
+      let same : first_cpu ≡ ans =
           sym
-            (blocks-stop (suc budget) (state_of start memory)
+            (blocks-stop (suc budget) (first_cpu)
               (stop-len (slots prog) (get_or start 11 0) (form-past (get_or start 11 0) past)))
           ∙ model in
       subst⁻¹ (λ xs. Finishes this xs s c) (at-exit v3 prog)
         (exit-ok s c at (subst (λ x. Holding x 0 s c) same holding)
           (pc_is ∙ ap (λ x. x.pc) same))
 
-  -- After the prologue: r0 to r10, the units left and pc are in registers, the saved ones in the
-  -- frame.
+  -- After the prologue: r0 to r10, the units left and pc are in registers, the saved ones, where
+  -- `mem` and the rows are, and the index's slots in the frame.
   after-prologue : slots prog < 2 ^ 32 → Bytes prog → IsValid (array (unsigned size64) 14) start
       → get_or start 12 0 ≤ get_or start 13 0
-      → blocks (suc budget) v3 prog budget (state_of start memory) ≡ ans
+      → blocks (suc budget) v3 prog budget first_cpu ≡ ans
+      → laid_out mem0 rows idx ≡ true → ((i : ℕ) → get_or mem0 i 0 < 256)
       → entry.general rdi + 8 * 14 < 2 ^ 64 → 8 * 128 ≤ entry.general rsp
       → entry.general rsp < 2 ^ 64
-      → ((k : ℕ) → k < 4
-          → (area_at (areas_in this) (suc k)).start + length (region memory k).bytes < 2 ^ 64)
+      → entry.general rsi + length mem0 < 2 ^ 64 → entry.general rcx + 8 * length rows < 2 ^ 64
+      → entry.general r9 + 8 * length idx < 2 ^ 64
       → (s : Registers) (c : Contents)
       → s.general rdi ≡ entry.general rdi → s.general rsp ≡ entry.general rsp
       → c 0 11 ≡ get_or start 11 0 → c 0 13 ≡ budget
-      → ((i : ℕ) → c 1 i ≡ get_or ro i 0) → ((i : ℕ) → c 2 i ≡ get_or stack i 0)
-      → ((i : ℕ) → c 3 i ≡ get_or heap i 0) → ((i : ℕ) → c 4 i ≡ get_or input i 0)
-      → c 5 127 ≡ entry.general rbx → c 5 126 ≡ entry.general rbp → c 5 125 ≡ entry.general r12
-      → c 5 124 ≡ entry.general r13 → c 5 123 ≡ entry.general r14 → c 5 122 ≡ entry.general r15
-      → c 5 104 ≡ 0 → c 5 105 ≡ length ro → c 5 106 ≡ length stack → c 5 107 ≡ length heap
-      → c 5 108 ≡ length input
-      → c 5 96 ≡ 0 → c 5 97 ≡ 0 → c 5 98 ≡ length stack → c 5 99 ≡ length heap
-      → c 5 100 ≡ length input
-      → c 5 113 ≡ entry.general rsi → c 5 114 ≡ entry.general rcx → c 5 115 ≡ entry.general r9
-      → c 5 116 ≡ found_in entry arguments 6 1
+      → ((i : ℕ) → c 1 i ≡ get_or mem0 i 0) → ((i : ℕ) → c 2 i ≡ get_or rows i 0)
+      → ((i : ℕ) → c 3 i ≡ get_or idx i 0)
+      → c 4 127 ≡ entry.general rbx → c 4 126 ≡ entry.general rbp → c 4 125 ≡ entry.general r12
+      → c 4 124 ≡ entry.general r13 → c 4 123 ≡ entry.general r14 → c 4 122 ≡ entry.general r15
+      → c 4 120 ≡ entry.general rsi → c 4 119 ≡ entry.general rcx
+      → c 4 112 ≡ 8192 * get_or idx 1 0 → c 4 113 ≡ 2 ^ 32 + 8192 * get_or idx 3 0
+      → c 4 114 ≡ 2 * 2 ^ 32 + 8192 * get_or idx 5 0 → c 4 115 ≡ 3 * 2 ^ 32 + 8192 * get_or idx 7 0
+      → c 4 116 ≡ 4 * 2 ^ 32 + 8192 * get_or idx 9 0
+      → c 4 104 ≡ (entry.general r9 + 8 * get_or idx 0 0 + 2 ^ 64 - 0) % 2 ^ 64
+      → c 4 105 ≡ (entry.general r9 + 8 * get_or idx 2 0 + 2 ^ 64 - 2 ^ 22) % 2 ^ 64
+      → c 4 106 ≡ (entry.general r9 + 8 * get_or idx 4 0 + 2 ^ 64 - 2 * 2 ^ 22) % 2 ^ 64
+      → c 4 107 ≡ (entry.general r9 + 8 * get_or idx 6 0 + 2 ^ 64 - 3 * 2 ^ 22) % 2 ^ 64
+      → c 4 108 ≡ (entry.general r9 + 8 * get_or idx 8 0 + 2 ^ 64 - 4 * 2 ^ 22) % 2 ^ 64
       → s.general rax ≡ get_or start 0 0
       → s.general rsi ≡ get_or start 1 0
       → s.general rdx ≡ get_or start 2 0
@@ -2695,8 +2424,9 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
       → s.general r11 ≡ get_or start 11 0
       → Block this (dispatch (slots prog) (each 0 (slots prog) (block_at v3 prog) (stops v3 prog)))
           s c
-  after-prologue small byte_ok valid under model room low rsp_fits ends s c rdi_is rsp_is pc_is budget_is
-      ro_is stack_is heap_is input_is f0 f1 f2 f3 f4 f5 t0 l1 l2 l3 l4 w0 w1 w2 w3 w4 b1 b2 b3 b4 x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 r15_is r11_is =
+  after-prologue small byte_ok valid under model laid bytes_ok room low rsp_fits mem_end rows_end
+      idx_end s c rdi_is rsp_is pc_is budget_is mem_is rows_are idx_are f0 f1 f2 f3 f4 f5 mp rp
+      a0 a1 a2 a3 a4 e0 e1 e2 e3 e4 x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 r15_is r11_is =
       let long = valid.0 in
       let budget_fits : budget < 2 ^ 64 = valid.1 13 (omega) in
       let used_fits : get_or start 12 0 < 2 ^ 64 = valid.1 12 (omega) in
@@ -2709,27 +2439,33 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
         budget_is = budget_is;
         budget_fits = budget_fits;
         frame = λ i is_i.
-            upto6 (λ i. c 5 (127 - i) ≡ entry.general (kept i)) f0 f1 f2 f3 f4 f5 i is_i;
-        lens0 = t0;
-        lens = λ k is_k.
-            upto4 (λ k. c 5 (105 + k) ≡ length (region memory k).bytes) l1 l2 l3 l4 k is_k;
-        bases = λ k is_k.
-            upto4 (λ k. c 5 (113 + k) ≡ (area_at (areas_in this) (suc k)).start) b1 b2 b3 b4 k is_k;
-        ends = ends;
-        wlens0 = w0;
-        wlens1 = w1;
-        wlens = λ k lo hi.
-            upto4 (λ k. 1 ≤ k → c 5 (97 + k) ≡ length (region memory k).bytes)
-              (λ no. absurd (omega no)) (λ _. w2) (λ _. w3) (λ _. w4) k hi lo;
+            upto6 (λ i. c 4 (127 - i) ≡ entry.general (kept i)) f0 f1 f2 f3 f4 f5 i is_i;
+        mem_ptr = mp;
+        rows_ptr = rp;
+        aends = λ h is_h.
+            upto5 (λ h. c 4 (112 + h) ≡ aend idx h)
+              (grind (a0)) (grind (a1)) (grind (a2)) (grind (a3)) (grind (a4)) h is_h;
+        entries = λ h is_h.
+            upto5
+              (λ h. c 4 (104 + h)
+                ≡ (entry.general r9 + 8 * get_or idx (2 * h) 0 + 2 ^ 64 - h * 2 ^ 22) % 2 ^ 64)
+              (grind (e0)) (grind (e1)) (grind (e2)) (grind (e3)) (grind (e4)) h is_h;
+        rows_are = rows_are;
+        idx_are = idx_are;
+        mem_end = mem_end;
+        rows_end = rows_end;
+        idx_end = idx_end;
       } in
       let m = start-math (get_or start 13 0) (get_or start 12 0) under budget_fits in
-      let holding : Holding (state_of start memory) 0 s c = record {
+      let fit : rows_fit rows 0 (row_count rows) 0 (length mem0) ≡ true = grind (laid) in
+      let back : flatten (memory_of rows mem0) ≡ mem0 = flat-of rows mem0 fit in
+      let holding : Holding first_cpu 0 s c = record {
         regs = λ i is_i.
-            upto11 (λ i. s.general (xreg i) ≡ get_or (state_of start memory).regs i 0)
+            upto11 (λ i. s.general (xreg i) ≡ get_or first_cpu.regs i 0)
               x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 i is_i;
         size = refl;
         fit = λ i is_i.
-            upto11 (λ i. get_or (state_of start memory).regs i 0 < 2 ^ 64)
+            upto11 (λ i. get_or first_cpu.regs i 0 < 2 ^ 64)
               (valid.1 0 (omega))
               (valid.1 1 (omega))
               (valid.1 2 (omega))
@@ -2743,16 +2479,14 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
               (valid.1 10 (omega))
               i is_i;
         left = grind (r15_is, m);
+        rows_is = refl;
+        guide_is = refl;
         memok = record {
-          shape = refl;
-          sizes = λ _ _. refl;
-          bytes = bytes_ok;
-          mem = λ k is_k.
-              upto4 (λ k. (i : ℕ) → c (suc k) i ≡ get_or (region memory k).bytes i 0)
-                ro_is stack_is heap_is input_is k is_k;
+          flat = flat-start mem0 rows idx laid bytes_ok;
+          mem = λ i. mem_is i ∙ ap (λ l. get_or l i 0) (sym back);
         };
       } in
-      dispatch-ok c (state_of start memory) (each 0 (slots prog) (block_at v3 prog) (stops v3 prog))
+      dispatch-ok c first_cpu (each 0 (slots prog) (block_at v3 prog) (stops v3 prog))
         (into-ok c small byte_ok model)
         (out-ok c (each 0 (slots prog) (block_at v3 prog) (stops v3 prog)) model pc_is) small 0
         (slots prog) (omega) s at
@@ -2761,34 +2495,51 @@ mod _ (v3 : Bool) (prog : List ℕ) (entry : Entry) (start : List ℕ) (ro stack
   -- From the entry: the prologue, then the dispatch.
   pub start-ok : slots prog < 2 ^ 32 → Bytes prog → IsEntry entry arguments
       → IsValid (array (unsigned size64) 14) start → get_or start 12 0 ≤ get_or start 13 0
-      → blocks (suc budget) v3 prog budget (state_of start memory) ≡ ans
+      → laid_out mem0 rows idx ≡ true → ((i : ℕ) → get_or mem0 i 0 < 256)
+      → blocks (suc budget) v3 prog budget first_cpu ≡ ans
       → Block this (compile v3 prog) (registers_at entry) (found_in entry arguments)
   unfolding stored lane
-  start-ok small byte_ok known valid under model =
+  start-ok small byte_ok known valid under laid bytes_ok model =
       let room : entry.general rdi + 8 * 14 < 2 ^ 64 = omega known.passes.0.0 in
-      let low : 8 * 128 ≤ entry.general rsp = omega known.passes.1.1.1.1.1.1.1.1.1.1 in
+      let low : 8 * 128 ≤ entry.general rsp = omega known.passes.1.1.1.1.1.1.1.1 in
       let rsp_fits : entry.general rsp < 2 ^ 64 = known.are_words rsp in
+      let mem_end : entry.general rsi + length mem0 < 2 ^ 64 = grind (known.passes.1.0) in
+      let rows_end : entry.general rcx + 8 * length rows < 2 ^ 64 = grind (known.passes.1.1.1.0) in
+      let idx_end : entry.general r9 + 8 * length idx < 2 ^ 64 = grind (known.passes.1.1.1.1.1.0) in
       let k0 = known.are_words rbx in
       let k1 = known.are_words rbp in
       let k2 = known.are_words r12 in
       let k3 = known.are_words r13 in
       let k4 = known.are_words r14 in
       let k5 = known.are_words r15 in
-      let high : entry.general rsp + 8 + 8 * 3 < 2 ^ 64 = known.passes.1.1.1.1.1.1.1.1.1.2.0 in
-      let ends : (k : ℕ) → k < 4
-          → (area_at (areas_in this) (suc k)).start + length (region memory k).bytes < 2 ^ 64 =
-        λ k is_k.
-          upto4 (λ k. (area_at (areas_in this) (suc k)).start + length (region memory k).bytes < 2 ^ 64)
-            (grind (known.passes.1.0)) (grind (known.passes.1.1.1.0))
-            (grind (known.passes.1.1.1.1.1.0)) (grind (known.passes.1.1.1.1.1.1.1.0)) k is_k in
-      within 5 127 omega (within 5 126 omega (within 5 125 omega (within 5 124 omega (within 5 123 omega (within 5 122 omega (within 5 104 omega (within 5 96 omega (within 5 97 omega (within 5 113 omega (within 5 105 omega (within 5 114 omega (within 5 106 omega (within 5 98 omega (within 5 115 omega (within 6 0 omega (within 5 107 omega (within 5 99 omega (within 6 1 omega (within 5 116 omega (within 6 2 omega (within 5 108 omega (within 5 100 omega (within 0 0 omega (within 0 1 omega (within 0 2 omega (within 0 3 omega (within 0 4 omega (within 0 5 omega (within 0 6 omega (within 0 7 omega (within 0 8 omega (within 0 9 omega (within 0 10 omega (within 0 13 omega (within 0 12 omega (within 0 11 omega (after-prologue small byte_ok valid under model room low rsp_fits ends _ _ refl refl refl refl
-          (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl)
+      let r9_fits = known.are_words r9 in
+      let iok : idx_ok idx (row_count rows) ≡ true = grind (laid) in
+      let ilong : 10 ≤ length idx = grind (iok) in
+      let hd0 = head-at idx (row_count rows) 0 iok (omega) in
+      let hd1 = head-at idx (row_count rows) 1 iok (omega) in
+      let hd2 = head-at idx (row_count rows) 2 iok (omega) in
+      let hd3 = head-at idx (row_count rows) 3 iok (omega) in
+      let hd4 = head-at idx (row_count rows) 4 iok (omega) in
+      let n0 : get_or idx 1 0 ≤ 2 ^ 19 = hd0.1 in
+      let n1 : get_or idx 3 0 ≤ 2 ^ 19 = hd1.1 in
+      let n2 : get_or idx 5 0 ≤ 2 ^ 19 = hd2.1 in
+      let n3 : get_or idx 7 0 ≤ 2 ^ 19 = hd3.1 in
+      let n4 : get_or idx 9 0 ≤ 2 ^ 19 = hd4.1 in
+      within 4 127 omega (within 4 126 omega (within 4 125 omega (within 4 124 omega
+      (within 4 123 omega (within 4 122 omega (within 4 120 omega (within 4 119 omega
+      (within 3 1 omega (within 4 112 omega (within 3 0 omega (within 4 104 omega
+      (within 3 3 omega (within 4 113 omega (within 3 2 omega (within 4 105 omega
+      (within 3 5 omega (within 4 114 omega (within 3 4 omega (within 4 106 omega
+      (within 3 7 omega (within 4 115 omega (within 3 6 omega (within 4 107 omega
+      (within 3 9 omega (within 4 116 omega (within 3 8 omega (within 4 108 omega
+      (within 0 0 omega (within 0 1 omega (within 0 2 omega (within 0 3 omega (within 0 4 omega
+      (within 0 5 omega (within 0 6 omega (within 0 7 omega (within 0 8 omega (within 0 9 omega
+      (within 0 10 omega (within 0 13 omega (within 0 12 omega (within 0 11 omega
+        (after-prologue small byte_ok valid under model laid bytes_ok room low rsp_fits mem_end
+          rows_end idx_end _ _ refl refl refl refl
+          (λ _. refl) (λ _. refl) (λ _. refl)
           (grind k0) (grind k1) (grind k2) (grind k3) (grind k4) (grind k5)
-          (grind) (grind (known.are_words rdx, known.passes.1.1.0))
-          (grind (known.are_words r8, known.passes.1.1.1.1.0)) (grind (known.passes.1.1.1.1.1.1.0))
-          (grind (known.passes.1.1.1.1.1.1.1.1.0))
-          (grind) (grind) (grind (known.are_words r8, known.passes.1.1.1.1.0))
-          (grind (known.passes.1.1.1.1.1.1.0)) (grind (known.passes.1.1.1.1.1.1.1.1.0))
-          (grind (known.are_words rsi)) (grind (known.are_words rcx)) (grind (known.are_words r9))
-          (grind (known.passes.1.1.1.1.1.1.1.0.0))
-          refl refl refl refl refl refl refl refl refl refl refl refl refl)))))))))))))))))))))))))))))))))))))
+          (grind (known.are_words rsi)) (grind (known.are_words rcx))
+          (omega n0) (omega n1) (omega n2) (omega n3) (omega n4)
+          (omega r9_fits) (omega r9_fits) (omega r9_fits) (omega r9_fits) (omega r9_fits)
+          refl refl refl refl refl refl refl refl refl refl refl refl refl))))))))))))))))))))))))))))))))))))))))))

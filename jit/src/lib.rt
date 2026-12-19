@@ -266,45 +266,70 @@ fn val(r: vm::Res) -> u64
     }
 }
 
-/// The block at cpu's pc, each instruction counted.
-/// Whether bytes a to a + n lie in the `len` bytes from `start`.
+/// Word i of `xs`, or 0 past its end.
 #[inline(always)]
-fn fits_in(start: u64, len: u64, a: u64, n: u64) -> bool
-    ensures { result ≡ specs.fits_in start len a n }
+fn word(xs: &[u64], i: u128) -> u64
+    ensures { result ≡ specs.word_at xs.now i }
 {
-    start <= a && a - start <= len && n <= len - (a - start)
+    if i < xs.len() as u128 {
+        return xs[i as usize];
+    }
+    0
 }
 
-/// The n bytes at a, from the first of the four regions that holds them: true, with them in
-/// `v`; else false.
+/// The region the code tries for an access at a: see `specs.pick`.
 #[inline(always)]
-fn load4(ro: &[u8], stack: &[u8], heap: &[u8], input: &[u8], a: u64, opc: u64, v: &mut u64) -> bool
+fn pick(rows: &[u64], g: &[u64], a: u64) -> u128
+    ensures { result ≡ specs.pick rows.now g.now a }
+    ensures small { result ≤ 2 ^ 64 }
+{
+    let h = (a / 4294967296) as u128;
+    let j = word(g, word(g, 2 * h) as u128 + ((a % 4294967296) / 8192) as u128) as u128;
+    if (a as u128) < word(rows, 8 * (j + 1)) as u128 {
+        return j;
+    }
+    j + 1
+}
+
+/// Whether the code takes n bytes at a, for a store if w: see `specs.sees`.
+#[inline(always)]
+fn sees(rows: &[u64], g: &[u64], a: u64, n: u64, w: bool) -> bool
+    ensures { result ≡ specs.sees rows.now g.now a n w }
+{
+    let h = a / 4294967296;
+    if h > 4 {
+        return false;
+    }
+    let end = (h as u128) * 4294967296 + 8192 * (word(g, (2 * h + 1) as u128) as u128);
+    if (a as u128) >= end {
+        return false;
+    }
+    let k = pick(rows, g, a);
+    if word(rows, 8 * k) as u128 > a as u128 {
+        return false;
+    }
+    let e = if w { word(rows, 8 * k + 2) } else { word(rows, 8 * k + 1) };
+    (a as u128) + (n as u128) <= e as u128
+}
+
+/// The n bytes at a, if the code takes the load: true, with them in `v`; else false.
+#[inline(always)]
+fn load_m(mem: &[u8], rows: &[u64], g: &[u64], a: u64, opc: u64, v: &mut u64) -> bool
+    requires { specs.laid_out mem.now rows.now g.now ≡ true }
     ensures {
-        result ≡ specs.holds_at (specs.regions ro.now stack.now heap.now input.now) a (sbpf.width opc)
+        result ≡ (specs.sees rows.now g.now a (sbpf.width opc) false
+            && specs.holds_at (specs.memory_of rows.now mem.now) a (sbpf.width opc))
     }
     ensures holds {
-        result ≡ true
-            → v.new ≡ specs.bytes_at (specs.regions ro.now stack.now heap.now input.now) a (sbpf.width opc)
+        result ≡ true → v.new ≡ specs.bytes_at (specs.memory_of rows.now mem.now) a (sbpf.width opc)
     }
 {
-    let n = vm::width(opc);
-    if fits_in(4294967296, ro.len() as u64, a, n) {
-        *v = vm::read(ro, (a - 4294967296) as u128, opc);
-        return true;
+    if !sees(rows, g, a, vm::width(opc), false) {
+        return false;
     }
-    if fits_in(8589934592, stack.len() as u64, a, n) {
-        *v = vm::read(stack, (a - 8589934592) as u128, opc);
-        return true;
-    }
-    if fits_in(12884901888, heap.len() as u64, a, n) {
-        *v = vm::read(heap, (a - 12884901888) as u128, opc);
-        return true;
-    }
-    if fits_in(17179869184, input.len() as u64, a, n) {
-        *v = vm::read(input, (a - 17179869184) as u128, opc);
-        return true;
-    }
-    false
+    let k = pick(rows, g, a);
+    *v = vm::read(mem, word(rows, 8 * k + 3).wrapping_add(a) as u128, opc);
+    true
 }
 
 /// `sbpf.put` on a slice: the low n bytes of v, little-endian, from k on.
@@ -334,37 +359,29 @@ fn put_bytes(bytes: &mut [u8], k: u64, opc: u64, v: u64)
     bytes[k + 7] = (v / 256 / 256 / 256 / 256 / 256 / 256 / 256 % 256) as u8;
 }
 
-/// A store of v's low bytes at a, in the first of the four regions that holds them, if that one
-/// is writable (ro is not): then true; else false, with memory as it was.
+/// A store of v's low bytes at a, if the code takes it: then true; else false, with memory as it
+/// was.
 #[inline(always)]
-fn store4(ro: &[u8], stack: &mut [u8], heap: &mut [u8], input: &mut [u8], a: u64, opc: u64, v: u64) -> bool
+fn store_m(mem: &mut [u8], rows: &[u64], g: &[u64], a: u64, opc: u64, v: u64) -> bool
+    requires { specs.laid_out mem.old rows.now g.now ≡ true }
     ensures {
-        result ≡ specs.writes_at (specs.regions ro.now stack.old heap.old input.old) a (sbpf.width opc)
+        result ≡ (specs.sees rows.now g.now a (sbpf.width opc) true
+            && specs.writes_at (specs.memory_of rows.now mem.old) a (sbpf.width opc))
     }
     ensures puts {
-        specs.regions ro.now stack.new heap.new input.new
+        specs.memory_of rows.now mem.new
             ≡ cond result
-                (specs.put_at (specs.regions ro.now stack.old heap.old input.old) a (sbpf.width opc) v)
-                (specs.regions ro.now stack.old heap.old input.old)
+                (specs.put_at (specs.memory_of rows.now mem.old) a (sbpf.width opc) v)
+                (specs.memory_of rows.now mem.old)
     }
+    ensures size { length mem.new ≡ length mem.old }
 {
-    let n = vm::width(opc);
-    if fits_in(4294967296, ro.len() as u64, a, n) {
+    if !sees(rows, g, a, vm::width(opc), true) {
         return false;
     }
-    if fits_in(8589934592, stack.len() as u64, a, n) {
-        put_bytes(stack, a - 8589934592, opc, v);
-        return true;
-    }
-    if fits_in(12884901888, heap.len() as u64, a, n) {
-        put_bytes(heap, a - 12884901888, opc, v);
-        return true;
-    }
-    if fits_in(17179869184, input.len() as u64, a, n) {
-        put_bytes(input, a - 17179869184, opc, v);
-        return true;
-    }
-    false
+    let k = pick(rows, g, a);
+    put_bytes(mem, word(rows, 8 * k + 3).wrapping_add(a), opc, v);
+    true
 }
 
 fn run_block(
@@ -372,18 +389,19 @@ fn run_block(
     prog: &[u8],
     n: u64,
     cpu: &mut Core,
-    ro: &[u8],
-    stack: &mut [u8],
-    heap: &mut [u8],
-    input: &mut [u8],
+    mem: &mut [u8],
+    rows: &[u64],
+    g: &[u64],
 )
     requires { n ≡ specs.slots prog.now }
     requires { cpu.old.used + specs.block_len v3 prog.now cpu.old.pc < 2 ^ 64 }
+    requires { specs.laid_out mem.old rows.now g.now ≡ true }
     ensures {
-        specs.machine cpu.new (specs.regions ro.now stack.new heap.new input.new)
+        specs.machine cpu.new (specs.memory_of rows.now mem.new) rows.now g.now
             ≡ specs.run_block n v3 prog.now
-                (specs.machine cpu.old (specs.regions ro.now stack.old heap.old input.old))
+                (specs.machine cpu.old (specs.memory_of rows.now mem.old) rows.now g.now)
     }
+    ensures size { length mem.new ≡ length mem.old }
 {
     let mut k = n;
     'run: loop {
@@ -427,7 +445,7 @@ fn run_block(
             Form::Read(opc, d, src, x) => {
                 let a = cpu.regs[src as usize].wrapping_add(x);
                 let mut v: u64 = 0;
-                if !load4(ro, &*stack, &*heap, &*input, a, opc, &mut v) {
+                if !load_m(&*mem, rows, g, a, opc, &mut v) {
                     return;
                 }
                 cpu.regs[d as usize] = v;
@@ -438,7 +456,7 @@ fn run_block(
             Form::Write(opc, d, src, x) => {
                 let a = cpu.regs[d as usize].wrapping_add(x);
                 let v = value(cpu.regs, src);
-                if !store4(ro, stack, heap, input, a, opc, v) {
+                if !store_m(mem, rows, g, a, opc, v) {
                     return;
                 }
                 cpu.pc += 1;
@@ -457,18 +475,19 @@ fn blocks(
     n: u64,
     budget: u64,
     cpu: &mut Core,
-    ro: &[u8],
-    stack: &mut [u8],
-    heap: &mut [u8],
-    input: &mut [u8],
+    mem: &mut [u8],
+    rows: &[u64],
+    g: &[u64],
 )
     requires { n ≡ specs.slots prog.now }
     requires { cpu.old.used ≤ budget }
+    requires { specs.laid_out mem.old rows.now g.now ≡ true }
     ensures {
-        specs.machine cpu.new (specs.regions ro.now stack.new heap.new input.new)
+        specs.machine cpu.new (specs.memory_of rows.now mem.new) rows.now g.now
             ≡ specs.blocks (budget + 1) v3 prog.now budget
-                (specs.machine cpu.old (specs.regions ro.now stack.old heap.old input.old))
+                (specs.machine cpu.old (specs.memory_of rows.now mem.old) rows.now g.now)
     }
+    ensures size { length mem.new ≡ length mem.old }
 {
     // The spec's `budget + 1` blocks: the one at the top of the loop, then `fuel` more.
     let mut fuel = budget;
@@ -477,7 +496,7 @@ fn blocks(
         if len == 0 || len > budget - cpu.used {
             return;
         }
-        run_block(v3, prog, n, cpu, ro, stack, heap, input);
+        run_block(v3, prog, n, cpu, mem, rows, g);
         if fuel == 0 {
             return;
         }
@@ -485,16 +504,131 @@ fn blocks(
     }
 }
 
-/// The runner's four regions: read-only data, stack, heap and input.
-fn regions(ro: Vec<u8>, stack: Vec<u8>, heap: Vec<u8>, input: Vec<u8>) -> Vec<vm::Region>
-    ensures { result ≡ specs.regions ro stack heap input }
+/// The len bytes of `mem` from off on, as `specs.cut` has them.
+fn cut(mem: &[u8], off: u64, len: u64) -> Vec<u8>
+    ensures { result ≡ specs.cut mem.now off len }
 {
-    let mut mem = Vec::new();
-    mem.push(vm::Region { start: 0x1_0000_0000, bytes: ro, writable: false });
-    mem.push(vm::Region { start: 0x2_0000_0000, bytes: stack, writable: true });
-    mem.push(vm::Region { start: 0x3_0000_0000, bytes: heap, writable: true });
-    mem.push(vm::Region { start: 0x4_0000_0000, bytes: input, writable: true });
-    mem
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: u64 = 0;
+    'bytes: while i < len {
+        let k = off as u128 + i as u128;
+        if k < mem.len() as u128 {
+            out.push(mem[k as usize]);
+        } else {
+            out.push(0);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The regions that `rows` lays out over `mem`.
+fn memory_of(rows: &[u64], mem: &[u8]) -> Vec<vm::Region>
+    ensures { result ≡ specs.memory_of rows.now mem.now }
+{
+    let r = (rows.len() / 8) as u64;
+    let count = if r >= 2 { r - 2 } else { 0 };
+    let mut out: Vec<vm::Region> = Vec::new();
+    let mut k: u64 = 0;
+    'regions: while k < count {
+        let at = 8 * k as u128;
+        let start = word(rows, at);
+        let end = word(rows, at + 1);
+        let off = word(rows, at + 3).wrapping_add(start);
+        out.push(vm::Region {
+            start: start,
+            bytes: cut(mem, off, if end >= start { end - start } else { 0 }),
+            writable: word(rows, at + 4) == 1,
+        });
+        k += 1;
+    }
+    out
+}
+
+/// The first count rows, with their bytes from 0 on: see `specs.rows_fit`.
+fn rows_fit(rows: &[u64], count: u64, total: u128) -> bool
+    requires { total < 2 ^ 64 }
+    ensures { result ≡ specs.rows_fit rows.now 0 count 0 total }
+{
+    let mut j: u64 = 0;
+    let mut left = count;
+    let mut at: u128 = 0;
+    'rows: while left > 0 {
+        let start = word(rows, 8 * j as u128);
+        let end = word(rows, 8 * j as u128 + 1);
+        let wend = word(rows, 8 * j as u128 + 2);
+        let w = word(rows, 8 * j as u128 + 4);
+        let want = if w == 1 { end } else { start };
+        let next = word(rows, 8 * (j as u128 + 1));
+        let ok = start <= end
+            && wend == want
+            && end <= next
+            && word(rows, 8 * j as u128 + 3).wrapping_add(start) as u128 == at;
+        if !ok {
+            return false;
+        }
+        at = at + (end - start) as u128;
+        if at > total {
+            return false;
+        }
+        j += 1;
+        left -= 1;
+    }
+    at == total
+}
+
+/// Whether row k no access fits: see `specs.sentinel`.
+fn sentinel(rows: &[u64], k: u64) -> bool
+    ensures { result ≡ specs.sentinel rows.now k }
+{
+    word(rows, 8 * k as u128) == 18446744073709551615
+        && word(rows, 8 * k as u128 + 1) == 0
+        && word(rows, 8 * k as u128 + 2) == 0
+}
+
+/// The index's five pairs: see `specs.heads_ok`.
+fn heads_ok(g: &[u64]) -> bool
+    ensures { result ≡ specs.heads_ok g.now 0 5 }
+{
+    let mut h: u64 = 0;
+    'heads: while h < 5 {
+        let at = word(g, 2 * h as u128) as u128;
+        let count = word(g, 2 * h as u128 + 1) as u128;
+        if at < 10 || at + count > g.len() as u128 || count > 524288 {
+            return false;
+        }
+        h += 1;
+    }
+    true
+}
+
+/// The index's entries are each at most r: see `specs.entries_ok`.
+fn entries_ok(g: &[u64], r: u64) -> bool
+    requires { 10 ≤ length g.now }
+    ensures { result ≡ specs.entries_ok g.now 10 (length g.now - 10) r }
+{
+    let mut i: usize = 10;
+    'entries: while i < g.len() {
+        if g[i] > r {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `mem`, `rows` and the page index `g` are laid out as the code needs.
+pub fn laid_out(mem: &[u8], rows: &[u64], g: &[u64]) -> bool
+    ensures { result ≡ specs.laid_out mem.now rows.now g.now }
+{
+    let r = (rows.len() / 8) as u64;
+    let count = if r >= 2 { r - 2 } else { 0 };
+    let rows_good = rows.len() % 8 == 0
+        && rows.len() >= 16
+        && rows_fit(rows, count, mem.len() as u128)
+        && sentinel(rows, count)
+        && sentinel(rows, count + 1);
+    rows_good && g.len() >= 10 && heads_ok(g) && entries_ok(g, count)
 }
 
 /// J1's registers at the start: r0 to r10, pc and the units used, from `st`.
@@ -522,20 +656,19 @@ fn reference(
     v3: bool,
     prog: &[u8],
     st: &mut [u64; 14],
-    ro: &[u8],
-    stack: &mut [u8],
-    heap: &mut [u8],
-    input: &mut [u8],
+    mem: &mut [u8],
+    rows: &[u64],
+    idx: &[u64],
 )
     requires { specs.under st.old }
-    ensures { st.new ≡ specs.result v3 prog.now st.old ro.now stack.old heap.old input.old }
-    ensures { stack.new ≡ specs.bytes_left 1 v3 prog.now st.old ro.now stack.old heap.old input.old }
-    ensures { heap.new ≡ specs.bytes_left 2 v3 prog.now st.old ro.now stack.old heap.old input.old }
-    ensures { input.new ≡ specs.bytes_left 3 v3 prog.now st.old ro.now stack.old heap.old input.old }
+    requires { specs.laid_out mem.old rows.now idx.now ≡ true }
+    ensures { st.new ≡ specs.result v3 prog.now st.old mem.old rows.now idx.now }
+    ensures { specs.memory_of rows.now mem.new ≡ specs.mem_left v3 prog.now st.old mem.old rows.now idx.now }
+    ensures size { length mem.new ≡ length mem.old }
 {
     let budget = st[13];
     let mut cpu = core_of_words(st);
-    blocks(v3, prog, slots(prog), budget, &mut cpu, ro, stack, heap, input);
+    blocks(v3, prog, slots(prog), budget, &mut cpu, mem, rows, idx);
     *st = words_of(&cpu, budget);
 }
 
@@ -586,122 +719,97 @@ const STORE_BENCH: [u8; 168] = [
     85, 1, 242, 255, 0, 0, 0, 0, 191, 48, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0,
 ];
 
+const ACCOUNTS_BENCH: [u8; 176] = [
+    183, 1, 0, 0, 128, 240, 250, 2, 183, 3, 0, 0, 0, 0, 0, 0, 183, 8, 0, 0, 0, 0, 0, 0,
+    24, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 191, 130, 0, 0, 0, 0, 0, 0,
+    87, 2, 0, 0, 56, 0, 0, 0, 15, 146, 0, 0, 0, 0, 0, 0, 121, 36, 8, 0, 0, 0, 0, 0,
+    191, 133, 0, 0, 0, 0, 0, 0, 119, 5, 0, 0, 3, 0, 0, 0, 87, 5, 0, 0, 248, 3, 0, 0,
+    15, 84, 0, 0, 0, 0, 0, 0, 121, 70, 0, 0, 0, 0, 0, 0, 15, 99, 0, 0, 0, 0, 0, 0,
+    175, 131, 0, 0, 0, 0, 0, 0, 123, 52, 0, 0, 0, 0, 0, 0, 7, 8, 0, 0, 8, 0, 0, 0,
+    23, 1, 0, 0, 1, 0, 0, 0, 85, 1, 241, 255, 0, 0, 0, 0, 191, 48, 0, 0, 0, 0, 0, 0,
+    149, 0, 0, 0, 0, 0, 0, 0,
+];
+
 /// bench's `alu` loop, 50,000,000 times round, as J1's machine code.
-pub asm fn alu_bench(
-    st: &mut [u64; 14],
-    ro: &[u8],
-    stack: &mut [u8],
-    heap: &mut [u8],
-    input: &mut [u8],
-)
+pub asm fn alu_bench(st: &mut [u64; 14], mem: &mut [u8], rows: &[u64], idx: &[u64])
     requires { specs.under st.old }
-    requires { length ro.now < 2 ^ 32 }
-    requires { length stack.old < 2 ^ 32 }
-    requires { length heap.old < 2 ^ 32 }
-    requires { length input.old < 2 ^ 32 }
-    ensures { st.new ≡ specs.result false specs.alu_bench st.old ro.now stack.old heap.old input.old }
-    ensures { stack.new ≡ specs.bytes_left 1 false specs.alu_bench st.old ro.now stack.old heap.old input.old }
-    ensures { heap.new ≡ specs.bytes_left 2 false specs.alu_bench st.old ro.now stack.old heap.old input.old }
-    ensures { input.new ≡ specs.bytes_left 3 false specs.alu_bench st.old ro.now stack.old heap.old input.old }
+    requires { specs.laid_out mem.old rows.now idx.now ≡ true }
+    ensures { st.new ≡ specs.result false specs.alu_bench st.old mem.old rows.now idx.now }
+    ensures { specs.memory_of rows.now mem.new ≡ specs.mem_left false specs.alu_bench st.old mem.old rows.now idx.now }
+    ensures size { length mem.new ≡ length mem.old }
     for "x86-64-v3" { specs.native_body false specs.alu_bench }
 {
-    reference(false, &ALU_BENCH, st, ro, stack, heap, input);
+    reference(false, &ALU_BENCH, st, mem, rows, idx);
 }
 
 /// bench's `branch` loop, 50,000,000 times round, as J1's machine code.
-pub asm fn branch_bench(
-    st: &mut [u64; 14],
-    ro: &[u8],
-    stack: &mut [u8],
-    heap: &mut [u8],
-    input: &mut [u8],
-)
+pub asm fn branch_bench(st: &mut [u64; 14], mem: &mut [u8], rows: &[u64], idx: &[u64])
     requires { specs.under st.old }
-    requires { length ro.now < 2 ^ 32 }
-    requires { length stack.old < 2 ^ 32 }
-    requires { length heap.old < 2 ^ 32 }
-    requires { length input.old < 2 ^ 32 }
-    ensures { st.new ≡ specs.result false specs.branch_bench st.old ro.now stack.old heap.old input.old }
-    ensures { stack.new ≡ specs.bytes_left 1 false specs.branch_bench st.old ro.now stack.old heap.old input.old }
-    ensures { heap.new ≡ specs.bytes_left 2 false specs.branch_bench st.old ro.now stack.old heap.old input.old }
-    ensures { input.new ≡ specs.bytes_left 3 false specs.branch_bench st.old ro.now stack.old heap.old input.old }
+    requires { specs.laid_out mem.old rows.now idx.now ≡ true }
+    ensures { st.new ≡ specs.result false specs.branch_bench st.old mem.old rows.now idx.now }
+    ensures { specs.memory_of rows.now mem.new ≡ specs.mem_left false specs.branch_bench st.old mem.old rows.now idx.now }
+    ensures size { length mem.new ≡ length mem.old }
     for "x86-64-v3" { specs.native_body false specs.branch_bench }
 {
-    reference(false, &BRANCH_BENCH, st, ro, stack, heap, input);
+    reference(false, &BRANCH_BENCH, st, mem, rows, idx);
 }
 
 /// bench's `mixed` loop, 50,000,000 times round, as J1's machine code: signed jumps, neg, arsh,
 /// lddw and ALU32.
-pub asm fn mixed_bench(
-    st: &mut [u64; 14],
-    ro: &[u8],
-    stack: &mut [u8],
-    heap: &mut [u8],
-    input: &mut [u8],
-)
+pub asm fn mixed_bench(st: &mut [u64; 14], mem: &mut [u8], rows: &[u64], idx: &[u64])
     requires { specs.under st.old }
-    requires { length ro.now < 2 ^ 32 }
-    requires { length stack.old < 2 ^ 32 }
-    requires { length heap.old < 2 ^ 32 }
-    requires { length input.old < 2 ^ 32 }
-    ensures { st.new ≡ specs.result false specs.mixed_bench st.old ro.now stack.old heap.old input.old }
-    ensures { stack.new ≡ specs.bytes_left 1 false specs.mixed_bench st.old ro.now stack.old heap.old input.old }
-    ensures { heap.new ≡ specs.bytes_left 2 false specs.mixed_bench st.old ro.now stack.old heap.old input.old }
-    ensures { input.new ≡ specs.bytes_left 3 false specs.mixed_bench st.old ro.now stack.old heap.old input.old }
+    requires { specs.laid_out mem.old rows.now idx.now ≡ true }
+    ensures { st.new ≡ specs.result false specs.mixed_bench st.old mem.old rows.now idx.now }
+    ensures { specs.memory_of rows.now mem.new ≡ specs.mem_left false specs.mixed_bench st.old mem.old rows.now idx.now }
+    ensures size { length mem.new ≡ length mem.old }
     for "x86-64-v3" { specs.native_body false specs.mixed_bench }
 {
-    reference(false, &MIXED_BENCH, st, ro, stack, heap, input);
+    reference(false, &MIXED_BENCH, st, mem, rows, idx);
 }
 
 /// bench's `load` loop, 50,000,000 times round, as J1's machine code: signed jumps, neg, arsh,
 /// lddw and ALU32.
-pub asm fn load_bench(
-    st: &mut [u64; 14],
-    ro: &[u8],
-    stack: &mut [u8],
-    heap: &mut [u8],
-    input: &mut [u8],
-)
+pub asm fn load_bench(st: &mut [u64; 14], mem: &mut [u8], rows: &[u64], idx: &[u64])
     requires { specs.under st.old }
-    requires { length ro.now < 2 ^ 32 }
-    requires { length stack.old < 2 ^ 32 }
-    requires { length heap.old < 2 ^ 32 }
-    requires { length input.old < 2 ^ 32 }
-    ensures { st.new ≡ specs.result false specs.load_bench st.old ro.now stack.old heap.old input.old }
-    ensures { stack.new ≡ specs.bytes_left 1 false specs.load_bench st.old ro.now stack.old heap.old input.old }
-    ensures { heap.new ≡ specs.bytes_left 2 false specs.load_bench st.old ro.now stack.old heap.old input.old }
-    ensures { input.new ≡ specs.bytes_left 3 false specs.load_bench st.old ro.now stack.old heap.old input.old }
+    requires { specs.laid_out mem.old rows.now idx.now ≡ true }
+    ensures { st.new ≡ specs.result false specs.load_bench st.old mem.old rows.now idx.now }
+    ensures { specs.memory_of rows.now mem.new ≡ specs.mem_left false specs.load_bench st.old mem.old rows.now idx.now }
+    ensures size { length mem.new ≡ length mem.old }
     for "x86-64-v3" { specs.native_body false specs.load_bench }
 {
-    reference(false, &LOAD_BENCH, st, ro, stack, heap, input);
+    reference(false, &LOAD_BENCH, st, mem, rows, idx);
 }
 
 /// bench's `store` loop, 50,000,000 times round, as J1's machine code: loads, then stores
 /// of each width, at a moving address.
-pub asm fn store_bench(
-    st: &mut [u64; 14],
-    ro: &[u8],
-    stack: &mut [u8],
-    heap: &mut [u8],
-    input: &mut [u8],
-)
+pub asm fn store_bench(st: &mut [u64; 14], mem: &mut [u8], rows: &[u64], idx: &[u64])
     requires { specs.under st.old }
-    requires { length ro.now < 2 ^ 32 }
-    requires { length stack.old < 2 ^ 32 }
-    requires { length heap.old < 2 ^ 32 }
-    requires { length input.old < 2 ^ 32 }
-    ensures { st.new ≡ specs.result false specs.store_bench st.old ro.now stack.old heap.old input.old }
-    ensures { stack.new ≡ specs.bytes_left 1 false specs.store_bench st.old ro.now stack.old heap.old input.old }
-    ensures { heap.new ≡ specs.bytes_left 2 false specs.store_bench st.old ro.now stack.old heap.old input.old }
-    ensures { input.new ≡ specs.bytes_left 3 false specs.store_bench st.old ro.now stack.old heap.old input.old }
+    requires { specs.laid_out mem.old rows.now idx.now ≡ true }
+    ensures { st.new ≡ specs.result false specs.store_bench st.old mem.old rows.now idx.now }
+    ensures { specs.memory_of rows.now mem.new ≡ specs.mem_left false specs.store_bench st.old mem.old rows.now idx.now }
+    ensures size { length mem.new ≡ length mem.old }
     for "x86-64-v3" { specs.native_body false specs.store_bench }
 {
-    reference(false, &STORE_BENCH, st, ro, stack, heap, input);
+    reference(false, &STORE_BENCH, st, mem, rows, idx);
+}
+
+/// bench's `accounts` loop, 50,000,000 times round, as J1's machine code: loads and stores
+/// across 8 accounts' data regions, found through the row table and the page index.
+pub asm fn accounts_bench(st: &mut [u64; 14], mem: &mut [u8], rows: &[u64], idx: &[u64])
+    requires { specs.under st.old }
+    requires { specs.laid_out mem.old rows.now idx.now ≡ true }
+    ensures { st.new ≡ specs.result false specs.accounts_bench st.old mem.old rows.now idx.now }
+    ensures { specs.memory_of rows.now mem.new ≡ specs.mem_left false specs.accounts_bench st.old mem.old rows.now idx.now }
+    ensures size { length mem.new ≡ length mem.old }
+    for "x86-64-v3" { specs.native_body false specs.accounts_bench }
+{
+    reference(false, &ACCOUNTS_BENCH, st, mem, rows, idx);
 }
 
 // ---- Whole programs: J1's machine code, then the interpreter from where it stopped.
 
-/// The interpreter's part: from the 14 words that J1's code left, the run as the spec has it.
+/// The interpreter's part: from the 14 words that J1's code left and the bytes it left in `mem`,
+/// the run as the spec has it.
 fn finish(
     v3: bool,
     prog: &[u8],
@@ -713,33 +821,31 @@ fn finish(
     entry: u64,
     regs: [u64; 11],
     st: [u64; 14],
-    ro: Vec<u8>,
-    stack: Vec<u8>,
-    heap: Vec<u8>,
-    input: Vec<u8>,
+    mem: &[u8],
+    rows: &[u64],
+    idx: &[u64],
 ) -> vm::Outcome
-    ghost stack0: { List ℕ }
-    ghost heap0: { List ℕ }
-    ghost input0: { List ℕ }
+    ghost mem0: { List ℕ }
     requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
-    requires st_is { st ≡ specs.result v3 prog.now (specs.launch regs entry budget) ro stack0 heap0 input0 }
-    requires stack_is { stack ≡ specs.bytes_left 1 v3 prog.now (specs.launch regs entry budget) ro stack0 heap0 input0 }
-    requires heap_is { heap ≡ specs.bytes_left 2 v3 prog.now (specs.launch regs entry budget) ro stack0 heap0 input0 }
-    requires input_is { input ≡ specs.bytes_left 3 v3 prog.now (specs.launch regs entry budget) ro stack0 heap0 input0 }
-    ensures { result ≡ sbpf.run v3 prog.now text funcs.now sys.now budget entry regs (specs.regions ro stack0 heap0 input0) }
+    requires laid { specs.laid_out mem0 rows.now idx.now ≡ true }
+    requires st_is { st ≡ specs.result v3 prog.now (specs.launch regs entry budget) mem0 rows.now idx.now }
+    requires mem_is { specs.memory_of rows.now mem.now ≡ specs.mem_left v3 prog.now (specs.launch regs entry budget) mem0 rows.now idx.now }
+    ensures { result ≡ sbpf.run v3 prog.now text funcs.now sys.now budget entry regs (specs.memory_of rows.now mem0) }
 {
     let s = vm::State {
         regs: [st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10]],
         pc: st[11],
         used: st[12],
-        mem: regions(ro, stack, heap, input),
+        mem: memory_of(rows, mem),
         frames: Vec::new(),
         log: Vec::new(),
     };
     vm::resume(v3, prog, text, funcs, ordered, sys, budget, budget - st[12], s)
 }
 
-/// bench's `alu` program, run whole. The same as the spec's `run`, for every input.
+/// bench's `alu` program, run whole on the memory that `rows` lays out over `mem`, with the page
+/// index `idx`. The same as the spec's `run`, for every input: when they aren't laid out as the
+/// code needs, the interpreter runs it all.
 pub fn run_alu(
     text: u64,
     funcs: &[vm::Func],
@@ -748,36 +854,28 @@ pub fn run_alu(
     budget: u64,
     entry: u64,
     regs: [u64; 11],
-    ro: Vec<u8>,
-    stack: Vec<u8>,
-    heap: Vec<u8>,
-    input: Vec<u8>,
+    mem: Vec<u8>,
+    rows: &[u64],
+    idx: &[u64],
 ) -> vm::Outcome
     requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
-    requires { length ro < 2 ^ 32 }
-    requires { length stack < 2 ^ 32 }
-    requires { length heap < 2 ^ 32 }
-    requires { length input < 2 ^ 32 }
-    ensures { result ≡ sbpf.run false specs.alu_bench text funcs.now sys.now budget entry regs (specs.regions ro stack heap input) }
+    ensures { result ≡ sbpf.run false specs.alu_bench text funcs.now sys.now budget entry regs (specs.memory_of rows.now mem) }
 {
+    if !laid_out(mem.as_slice(), rows, idx) {
+        return vm::run(false, &ALU_BENCH, text, funcs, sys, budget, entry, regs, memory_of(rows, mem.as_slice()));
+    }
     let mut st = [
         regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8], regs[9],
         regs[10], entry, 0, budget,
     ];
-    let mut stack = stack;
-    let mut heap = heap;
-    let mut input = input;
-    alu_bench(
-        &mut st,
-        ro.as_slice(),
-        stack.as_mut_slice(),
-        heap.as_mut_slice(),
-        input.as_mut_slice(),
-    );
-    finish(false, &ALU_BENCH, text, funcs, ordered, sys, budget, entry, regs, st, ro, stack, heap, input)
+    let mut mem = mem;
+    alu_bench(&mut st, mem.as_mut_slice(), rows, idx);
+    finish(false, &ALU_BENCH, text, funcs, ordered, sys, budget, entry, regs, st, mem.as_slice(), rows, idx)
 }
 
-/// bench's `branch` program, run whole. The same as the spec's `run`, for every input.
+/// bench's `branch` program, run whole on the memory that `rows` lays out over `mem`, with the page
+/// index `idx`. The same as the spec's `run`, for every input: when they aren't laid out as the
+/// code needs, the interpreter runs it all.
 pub fn run_branch(
     text: u64,
     funcs: &[vm::Func],
@@ -786,36 +884,28 @@ pub fn run_branch(
     budget: u64,
     entry: u64,
     regs: [u64; 11],
-    ro: Vec<u8>,
-    stack: Vec<u8>,
-    heap: Vec<u8>,
-    input: Vec<u8>,
+    mem: Vec<u8>,
+    rows: &[u64],
+    idx: &[u64],
 ) -> vm::Outcome
     requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
-    requires { length ro < 2 ^ 32 }
-    requires { length stack < 2 ^ 32 }
-    requires { length heap < 2 ^ 32 }
-    requires { length input < 2 ^ 32 }
-    ensures { result ≡ sbpf.run false specs.branch_bench text funcs.now sys.now budget entry regs (specs.regions ro stack heap input) }
+    ensures { result ≡ sbpf.run false specs.branch_bench text funcs.now sys.now budget entry regs (specs.memory_of rows.now mem) }
 {
+    if !laid_out(mem.as_slice(), rows, idx) {
+        return vm::run(false, &BRANCH_BENCH, text, funcs, sys, budget, entry, regs, memory_of(rows, mem.as_slice()));
+    }
     let mut st = [
         regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8], regs[9],
         regs[10], entry, 0, budget,
     ];
-    let mut stack = stack;
-    let mut heap = heap;
-    let mut input = input;
-    branch_bench(
-        &mut st,
-        ro.as_slice(),
-        stack.as_mut_slice(),
-        heap.as_mut_slice(),
-        input.as_mut_slice(),
-    );
-    finish(false, &BRANCH_BENCH, text, funcs, ordered, sys, budget, entry, regs, st, ro, stack, heap, input)
+    let mut mem = mem;
+    branch_bench(&mut st, mem.as_mut_slice(), rows, idx);
+    finish(false, &BRANCH_BENCH, text, funcs, ordered, sys, budget, entry, regs, st, mem.as_slice(), rows, idx)
 }
 
-/// bench's `mixed` program, run whole. The same as the spec's `run`, for every input.
+/// bench's `mixed` program, run whole on the memory that `rows` lays out over `mem`, with the page
+/// index `idx`. The same as the spec's `run`, for every input: when they aren't laid out as the
+/// code needs, the interpreter runs it all.
 pub fn run_mixed(
     text: u64,
     funcs: &[vm::Func],
@@ -824,36 +914,28 @@ pub fn run_mixed(
     budget: u64,
     entry: u64,
     regs: [u64; 11],
-    ro: Vec<u8>,
-    stack: Vec<u8>,
-    heap: Vec<u8>,
-    input: Vec<u8>,
+    mem: Vec<u8>,
+    rows: &[u64],
+    idx: &[u64],
 ) -> vm::Outcome
     requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
-    requires { length ro < 2 ^ 32 }
-    requires { length stack < 2 ^ 32 }
-    requires { length heap < 2 ^ 32 }
-    requires { length input < 2 ^ 32 }
-    ensures { result ≡ sbpf.run false specs.mixed_bench text funcs.now sys.now budget entry regs (specs.regions ro stack heap input) }
+    ensures { result ≡ sbpf.run false specs.mixed_bench text funcs.now sys.now budget entry regs (specs.memory_of rows.now mem) }
 {
+    if !laid_out(mem.as_slice(), rows, idx) {
+        return vm::run(false, &MIXED_BENCH, text, funcs, sys, budget, entry, regs, memory_of(rows, mem.as_slice()));
+    }
     let mut st = [
         regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8], regs[9],
         regs[10], entry, 0, budget,
     ];
-    let mut stack = stack;
-    let mut heap = heap;
-    let mut input = input;
-    mixed_bench(
-        &mut st,
-        ro.as_slice(),
-        stack.as_mut_slice(),
-        heap.as_mut_slice(),
-        input.as_mut_slice(),
-    );
-    finish(false, &MIXED_BENCH, text, funcs, ordered, sys, budget, entry, regs, st, ro, stack, heap, input)
+    let mut mem = mem;
+    mixed_bench(&mut st, mem.as_mut_slice(), rows, idx);
+    finish(false, &MIXED_BENCH, text, funcs, ordered, sys, budget, entry, regs, st, mem.as_slice(), rows, idx)
 }
 
-/// bench's `load` program, run whole. The same as the spec's `run`, for every input.
+/// bench's `load` program, run whole on the memory that `rows` lays out over `mem`, with the page
+/// index `idx`. The same as the spec's `run`, for every input: when they aren't laid out as the
+/// code needs, the interpreter runs it all.
 pub fn run_load(
     text: u64,
     funcs: &[vm::Func],
@@ -862,36 +944,28 @@ pub fn run_load(
     budget: u64,
     entry: u64,
     regs: [u64; 11],
-    ro: Vec<u8>,
-    stack: Vec<u8>,
-    heap: Vec<u8>,
-    input: Vec<u8>,
+    mem: Vec<u8>,
+    rows: &[u64],
+    idx: &[u64],
 ) -> vm::Outcome
     requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
-    requires { length ro < 2 ^ 32 }
-    requires { length stack < 2 ^ 32 }
-    requires { length heap < 2 ^ 32 }
-    requires { length input < 2 ^ 32 }
-    ensures { result ≡ sbpf.run false specs.load_bench text funcs.now sys.now budget entry regs (specs.regions ro stack heap input) }
+    ensures { result ≡ sbpf.run false specs.load_bench text funcs.now sys.now budget entry regs (specs.memory_of rows.now mem) }
 {
+    if !laid_out(mem.as_slice(), rows, idx) {
+        return vm::run(false, &LOAD_BENCH, text, funcs, sys, budget, entry, regs, memory_of(rows, mem.as_slice()));
+    }
     let mut st = [
         regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8], regs[9],
         regs[10], entry, 0, budget,
     ];
-    let mut stack = stack;
-    let mut heap = heap;
-    let mut input = input;
-    load_bench(
-        &mut st,
-        ro.as_slice(),
-        stack.as_mut_slice(),
-        heap.as_mut_slice(),
-        input.as_mut_slice(),
-    );
-    finish(false, &LOAD_BENCH, text, funcs, ordered, sys, budget, entry, regs, st, ro, stack, heap, input)
+    let mut mem = mem;
+    load_bench(&mut st, mem.as_mut_slice(), rows, idx);
+    finish(false, &LOAD_BENCH, text, funcs, ordered, sys, budget, entry, regs, st, mem.as_slice(), rows, idx)
 }
 
-/// bench's `store` program, run whole. The same as the spec's `run`, for every input.
+/// bench's `store` program, run whole on the memory that `rows` lays out over `mem`, with the page
+/// index `idx`. The same as the spec's `run`, for every input: when they aren't laid out as the
+/// code needs, the interpreter runs it all.
 pub fn run_store(
     text: u64,
     funcs: &[vm::Func],
@@ -900,31 +974,51 @@ pub fn run_store(
     budget: u64,
     entry: u64,
     regs: [u64; 11],
-    ro: Vec<u8>,
-    stack: Vec<u8>,
-    heap: Vec<u8>,
-    input: Vec<u8>,
+    mem: Vec<u8>,
+    rows: &[u64],
+    idx: &[u64],
 ) -> vm::Outcome
     requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
-    requires { length ro < 2 ^ 32 }
-    requires { length stack < 2 ^ 32 }
-    requires { length heap < 2 ^ 32 }
-    requires { length input < 2 ^ 32 }
-    ensures { result ≡ sbpf.run false specs.store_bench text funcs.now sys.now budget entry regs (specs.regions ro stack heap input) }
+    ensures { result ≡ sbpf.run false specs.store_bench text funcs.now sys.now budget entry regs (specs.memory_of rows.now mem) }
 {
+    if !laid_out(mem.as_slice(), rows, idx) {
+        return vm::run(false, &STORE_BENCH, text, funcs, sys, budget, entry, regs, memory_of(rows, mem.as_slice()));
+    }
     let mut st = [
         regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8], regs[9],
         regs[10], entry, 0, budget,
     ];
-    let mut stack = stack;
-    let mut heap = heap;
-    let mut input = input;
-    store_bench(
-        &mut st,
-        ro.as_slice(),
-        stack.as_mut_slice(),
-        heap.as_mut_slice(),
-        input.as_mut_slice(),
-    );
-    finish(false, &STORE_BENCH, text, funcs, ordered, sys, budget, entry, regs, st, ro, stack, heap, input)
+    let mut mem = mem;
+    store_bench(&mut st, mem.as_mut_slice(), rows, idx);
+    finish(false, &STORE_BENCH, text, funcs, ordered, sys, budget, entry, regs, st, mem.as_slice(), rows, idx)
+}
+
+/// bench's `accounts` program, run whole on the memory that `rows` lays out over `mem`, with the page
+/// index `idx`. The same as the spec's `run`, for every input: when they aren't laid out as the
+/// code needs, the interpreter runs it all.
+pub fn run_accounts(
+    text: u64,
+    funcs: &[vm::Func],
+    ordered: bool,
+    sys: &[u64],
+    budget: u64,
+    entry: u64,
+    regs: [u64; 11],
+    mem: Vec<u8>,
+    rows: &[u64],
+    idx: &[u64],
+) -> vm::Outcome
+    requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
+    ensures { result ≡ sbpf.run false specs.accounts_bench text funcs.now sys.now budget entry regs (specs.memory_of rows.now mem) }
+{
+    if !laid_out(mem.as_slice(), rows, idx) {
+        return vm::run(false, &ACCOUNTS_BENCH, text, funcs, sys, budget, entry, regs, memory_of(rows, mem.as_slice()));
+    }
+    let mut st = [
+        regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8], regs[9],
+        regs[10], entry, 0, budget,
+    ];
+    let mut mem = mem;
+    accounts_bench(&mut st, mem.as_mut_slice(), rows, idx);
+    finish(false, &ACCOUNTS_BENCH, text, funcs, ordered, sys, budget, entry, regs, st, mem.as_slice(), rows, idx)
 }

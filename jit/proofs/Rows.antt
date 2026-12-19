@@ -1,0 +1,671 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory as the code holds it: the regions that `rows` lays out over one list of bytes. A row
+-- that passes the code's check is the region that the spec's `find` picks, its bytes are the
+-- list's from the row's offset on, and a store there is the same store on the list.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Rows {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.jit.specs.Native use
+    aend, bytes_at, cut, entries_ok, heads_ok, holds_at, idx_ok, laid_out, memory_of, page_row, pick,
+    put_at, row_count, row_region, row_word, rows_fit, rows_from, rows_ok, sees, sentinel, writes_at
+from Rattle.vm.types use Region
+from Rattle.vm.specs.Spec use find, fits, le_bytes, put, region
+from native.List use
+    ext_get_or, get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, length, length-set, set,
+    set_of_length-le
+from native.Nat use div-div-eq-div-mul, pow-add
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from native.Bool use
+    eqb, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub by-bool : {P : Type 0} (b : Bool) → (b ≡ true → P) → (b ≡ false → P) → P
+by-bool true t _ = t refl
+by-bool false _ f = f refl
+
+-- ## Stores, byte by byte
+
+pub length-put : (n : ℕ) (b : List ℕ) (k v : ℕ) → length (put b k n v) ≡ length b
+length-put zero _ _ _ = refl
+length-put (suc n) b k v =
+    length-put n (set b k (v % 256)) (suc k) (v / 256) ∙ length-set b k (v % 256)
+
+-- The bytes that `put` leaves: v's, little-endian, from k on.
+pub get_or-put : (n : ℕ) (b : List ℕ) (k v i : ℕ) → k + n ≤ length b
+    → get_or (put b k n v) i 0
+      ≡ cond (leb k i && ltb i (k + n)) (v / 2 ^ (8 * (i - k)) % 256) (get_or b i 0)
+get_or-put zero b k v i _ =
+    by-bool (leb k i) (λ le. grind (le)) (λ gt. grind (gt))
+get_or-put (suc n) b k v i fits =
+    let b' = set b k (v % 256) in
+    let len : length b' ≡ length b = length-set b k (v % 256) in
+    let ih = get_or-put n b' (suc k) (v / 256) i (omega (len, fits)) in
+    by-bool (ltb k i)
+      (λ lt.
+        let ki : k < i = grind (lt) in
+        let ne_fact : get_or b' i 0 ≡ get_or b i 0 =
+            get_or-set-ne b k i (v % 256) 0 (λ e. omega (e, ki)) in
+        let step : v / 256 / 2 ^ (8 * (i - suc k)) ≡ v / (256 * 2 ^ (8 * (i - suc k))) =
+            div-div-eq-div-mul v 256 (2 ^ (8 * (i - suc k))) in
+        let e8 : 8 * (i - k) ≡ 8 + 8 * (i - suc k) = omega in
+        let pw : 2 ^ (8 * (i - k)) ≡ 2 ^ 8 * 2 ^ (8 * (i - suc k)) =
+            ap (λ e. 2 ^ e) e8 ∙ pow-add 2 8 (8 * (i - suc k)) in
+        grind (ih, ne_fact, step, pw, ki))
+      (λ ge.
+        by-bool (eqb k i)
+          (λ same.
+            let ki : k ≡ i = grind (same) in
+            let here : get_or b' k 0 ≡ v % 256 = get_or-set_same b k (v % 256) 0 (omega) in
+            grind (ih, here, ki))
+          (λ ne.
+            let ik : i < k = grind (ge, ne) in
+            let ne_fact : get_or b' i 0 ≡ get_or b i 0 =
+                get_or-set-ne b k i (v % 256) 0 (λ e. omega (e, ik)) in
+            grind (ih, ne_fact, ik)))
+
+-- ## Cuts
+
+pub length-cut : (fm : List ℕ) (o len : ℕ) → length (cut fm o len) ≡ len
+length-cut _ _ zero = refl
+length-cut fm o (suc len) = let ih = length-cut fm (suc o) len in grind (ih)
+
+-- Byte i of a cut: byte o + i of the list.
+pub get_or-cut : (fm : List ℕ) (o len i : ℕ) → i < len → get_or (cut fm o len) i 0 ≡ get_or fm (o + i) 0
+get_or-cut _ _ zero _ never = absurd (omega never)
+get_or-cut fm o (suc len) zero _ = let e : o + 0 ≡ o = omega in grind (e)
+get_or-cut fm o (suc len) (suc i) lt =
+    let ih = get_or-cut fm (suc o) len i (omega lt) in
+    let e : suc o + i ≡ o + suc i = omega in
+    grind (ih, e)
+
+-- n bytes of a cut from d on are n bytes of the list from o + d on.
+pub le_bytes-cut : (fm : List ℕ) (o len d n : ℕ) → d + n ≤ len
+    → le_bytes (cut fm o len) d n ≡ le_bytes fm (o + d) n
+le_bytes-cut _ _ _ _ zero _ = refl
+le_bytes-cut fm o len d (suc n) room =
+    let here = get_or-cut fm o len d (omega room) in
+    let ih = le_bytes-cut fm o len (suc d) n (omega room) in
+    let e : o + suc d ≡ suc (o + d) = omega in
+    grind (here, ih, e)
+
+-- A store that ends at or before a cut starts, or starts at or after it ends, leaves it.
+pub cut-put-out : (fm : List ℕ) (o len K n v : ℕ) → K + n ≤ length fm
+    → ((i : ℕ) → o ≤ i → i < o + len → (leb K i && ltb i (K + n)) ≡ false)
+    → cut (put fm K n v) o len ≡ cut fm o len
+cut-put-out _ _ zero _ _ _ _ _ = refl
+cut-put-out fm o (suc len) K n v fits away =
+    let g = get_or-put n fm K v o fits in
+    let off = away o (omega) (omega) in
+    let ih = cut-put-out fm (suc o) len K n v fits (λ i lo hi. away i (omega lo) (omega hi)) in
+    grind (g, off, ih)
+
+-- A store inside a cut is the same store on the cut.
+pub cut-put-in : (n : ℕ) (fm : List ℕ) (o len d v : ℕ) → o + len ≤ length fm → d + n ≤ len
+    → cut (put fm (o + d) n v) o len ≡ put (cut fm o len) d n v
+cut-put-in n fm o len d v room inside =
+    let l1 = length-cut (put fm (o + d) n v) o len in
+    let l2 = length-put n (cut fm o len) d v ∙ length-cut fm o len in
+    ext_get_or 0 _ _ (l1 ∙ sym l2) λ k within.
+      let kl : k < len = omega (within, l1) in
+      let a1 = get_or-cut (put fm (o + d) n v) o len k kl in
+      let a2 = get_or-put n fm (o + d) v (o + k) (omega (room, inside)) in
+      let b1 = get_or-put n (cut fm o len) d v k (omega (inside, length-cut fm o len)) in
+      let b2 = get_or-cut fm o len k kl in
+      let e : o + k - (o + d) ≡ k - d = omega in
+      by-bool (leb d k)
+        (λ le. by-bool (ltb k (d + n))
+          (λ lt. grind (a1, a2, b1, b2, e, le, lt))
+          (λ ge. grind (a1, a2, b1, b2, le, ge)))
+        (λ gt. grind (a1, a2, b1, b2, gt))
+
+-- ## The regions from rows
+
+pub length-rows_from : (rows fm : List ℕ) (k c : ℕ) → length (rows_from rows fm k c) ≡ c
+length-rows_from _ _ _ zero = refl
+length-rows_from rows fm k (suc c) = let ih = length-rows_from rows fm (suc k) c in grind (ih)
+
+pub region-rows_from : (rows fm : List ℕ) (c k j t : ℕ) → t ≡ k + j → j < c
+    → region (rows_from rows fm k c) j ≡ row_region rows fm t
+region-rows_from _ _ zero _ _ _ _ never = absurd (omega never)
+region-rows_from rows fm (suc c) k zero t e _ =
+    let tk : k ≡ t = omega e in ap (row_region rows fm) tk
+region-rows_from rows fm (suc c) k (suc j) t e lt =
+    region-rows_from rows fm c (suc k) j t (omega e) (omega lt)
+
+-- A row's region fits an access when the row's start and end take it in.
+pub fits-row : (rows fm : List ℕ) (k a n : ℕ) → row_word rows k 0 ≤ row_word rows k 1
+    → fits (row_region rows fm k) a n ≡ (leb (row_word rows k 0) a && leb (a + n) (row_word rows k 1))
+fits-row rows fm k a n le =
+    let l = length-cut fm ((row_word rows k 3 + row_word rows k 0) % 2 ^ 64)
+        (row_word rows k 1 - row_word rows k 0) in
+    let e : row_word rows k 0 + (row_word rows k 1 - row_word rows k 0) ≡ row_word rows k 1 = omega in
+    grind (l, e)
+
+-- `find` picks j when region j fits and none before it does.
+pub find-at : (m : List Region) (a n j : ℕ) → j < length m → fits (region m j) a n ≡ true
+    → ((i : ℕ) → i < j → fits (region m i) a n ≡ false) → find m a n ≡ j
+find-at [] _ _ _ never _ _ = absurd (grind (never))
+find-at (r ∷ rs) a n zero _ hit _ = ap (λ b. cond b 0 (suc (find rs a n))) hit
+find-at (r ∷ rs) a n (suc j) lt hit before =
+    let no = before 0 (omega) in
+    let ih = find-at rs a n j (grind (lt)) hit (λ i is_i. before (suc i) (omega is_i)) in
+    ap (λ b. cond b 0 (suc (find rs a n))) no ∙ ap suc ih
+
+-- ## What `rows_fit` says of each row
+
+abbrev pub row_len : List ℕ → ℕ → ℕ
+row_len rows j = row_word rows j 1 - row_word rows j 0
+
+-- Where row k + j's bytes are, for rows from k on whose bytes are from off on.
+abbrev pub row_off : List ℕ → (k j off : ℕ) → ℕ
+row_off rows k zero off = off
+row_off rows k (suc j) off = row_off rows (suc k) j (off + row_len rows k)
+
+pub record RowOk (rows : List ℕ) (j o : ℕ) : Type 0 where
+  pub ordered : row_word rows j 0 ≤ row_word rows j 1
+  pub store_end : row_word rows j 2 ≡ cond (eqb (row_word rows j 4) 1) (row_word rows j 1) (row_word rows j 0)
+  pub before_next : row_word rows j 1 ≤ row_word rows (suc j) 0
+  pub at : (row_word rows j 3 + row_word rows j 0) % 2 ^ 64 ≡ o
+
+pub fit-head : (rows : List ℕ) (k c off T : ℕ) → rows_fit rows k (suc c) off T ≡ true
+    → RowOk rows k off × (rows_fit rows (suc k) c (off + row_len rows k) T ≡ true)
+fit-head rows k c off T ok =
+    (record {
+       ordered = grind (ok);
+       store_end = grind (ok);
+       before_next = grind (ok);
+       at = grind (ok);
+     }, grind (ok))
+
+pub fit-total : (rows : List ℕ) (c k off T : ℕ) → rows_fit rows k c off T ≡ true → off ≤ T
+fit-total _ zero _ off T ok = grind (ok)
+fit-total rows (suc c) k off T ok =
+    let h = fit-head rows k c off T ok in
+    let ih = fit-total rows c (suc k) (off + row_len rows k) T h.1 in
+    omega ih
+
+pub row_off-ge : (rows : List ℕ) (j k off : ℕ) → off ≤ row_off rows k j off
+row_off-ge _ zero _ off = omega
+row_off-ge rows (suc j) k off = let ih = row_off-ge rows j (suc k) (off + row_len rows k) in omega ih
+
+pub fit-row : (rows : List ℕ) (c k j off T t : ℕ) → t ≡ k + j → rows_fit rows k c off T ≡ true
+    → j < c → RowOk rows t (row_off rows k j off) × (row_off rows k j off + row_len rows t ≤ T)
+fit-row _ zero _ _ _ _ _ _ _ never = absurd (omega never)
+fit-row rows (suc c) k zero off T t e ok _ =
+    let h = fit-head rows k c off T ok in
+    let tk : k ≡ t = omega e in
+    let tot = fit-total rows c (suc k) (off + row_len rows k) T h.1 in
+    subst (λ x. RowOk rows x off × (off + row_len rows x ≤ T)) tk (h.0, omega tot)
+fit-row rows (suc c) k (suc j) off T t e ok lt =
+    let h = fit-head rows k c off T ok in
+    fit-row rows c (suc k) j (off + row_len rows k) T t (omega e) h.1 (omega lt)
+
+-- Rows end at or before the later ones start.
+pub chain : (rows : List ℕ) (r T i t : ℕ) → rows_fit rows 0 r 0 T ≡ true → i < t → t < r
+    → row_word rows i 1 ≤ row_word rows t 0
+chain _ _ _ _ zero _ never _ = absurd (omega never)
+chain rows r T i (suc t) fit lt tr =
+    let rt = (fit-row rows r 0 t 0 T t (omega) fit (omega tr)).0 in
+    by-bool (eqb i t)
+      (λ same.
+        let e : i ≡ t = grind (same) in
+        subst (λ x. row_word rows x 1 ≤ row_word rows (suc t) 0) (sym e) rt.before_next)
+      (λ ne.
+        let ih = chain rows r T i t fit (grind (lt, ne)) (omega tr) in
+        omega (ih, rt.ordered, rt.before_next))
+
+-- ## The page index
+
+heads-at : (g : List ℕ) (c h i : ℕ) → heads_ok g h c ≡ true → i < c → 10 ≤ get_or g (2 * (h + i)) 0
+heads-at _ zero _ _ _ never = absurd (omega never)
+heads-at g (suc c) h zero ok _ =
+    let e : 2 * h ≡ 2 * (h + 0) = omega in
+    let here : 10 ≤ get_or g (2 * h) 0 = grind (ok) in
+    subst (λ x. 10 ≤ get_or g x 0) e here
+heads-at g (suc c) h (suc i) ok lt =
+    let rest : heads_ok g (suc h) c ≡ true = grind (ok) in
+    let ih = heads-at g c (suc h) i rest (omega lt) in
+    let e : 2 * (suc h + i) ≡ 2 * (h + suc i) = omega in
+    subst (λ x. 10 ≤ get_or g x 0) e ih
+
+entries-at : (g : List ℕ) (c i r j : ℕ) → entries_ok g i c r ≡ true → i ≤ j → j < i + c
+    → get_or g j 0 ≤ r
+entries-at _ zero i _ j _ lo hi = absurd (omega (lo, hi))
+entries-at g (suc c) i r j ok lo hi =
+    let here : get_or g i 0 ≤ r = grind (ok) in
+    let rest : entries_ok g (suc i) c r ≡ true = grind (ok) in
+    by-bool (eqb i j)
+      (λ same. let e : i ≡ j = grind (same) in subst (λ x. get_or g x 0 ≤ r) e here)
+      (λ ne. entries-at g c (suc i) r j rest (grind (lo, ne)) (omega hi))
+
+-- Each entry the code can reach names a region, or the end of them.
+pub page-row-le : (g : List ℕ) (r a : ℕ) → idx_ok g r ≡ true → a / 2 ^ 32 ≤ 4 → page_row g a ≤ r
+page-row-le g r a ok h4 =
+    let long : 10 ≤ length g = grind (ok) in
+    let heads : heads_ok g 0 5 ≡ true = grind (ok) in
+    let entries : entries_ok g 10 (length g - 10) r ≡ true = grind (ok) in
+    let h = a / 2 ^ 32 in
+    let base0 = heads-at g 5 0 h heads (omega h4) in
+    let e : 2 * (0 + h) ≡ 2 * h = omega in
+    let base : 10 ≤ get_or g (2 * h) 0 = subst (λ x. 10 ≤ get_or g x 0) e base0 in
+    let j = get_or g (2 * h) 0 + a % 2 ^ 32 / 8192 in
+    by-bool (ltb j (length g))
+      (λ inside.
+        let w = entries-at g (length g - 10) 10 r j entries (omega base) (grind (inside, long)) in
+        grind (w))
+      (λ outside. grind (outside, get_or-eq_default g 0 {n = j}))
+
+pub pick-le : (rows g : List ℕ) (a : ℕ) → pick rows g a ≤ suc (page_row g a)
+pick-le rows g a =
+    by-bool (ltb a (row_word rows (suc (page_row g a)) 0)) (λ b. grind (b)) (λ b. grind (b))
+
+-- ## An access the code takes
+
+pub record Found (fm rows : List ℕ) (a n t : ℕ) : Type 0 where
+  pub inside : t < row_count rows
+  pub fit : rows_fit rows 0 (row_count rows) 0 (length fm) ≡ true
+  pub row : RowOk rows t (row_off rows 0 t 0)
+  pub room : row_off rows 0 t 0 + row_len rows t ≤ length fm
+  pub start_le : row_word rows t 0 ≤ a
+  pub end_le : a + n ≤ row_word rows t 1
+  pub region_is : region (memory_of rows fm) t ≡ row_region rows fm t
+  pub find_is : find (memory_of rows fm) a n ≡ t
+  pub off_is : (row_word rows t 3 + a) % 2 ^ 64 ≡ row_off rows 0 t 0 + (a - row_word rows t 0)
+
+pub found : (fm rows g : List ℕ) (a n : ℕ) (w : Bool) → laid_out fm rows g ≡ true
+    → sees rows g a n w ≡ true → 0 < n → length fm < 2 ^ 64 → Found fm rows a n (pick rows g a)
+found fm rows g a n w laid seen pos small =
+    let r = row_count rows in
+    let t = pick rows g a in
+    let fit : rows_fit rows 0 r 0 (length fm) ≡ true = grind (laid) in
+    let idx : idx_ok g r ≡ true = grind (laid) in
+    let top0 : row_word rows r 0 ≡ 2 ^ 64 - 1 = grind (laid) in
+    let top1 : row_word rows (suc r) 0 ≡ 2 ^ 64 - 1 = grind (laid) in
+    let slot : a / 2 ^ 32 ≤ 4 = grind (seen) in
+    let low : a < 5 * 2 ^ 32 = omega slot in
+    let starts : row_word rows t 0 ≤ a = grind (seen) in
+    let st : a + n ≤ row_word rows t (cond w 2 1) = grind (seen) in
+    let pr = page-row-le g r a idx slot in
+    let up = pick-le rows g a in
+    let inside : t < r =
+        by-bool (ltb t r) (λ y. grind (y))
+          (λ no. by-bool (eqb t r)
+            (λ at_r.
+              let e : t ≡ r = grind (at_r) in
+              let here : row_word rows t 0 ≡ 2 ^ 64 - 1 = subst (λ x. row_word rows x 0 ≡ 2 ^ 64 - 1) (sym e) top0 in
+              absurd (omega (here, starts, low)))
+            (λ not_r.
+              let e : t ≡ suc r = grind (no, not_r, pr, up) in
+              let here : row_word rows t 0 ≡ 2 ^ 64 - 1 =
+                  subst (λ x. row_word rows x 0 ≡ 2 ^ 64 - 1) (sym e) top1 in
+              absurd (omega (here, starts, low)))) in
+    let fr = fit-row rows r 0 t 0 (length fm) t (omega) fit inside in
+    let row = fr.0 in
+    let ends : a + n ≤ row_word rows t 1 =
+        by-bool w
+          (λ wt.
+            by-bool (eqb (row_word rows t 4) 1)
+              (λ y. grind (st, wt, y, row.store_end))
+              (λ no. absurd (grind (st, wt, no, row.store_end, starts, pos))))
+          (λ wf. grind (st, wf)) in
+    let m = memory_of rows fm in
+    let len_m : length m ≡ r = length-rows_from rows fm 0 r in
+    let reg : (i : ℕ) → i < r → region m i ≡ row_region rows fm i =
+        λ i is_i. region-rows_from rows fm r 0 i i (omega) is_i in
+    let here : fits (region m t) a n ≡ true =
+        ap (λ x. fits x a n) (reg t inside) ∙ fits-row rows fm t a n row.ordered ∙ grind (starts, ends) in
+    let before : (i : ℕ) → i < t → fits (region m i) a n ≡ false =
+        λ i is_i.
+          let ri = (fit-row rows r 0 i 0 (length fm) i (omega) fit (omega (is_i, inside))).0 in
+          let c = chain rows r (length fm) i t fit is_i inside in
+          ap (λ x. fits x a n) (reg i (omega (is_i, inside))) ∙ fits-row rows fm i a n ri.ordered
+          ∙ grind (c, starts, pos) in
+    record {
+      inside = inside;
+      fit = fit;
+      row = row;
+      room = fr.1;
+      start_le = starts;
+      end_le = ends;
+      region_is = reg t inside;
+      find_is = find-at m a n t (omega (len_m, inside)) here before;
+      off_is = omega (row.at, starts, ends, fr.1, small, row.ordered);
+    }
+
+-- A load that the code takes: a region holds it, and its bytes are the list's.
+pub load-ok : (fm rows g : List ℕ) (a n : ℕ) → laid_out fm rows g ≡ true
+    → sees rows g a n false ≡ true → 0 < n → length fm < 2 ^ 64
+    → (holds_at (memory_of rows fm) a n ≡ true)
+      × (bytes_at (memory_of rows fm) a n ≡ le_bytes fm ((row_word rows (pick rows g a) 3 + a) % 2 ^ 64) n)
+      × ((row_word rows (pick rows g a) 3 + a) % 2 ^ 64 + n ≤ length fm)
+load-ok fm rows g a n laid seen pos small =
+    let t = pick rows g a in
+    let f = found fm rows g a n false laid seen pos small in
+    let m = memory_of rows fm in
+    let len_m : length m ≡ row_count rows = length-rows_from rows fm 0 (row_count rows) in
+    let o = (row_word rows t 3 + row_word rows t 0) % 2 ^ 64 in
+    let d = a - row_word rows t 0 in
+    let cut_is = le_bytes-cut fm o (row_len rows t) d n (omega (f.start_le, f.end_le, f.row.ordered)) in
+    let holds : holds_at m a n ≡ true = grind (f.find_is, len_m, f.inside) in
+    let bytes : bytes_at m a n ≡ le_bytes fm (o + d) n =
+        ap (λ k. le_bytes (region m k).bytes (a - (region m k).start) n) f.find_is
+        ∙ ap (λ x. le_bytes x.bytes (a - x.start) n) f.region_is ∙ cut_is in
+    let k_is : o + d ≡ (row_word rows t 3 + a) % 2 ^ 64 = omega (f.off_is, f.row.at) in
+    (holds, bytes ∙ ap (λ k. le_bytes fm k n) k_is, omega (f.off_is, f.room, f.start_le, f.end_le, f.row.ordered))
+
+-- ## Stores
+
+abbrev pub stored_row : (rows fm : List ℕ) (t d n v : ℕ) → Region
+stored_row rows fm t d n v =
+    record (row_region rows fm t) { bytes = put (row_region rows fm t).bytes d n v }
+
+-- A store before rows k on leaves them.
+rows-put-after : (rows fm : List ℕ) (c k off T K n v : ℕ) → rows_fit rows k c off T ≡ true
+    → T ≡ length fm → K + n ≤ off → K + n ≤ length fm
+    → rows_from rows (put fm K n v) k c ≡ rows_from rows fm k c
+rows-put-after _ _ zero _ _ _ _ _ _ _ _ _ _ = refl
+rows-put-after rows fm (suc c) k off T K n v ok total after fits =
+    let h = fit-head rows k c off T ok in
+    let o = (row_word rows k 3 + row_word rows k 0) % 2 ^ 64 in
+    let same = cut-put-out fm o (row_len rows k) K n v fits
+        (λ i lo hi. grind (lo, h.0.at, after)) in
+    let hd : row_region rows (put fm K n v) k ≡ row_region rows fm k =
+        ap (λ b. record { start = row_word rows k 0; bytes = b; writable = eqb (row_word rows k 4) 1 }) same in
+    let ih = rows-put-after rows fm c (suc k) (off + row_len rows k) T K n v h.1 total (omega after) fits in
+    ap (λ x. x ∷ rows_from rows (put fm K n v) (suc k) c) hd ∙ ap (λ xs. row_region rows fm k ∷ xs) ih
+
+rows-put : (rows fm : List ℕ) (c k j off T d n v t : ℕ) → t ≡ k + j → rows_fit rows k c off T ≡ true
+    → T ≡ length fm → j < c → d + n ≤ row_len rows t
+    → rows_from rows (put fm (row_off rows k j off + d) n v) k c
+      ≡ set (rows_from rows fm k c) j (stored_row rows fm t d n v)
+rows-put _ _ zero _ _ _ _ _ _ _ _ _ _ _ never _ = absurd (omega never)
+rows-put rows fm (suc c) k zero off T d n v t e ok total _ inside =
+    let h = fit-head rows k c off T ok in
+    let tk : k ≡ t = omega e in
+    let len = row_len rows k in
+    let dn : d + n ≤ len = subst (λ x. d + n ≤ row_len rows x) (sym tk) inside in
+    let tot = fit-total rows c (suc k) (off + len) T h.1 in
+    let o = (row_word rows k 3 + row_word rows k 0) % 2 ^ 64 in
+    let cin0 = cut-put-in n fm off len d v (omega (tot, total)) dn in
+    let cin : cut (put fm (off + d) n v) o len ≡ put (cut fm o len) d n v =
+        subst (λ x. cut (put fm (off + d) n v) x len ≡ put (cut fm x len) d n v) (sym h.0.at) cin0 in
+    let hd0 : row_region rows (put fm (off + d) n v) k ≡ stored_row rows fm k d n v =
+        ap (λ b. record { start = row_word rows k 0; bytes = b; writable = eqb (row_word rows k 4) 1 }) cin in
+    let hd : row_region rows (put fm (off + d) n v) k ≡ stored_row rows fm t d n v =
+        subst (λ x. row_region rows (put fm (off + d) n v) k ≡ stored_row rows fm x d n v) tk hd0 in
+    let tl = rows-put-after rows fm c (suc k) (off + len) T (off + d) n v h.1 total (omega dn)
+        (omega (tot, total, dn)) in
+    ap (λ x. x ∷ rows_from rows (put fm (off + d) n v) (suc k) c) hd
+    ∙ ap (λ xs. stored_row rows fm t d n v ∷ xs) tl
+rows-put rows fm (suc c) k (suc j) off T d n v t e ok total lt inside =
+    let h = fit-head rows k c off T ok in
+    let len = row_len rows k in
+    let K = row_off rows (suc k) j (off + len) + d in
+    let ge = row_off-ge rows j (suc k) (off + len) in
+    let fr = fit-row rows c (suc k) j (off + len) T t (omega e) h.1 (omega lt) in
+    let o = (row_word rows k 3 + row_word rows k 0) % 2 ^ 64 in
+    let same = cut-put-out fm o len K n v (omega (fr.1, total, inside))
+        (λ i lo hi. grind (hi, h.0.at, ge)) in
+    let hd : row_region rows (put fm K n v) k ≡ row_region rows fm k =
+        ap (λ b. record { start = row_word rows k 0; bytes = b; writable = eqb (row_word rows k 4) 1 }) same in
+    let ih = rows-put rows fm c (suc k) j (off + len) T d n v t (omega e) h.1 total (omega lt) inside in
+    ap (λ x. x ∷ rows_from rows (put fm K n v) (suc k) c) hd ∙ ap (λ xs. row_region rows fm k ∷ xs) ih
+
+-- A store that the code takes: a writable region takes it, and it is the same store on the list.
+pub store-ok : (fm rows g : List ℕ) (a n v : ℕ) → laid_out fm rows g ≡ true
+    → sees rows g a n true ≡ true → 0 < n → length fm < 2 ^ 64
+    → (writes_at (memory_of rows fm) a n ≡ true)
+      × ((row_word rows (pick rows g a) 3 + a) % 2 ^ 64 + n ≤ length fm)
+      × (memory_of rows (put fm ((row_word rows (pick rows g a) 3 + a) % 2 ^ 64) n v)
+           ≡ put_at (memory_of rows fm) a n v)
+store-ok fm rows g a n v laid seen pos small =
+    let t = pick rows g a in
+    let f = found fm rows g a n true laid seen pos small in
+    let m = memory_of rows fm in
+    let r = row_count rows in
+    let len_m : length m ≡ r = length-rows_from rows fm 0 r in
+    let st : a + n ≤ row_word rows t 2 = grind (seen) in
+    let wr : eqb (row_word rows t 4) 1 ≡ true =
+        by-bool (eqb (row_word rows t 4) 1) (λ y. y)
+          (λ no. absurd (grind (st, no, f.row.store_end, f.start_le, pos))) in
+    let writes : writes_at m a n ≡ true = grind (f.find_is, f.region_is, len_m, f.inside, wr) in
+    let d = a - row_word rows t 0 in
+    let K = (row_word rows t 3 + a) % 2 ^ 64 in
+    let lists = rows-put rows fm r 0 t 0 (length fm) d n v t (omega) f.fit refl f.inside
+        (omega (f.start_le, f.end_le, f.row.ordered)) in
+    let lhs : memory_of rows (put fm K n v) ≡ set m t (stored_row rows fm t d n v) =
+        ap (λ k. memory_of rows (put fm k n v)) f.off_is ∙ lists in
+    let rhs : put_at m a n v ≡ set m t (stored_row rows fm t d n v) =
+        ap (λ k. set m k (record (region m k) { bytes = put (region m k).bytes (a - (region m k).start) n v }))
+          f.find_is
+        ∙ ap (λ x. set m t (record x { bytes = put x.bytes (a - x.start) n v })) f.region_is in
+    (writes, omega (f.off_is, f.room, f.start_le, f.end_le, f.row.ordered), lhs ∙ sym rhs)
+
+-- ## Back to one list
+
+-- The regions' bytes, back to back.
+abbrev pub flatten : List Region → List ℕ
+flatten [] = []
+flatten (r ∷ rs) = r.bytes ++ flatten rs
+
+-- A cut of a + b numbers is the cut of a, then the cut of b after it.
+cut-split : (fm : List ℕ) (o a b : ℕ) → cut fm o (a + b) ≡ cut fm o a ++ cut fm (o + a) b
+cut-split fm o zero b =
+    let e1 : zero + b ≡ b = omega in
+    let e2 : o ≡ o + zero = omega in
+    ap (λ k. cut fm o k) e1 ∙ ap (λ k. cut fm k b) e2
+cut-split fm o (suc a) b =
+    let e : suc a + b ≡ suc (a + b) = omega in
+    let ih = cut-split fm (suc o) a b in
+    let f : suc o + a ≡ o + suc a = omega in
+    ap (λ k. cut fm o k) e
+    ∙ ap (λ xs. get_or fm o 0 ∷ xs) (ih ∙ ap (λ k. cut fm (suc o) a ++ cut fm k b) f)
+
+cut-cons : (x : ℕ) (xs : List ℕ) (o l : ℕ) → cut (x ∷ xs) (suc o) l ≡ cut xs o l
+cut-cons _ _ _ zero = refl
+cut-cons x xs o (suc l) = ap (λ ys. get_or xs o 0 ∷ ys) (cut-cons x xs (suc o) l)
+
+cut-all : (fm : List ℕ) → cut fm 0 (length fm) ≡ fm
+cut-all [] = refl
+cut-all (x ∷ xs) = ap (λ ys. x ∷ ys) (cut-cons x xs 0 (length xs) ∙ cut-all xs)
+
+-- The regions from row k on are the list from off on, when their bytes are.
+flat-rows : (rows fm : List ℕ) (c k off : ℕ) → rows_fit rows k c off (length fm) ≡ true
+    → flatten (rows_from rows fm k c) ≡ cut fm off (length fm - off)
+flat-rows _ fm zero _ off fit =
+    let e : length fm - off ≡ 0 = grind (fit) in
+    sym (ap (λ l. cut fm off l) e)
+flat-rows rows fm (suc c) k off fit =
+    let h = fit-head rows k c off (length fm) fit in
+    let len = row_len rows k in
+    let tot = fit-total rows c (suc k) (off + len) (length fm) h.1 in
+    let ih = flat-rows rows fm c (suc k) (off + len) h.1 in
+    let e : length fm - off ≡ len + (length fm - (off + len)) = omega tot in
+    ap (λ o. cut fm o len ++ flatten (rows_from rows fm (suc k) c)) h.0.at
+    ∙ ap (λ xs. cut fm off len ++ xs) ih
+    ∙ sym (cut-split fm off len (length fm - (off + len)))
+    ∙ ap (λ l. cut fm off l) (sym e)
+
+-- Laid out, the regions are the list back to back.
+pub flat-of : (rows fm : List ℕ) → rows_fit rows 0 (row_count rows) 0 (length fm) ≡ true
+    → flatten (memory_of rows fm) ≡ fm
+flat-of rows fm fit =
+    let e : length fm - 0 ≡ length fm = omega in
+    flat-rows rows fm (row_count rows) 0 0 fit ∙ ap (λ l. cut fm 0 l) e ∙ cut-all fm
+
+-- A list as long as a laid out one, with the same regions, is that one's bytes.
+pub flat-only : (rows fm o : List ℕ) (m : List Region)
+    → rows_fit rows 0 (row_count rows) 0 (length fm) ≡ true → length o ≡ length fm
+    → memory_of rows o ≡ m → o ≡ flatten m
+flat-only rows fm o m fit same is =
+    let fit_o : rows_fit rows 0 (row_count rows) 0 (length o) ≡ true =
+        subst (λ l. rows_fit rows 0 (row_count rows) 0 l ≡ true) (sym same) fit in
+    sym (flat-of rows o fit_o) ∙ ap flatten is
+
+pub laid-same : (a b rows g : List ℕ) → length a ≡ length b → laid_out a rows g ≡ laid_out b rows g
+laid-same a b rows g same = grind (same)
+
+set-under : (b : List ℕ) (k x : ℕ) → ((i : ℕ) → get_or b i 0 < 256) → x < 256
+    → (i : ℕ) → get_or (set b k x) i 0 < 256
+set-under b k x ok small i =
+    by-bool (eqb k i)
+      (λ same.
+        let ki : k ≡ i = grind (same) in
+        by-bool (ltb k (length b))
+          (λ inside.
+            let e = get_or-set_same b k x 0 (grind (inside)) in
+            subst (λ j. get_or (set b k x) j 0 < 256) ki (omega (e, small)))
+          (λ outside.
+            let e = set_of_length-le b k x (grind (outside)) in
+            let o = ok i in
+            grind (e, o)))
+      (λ ne.
+        let e = get_or-set-ne b k i x 0 (λ same. grind (same, ne)) in
+        let o = ok i in
+        omega (e, o))
+
+pub put-under : (n : ℕ) (b : List ℕ) (k v : ℕ) → ((i : ℕ) → get_or b i 0 < 256)
+    → (i : ℕ) → get_or (put b k n v) i 0 < 256
+put-under zero _ _ _ ok i = ok i
+put-under (suc n) b k v ok i =
+    put-under n (set b k (v % 256)) (suc k) (v / 256) (set-under b k (v % 256) ok (omega)) i
+
+-- Memory as the code keeps it: the regions of one list of bytes, laid out, as long as at the
+-- start.
+pub record Flat (rows g : List ℕ) (L : ℕ) (m : List Region) : Type 0 where
+  pub is : m ≡ memory_of rows (flatten m)
+  pub laid : laid_out (flatten m) rows g ≡ true
+  pub len : length (flatten m) ≡ L
+  pub bytes : (i : ℕ) → get_or (flatten m) i 0 < 256
+
+pub flat-start : (fm rows g : List ℕ) → laid_out fm rows g ≡ true → ((i : ℕ) → get_or fm i 0 < 256)
+    → Flat rows g (length fm) (memory_of rows fm)
+flat-start fm rows g laid ok =
+    let fit : rows_fit rows 0 (row_count rows) 0 (length fm) ≡ true = grind (laid) in
+    let back : flatten (memory_of rows fm) ≡ fm = flat-of rows fm fit in
+    record {
+      is = ap (memory_of rows) (sym back);
+      laid = subst (λ x. laid_out x rows g ≡ true) (sym back) laid;
+      len = ap length back;
+      bytes = λ i. subst (λ x. get_or x i 0 < 256) (sym back) (ok i);
+    }
+
+-- A load that the code takes, on the list.
+pub flat-load : (rows g : List ℕ) (L : ℕ) (m : List Region) (a n : ℕ) → Flat rows g L m
+    → sees rows g a n false ≡ true → 0 < n → L < 2 ^ 64
+    → (holds_at m a n ≡ true)
+      × (bytes_at m a n ≡ le_bytes (flatten m) ((row_word rows (pick rows g a) 3 + a) % 2 ^ 64) n)
+      × ((row_word rows (pick rows g a) 3 + a) % 2 ^ 64 + n ≤ L)
+flat-load rows g L m a n fl seen pos small =
+    let lo = load-ok (flatten m) rows g a n fl.laid seen pos (omega (fl.len, small)) in
+    (ap (λ x. holds_at x a n) fl.is ∙ lo.0,
+     ap (λ x. bytes_at x a n) fl.is ∙ lo.1,
+     omega (lo.2, fl.len))
+
+-- A store that the code takes, on the list.
+pub flat-put : (rows g : List ℕ) (L : ℕ) (m : List Region) (a n v : ℕ) → Flat rows g L m
+    → sees rows g a n true ≡ true → 0 < n → L < 2 ^ 64
+    → (writes_at m a n ≡ true)
+      × (flatten (put_at m a n v) ≡ put (flatten m) ((row_word rows (pick rows g a) 3 + a) % 2 ^ 64) n v)
+      × ((row_word rows (pick rows g a) 3 + a) % 2 ^ 64 + n ≤ L)
+      × Flat rows g L (put_at m a n v)
+flat-put rows g L m a n v fl seen pos small =
+    let fm = flatten m in
+    let K = (row_word rows (pick rows g a) 3 + a) % 2 ^ 64 in
+    let so = store-ok fm rows g a n v fl.laid seen pos (omega (fl.len, small)) in
+    let fm2 = put fm K n v in
+    let same_len : length fm2 ≡ length fm = length-put n fm K v in
+    let laid2 : laid_out fm2 rows g ≡ true = laid-same fm2 fm rows g same_len ∙ fl.laid in
+    let fit2 : rows_fit rows 0 (row_count rows) 0 (length fm2) ≡ true = grind (laid2) in
+    let back2 : flatten (memory_of rows fm2) ≡ fm2 = flat-of rows fm2 fit2 in
+    let new_is : put_at m a n v ≡ memory_of rows fm2 = ap (λ x. put_at x a n v) fl.is ∙ sym so.2 in
+    let flat_new : flatten (put_at m a n v) ≡ fm2 = ap flatten new_is ∙ back2 in
+    (ap (λ x. writes_at x a n) fl.is ∙ so.0,
+     flat_new,
+     omega (so.1, fl.len),
+     record {
+       is = new_is ∙ ap (memory_of rows) (sym flat_new);
+       laid = subst (λ x. laid_out x rows g ≡ true) (sym flat_new) laid2;
+       len = ap length flat_new ∙ same_len ∙ fl.len;
+       bytes = λ i. subst (λ x. get_or x i 0 < 256) (sym flat_new) (put-under n fm K v fl.bytes i);
+     })
+
+-- ## What the code checks
+
+pub rows-long : (fm rows g : List ℕ) → laid_out fm rows g ≡ true → 8 * (row_count rows + 2) ≡ length rows
+rows-long fm rows g laid =
+    let m8 : length rows % 8 ≡ 0 = grind (laid) in
+    let ge : 16 ≤ length rows = grind (laid) in
+    let rc : row_count rows ≡ length rows / 8 - 2 = refl in
+    omega (m8, ge, rc)
+
+abbrev HeadRoom : List ℕ → ℕ → Type 0
+HeadRoom g y = (get_or g (2 * y) 0 + get_or g (2 * y + 1) 0 ≤ length g) × (get_or g (2 * y + 1) 0 ≤ 2 ^ 19)
+
+heads-room : (g : List ℕ) (c k i : ℕ) → heads_ok g k c ≡ true → i < c → HeadRoom g (k + i)
+heads-room _ zero _ _ _ never = absurd (omega never)
+heads-room g (suc c) k zero ok _ =
+    let e : k ≡ k + 0 = omega in
+    let here : HeadRoom g k = (grind (ok), grind (ok)) in
+    subst (HeadRoom g) e here
+heads-room g (suc c) k (suc i) ok lt =
+    let rest : heads_ok g (suc k) c ≡ true = grind (ok) in
+    let ih = heads-room g c (suc k) i rest (omega lt) in
+    let e : suc k + i ≡ k + suc i = omega in
+    subst (HeadRoom g) e ih
+
+-- Slot h's entries lie in the index, and there are at most 2 ^ 19 of them.
+pub head-at : (g : List ℕ) (r h : ℕ) → idx_ok g r ≡ true → h < 5
+    → (get_or g (2 * h) 0 + get_or g (2 * h + 1) 0 ≤ length g) × (get_or g (2 * h + 1) 0 ≤ 2 ^ 19)
+head-at g r h ok lt =
+    let heads : heads_ok g 0 5 ≡ true = grind (ok) in
+    let e : 0 + h ≡ h = omega in
+    subst (HeadRoom g) e (heads-room g 5 0 h heads lt)
+
+pub miss-slot : (rows g : List ℕ) (a n : ℕ) (w : Bool) → 4 < a / 2 ^ 32 → sees rows g a n w ≡ false
+miss-slot rows g a n w big =
+    let no : leb (a / 2 ^ 32) 4 ≡ false = (leb-eq-false_iff (a / 2 ^ 32) 4).1 big in
+    grind (no)
+
+pub miss-end : (rows g : List ℕ) (a n : ℕ) (w : Bool) → aend g (a / 2 ^ 32) ≤ a
+    → sees rows g a n w ≡ false
+miss-end rows g a n w past =
+    let no : ltb a (aend g (a / 2 ^ 32)) ≡ false = (ltb-eq-false_iff a (aend g (a / 2 ^ 32))).1 past in
+    by-bool (leb (a / 2 ^ 32) 4) (λ y. grind (y, no)) (λ y. grind (y))
+
+pub miss-start : (rows g : List ℕ) (a n : ℕ) (w : Bool) → a < row_word rows (pick rows g a) 0
+    → sees rows g a n w ≡ false
+miss-start rows g a n w lt =
+    let no : leb (row_word rows (pick rows g a) 0) a ≡ false =
+        (leb-eq-false_iff (row_word rows (pick rows g a) 0) a).1 lt in
+    by-bool (leb (a / 2 ^ 32) 4)
+      (λ y. by-bool (ltb a (aend g (a / 2 ^ 32))) (λ z. grind (y, z, no)) (λ z. grind (y, z)))
+      (λ y. grind (y))
+
+pub miss-last : (rows g : List ℕ) (a n : ℕ) (w : Bool) → row_word rows (pick rows g a) (cond w 2 1) < a + n
+    → sees rows g a n w ≡ false
+miss-last rows g a n w over =
+    let no : leb (a + n) (row_word rows (pick rows g a) (cond w 2 1)) ≡ false =
+        (leb-eq-false_iff (a + n) (row_word rows (pick rows g a) (cond w 2 1))).1 over in
+    by-bool (leb (a / 2 ^ 32) 4)
+      (λ y. by-bool (ltb a (aend g (a / 2 ^ 32)))
+        (λ z. by-bool (leb (row_word rows (pick rows g a) 0) a) (λ u. grind (y, z, u, no)) (λ u. grind (y, z, u)))
+        (λ z. grind (y, z)))
+      (λ y. grind (y))
+
+pub hit : (rows g : List ℕ) (a n : ℕ) (w : Bool) → a / 2 ^ 32 ≤ 4 → a < aend g (a / 2 ^ 32)
+    → row_word rows (pick rows g a) 0 ≤ a → a + n ≤ row_word rows (pick rows g a) (cond w 2 1)
+    → sees rows g a n w ≡ true
+hit rows g a n w p q r t =
+    let p1 : leb (a / 2 ^ 32) 4 ≡ true = (leb-eq-true_iff (a / 2 ^ 32) 4).1 p in
+    let q1 : ltb a (aend g (a / 2 ^ 32)) ≡ true = (ltb-eq-true_iff a (aend g (a / 2 ^ 32))).1 q in
+    let r1 : leb (row_word rows (pick rows g a) 0) a ≡ true =
+        (leb-eq-true_iff (row_word rows (pick rows g a) 0) a).1 r in
+    let t1 : leb (a + n) (row_word rows (pick rows g a) (cond w 2 1)) ≡ true =
+        (leb-eq-true_iff (a + n) (row_word rows (pick rows g a) (cond w 2 1))).1 t in
+    grind (p1, q1, r1, t1)

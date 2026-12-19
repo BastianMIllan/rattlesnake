@@ -1,78 +1,243 @@
 // Copyright 2026 The rattlesnake Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Times bench's `alu`, `branch`, `mixed`, `load` and `store` programs, 50,000,000 times round each, run
-//! whole by the JIT: its proved machine code for every block that fits, then the interpreter from
-//! where it stops, the pair proved equal to the sBPF spec's `run`. Checks that each ends as the proved interpreter
-//! ends: the same way, r0, r0 to r10, pc and units.
+//! Times bench's `alu`, `branch`, `mixed`, `load`, `store` and `accounts` programs, 50,000,000
+//! times round each, run whole by the JIT: its proved machine code for every block that fits, then
+//! the interpreter from where it stops, the pair proved equal to the sBPF spec's `run`. Checks that
+//! each ends as the proved interpreter ends: the same way, r0, r0 to r10, pc, units and memory.
+//!
+//! The JIT is handed memory as one byte slice, a row per region and a page index (`lay_out`).
+//! `accounts` runs on 8 accounts laid out as mainnet lays them out: each account's data is its
+//! own region, with 10 KiB unmapped after it.
 
 use std::time::Instant;
 
 const BUDGET: u64 = 1_000_000_000;
 
-/// How a run ended (0 exited, 1 faulted, 2 still running), r0 on exit, r0 to r10, pc, units.
+/// Where the input starts: slot 4 of the address space.
+const INPUT: u64 = 0x4_0000_0000;
+
+/// How a run ended (0 exited, 1 faulted, 2 still running), r0 on exit, r0 to r10, pc, units, and
+/// a hash of its memory.
 #[unconfined]
-fn ending(outcome: vm::Outcome) -> (u64, u64, [u64; 11], u64, u64) {
+fn ending(outcome: vm::Outcome) -> (u64, u64, [u64; 11], u64, u64, u64) {
     match outcome {
-        vm::Outcome::Exited(r0, s) => (0, r0, s.regs, s.pc, s.used),
-        vm::Outcome::Faulted(_, s) => (1, 0, s.regs, s.pc, s.used),
-        vm::Outcome::Running(s) => (2, 0, s.regs, s.pc, s.used),
+        vm::Outcome::Exited(r0, s) => (0, r0, s.regs, s.pc, s.used, hash(&s.mem)),
+        vm::Outcome::Faulted(_, s) => (1, 0, s.regs, s.pc, s.used, hash(&s.mem)),
+        vm::Outcome::Running(s) => (2, 0, s.regs, s.pc, s.used, hash(&s.mem)),
     }
 }
 
-/// The 4096 bytes of input that `load` reads.
+/// FNV-1a over each region's start, writability, length and bytes.
 #[unconfined]
-fn data() -> Vec<u8>
-    ensures { length result < 2 ^ 32 }
-{
+fn hash(m: &Vec<vm::Region>) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    let mut k: usize = 0;
+    while k < m.len() {
+        h = (h ^ m[k].start).wrapping_mul(1099511628211);
+        h = (h ^ (if m[k].writable { 1 } else { 0 })).wrapping_mul(1099511628211);
+        h = (h ^ (m[k].bytes.len() as u64)).wrapping_mul(1099511628211);
+        let mut i: usize = 0;
+        while i < m[k].bytes.len() {
+            h = (h ^ (m[k].bytes[i] as u64)).wrapping_mul(1099511628211);
+            i += 1;
+        }
+        k += 1;
+    }
+    h
+}
+
+/// The 4096 bytes of input that `load` and `store` use.
+#[unconfined]
+fn data() -> Vec<u8> {
     let mut d: Vec<u8> = Vec::new();
     let mut i: u64 = 0;
     while i < 4096 {
         d.push(((i * 131 + 7) % 256) as u8);
         i += 1;
     }
-    if d.len() >= 0x1_0000_0000 {
-        std::process::exit(1);
-    }
     d
 }
 
-/// The four regions that the JIT gives a program: no read-only data, stack or heap, and `input`.
+/// Read-only data, stack and heap, all empty, as the JIT's bench gives a program.
 #[unconfined]
-fn regions(input: Vec<u8>) -> Vec<vm::Region> {
-    let mut m: Vec<vm::Region> = Vec::new();
+fn fixed(m: &mut Vec<vm::Region>) {
     m.push(vm::Region { start: 0x1_0000_0000, bytes: Vec::new(), writable: false });
     m.push(vm::Region { start: 0x2_0000_0000, bytes: Vec::new(), writable: true });
     m.push(vm::Region { start: 0x3_0000_0000, bytes: Vec::new(), writable: true });
-    m.push(vm::Region { start: 0x4_0000_0000, bytes: input, writable: true });
+}
+
+/// v as 8 little-endian bytes at the end of `out`.
+#[unconfined]
+fn put_word(out: &mut Vec<u8>, v: u64) {
+    let mut b: u64 = 0;
+    while b < 8 {
+        out.push(((v >> (8 * b)) & 255) as u8);
+        b += 1;
+    }
+}
+
+/// The regions that each program runs on: none for `alu`, `branch` and `mixed`; for `load` and
+/// `store`, one 4096-byte input; for `accounts`, a mainnet-shaped input of 8 accounts. Its first
+/// region holds the account count and a pointer to each account's data (as SIMD-0449's account
+/// pointers do), then 88 bytes of the first account's metadata; each account's 1024 bytes of data
+/// follow its metadata, and 10 KiB unmapped follow its data, then the next account's 96 bytes of
+/// metadata.
+#[unconfined]
+fn regions(which: u64) -> Vec<vm::Region> {
+    let mut m: Vec<vm::Region> = Vec::new();
+    if which <= 2 {
+        return m;
+    }
+    fixed(&mut m);
+    if which <= 4 {
+        m.push(vm::Region { start: INPUT, bytes: data(), writable: true });
+        return m;
+    }
+    let first: u64 = 8 + 8 * 8 + 88;
+    let mut head: Vec<u8> = Vec::new();
+    put_word(&mut head, 8);
+    let mut k: u64 = 0;
+    while k < 8 {
+        put_word(&mut head, INPUT + first + k * (1024 + 10240 + 96));
+        k += 1;
+    }
+    while (head.len() as u64) < first {
+        head.push(((head.len() as u64 * 7) % 256) as u8);
+    }
+    m.push(vm::Region { start: INPUT, bytes: head, writable: true });
+    k = 0;
+    while k < 8 {
+        let at = INPUT + first + k * (1024 + 10240 + 96);
+        if k > 0 {
+            let mut meta: Vec<u8> = Vec::new();
+            while meta.len() < 96 {
+                meta.push(((meta.len() as u64 * 5 + k) % 256) as u8);
+            }
+            m.push(vm::Region { start: at - 96, bytes: meta, writable: true });
+        }
+        let mut d: Vec<u8> = Vec::new();
+        let mut i: u64 = 0;
+        while i < 1024 {
+            d.push(((i * 131 + 7 + 29 * k) % 256) as u8);
+            i += 1;
+        }
+        m.push(vm::Region { start: at, bytes: d, writable: true });
+        k += 1;
+    }
     m
+}
+
+/// What the JIT is handed for regions sorted by start, each inside one 2^32 slot: their bytes back
+/// to back; a row per region (start, end, end for stores, where its bytes start less its start,
+/// writable) and two rows that nothing fits; and the page index: for each slot h, where its entries
+/// start and how many 8 KiB pages they cover, then for each page the first region not wholly before
+/// it.
+#[unconfined]
+fn lay_out(m: &Vec<vm::Region>) -> (Vec<u8>, Vec<u64>, Vec<u64>) {
+    let mut mem: Vec<u8> = Vec::new();
+    let mut rows: Vec<u64> = Vec::new();
+    let mut k: usize = 0;
+    while k < m.len() {
+        let start = m[k].start;
+        let end = start.wrapping_add(m[k].bytes.len() as u64);
+        rows.push(start);
+        rows.push(end);
+        rows.push(if m[k].writable { end } else { start });
+        rows.push((mem.len() as u64).wrapping_sub(start));
+        rows.push(if m[k].writable { 1 } else { 0 });
+        rows.push(0);
+        rows.push(0);
+        rows.push(0);
+        let mut i: usize = 0;
+        while i < m[k].bytes.len() {
+            mem.push(m[k].bytes[i]);
+            i += 1;
+        }
+        k += 1;
+    }
+    let mut s: u64 = 0;
+    while s < 2 {
+        rows.push(18446744073709551615);
+        let mut z: u64 = 0;
+        while z < 7 {
+            rows.push(0);
+            z += 1;
+        }
+        s += 1;
+    }
+    let mut heads: Vec<u64> = Vec::new();
+    let mut entries: Vec<u64> = Vec::new();
+    let mut h: u64 = 0;
+    while h < 5 {
+        let low = h * 4294967296;
+        let mut top = low;
+        let mut j: usize = 0;
+        while j < m.len() {
+            let end = m[j].start.wrapping_add(m[j].bytes.len() as u64);
+            if m[j].start / 4294967296 == h && end > top {
+                top = end;
+            }
+            j += 1;
+        }
+        let pages = top.wrapping_sub(low).wrapping_add(8191) / 8192;
+        heads.push(10 + entries.len() as u64);
+        heads.push(pages);
+        let mut p: u64 = 0;
+        let mut first: usize = 0;
+        while p < pages {
+            let page = low.wrapping_add(8192u64.wrapping_mul(p));
+            while first < m.len() && m[first].start.wrapping_add(m[first].bytes.len() as u64) <= page {
+                first += 1;
+            }
+            entries.push(first as u64);
+            p += 1;
+        }
+        h += 1;
+    }
+    let mut idx: Vec<u64> = heads;
+    let mut e: usize = 0;
+    while e < entries.len() {
+        idx.push(entries[e]);
+        e += 1;
+    }
+    (mem, rows, idx)
 }
 
 /// The interpreter's run of the program as a v0 program, and its time.
 #[unconfined]
-fn interpreted(prog: &[u8], which: u64) -> ((u64, u64, [u64; 11], u64, u64), u128) {
-    let mem = if which >= 3 { regions(data()) } else { Vec::new() };
+fn interpreted(prog: &[u8], which: u64) -> ((u64, u64, [u64; 11], u64, u64, u64), u128) {
+    let mem = regions(which);
     let start = Instant::now();
     let outcome = vm::run(false, prog, 0x1_0000_0000, &[], &[], BUDGET, 0, [0; 11], mem);
     let ns = start.elapsed().as_nanos();
     (ending(outcome), ns)
 }
 
-/// The JIT's whole run, from the same start, and its time in nanoseconds.
+/// The JIT's whole run, from the same start, and its time in nanoseconds. Laying the memory out
+/// is not timed; checking that it is laid out is.
 #[unconfined]
-fn once(which: u64) -> ((u64, u64, [u64; 11], u64, u64), u128) {
-    let input = if which >= 3 { data() } else { Vec::new() };
+fn once(which: u64) -> ((u64, u64, [u64; 11], u64, u64, u64), u128) {
+    let (mem, rows, idx) = lay_out(&regions(which));
+    if !jit::laid_out(mem.as_slice(), rows.as_slice(), idx.as_slice()) {
+        println!("program {}: memory not laid out as the JIT needs", which);
+        std::process::exit(1);
+    }
+    let r = rows.as_slice();
+    let g = idx.as_slice();
     let start = Instant::now();
     let outcome = if which == 0 {
-        jit::run_alu(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        jit::run_alu(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], mem, r, g)
     } else if which == 1 {
-        jit::run_branch(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        jit::run_branch(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], mem, r, g)
     } else if which == 2 {
-        jit::run_mixed(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        jit::run_mixed(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], mem, r, g)
     } else if which == 3 {
-        jit::run_load(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new(), Vec::new(), Vec::new(), input)
+        jit::run_load(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], mem, r, g)
+    } else if which == 4 {
+        jit::run_store(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], mem, r, g)
     } else {
-        jit::run_store(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new(), Vec::new(), Vec::new(), input)
+        jit::run_accounts(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], mem, r, g)
     };
     let ns = start.elapsed().as_nanos();
     (ending(outcome), ns)
@@ -80,31 +245,15 @@ fn once(which: u64) -> ((u64, u64, [u64; 11], u64, u64), u128) {
 
 /// The fastest of seven runs.
 #[unconfined]
-fn native(which: u64) -> ((u64, u64, [u64; 11], u64, u64), u128) {
+fn native(which: u64) -> ((u64, u64, [u64; 11], u64, u64, u64), u128) {
     let (end, mut best) = once(which);
-    let (_, ns) = once(which);
-    if ns < best {
-        best = ns;
-    }
-    let (_, ns) = once(which);
-    if ns < best {
-        best = ns;
-    }
-    let (_, ns) = once(which);
-    if ns < best {
-        best = ns;
-    }
-    let (_, ns) = once(which);
-    if ns < best {
-        best = ns;
-    }
-    let (_, ns) = once(which);
-    if ns < best {
-        best = ns;
-    }
-    let (_, ns) = once(which);
-    if ns < best {
-        best = ns;
+    let mut n: u64 = 1;
+    while n < 7 {
+        let (_, ns) = once(which);
+        if ns < best {
+            best = ns;
+        }
+        n += 1;
     }
     (end, best)
 }
@@ -117,6 +266,7 @@ fn report(name: &str, which: u64, prog: &[u8]) -> bool {
         && j.1 == v.1
         && j.3 == v.3
         && j.4 == v.4
+        && j.5 == v.5
         && j.2[0] == v.2[0]
         && j.2[1] == v.2[1]
         && j.2[2] == v.2[2]
@@ -129,7 +279,7 @@ fn report(name: &str, which: u64, prog: &[u8]) -> bool {
         && j.2[9] == v.2[9]
         && j.2[10] == v.2[10];
     println!(
-        "{}: JIT {}.{} ms, interpreter {}.{} ms, {} units, pc {}, r0 {}, {}",
+        "{}: JIT {}.{} ms, interpreter {}.{} ms, {} units, pc {}, r0 {}, memory {:016x}, {}",
         name,
         jit_ns / 1_000_000,
         jit_ns / 100_000 % 10,
@@ -138,6 +288,7 @@ fn report(name: &str, which: u64, prog: &[u8]) -> bool {
         j.4,
         j.3,
         j.1,
+        j.5,
         if same { "ends as the interpreter does" } else { "DIFFERENT" }
     );
     if !same {
@@ -153,7 +304,8 @@ fn main() {
     let mixed = report("mixed", 2, &MIXED);
     let load = report("load", 3, &LOAD);
     let store = report("store", 4, &STORE);
-    if !(alu && branch && mixed && load && store) {
+    let accounts = report("accounts", 5, &ACCOUNTS);
+    if !(alu && branch && mixed && load && store && accounts) {
         std::process::exit(1);
     }
 }
@@ -201,4 +353,15 @@ const STORE: [u8; 168] = [
     123, 50, 0, 0, 0, 0, 0, 0, 98, 2, 8, 0, 120, 86, 52, 18, 107, 18, 12, 0, 0, 0, 0, 0,
     115, 50, 14, 0, 0, 0, 0, 0, 7, 8, 0, 0, 8, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0,
     85, 1, 242, 255, 0, 0, 0, 0, 191, 48, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0,
+];
+
+const ACCOUNTS: [u8; 176] = [
+    183, 1, 0, 0, 128, 240, 250, 2, 183, 3, 0, 0, 0, 0, 0, 0, 183, 8, 0, 0, 0, 0, 0, 0,
+    24, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 191, 130, 0, 0, 0, 0, 0, 0,
+    87, 2, 0, 0, 56, 0, 0, 0, 15, 146, 0, 0, 0, 0, 0, 0, 121, 36, 8, 0, 0, 0, 0, 0,
+    191, 133, 0, 0, 0, 0, 0, 0, 119, 5, 0, 0, 3, 0, 0, 0, 87, 5, 0, 0, 248, 3, 0, 0,
+    15, 84, 0, 0, 0, 0, 0, 0, 121, 70, 0, 0, 0, 0, 0, 0, 15, 99, 0, 0, 0, 0, 0, 0,
+    175, 131, 0, 0, 0, 0, 0, 0, 123, 52, 0, 0, 0, 0, 0, 0, 7, 8, 0, 0, 8, 0, 0, 0,
+    23, 1, 0, 0, 1, 0, 0, 0, 85, 1, 241, 255, 0, 0, 0, 0, 191, 48, 0, 0, 0, 0, 0, 0,
+    149, 0, 0, 0, 0, 0, 0, 0,
 ];

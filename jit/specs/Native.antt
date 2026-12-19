@@ -16,9 +16,9 @@ from RattleAssembly.Operands use left, right, right_signed, width32, width64
 from RattleAssembly.Operations use scalar
 use RattleAssembly.Scalar as S
 from RattleAssembly.Notation use
-    Instruction, above, above_or_equal, add, at, below, below_or_equal, cmp, equal, greater,
-    greater_or_equal, imm, jcc, jmp, label, less, less_or_equal, mem, minus, mov, not_equal, r10, r11, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi,
-    rdx, reg, ret, rsi, rsp, size64, store, store_imm, sub, test, indexed, lea, movzx, shr
+    Instruction, above, above_or_equal, add, and, at, below, below_or_equal, cmp, equal, greater,
+    greater_or_equal, imm, jcc, jmp, label, less, less_or_equal, mem, minus, mov, not, not_equal, r10, r11, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi,
+    rdx, reg, ret, rsi, rsp, sbb, shl, size64, store, store_imm, sub, test, indexed, lea, movzx, shr
 from RattleAssembly.Operands use Address, Operand
 from RattleAssembly.Scalar use Condition
 from RattleAssembly.State use Register, Size, size16, size32, size8
@@ -118,12 +118,15 @@ abbrev pub value_in : List ℕ → Source → ℕ
 value_in regs (InReg r) = get_or regs r 0
 value_in _ (Fixed k) = k
 
--- The model's machine: r0 to r10, the slot, the units used, and memory.
+-- The model's machine: r0 to r10, the slot, the units used, memory, and the rows and page index
+-- that the code looks up regions with (see `sees`), which no instruction changes.
 pub record Cpu : Type 0 where
   pub regs : List ℕ
   pub pc : ℕ
   pub used : ℕ
   pub mem : List Region
+  pub rows : List ℕ
+  pub guide : List ℕ
 
 abbrev pub value_of : Cpu → Source → ℕ
 value_of s src = value_in s.regs src
@@ -159,6 +162,45 @@ put_at m a n v =
     set m (find m a n)
       (record (region m (find m a n)) {
         bytes = put (region m (find m a n)).bytes (a - (region m (find m a n)).start) n v })
+
+-- ## Which region the code tries
+--
+-- `rows` has 8 words for region k from 8 k on: its start; its end; where a store may end, its
+-- end if it is writable, else its start; where its bytes are, less its start; and 1 if it is
+-- writable. Two rows that no access fits follow (see `rows_ok`).
+--
+-- The page index `g` starts with five pairs: for each slot h of 2 ^ 32 bytes, where its entries
+-- start in `g` and how many there are, one for each 8192 bytes from h 2 ^ 32 on. An entry is a
+-- region's number. For an access at a, the code tries the entry for a's page, or the region after
+-- it when a is at or past that one's start, and checks that region. Any entries do: a region that
+-- passes the check holds the access.
+
+-- Word i of a list of words, or 0 past its end.
+abbrev pub word_at : List ℕ → ℕ → ℕ
+word_at xs i = get_or xs i 0
+
+abbrev pub row_word : List ℕ → (k i : ℕ) → ℕ
+row_word rows k i = word_at rows (8 * k + i)
+
+-- Where slot h's pages end.
+abbrev pub aend : List ℕ → ℕ → ℕ
+aend g h = h * 2 ^ 32 + 8192 * get_or g (2 * h + 1) 0
+
+-- The entry for a's page.
+abbrev pub page_row : List ℕ → ℕ → ℕ
+page_row g a = get_or g (get_or g (2 * (a / 2 ^ 32)) 0 + a % 2 ^ 32 / 8192) 0
+
+abbrev pub pick : (rows g : List ℕ) → ℕ → ℕ
+pick rows g a =
+    cond (ltb a (row_word rows (suc (page_row g a)) 0)) (page_row g a) (suc (page_row g a))
+
+-- Whether the code takes n bytes at a, for a store if w: a's slot is at most 4 and a is within
+-- its pages, and the row picked starts at or before a and ends, for a store where a store may
+-- end, at or after a + n.
+abbrev pub sees : (rows g : List ℕ) → (a n : ℕ) → Bool → Bool
+sees rows g a n w =
+    leb (a / 2 ^ 32) 4 && ltb a (aend g (a / 2 ^ 32)) && leb (row_word rows (pick rows g a) 0) a
+      && leb (a + n) (row_word rows (pick rows g a) (cond w 2 1))
 
 abbrev pub jstep : Form → Cpu → Cpu
 jstep (Alu op d src) s = record s {
@@ -207,15 +249,19 @@ then_of (Alu op d src) next s = next (jstep (Alu op d src) s)
 then_of (Low op d src) next s = next (jstep (Low op d src) s)
 then_of (Branch c d src t) _ s = jstep (Branch c d src t) s
 then_of (Const d v) _ s = jstep (Const d v) s
--- A load that no region holds stops the block there, with nothing changed: the interpreter
--- faults on it.
+-- A load that the code doesn't take stops the block there, with nothing changed: the
+-- interpreter goes on from it. The code takes it only if a region holds it.
 then_of (Read opc d src x) next s =
-    cond (holds_at s.mem (load_address s.regs src x) (width opc)) (next (jstep (Read opc d src x) s))
-      s
--- So does a store that no writable region holds.
+    cond
+      (sees s.rows s.guide (load_address s.regs src x) (width opc) false
+        && holds_at s.mem (load_address s.regs src x) (width opc))
+      (next (jstep (Read opc d src x) s)) s
+-- So does a store, which a writable region has to hold.
 then_of (Write opc d src x) next s =
-    cond (writes_at s.mem (load_address s.regs d x) (width opc)) (next (jstep (Write opc d src x) s))
-      s
+    cond
+      (sees s.rows s.guide (load_address s.regs d x) (width opc) true
+        && writes_at s.mem (load_address s.regs d x) (width opc))
+      (next (jstep (Write opc d src x) s)) s
 then_of Stop _ s = s
 
 abbrev pub run_block : ℕ → Bool → List ℕ → Cpu → Cpu
@@ -238,12 +284,13 @@ core_of st = record {
   pc = get_or st 11 0;
   used = get_or st 12 0 }
 
--- The model's machine: J1's registers, and memory.
-abbrev pub machine : Core → List Region → Cpu
-machine c memory = record { regs = c.regs; pc = c.pc; used = c.used; mem = memory }
+-- The model's machine: J1's registers, memory, the rows and the page index.
+abbrev pub machine : Core → List Region → (rows g : List ℕ) → Cpu
+machine c memory rows g =
+    record { regs = c.regs; pc = c.pc; used = c.used; mem = memory; rows = rows; guide = g }
 
-abbrev pub state_of : List ℕ → List Region → Cpu
-state_of st memory = machine (core_of st) memory
+abbrev pub state_of : List ℕ → List Region → (rows g : List ℕ) → Cpu
+state_of st memory rows g = machine (core_of st) memory rows g
 
 -- The 14 words of `st` that J1's registers make, with the budget last.
 abbrev pub words : Core → (budget : ℕ) → List ℕ
@@ -274,35 +321,97 @@ abbrev pub bytes_ok : List ℕ → Bool
 bytes_ok [] = true
 bytes_ok (b ∷ rest) = ltb b 256 && bytes_ok rest
 
--- The runner's memory: the program's read-only data, the stack, the heap and the input, each
--- from its own multiple of 2^32 on.
-abbrev pub regions : (ro stack heap input : List ℕ) → List Region
-regions ro stack heap input =
-    [ record { start = 2 ^ 32; bytes = ro; writable = false },
-      record { start = 2 * 2 ^ 32; bytes = stack; writable = true },
-      record { start = 3 * 2 ^ 32; bytes = heap; writable = true },
-      record { start = 4 * 2 ^ 32; bytes = input; writable = true } ]
+-- ## Memory as the code holds it
+--
+-- `flat_mem` holds the regions' bytes back to back, in order, and `rows` says where each one is.
+
+-- The len numbers of `flat_mem` from off on.
+abbrev pub cut : List ℕ → (off len : ℕ) → List ℕ
+cut _ _ zero = []
+cut flat_mem off (suc len) = get_or flat_mem off 0 ∷ cut flat_mem (suc off) len
+
+abbrev pub row_region : List ℕ → List ℕ → ℕ → Region
+row_region rows flat_mem k = record {
+  start = row_word rows k 0;
+  bytes =
+      cut flat_mem ((row_word rows k 3 + row_word rows k 0) % 2 ^ 64) (row_word rows k 1 - row_word rows k 0);
+  writable = eqb (row_word rows k 4) 1 }
+
+-- Regions k to k + count - 1.
+abbrev pub rows_from : List ℕ → List ℕ → (k count : ℕ) → List Region
+rows_from _ _ _ zero = []
+rows_from rows flat_mem k (suc count) = row_region rows flat_mem k ∷ rows_from rows flat_mem (suc k) count
+
+-- Every row but the last two is a region.
+abbrev pub row_count : List ℕ → ℕ
+row_count rows = length rows / 8 - 2
+
+abbrev pub memory_of : (rows flat_mem : List ℕ) → List Region
+memory_of rows flat_mem = rows_from rows flat_mem 0 (row_count rows)
+
+-- ## What the code needs of its arguments
+
+-- Rows k to k + count - 1: each ends at or past its start and at or before the next one starts,
+-- its store end goes with its last word, and its bytes follow the ones before, from off on, to
+-- the end of `flat_mem` at the last.
+abbrev pub rows_fit : List ℕ → (k count off total : ℕ) → Bool
+rows_fit _ _ zero off total = eqb off total
+rows_fit rows k (suc count) off total =
+    leb (row_word rows k 0) (row_word rows k 1)
+      && eqb (row_word rows k 2)
+           (cond (eqb (row_word rows k 4) 1) (row_word rows k 1) (row_word rows k 0))
+      && leb (row_word rows k 1) (row_word rows (suc k) 0)
+      && eqb ((row_word rows k 3 + row_word rows k 0) % 2 ^ 64) off
+      && rows_fit rows (suc k) count (off + (row_word rows k 1 - row_word rows k 0)) total
+
+-- A row that no access fits.
+abbrev pub sentinel : List ℕ → ℕ → Bool
+sentinel rows k =
+    eqb (row_word rows k 0) (2 ^ 64 - 1) && eqb (row_word rows k 1) 0 && eqb (row_word rows k 2) 0
+
+abbrev pub rows_ok : (rows flat_mem : List ℕ) → Bool
+rows_ok rows flat_mem =
+    eqb (length rows % 8) 0 && leb 16 (length rows)
+      && rows_fit rows 0 (row_count rows) 0 (length flat_mem)
+      && sentinel rows (row_count rows) && sentinel rows (suc (row_count rows))
+
+-- The index's five pairs: entries after the pairs, within the index, at most 2 ^ 19 of them.
+abbrev pub heads_ok : List ℕ → (h count : ℕ) → Bool
+heads_ok _ _ zero = true
+heads_ok g h (suc count) =
+    leb 10 (get_or g (2 * h) 0) && leb (get_or g (2 * h) 0 + get_or g (2 * h + 1) 0) (length g)
+      && leb (get_or g (2 * h + 1) 0) (2 ^ 19) && heads_ok g (suc h) count
+
+-- Words i to i + count - 1 are each a region's number, or the number of regions.
+abbrev pub entries_ok : List ℕ → (i count r : ℕ) → Bool
+entries_ok _ _ zero _ = true
+entries_ok g i (suc count) r = leb (get_or g i 0) r && entries_ok g (suc i) count r
+
+abbrev pub idx_ok : List ℕ → ℕ → Bool
+idx_ok g r = leb 10 (length g) && heads_ok g 0 5 && entries_ok g 10 (length g - 10) r
+
+abbrev pub laid_out : (flat_mem rows idx : List ℕ) → Bool
+laid_out flat_mem rows idx = rows_ok rows flat_mem && idx_ok idx (row_count rows)
 
 -- Where the code leaves the machine.
-abbrev pub final_of : Bool → List ℕ → List ℕ → (ro stack heap input : List ℕ) → Cpu
-final_of v3 prog st ro stack heap input =
+abbrev pub final_of : Bool → List ℕ → (st flat_mem rows idx : List ℕ) → Cpu
+final_of v3 prog st flat_mem rows idx =
     let budget = get_or st 13 0 in
-    blocks (suc budget) v3 prog budget (state_of st (regions ro stack heap input))
+    blocks (suc budget) v3 prog budget (state_of st (memory_of rows flat_mem) rows idx)
 
 -- What the code leaves in `st`.
-abbrev pub result : Bool → List ℕ → List ℕ → (ro stack heap input : List ℕ) → List ℕ
-result v3 prog st ro stack heap input =
-    array_of (final_of v3 prog st ro stack heap input) (get_or st 13 0)
+abbrev pub result : Bool → List ℕ → (st flat_mem rows idx : List ℕ) → List ℕ
+result v3 prog st flat_mem rows idx = array_of (final_of v3 prog st flat_mem rows idx) (get_or st 13 0)
 
--- What the code leaves in region k: 1 is the stack, 2 the heap and 3 the input.
-abbrev pub bytes_left : ℕ → Bool → List ℕ → List ℕ → (ro stack heap input : List ℕ) → List ℕ
-bytes_left k v3 prog st ro stack heap input = (region (final_of v3 prog st ro stack heap input).mem k).bytes
+-- The regions that the code leaves in `flat_mem`.
+abbrev pub mem_left : Bool → List ℕ → (st flat_mem rows idx : List ℕ) → List Region
+mem_left v3 prog st flat_mem rows idx = (final_of v3 prog st flat_mem rows idx).mem
 
 -- ## Handing back
 
 -- J1's part of an interpreter state: r0 to r10, the slot, the units used and memory.
-abbrev pub cpu_of : State → Cpu
-cpu_of s = record { regs = s.regs; pc = s.pc; used = s.used; mem = s.mem }
+abbrev pub cpu_of : (rows g : List ℕ) → State → Cpu
+cpu_of rows g s = record { regs = s.regs; pc = s.pc; used = s.used; mem = s.mem; rows = rows; guide = g }
 
 -- The interpreter's state once J1 hands back: frames and log as they were.
 abbrev pub resumed : Cpu → State → State
@@ -428,31 +537,56 @@ load_size opc =
     cond (eqb (opc / 8 % 4) 0) size32
       (cond (eqb (opc / 8 % 4) 1) size16 (cond (eqb (opc / 8 % 4) 2) size8 size64))
 
--- A load. The address's high half picks a row of the region table: row k + 1 for region k, and
--- row 0, of length 0, below them. Its low half, plus the width, has to be within that row's
--- length; else the units go back and the run stops at the load, with nothing changed. r10 ends
--- with the region's start, and r11 with the low half plus the width.
+-- Where the frame keeps, for slot h, the end of its pages and where its entries are, less 8 h 2 ^ 19
+-- (so that adding 8 (a / 8192) for an a in slot h gives its page's entry); and the rows and `mem`.
+abbrev pub aend_at : ℕ → Address
+aend_at h = at rsp (minus (128 - 8 * h))
+
+abbrev pub entries_at : ℕ → Address
+entries_at h = at rsp (minus (192 - 8 * h))
+
+abbrev pub rows_at : Address
+rows_at = at rsp (minus 72)
+
+abbrev pub mem_at : Address
+mem_at = at rsp (minus 64)
+
+-- The region for an access at the address base + x, as `sees` picks it: the slot at most 4, the
+-- address within its pages, the entry for its page or the row after it, and the address at or
+-- past the row's start; else the units go back and the run stops there, with nothing changed.
+-- r10 ends at the row, and r11 with the address.
+abbrev pub look : Register → (x pc : ℕ) → List Instruction → List Instruction
+look b x pc rest =
+    lea r11 (at b x) ∷ mov r10 (reg r11) ∷ shr r10 32 ∷ cmp r10 (imm 4) ∷ jcc above (refund_label pc)
+    ∷ cmp r11 (mem (indexed rsp r10 size64 (minus 128))) ∷ jcc above_or_equal (refund_label pc)
+    ∷ shr r11 13 ∷ shl r11 3 ∷ add r11 (mem (indexed rsp r10 size64 (minus 192)))
+    ∷ mov r10 (mem (at r11 0)) ∷ shl r10 6 ∷ add r10 (mem rows_at)
+    ∷ lea r11 (at b x) ∷ cmp r11 (mem (at r10 64)) ∷ sbb r11 (reg r11) ∷ not r11
+    ∷ and r11 (imm 64) ∷ add r10 (reg r11)
+    ∷ lea r11 (at b x) ∷ cmp r11 (mem (at r10 0)) ∷ jcc below (refund_label pc)
+    ∷ rest
+
+-- A load: the access has to end by the row's end. Its bytes are in `mem` at the row's offset
+-- plus the address, less its start.
 abbrev pub read_code : (opc d src x pc : ℕ) → List Instruction
 read_code opc d src x pc =
-    [ lea r11 (at (xreg src) x), mov r10 (reg r11), shr r10 32, cmp r10 (imm 4),
-      jcc above (refund_label pc), movzx size32 r11 (reg r11), add r11 (imm (width opc)),
-      cmp r11 (mem (indexed rsp r10 size64 (minus 192))), jcc above (refund_label pc),
-      mov r10 (mem (indexed rsp r10 size64 (minus 128))),
-      movzx (load_size opc) (xreg d) (mem (indexed r10 r11 size8 (minus (width opc)))) ]
+    look (xreg src) x pc
+      [ add r11 (imm (width opc)), cmp r11 (mem (at r10 8)), jcc above (refund_label pc),
+        mov r10 (mem (at r10 24)), add r10 (mem mem_at),
+        movzx (load_size opc) (xreg d) (mem (indexed r10 r11 size8 (minus (width opc)))) ]
 
--- A store: as a load, but against the table of writable lengths, where ro's row has length 0
--- too.
+-- A store: as a load, but by where a store may end, which is the start for a region that isn't
+-- writable.
 abbrev pub put_value : Size → Address → Source → Instruction
 put_value size a (InReg r) = store size a (xreg r)
 put_value size a (Fixed k) = store_imm size a k
 
 abbrev pub write_code : (opc d : ℕ) → Source → (x pc : ℕ) → List Instruction
 write_code opc d src x pc =
-    [ lea r11 (at (xreg d) x), mov r10 (reg r11), shr r10 32, cmp r10 (imm 4),
-      jcc above (refund_label pc), movzx size32 r11 (reg r11), add r11 (imm (width opc)),
-      cmp r11 (mem (indexed rsp r10 size64 (minus 256))), jcc above (refund_label pc),
-      mov r10 (mem (indexed rsp r10 size64 (minus 128))),
-      put_value (load_size opc) (indexed r10 r11 size8 (minus (width opc))) src ]
+    look (xreg d) x pc
+      [ add r11 (imm (width opc)), cmp r11 (mem (at r10 16)), jcc above (refund_label pc),
+        mov r10 (mem (at r10 24)), add r10 (mem mem_at),
+        put_value (load_size opc) (indexed r10 r11 size8 (minus (width opc))) src ]
 
 abbrev pub code_of : Form → (rest : List Instruction) → (start pc : ℕ) → List Instruction
 code_of (Alu op d src) rest _ _ = alu_code op d src ++ rest
@@ -496,31 +630,18 @@ kept i = get_or [ rbx, rbp, r12, r13, r14, r15 ] i rbx
 abbrev pub keep_at : ℕ → Address
 keep_at i = at rsp (minus (8 * (i + 1)))
 
--- Where each region's start and length go: region k (ro, stack, heap, input for 0 to 3) is
--- number k + 1 of an address's high half, and its row is k + 1. Row 0, below every region,
--- has length 0, so that no access fits there.
-abbrev pub base_at : ℕ → Address
-base_at k = at rsp (minus (128 - 8 * k))
+-- The frame, from the arguments: `mem` in rsi, the rows in rcx and the page index in r9.
+-- For each slot h, the end of its pages, h 2 ^ 32 + 8192 times its count, and where its entries
+-- are, from its pair at the index's start.
+abbrev pub slot_table : ℕ → List Instruction
+slot_table h =
+    [ mov r10 (mem (at r9 (8 * (2 * h + 1)))), shl r10 13, mov r11 (imm (h * 2 ^ 32)), add r10 (reg r11),
+      store size64 (aend_at h) r10,
+      mov r10 (mem (at r9 (16 * h))), shl r10 3, add r10 (reg r9), mov r11 (imm (h * 2 ^ 22)),
+      sub r10 (reg r11), store size64 (entries_at h) r10 ]
 
-abbrev pub len_at : ℕ → Address
-len_at k = at rsp (minus (192 - 8 * k))
-
--- The lengths that a store may use: row 1, ro's, is 0 too.
-abbrev pub wlen_at : ℕ → Address
-wlen_at k = at rsp (minus (256 - 8 * k))
-
--- The table, from the arguments: ro's start and length in rsi and rdx, the stack's in rcx and
--- r8, the heap's start in r9 and the rest above the return address.
 abbrev pub table : List Instruction → List Instruction
-table rest =
-    store_imm size64 (len_at 0) 0 ∷ store_imm size64 (wlen_at 0) 0 ∷ store_imm size64 (wlen_at 1) 0
-    ∷ store size64 (base_at 1) rsi ∷ store size64 (len_at 1) rdx
-    ∷ store size64 (base_at 2) rcx ∷ store size64 (len_at 2) r8 ∷ store size64 (wlen_at 2) r8
-    ∷ store size64 (base_at 3) r9
-    ∷ mov r10 (mem (at rsp 8)) ∷ store size64 (len_at 3) r10 ∷ store size64 (wlen_at 3) r10
-    ∷ mov r10 (mem (at rsp 16)) ∷ store size64 (base_at 4) r10
-    ∷ mov r10 (mem (at rsp 24)) ∷ store size64 (len_at 4) r10 ∷ store size64 (wlen_at 4) r10
-    ∷ rest
+table rest = store size64 mem_at rsi ∷ store size64 rows_at rcx ∷ each 0 5 slot_table rest
 
 abbrev pub prologue : List Instruction → List Instruction
 prologue rest =
@@ -621,3 +742,17 @@ store_bench =
       123, 50, 0, 0, 0, 0, 0, 0, 98, 2, 8, 0, 120, 86, 52, 18, 107, 18, 12, 0, 0, 0, 0, 0,
       115, 50, 14, 0, 0, 0, 0, 0, 7, 8, 0, 0, 8, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0,
       85, 1, 242, 255, 0, 0, 0, 0, 191, 48, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0 ]
+
+-- 50,000,000 times round, over 8 accounts laid out as mainnet lays them out (each account's data
+-- its own region, 10 KiB unmapped after it): load account k's data pointer from a table in the
+-- input, then ldxdw and stxdw a running checksum at a moving offset in its 1024 bytes.
+abbrev pub accounts_bench : List ℕ
+accounts_bench =
+    [ 183, 1, 0, 0, 128, 240, 250, 2, 183, 3, 0, 0, 0, 0, 0, 0, 183, 8, 0, 0, 0, 0, 0, 0,
+      24, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 191, 130, 0, 0, 0, 0, 0, 0,
+      87, 2, 0, 0, 56, 0, 0, 0, 15, 146, 0, 0, 0, 0, 0, 0, 121, 36, 8, 0, 0, 0, 0, 0,
+      191, 133, 0, 0, 0, 0, 0, 0, 119, 5, 0, 0, 3, 0, 0, 0, 87, 5, 0, 0, 248, 3, 0, 0,
+      15, 84, 0, 0, 0, 0, 0, 0, 121, 70, 0, 0, 0, 0, 0, 0, 15, 99, 0, 0, 0, 0, 0, 0,
+      175, 131, 0, 0, 0, 0, 0, 0, 123, 52, 0, 0, 0, 0, 0, 0, 7, 8, 0, 0, 8, 0, 0, 0,
+      23, 1, 0, 0, 1, 0, 0, 0, 85, 1, 241, 255, 0, 0, 0, 0, 191, 48, 0, 0, 0, 0, 0, 0,
+      149, 0, 0, 0, 0, 0, 0, 0 ]
