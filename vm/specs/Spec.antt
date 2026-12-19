@@ -1,0 +1,898 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- sBPF versions 0 (the legacy format) and 3: arithmetic, jumps, lddw, exit, loads and stores on
+-- memory regions, calls with their frames, and the core syscalls: logging, memcpy, memmove,
+-- memset, memcmp, SHA-256, abort and panic. Version 3 is version 0 with four changes, each marked
+-- below where `v3` decides: jumps that compare 32 bits (SIMD-0377), `callx` reading `dst`
+-- (SIMD-0377), and `call` either a syscall or a call relative to the slot (SIMD-0178), with the
+-- verifier to match. Its loader (SIMD-0189) is outside the spec, as version 0's is.
+--
+-- Written from anza-xyz/sbpf 0.32 and 0.23 (Apache-2.0): src/interpreter.rs (`step`),
+-- src/verifier.rs (`RequisiteVerifier`), src/memory_region.rs and src/ebpf.rs, taking the V0
+-- path at every version switch, without stack frame gaps. 0.23 is the VM of Agave 4.3.2, which
+-- turns the gaps off once `virtual_address_space_adjustments` is active. The syscalls are
+-- Agave 4.3.2's.
+--
+-- The types are the crate's own, from src/lib.rt, so the theorem compares the code's values
+-- with the spec's directly. Numbers are native ℕ. A register holds a value below 2 ^ 64, a program is a list of bytes,
+-- and an instruction's `imm` and `off` are the raw unsigned bits of their fields.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.vm.types use
+    AluOp, Add, Sub, Mul, Div, Or, And, Lsh, Rsh, Neg, Mod, Xor, Mov, Arsh,
+    Cmp, Ja, Jeq, Jgt, Jge, Jset, Jne, Jsgt, Jsge, Jlt, Jle, Jslt, Jsle,
+    Kind, Alu32, Alu64, ToLe, ToBe, Lddw, Load, StoreImm, StoreReg, Jump, Jump32, CallImm, CallReg, Exit, Unknown,
+    Insn, Res, Val, DivZero, Invalid, Region, Func, Frame,
+    Entry, LogText, LogWords, LogUnits, LogKey, LogSlices, State,
+    Fault, ExceededMaxInstructions, ExecutionOverrun, DivideByZero, InvalidInstruction,
+    UnsupportedInstruction, AccessViolation, CallDepthExceeded, CallOutsideTextSegment,
+    Aborted, Panicked, InvalidString, CopyOverlapping, TooManySlices, BudgetExceeded,
+    UnalignedPointer, InvalidLength, SyscallAccessViolation, NotModeled,
+    Mapped, At, Refused, Gather, Gathered, Stopped,
+    Outcome, Running, Exited, Faulted
+
+-- Words ---------------------------------------------------------------------------------------
+
+-- An n-bit field, read as two's complement and widened to 64 bits.
+abbrev pub sext : ℕ → ℕ → ℕ
+sext n x = cond (ltb x (2 ^ (n - 1))) x (x + (2 ^ 64 - 2 ^ n))
+
+-- Signed order on 64-bit words: flipping the sign bit turns it into the unsigned order.
+abbrev pub flip : ℕ → ℕ
+flip x = (x + 2 ^ 63) % 2 ^ 64
+
+abbrev pub slt : ℕ → ℕ → Bool
+slt a b = ltb (flip a) (flip b)
+
+abbrev pub sle : ℕ → ℕ → Bool
+sle a b = leb (flip a) (flip b)
+
+-- Arithmetic shift right of a w-bit word x by k < w places.
+abbrev pub sar : ℕ → ℕ → ℕ → ℕ
+sar w x k = cond (ltb x (2 ^ (w - 1))) (x / 2 ^ k) ((x / 2 ^ k + (2 ^ w - 2 ^ (w - k))) % 2 ^ w)
+
+-- The low n bytes of x in the opposite order, as `to_be` does on a little-endian host.
+abbrev pub bswap : ℕ → ℕ → ℕ
+bswap zero x = 0
+bswap (suc n) x = x % 256 * 2 ^ (8 * n) + bswap n (x / 256)
+
+-- Instructions --------------------------------------------------------------------------------
+
+abbrev pub byte_at : List ℕ → ℕ → ℕ
+byte_at prog k = get_or prog k 0
+
+-- The little-endian number in n bytes from k on.
+abbrev pub le_bytes : List ℕ → ℕ → ℕ → ℕ
+le_bytes prog k zero = 0
+le_bytes prog k (suc n) = byte_at prog k + 256 * le_bytes prog (suc k) n
+
+-- Slot pc of a program, as `ebpf::get_insn_unchecked` reads it.
+abbrev pub fetch : List ℕ → ℕ → Insn
+fetch prog pc = record {
+  opc = byte_at prog (8 * pc);
+  dst = byte_at prog (8 * pc + 1) % 16;
+  src = byte_at prog (8 * pc + 1) / 16;
+  off = le_bytes prog (8 * pc + 2) 2;
+  imm = le_bytes prog (8 * pc + 4) 4 }
+
+abbrev pub opc_at : List ℕ → ℕ → ℕ
+opc_at prog pc = byte_at prog (8 * pc)
+
+-- Opcodes -------------------------------------------------------------------------------------
+
+-- The ALU operations, in the order of their opcode's high four bits (`BPF_ADD` = 0x00 … `BPF_ARSH` = 0xc0).
+abbrev pub alu_op : ℕ → AluOp
+alu_op op = get_or [ Add, Sub, Mul, Div, Or, And, Lsh, Rsh, Neg, Mod, Xor, Mov, Arsh ] op Add
+
+abbrev pub cmp_op : ℕ → Cmp
+cmp_op op = get_or [ Ja, Jeq, Jgt, Jge, Jset, Jne, Jsgt, Jsge, Ja, Ja, Jlt, Jle, Jslt, Jsle ] op Ja
+
+-- Class 4: ALU32. 0xd4 is `le`, 0xdc is `be`, and `neg` (0x84) has no register form.
+abbrev pub decode_alu32 : ℕ → Bool → Kind
+decode_alu32 op x =
+  cond (eqb op 13) (cond x ToBe ToLe)
+    (cond (eqb op 8) (cond x Unknown (Alu32 Neg false))
+      (cond (leb op 12) (Alu32 (alu_op op) x) Unknown))
+
+-- Class 7: ALU64. `neg` (0x87) has no register form, and 0xd7 and up mean nothing in V0.
+abbrev pub decode_alu64 : ℕ → Bool → Kind
+decode_alu64 op x =
+  cond (eqb op 8) (cond x Unknown (Alu64 Neg false))
+    (cond (leb op 12) (Alu64 (alu_op op) x) Unknown)
+
+-- Class 5: jumps, `call` (0x85), `callx` (0x8d) and `exit` (0x95).
+abbrev pub decode_jmp : ℕ → Bool → Kind
+decode_jmp op x =
+  cond (eqb op 0) (cond x Unknown (Jump Ja false))
+    (cond (eqb op 8) (cond x CallReg CallImm)
+      (cond (eqb op 9) (cond x Unknown Exit)
+        (cond (leb op 13) (Jump (cmp_op op) x) Unknown)))
+
+-- Class 6, version 3 only: the jumps that compare the low 32 bits. The class has no `ja`, `call`
+-- or `exit`.
+abbrev pub decode_jmp32 : ℕ → Bool → Kind
+decode_jmp32 op x =
+  cond (eqb op 0 || eqb op 8 || eqb op 9) Unknown (cond (leb op 13) (Jump32 (cmp_op op) x) Unknown)
+
+abbrev pub decode : Bool → ℕ → Kind
+decode v3 c =
+  cond (eqb (c % 8) 4) (decode_alu32 (c / 16) (eqb (c / 8 % 2) 1))
+    (cond (eqb (c % 8) 7) (decode_alu64 (c / 16) (eqb (c / 8 % 2) 1))
+      (cond (eqb (c % 8) 5) (decode_jmp (c / 16) (eqb (c / 8 % 2) 1))
+        -- 0x18
+        (cond (eqb c 24) Lddw
+          -- 0x61 0x69 0x71 0x79
+          (cond (eqb c 97 || eqb c 105 || eqb c 113 || eqb c 121) Load
+            -- 0x62 0x6a 0x72 0x7a
+            (cond (eqb c 98 || eqb c 106 || eqb c 114 || eqb c 122) StoreImm
+              -- 0x63 0x6b 0x73 0x7b
+              (cond (eqb c 99 || eqb c 107 || eqb c 115 || eqb c 123) StoreReg
+                (cond (v3 && eqb (c % 8) 6) (decode_jmp32 (c / 16) (eqb (c / 8 % 2) 1)) Unknown)))))))
+
+-- Arithmetic ----------------------------------------------------------------------------------
+
+-- ALU32 in V0. `add`, `sub` and `mul` sign-extend their 32-bit result; the rest zero-extend.
+-- `b` is the source register or the raw immediate.
+abbrev pub alu32_op : AluOp → ℕ → ℕ → Res
+alu32_op Add a b = Val (sext 32 ((a + b) % 2 ^ 32))
+alu32_op Sub a b = Val (sext 32 ((a % 2 ^ 32 + 2 ^ 32 - b % 2 ^ 32) % 2 ^ 32))
+alu32_op Mul a b = Val (sext 32 (a * b % 2 ^ 32))
+alu32_op Div a b = cond (eqb (b % 2 ^ 32) 0) DivZero (Val (a % 2 ^ 32 / (b % 2 ^ 32)))
+alu32_op Or a b = Val (bit_or (a % 2 ^ 32) (b % 2 ^ 32))
+alu32_op And a b = Val (bit_and (a % 2 ^ 32) (b % 2 ^ 32))
+alu32_op Lsh a b = Val (a % 2 ^ 32 * 2 ^ (b % 32) % 2 ^ 32)
+alu32_op Rsh a b = Val (a % 2 ^ 32 / 2 ^ (b % 32))
+alu32_op Neg a b = Val ((2 ^ 32 - a % 2 ^ 32) % 2 ^ 32)
+alu32_op Mod a b = cond (eqb (b % 2 ^ 32) 0) DivZero (Val (a % 2 ^ 32 % (b % 2 ^ 32)))
+alu32_op Xor a b = Val (bit_xor (a % 2 ^ 32) (b % 2 ^ 32))
+alu32_op Mov a b = Val (b % 2 ^ 32)
+alu32_op Arsh a b = Val (sar 32 (a % 2 ^ 32) (b % 32))
+
+-- ALU64. `b` is the source register or the immediate sign-extended to 64 bits.
+abbrev pub alu64_op : AluOp → ℕ → ℕ → Res
+alu64_op Add a b = Val ((a + b) % 2 ^ 64)
+alu64_op Sub a b = Val ((a + 2 ^ 64 - b) % 2 ^ 64)
+alu64_op Mul a b = Val (a * b % 2 ^ 64)
+alu64_op Div a b = cond (eqb b 0) DivZero (Val (a / b))
+alu64_op Or a b = Val (bit_or a b)
+alu64_op And a b = Val (bit_and a b)
+alu64_op Lsh a b = Val (a * 2 ^ (b % 64) % 2 ^ 64)
+alu64_op Rsh a b = Val (a / 2 ^ (b % 64))
+alu64_op Neg a b = Val ((2 ^ 64 - a) % 2 ^ 64)
+alu64_op Mod a b = cond (eqb b 0) DivZero (Val (a % b))
+alu64_op Xor a b = Val (bit_xor a b)
+alu64_op Mov a b = Val b
+alu64_op Arsh a b = Val (sar 64 a (b % 64))
+
+abbrev pub le_op : ℕ → ℕ → Res
+le_op w x =
+  cond (eqb w 16) (Val (x % 2 ^ 16))
+    (cond (eqb w 32) (Val (x % 2 ^ 32)) (cond (eqb w 64) (Val x) Invalid))
+
+abbrev pub be_op : ℕ → ℕ → Res
+be_op w x =
+  cond (eqb w 16) (Val (bswap 2 x))
+    (cond (eqb w 32) (Val (bswap 4 x)) (cond (eqb w 64) (Val (bswap 8 x)) Invalid))
+
+-- Whether a jump is taken, from `dst` and the source register or the sign-extended immediate.
+abbrev pub taken : Cmp → ℕ → ℕ → Bool
+taken Ja a b = true
+taken Jeq a b = eqb a b
+taken Jgt a b = ltb b a
+taken Jge a b = leb b a
+taken Jset a b = not (eqb (bit_and a b) 0)
+taken Jne a b = not (eqb a b)
+taken Jsgt a b = slt b a
+taken Jsge a b = sle b a
+taken Jlt a b = ltb a b
+taken Jle a b = leb a b
+taken Jslt a b = slt a b
+taken Jsle a b = sle a b
+
+-- A 32-bit jump compares the low 32 bits of each side: as `u32` for the unsigned tests, and as
+-- `i32` for the signed ones, which sign-extending them to 64 bits keeps.
+abbrev pub signed : Cmp → Bool
+signed Ja = false
+signed Jeq = false
+signed Jgt = false
+signed Jge = false
+signed Jset = false
+signed Jne = false
+signed Jsgt = true
+signed Jsge = true
+signed Jlt = false
+signed Jle = false
+signed Jslt = true
+signed Jsle = true
+
+abbrev pub low32 : Cmp → ℕ → ℕ
+low32 c v = cond (signed c) (sext 32 (v % 2 ^ 32)) (v % 2 ^ 32)
+
+-- Running -------------------------------------------------------------------------------------
+
+-- `regs` lists r0 to r10. `used` counts the compute units used: one for each instruction begun,
+-- and each syscall's cost. `mem` is the list of memory regions, and `log` the program's log
+-- lines. A run that stops gives back its last state, so the theorem covers the registers,
+-- memory and log that a program leaves, and not only r0.
+abbrev pub reg : State → ℕ → ℕ
+reg s r = get_or s.regs r 0
+
+abbrev pub apply : State → ℕ → Res → Outcome
+apply s r res = elim res [
+    Val v ↦ Running (record s { regs = set s.regs r v; pc = suc s.pc })
+  | DivZero ↦ Faulted DivideByZero s
+  | Invalid ↦ Faulted InvalidInstruction s ]
+
+-- Where a jump at pc goes: `(next_pc as i64 + off as i64) as u64`.
+abbrev pub target : ℕ → ℕ → ℕ
+target pc off = (pc + 1 + sext 16 off) % 2 ^ 64
+
+-- Memory --------------------------------------------------------------------------------------
+
+-- A region maps `bytes` from address `start` on. A real VM's regions are sorted and don't
+-- overlap, as `MemoryMapping::initialize` checks. Then the only region that can hold an access
+-- is the one that `find_region` picks, the last one to start at or below its address, and
+-- `find` below agrees with it.
+
+abbrev pub nowhere : Region
+nowhere = record { start = 0; bytes = []; writable = false }
+
+abbrev pub region : List Region → ℕ → Region
+region mem k = get_or mem k nowhere
+
+-- Whether bytes a to a + n all lie in the region, as `vm_to_host_buffer` checks.
+abbrev pub fits : Region → ℕ → ℕ → Bool
+fits r a n = leb r.start a && leb (a + n) (r.start + length r.bytes)
+
+-- The first region that holds bytes a to a + n, or the number of regions if none does.
+abbrev pub find : List Region → ℕ → ℕ → ℕ
+find [] a n = 0
+find (r ∷ rs) a n = cond (fits r a n) 0 (suc (find rs a n))
+
+-- The n little-endian bytes of v, written from k on.
+abbrev pub put : List ℕ → ℕ → ℕ → ℕ → List ℕ
+put bs k zero v = bs
+put bs k (suc n) v = put (set bs k (v % 256)) (suc k) n (v / 256)
+
+-- An access's size from its opcode's size bits: `w`, `h`, `b` or `dw`.
+abbrev pub size : ℕ → ℕ
+size sz = cond (eqb sz 0) 4 (cond (eqb sz 1) 2 (cond (eqb sz 2) 1 8))
+
+abbrev pub width : ℕ → ℕ
+width opc = size (opc / 8 % 4)
+
+-- `(reg as i64).wrapping_add(off as i64) as u64`
+abbrev pub addr : ℕ → ℕ → ℕ
+addr base off = (base + sext 16 off) % 2 ^ 64
+
+-- `ldx`: dst gets the n bytes at src + off, zero-extended.
+abbrev pub load : Insn → State → Outcome
+load i s =
+  let a = addr (reg s i.src) i.off in
+  let n = width i.opc in
+  let k = find s.mem a n in
+  let r = region s.mem k in
+  cond (ltb k (length s.mem))
+    (Running (record s { regs = set s.regs i.dst (le_bytes r.bytes (a - r.start) n); pc = suc s.pc }))
+    (Faulted (AccessViolation false a n) s)
+
+-- `st` and `stx`: the low n bytes of v go to dst + off, in a region that is writable.
+abbrev pub store : Insn → ℕ → State → Outcome
+store i v s =
+  let a = addr (reg s i.dst) i.off in
+  let n = width i.opc in
+  let k = find s.mem a n in
+  let r = region s.mem k in
+  cond (ltb k (length s.mem) && r.writable)
+    (Running (record s {
+       mem = set s.mem k (record r { bytes = put r.bytes (a - r.start) n v });
+       pc = suc s.pc }))
+    (Faulted (AccessViolation true a n) s)
+
+-- Calls ---------------------------------------------------------------------------------------
+
+-- A call saves the caller's r6 to r9 and r10, and the slot after the call, in a frame. Version 0
+-- has fixed frames: `max_call_depth` is 64, and each call moves r10 up by `stack_frame_size`,
+-- 4096 bytes.
+
+abbrev pub nofunc : Func
+nofunc = record { key = 0; pc = 0 }
+
+abbrev pub func : List Func → ℕ → Func
+func funcs k = get_or funcs k nofunc
+
+-- The first function with this key, or the number of functions if none has it. A loader's
+-- `FunctionRegistry` holds one function per key.
+abbrev pub lookup : List Func → ℕ → ℕ
+lookup [] key = 0
+lookup (f ∷ fs) key = cond (eqb f.key key) 0 (suc (lookup fs key))
+
+-- Keys that strictly ascend, each above k. Not part of the machine: the VM's `Table` checks this
+-- once, and when it holds, a call finds its key by halves, which gives the same `lookup`.
+abbrev pub above : ℕ → List Func → Bool
+above k [] = true
+above k (f ∷ fs) = ltb k f.key && above f.key fs
+
+abbrev pub ascending : List Func → Bool
+ascending [] = true
+ascending (f ∷ fs) = above f.key fs
+
+-- `push_frame`: the frame goes on first, and the 64th one faults, so a fault leaves 64 frames.
+abbrev pub push : State → Outcome
+push s =
+  let t = record s {
+    frames = s.frames ++ [ record { r6 = reg s 6; r7 = reg s 7; r8 = reg s 8; r9 = reg s 9;
+                                    fp = reg s 10; ret = suc s.pc } ] } in
+  cond (eqb (length t.frames) 64) (Faulted CallDepthExceeded t)
+    (Running (record t { regs = set s.regs 10 ((reg s 10 + 4096) % 2 ^ 64) }))
+
+-- A call to slot t: push a frame, then check that t is in the program, as `check_pc!` does.
+abbrev pub call_to : List ℕ → ℕ → State → Outcome
+call_to prog t s = elim (push s) [
+    Running u ↦ cond (leb (8 * suc t) (length prog)) (Running (record u { pc = t }))
+                  (Faulted CallOutsideTextSegment u)
+  | Exited r u ↦ Exited r u
+  | Faulted f u ↦ Faulted f u ]
+
+abbrev pub noframe : Frame
+noframe = record { r6 = 0; r7 = 0; r8 = 0; r9 = 0; fp = 0; ret = 0 }
+
+-- `exit`: with no frame the program ends. Otherwise the innermost call returns, and gets back
+-- the caller's r6 to r9 and r10.
+abbrev pub ret : State → Outcome
+ret s =
+  let f = get_or s.frames (length s.frames - 1) noframe in
+  cond (eqb (length s.frames) 0) (Exited (reg s 0) s)
+    (Running (record s {
+       regs = set (set (set (set (set s.regs 6 f.r6) 7 f.r7) 8 f.r8) 9 f.r9) 10 f.fp;
+       frames = take (length s.frames - 1) s.frames;
+       pc = f.ret }))
+
+-- A version 3 call goes to slot pc + 1 + imm, with imm a signed 32-bit number,
+-- `(next_pc as i64).saturating_add(imm)`, if that slot is in the program (`is_pc_in_program`).
+abbrev pub rel : ℕ → ℕ → ℕ
+rel pc imm = cond (ltb imm (2 ^ 31)) (pc + 1 + imm) (pc + 1 - (2 ^ 32 - imm))
+
+abbrev pub rel_ok : List ℕ → ℕ → ℕ → Bool
+rel_ok prog pc imm = (ltb imm (2 ^ 31) || leb (2 ^ 32 - imm) (pc + 1)) && leb (8 * suc (rel pc imm)) (length prog)
+
+-- SHA-256 -------------------------------------------------------------------------------------
+
+-- FIPS 180-4 on a list of bytes, as `sol_sha256` computes it. The word functions are those of
+-- Rattle's own `Sha256.antt` (logic/semantics/denotation), on numbers below 2 ^ 32.
+
+abbrev pub add32 : ℕ → ℕ → ℕ
+add32 x y = (x + y) % 2 ^ 32
+
+-- ROTR: the two parts share no bits, so their sum is their OR. This is `rotate_right` of
+-- Rattle's Numbers/Bits.antt, for words of 32 bits.
+abbrev pub rotr32 : ℕ → ℕ → ℕ
+rotr32 x n = (x * 2 ^ (32 - n % 32) + x / 2 ^ (n % 32)) % 2 ^ 32
+
+abbrev pub not32 : ℕ → ℕ
+not32 x = 2 ^ 32 - 1 - x
+
+-- The six functions of section 4.1.2.
+abbrev pub ch : ℕ → ℕ → ℕ → ℕ
+ch x y z = bit_xor (bit_and x y) (bit_and (not32 x) z)
+
+abbrev pub maj : ℕ → ℕ → ℕ → ℕ
+maj x y z = bit_xor (bit_xor (bit_and x y) (bit_and x z)) (bit_and y z)
+
+abbrev pub big_sigma0 : ℕ → ℕ
+big_sigma0 x = bit_xor (bit_xor (rotr32 x 2) (rotr32 x 13)) (rotr32 x 22)
+
+abbrev pub big_sigma1 : ℕ → ℕ
+big_sigma1 x = bit_xor (bit_xor (rotr32 x 6) (rotr32 x 11)) (rotr32 x 25)
+
+abbrev pub small_sigma0 : ℕ → ℕ
+small_sigma0 x = bit_xor (bit_xor (rotr32 x 7) (rotr32 x 18)) (x / 2 ^ 3)
+
+abbrev pub small_sigma1 : ℕ → ℕ
+small_sigma1 x = bit_xor (bit_xor (rotr32 x 17) (rotr32 x 19)) (x / 2 ^ 10)
+
+abbrev pub word : List ℕ → ℕ → ℕ
+word xs i = get_or xs i 0
+
+-- The round constants of section 4.2.2 and the first hash value of section 5.3.3.
+abbrev pub kconst : List ℕ
+kconst = [ 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+           0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+           0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+           0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+           0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+           0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+           0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+           0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+           0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+           0xc67178f2 ]
+
+abbrev pub hinit : List ℕ
+hinit = [ 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+          0x5be0cd19 ]
+
+-- One round of section 6.2.2, step 3. `v` is the working variables a to h, and `kw` is the
+-- round's constant plus its word of the schedule.
+abbrev pub round : List ℕ → ℕ → List ℕ
+round v kw =
+  let a = word v 0 in let b = word v 1 in let c = word v 2 in let d = word v 3 in
+  let e = word v 4 in let f = word v 5 in let g = word v 6 in let h = word v 7 in
+  let t1 = add32 (add32 (add32 h (big_sigma1 e)) (ch e f g)) kw in
+  let t2 = add32 (big_sigma0 a) (maj a b c) in
+  [ add32 t1 t2, a, b, c, add32 d t1, e, f, g ]
+
+-- The big-endian word at byte k.
+abbrev pub be32 : List ℕ → ℕ → ℕ
+be32 m k = byte_at m k * 2 ^ 24 + byte_at m (k + 1) * 2 ^ 16 + byte_at m (k + 2) * 2 ^ 8 + byte_at m (k + 3)
+
+-- A schedule word after the first 16, from those 2, 7, 15 and 16 before it.
+abbrev pub next_word : List ℕ → ℕ
+next_word w =
+  add32 (add32 (add32 (small_sigma1 (word w (length w - 2))) (word w (length w - 7)))
+               (small_sigma0 (word w (length w - 15))))
+        (word w (length w - 16))
+
+-- Section 6.2.2, step 1: n more words of the schedule `w` for the block at byte k of m.
+abbrev pub sched : List ℕ → ℕ → List ℕ → ℕ → List ℕ
+sched m k w zero = w
+sched m k w (suc n) =
+  sched m k (w ++ [ cond (ltb (length w) 16) (be32 m (k + 4 * length w)) (next_word w) ]) n
+
+-- Steps 2 to 4: n rounds from round t on, with the schedule w.
+abbrev pub rounds_from : List ℕ → ℕ → ℕ → List ℕ → List ℕ
+rounds_from w t zero v = v
+rounds_from w t (suc n) v = rounds_from w (suc t) n (round v (add32 (word kconst t) (word w t)))
+
+-- The hash value after the block at byte k of m.
+unfoldable pub compress : List ℕ → List ℕ → ℕ → List ℕ
+compress h m k =
+  let v = rounds_from (sched m k [] 64) 0 64 h in
+  [ add32 (word h 0) (word v 0), add32 (word h 1) (word v 1), add32 (word h 2) (word v 2),
+    add32 (word h 3) (word v 3), add32 (word h 4) (word v 4), add32 (word h 5) (word v 5),
+    add32 (word h 6) (word v 6), add32 (word h 7) (word v 7) ]
+
+-- n blocks of m from block b on.
+abbrev pub blocks_from : List ℕ → ℕ → ℕ → List ℕ → List ℕ
+blocks_from m b zero h = h
+blocks_from m b (suc n) h = blocks_from m (suc b) n (compress h m (64 * b))
+
+abbrev pub zeros_onto : List ℕ → ℕ → List ℕ
+zeros_onto p zero = p
+zeros_onto p (suc n) = zeros_onto (p ++ [ 0 ]) n
+
+-- The big-endian bytes of a 64-bit number.
+abbrev pub be64 : ℕ → List ℕ
+be64 x = [ x / 2 ^ 56 % 256, x / 2 ^ 48 % 256, x / 2 ^ 40 % 256, x / 2 ^ 32 % 256,
+           x / 2 ^ 24 % 256, x / 2 ^ 16 % 256, x / 2 ^ 8 % 256, x % 256 ]
+
+-- Section 5.1.1: a 1 bit, zeros up to 56 bytes past a multiple of 64, and the length in bits.
+unfoldable pub pad : List ℕ → List ℕ
+pad m = zeros_onto (m ++ [ 128 ]) ((119 - length m % 64) % 64) ++ be64 (8 * length m % 2 ^ 64)
+
+-- Section 6.2.2's last step: the eight words, big-endian.
+abbrev pub digest : List ℕ → List ℕ
+digest h =
+  [ word h 0 / 2 ^ 24 % 256, word h 0 / 2 ^ 16 % 256, word h 0 / 2 ^ 8 % 256, word h 0 % 256,
+    word h 1 / 2 ^ 24 % 256, word h 1 / 2 ^ 16 % 256, word h 1 / 2 ^ 8 % 256, word h 1 % 256,
+    word h 2 / 2 ^ 24 % 256, word h 2 / 2 ^ 16 % 256, word h 2 / 2 ^ 8 % 256, word h 2 % 256,
+    word h 3 / 2 ^ 24 % 256, word h 3 / 2 ^ 16 % 256, word h 3 / 2 ^ 8 % 256, word h 3 % 256,
+    word h 4 / 2 ^ 24 % 256, word h 4 / 2 ^ 16 % 256, word h 4 / 2 ^ 8 % 256, word h 4 % 256,
+    word h 5 / 2 ^ 24 % 256, word h 5 / 2 ^ 16 % 256, word h 5 / 2 ^ 8 % 256, word h 5 % 256,
+    word h 6 / 2 ^ 24 % 256, word h 6 / 2 ^ 16 % 256, word h 6 / 2 ^ 8 % 256, word h 6 % 256,
+    word h 7 / 2 ^ 24 % 256, word h 7 / 2 ^ 16 % 256, word h 7 / 2 ^ 8 % 256, word h 7 % 256 ]
+
+unfoldable pub sha256 : List ℕ → List ℕ
+sha256 m = digest (blocks_from (pad m) 0 (length (pad m) / 64) hinit)
+
+-- System calls --------------------------------------------------------------------------------
+
+-- Written from Agave 4.3.2's solana-syscalls (Apache-2.0): lib.rs, logging.rs and mem_ops.rs,
+-- with the costs of solana-program-runtime's `SVMTransactionExecutionCost::default`. A syscall
+-- is a `call` whose `imm` is a key that the loader registered: the murmur3 hash of its name.
+-- `sys` lists those keys. The ones below have their rules here; any other registered one stops
+-- the run with `NotModeled`, where this spec says nothing.
+--
+-- A syscall's units go on the same meter as instructions, so `used` counts both. Agave checks
+-- alignment on the host, which keeps each region aligned to 16, so the offset into the region
+-- stands for the host address. It checks alignment for every loader but the deprecated one.
+
+abbrev pub k_abort : ℕ
+k_abort = 3069975057
+
+abbrev pub k_panic : ℕ
+k_panic = 1751159739
+
+abbrev pub k_log : ℕ
+k_log = 544561597
+
+abbrev pub k_log64 : ℕ
+k_log64 = 1546269048
+
+abbrev pub k_units : ℕ
+k_units = 1387942038
+
+abbrev pub k_pubkey : ℕ
+k_pubkey = 2129692874
+
+abbrev pub k_memcpy : ℕ
+k_memcpy = 1904002211
+
+abbrev pub k_memmove : ℕ
+k_memmove = 1128493560
+
+abbrev pub k_memset : ℕ
+k_memset = 930151202
+
+abbrev pub k_memcmp : ℕ
+k_memcmp = 1608310321
+
+abbrev pub k_sha256 : ℕ
+k_sha256 = 301243782
+
+-- The position of a key in the list, or its length if the key isn't there.
+abbrev pub index : List ℕ → ℕ → ℕ
+index [] key = 0
+index (k ∷ ks) key = cond (eqb k key) 0 (suc (index ks key))
+
+abbrev pub maxn : ℕ → ℕ → ℕ
+maxn a b = cond (leb a b) b a
+
+-- Continues a running state, and passes a stop on.
+abbrev pub then : Outcome → (State → Outcome) → Outcome
+then (Running u) k = k u
+then (Exited r u) k = Exited r u
+then (Faulted f u) k = Faulted f u
+
+-- `consume_checked`: c more units, or all that are left and a fault.
+abbrev pub charge : ℕ → ℕ → State → Outcome
+charge budget c s =
+  cond (leb (s.used + c) budget) (Running (record s { used = s.used + c }))
+    (Faulted BudgetExceeded (record s { used = budget }))
+
+-- out, then n bytes of bs from k on.
+abbrev pub bytes_onto : List ℕ → List ℕ → ℕ → ℕ → List ℕ
+bytes_onto out bs k zero = out
+bytes_onto out bs k (suc n) = bytes_onto (out ++ [ byte_at bs k ]) bs (suc k) n
+
+-- n copies of c written into bs from k on.
+abbrev pub fill_onto : List ℕ → ℕ → ℕ → ℕ → List ℕ
+fill_onto bs k zero c = bs
+fill_onto bs k (suc n) c = fill_onto (set bs k c) (suc k) n c
+
+-- `ds` written into bs from k on.
+abbrev pub put_all : List ℕ → ℕ → List ℕ → List ℕ
+put_all bs k [] = bs
+put_all bs k (x ∷ xs) = put_all (set bs k x) (suc k) xs
+
+-- `translate_slice::<u8>` for a load of n bytes at a: the region that holds them, or why not.
+-- No region is needed for none.
+abbrev pub map_load : List Region → ℕ → ℕ → Mapped
+map_load mem a n =
+  cond (eqb n 0) (At 0)
+    (cond (leb (2 ^ 63) n) (Refused InvalidLength)
+      (cond (ltb (find mem a n) (length mem)) (At (find mem a n))
+        (Refused (SyscallAccessViolation false a n))))
+
+-- For a store, `touch_slice_mut` maps the bytes first, so a miss comes before the length check.
+abbrev pub map_store : List Region → ℕ → ℕ → Mapped
+map_store mem a n =
+  cond (eqb n 0) (At 0)
+    (cond (ltb (find mem a n) (length mem) && (region mem (find mem a n)).writable)
+      (cond (leb (2 ^ 63) n) (Refused InvalidLength) (At (find mem a n)))
+      (Refused (SyscallAccessViolation true a n)))
+
+-- out, then the n bytes at a, in region k.
+abbrev pub read_onto : List ℕ → List Region → ℕ → ℕ → ℕ → List ℕ
+read_onto out mem k a n = bytes_onto out (region mem k).bytes (a - (region mem k).start) n
+
+-- The n bytes at a, in region k.
+abbrev pub read : List Region → ℕ → ℕ → ℕ → List ℕ
+read mem k a n = read_onto [] mem k a n
+
+-- `ds` written at a, in region k.
+abbrev pub write : List Region → ℕ → ℕ → List ℕ → List Region
+write mem k a ds =
+  set mem k (record (region mem k) {
+    bytes = put_all (region mem k).bytes (a - (region mem k).start) ds })
+
+-- n copies of c written at a, in region k.
+abbrev pub fill : List Region → ℕ → ℕ → ℕ → ℕ → List Region
+fill mem k a n c =
+  set mem k (record (region mem k) {
+    bytes = fill_onto (region mem k).bytes (a - (region mem k).start) n c })
+
+-- `abort`
+abbrev pub sys_abort : State → Outcome
+sys_abort s = Faulted Aborted s
+
+-- `sol_panic_(file, len, line, column)`: len units, then the file name, which must be UTF-8.
+abbrev pub sys_panic : ℕ → State → Outcome
+sys_panic budget s = then (charge budget (reg s 2) s) (λ u.
+  elim (map_load u.mem (reg s 1) (reg s 2)) [
+      At k ↦ cond (is_utf8 (read u.mem k (reg s 1) (reg s 2))) (Faulted Panicked u)
+               (Faulted InvalidString u)
+    | Refused f ↦ Faulted f u ])
+
+-- `sol_log_(addr, len)`: max(100, len) units, then the text, which must be UTF-8.
+abbrev pub sys_log : ℕ → State → Outcome
+sys_log budget s = then (charge budget (maxn 100 (reg s 2)) s) (λ u.
+  elim (map_load u.mem (reg s 1) (reg s 2)) [
+      At k ↦ cond (is_utf8 (read u.mem k (reg s 1) (reg s 2)))
+               (Running (record u { log = u.log ++ [ LogText (read u.mem k (reg s 1) (reg s 2)) ] }))
+               (Faulted InvalidString u)
+    | Refused f ↦ Faulted f u ])
+
+-- `sol_log_64_`: r1 to r5, for 100 units.
+abbrev pub sys_log64 : ℕ → State → Outcome
+sys_log64 budget s = then (charge budget 100 s) (λ u.
+  Running (record u { log = u.log ++ [ LogWords (reg s 1) (reg s 2) (reg s 3) (reg s 4) (reg s 5) ] }))
+
+-- `sol_log_compute_units_`: the units left after its own 100.
+abbrev pub sys_units : ℕ → State → Outcome
+sys_units budget s = then (charge budget 100 s) (λ u.
+  Running (record u { log = u.log ++ [ LogUnits (budget - u.used) ] }))
+
+-- `sol_log_pubkey`: the 32 bytes at r1, for 100 units.
+abbrev pub sys_pubkey : ℕ → State → Outcome
+sys_pubkey budget s = then (charge budget 100 s) (λ u.
+  cond (ltb (find u.mem (reg s 1) 32) (length u.mem))
+    (Running (record u { log = u.log ++ [ LogKey (read u.mem (find u.mem (reg s 1) 32) (reg s 1) 32) ] }))
+    (Faulted (SyscallAccessViolation false (reg s 1) 32) u))
+
+-- A memory syscall costs max(10, n / 250) units.
+abbrev pub mem_cost : ℕ → ℕ
+mem_cost n = maxn 10 (n / 250)
+
+-- `memmove`: the destination is mapped for a store first, then the source for a load. All the
+-- source is read before any of it is written.
+abbrev pub move : State → ℕ → ℕ → ℕ → Outcome
+move s dst src n =
+  cond (eqb n 0) (Running s)
+    (elim (map_store s.mem dst n) [
+        At kd ↦ elim (map_load s.mem src n) [
+            At ks ↦ Running (record s { mem = write s.mem kd dst (read s.mem ks src n) })
+          | Refused f ↦ Faulted f s ]
+      | Refused f ↦ Faulted f s ])
+
+-- `is_nonoverlapping(src, n, dst, n)`
+abbrev pub apart : ℕ → ℕ → ℕ → Bool
+apart src dst n = cond (ltb dst src) (leb n (src - dst)) (leb n (dst - src))
+
+-- `sol_memcpy_(dst, src, n)`: as `memmove`, once the two are known not to overlap.
+abbrev pub sys_memcpy : ℕ → State → Outcome
+sys_memcpy budget s = then (charge budget (mem_cost (reg s 3)) s) (λ u.
+  cond (apart (reg s 2) (reg s 1) (reg s 3)) (move u (reg s 1) (reg s 2) (reg s 3))
+    (Faulted CopyOverlapping u))
+
+-- `sol_memmove_(dst, src, n)`
+abbrev pub sys_memmove : ℕ → State → Outcome
+sys_memmove budget s = then (charge budget (mem_cost (reg s 3)) s) (λ u.
+  move u (reg s 1) (reg s 2) (reg s 3))
+
+-- `sol_memset_(dst, c, n)`: n copies of c's low byte.
+abbrev pub sys_memset : ℕ → State → Outcome
+sys_memset budget s = then (charge budget (mem_cost (reg s 3)) s) (λ u.
+  cond (eqb (reg s 3) 0) (Running u)
+    (elim (map_store u.mem (reg s 1) (reg s 3)) [
+        At k ↦ Running (record u { mem = fill u.mem k (reg s 1) (reg s 3) (reg s 2 % 256) })
+      | Refused f ↦ Faulted f u ]))
+
+-- The first difference between two lists of bytes, as an i32's bits, or 0.
+abbrev pub diff : List ℕ → List ℕ → ℕ
+diff [] ys = 0
+diff (x ∷ xs) [] = 0
+diff (x ∷ xs) (y ∷ ys) = cond (eqb x y) (diff xs ys) ((x + 2 ^ 32 - y) % 2 ^ 32)
+
+-- The four little-endian bytes of a 32-bit number.
+abbrev pub le4 : ℕ → List ℕ
+le4 d = [ d % 256, d / 256 % 256, d / 256 / 256 % 256, d / 256 / 256 / 256 % 256 ]
+
+-- `sol_memcmp_(s1, s2, n, result)`: the i32 goes to `result`, which must be aligned to 4.
+abbrev pub sys_memcmp : ℕ → State → Outcome
+sys_memcmp budget s = then (charge budget (mem_cost (reg s 3)) s) (λ u.
+  elim (map_load u.mem (reg s 1) (reg s 3)) [
+      At ka ↦ elim (map_load u.mem (reg s 2) (reg s 3)) [
+          At kb ↦ elim (map_store u.mem (reg s 4) 4) [
+              At ko ↦ cond (eqb ((reg s 4 - (region u.mem ko).start) % 4) 0)
+                  (Running (record u { mem = write u.mem ko (reg s 4)
+                     (le4 (diff (read u.mem ka (reg s 1) (reg s 3)) (read u.mem kb (reg s 2) (reg s 3)))) }))
+                  (Faulted UnalignedPointer u)
+            | Refused f ↦ Faulted f u ]
+        | Refused f ↦ Faulted f u ]
+    | Refused f ↦ Faulted f u ])
+
+-- The slices of a `sol_sha256` call from the next one on. Each is a little-endian pointer and
+-- length at offset o of `table`. It is mapped, then charged max(10, len / 2) units, then added
+-- to `msg`. `used` is the meter.
+abbrev pub gather : ℕ → List Region → List ℕ → ℕ → ℕ → ℕ → List ℕ → Gather
+gather budget mem table o zero used msg = Gathered used msg
+gather budget mem table o (suc n) used msg =
+  let p = le_bytes table o 8 in
+  let len = le_bytes table (o + 8) 8 in
+  elim (map_load mem p len) [
+      At k ↦ cond (leb (used + maxn 10 (len / 2)) budget)
+               (gather budget mem table (o + 16) n (used + maxn 10 (len / 2)) (read_onto msg mem k p len))
+               (Stopped BudgetExceeded budget)
+    | Refused f ↦ Stopped f used ]
+
+-- `sol_sha256(vals, count, result)`: at most 20,000 slices, 85 units, then the 32 bytes of the
+-- result are mapped for a store, then the table of slices (16 bytes each, aligned to 8) for a
+-- load, and each slice is hashed in turn.
+abbrev pub sys_sha256 : ℕ → State → Outcome
+sys_sha256 budget s =
+  let vals = reg s 1 in let count = reg s 2 in let out = reg s 3 in
+  cond (ltb 20000 count) (Faulted TooManySlices (record s { log = s.log ++ [ LogSlices count ] }))
+    (then (charge budget 85 s) (λ u.
+      elim (map_store u.mem out 32) [
+          At ko ↦ cond (eqb count 0) (Running (record u { mem = write u.mem ko out (sha256 []) }))
+            (elim (map_load u.mem vals (16 * count)) [
+                At kv ↦ cond (eqb ((vals - (region u.mem kv).start) % 8) 0)
+                    (elim (gather budget u.mem (region u.mem kv).bytes (vals - (region u.mem kv).start) count u.used []) [
+                        Gathered used msg ↦ Running (record u { used = used; mem = write u.mem ko out (sha256 msg) })
+                      | Stopped f used ↦ Faulted f (record u { used = used }) ])
+                    (Faulted UnalignedPointer u)
+              | Refused f ↦ Faulted f u ])
+        | Refused f ↦ Faulted f u ]))
+
+-- The syscall with this key. Each one that returns gives r0 = 0.
+unfoldable pub syscall : ℕ → ℕ → State → Outcome
+syscall budget key s =
+  cond (eqb key k_abort) (sys_abort s)
+  (cond (eqb key k_panic) (sys_panic budget s)
+  (cond (eqb key k_log) (sys_log budget s)
+  (cond (eqb key k_log64) (sys_log64 budget s)
+  (cond (eqb key k_units) (sys_units budget s)
+  (cond (eqb key k_pubkey) (sys_pubkey budget s)
+  (cond (eqb key k_memcpy) (sys_memcpy budget s)
+  (cond (eqb key k_memmove) (sys_memmove budget s)
+  (cond (eqb key k_memset) (sys_memset budget s)
+  (cond (eqb key k_memcmp) (sys_memcmp budget s)
+  (cond (eqb key k_sha256) (sys_sha256 budget s)
+    (Faulted (NotModeled key) s)))))))))))
+
+-- After a syscall returns, a function with the same key is called too, as `Interpreter::step`
+-- does in version 0. Otherwise the next slot runs.
+abbrev pub after : List ℕ → List Func → ℕ → State → Outcome
+after prog funcs key u =
+  cond (ltb (lookup funcs key) (length funcs)) (call_to prog (func funcs (lookup funcs key)).pc u)
+    (Running (record u { pc = suc u.pc }))
+
+-- `call` in version 3: with src 0 a syscall, by its key, which then goes on to the next slot;
+-- with src 1 a call to slot pc + 1 + imm, if the program has it. Anything else is unsupported.
+-- The table of functions plays no part.
+abbrev pub call3 : List ℕ → List ℕ → ℕ → Insn → State → Outcome
+call3 prog sys budget i s =
+  cond (eqb i.src 0 && ltb (index sys i.imm) (length sys))
+    (then (syscall budget i.imm s) (λ u. Running (record u { regs = set u.regs 0 0; pc = suc s.pc })))
+    (cond (eqb i.src 1 && rel_ok prog s.pc i.imm) (call_to prog (rel s.pc i.imm) s)
+      (Faulted UnsupportedInstruction s))
+
+-- One instruction, after it has been counted. `v3` picks version 3 over version 0, `text` is the
+-- address of the program's first slot, `funcs` the loader's table of functions, `sys` its
+-- syscalls' keys, and `budget` the units that the run may use.
+abbrev pub execute : Bool → List ℕ → ℕ → List Func → List ℕ → ℕ → Insn → State → Outcome
+execute v3 prog text funcs sys budget i s = elim (decode v3 i.opc) [
+    Alu32 op x ↦ apply s i.dst (alu32_op op (reg s i.dst) (cond x (reg s i.src) i.imm))
+  | Alu64 op x ↦ apply s i.dst (alu64_op op (reg s i.dst) (cond x (reg s i.src) (sext 32 i.imm)))
+  | ToLe ↦ apply s i.dst (le_op i.imm (reg s i.dst))
+  | ToBe ↦ apply s i.dst (be_op i.imm (reg s i.dst))
+  | Lddw ↦ Running (record s {
+      regs = set s.regs i.dst (i.imm + (fetch prog (suc s.pc)).imm * 2 ^ 32);
+      pc = suc (suc s.pc) })
+  | Load ↦ load i s
+  -- The immediate is sign-extended to 64 bits, and the store keeps its low bytes.
+  | StoreImm ↦ store i (sext 32 i.imm) s
+  | StoreReg ↦ store i (reg s i.src) s
+  | Jump c x ↦ Running (record s {
+      pc = cond (taken c (reg s i.dst) (cond x (reg s i.src) (sext 32 i.imm))) (target s.pc i.off) (suc s.pc) })
+  -- Version 3: the same tests on the low 32 bits of dst and of the source register or the
+  -- immediate.
+  | Jump32 c x ↦ Running (record s {
+      pc = cond (taken c (low32 c (reg s i.dst)) (low32 c (cond x (reg s i.src) i.imm))) (target s.pc i.off) (suc s.pc) })
+  -- Version 0: a syscall first, then the program's own function with that key. A syscall that
+  -- returns sets r0 to 0 and leaves the slot as it was.
+  | CallImm ↦ cond v3 (call3 prog sys budget i s)
+      (cond (ltb (index sys i.imm) (length sys))
+        (then (syscall budget i.imm s) (λ u. after prog funcs i.imm (record u { regs = set u.regs 0 0; pc = s.pc })))
+        (cond (ltb (lookup funcs i.imm) (length funcs))
+          (call_to prog (func funcs (lookup funcs i.imm)).pc s) (Faulted UnsupportedInstruction s)))
+  -- The target is an address in the program, from the register that `imm` names in version 0
+  -- and `dst` in version 3, which the verifier keeps below r10. The first slot is at `text`.
+  | CallReg ↦ call_to prog ((reg s (cond v3 i.dst i.imm) + 2 ^ 64 - text % 2 ^ 64) % 2 ^ 64 / 8) s
+  | Exit ↦ ret s
+  | Unknown ↦ Faulted UnsupportedInstruction s ]
+
+-- `Interpreter::step`: check the meter, then the program's end, count the instruction, run it.
+unfoldable pub step : Bool → List ℕ → ℕ → List Func → List ℕ → ℕ → State → Outcome
+step v3 prog text funcs sys budget s =
+  cond (leb budget s.used) (Faulted ExceededMaxInstructions s)
+    (cond (leb (length prog) (8 * s.pc)) (Faulted ExecutionOverrun (record s { used = suc s.used }))
+      (execute v3 prog text funcs sys budget (fetch prog s.pc) (record s { used = suc s.used })))
+
+-- Steps until the program stops. Each step adds at least one unit or stops, so `suc budget`
+-- steps always reach the end, and the clause for zero is never used.
+abbrev pub run_for : Bool → List ℕ → ℕ → List Func → List ℕ → ℕ → ℕ → State → Outcome
+run_for v3 prog text funcs sys budget zero s = Faulted ExceededMaxInstructions s
+run_for v3 prog text funcs sys budget (suc k) s = elim (step v3 prog text funcs sys budget s) [
+    Running t ↦ run_for v3 prog text funcs sys budget k t
+  | Exited r t ↦ Exited r t
+  | Faulted f t ↦ Faulted f t ]
+
+-- A program of version 3 or 0 at address `text`, from slot `entry`, with its functions, the keys
+-- of its syscalls, registers r0 to r10, memory regions and a budget of compute units.
+abbrev pub run : Bool → List ℕ → ℕ → List Func → List ℕ → ℕ → ℕ → List ℕ → List Region → Outcome
+run v3 prog text funcs sys budget entry regs mem =
+  run_for v3 prog text funcs sys budget (suc budget)
+    (record { regs = regs; pc = entry; used = 0; mem = mem; frames = []; log = [] })
+
+-- The verifier ------------------------------------------------------------------------------
+
+-- `check_registers`: src up to r10, dst up to r9, or r10 for a store.
+abbrev pub regs_ok : Insn → Bool → Bool
+regs_ok i store = leb i.src 10 && (leb i.dst 9 || (store && eqb i.dst 10))
+
+-- `check_imm_nonzero` and `check_imm_shift`, for an immediate operand.
+abbrev pub imm_ok : ℕ → AluOp → ℕ → Bool
+imm_ok w Add imm = true
+imm_ok w Sub imm = true
+imm_ok w Mul imm = true
+imm_ok w Div imm = not (eqb imm 0)
+imm_ok w Or imm = true
+imm_ok w And imm = true
+imm_ok w Lsh imm = ltb imm w
+imm_ok w Rsh imm = ltb imm w
+imm_ok w Neg imm = true
+imm_ok w Mod imm = not (eqb imm 0)
+imm_ok w Xor imm = true
+imm_ok w Mov imm = true
+imm_ok w Arsh imm = ltb imm w
+
+abbrev pub endian_ok : ℕ → Bool
+endian_ok w = eqb w 16 || eqb w 32 || eqb w 64
+
+-- `check_jmp_offset`: the target is in the program and isn't the second half of an `lddw`.
+abbrev pub dest_ok : List ℕ → ℕ → ℕ → Bool
+dest_ok prog n t = ltb t n && not (eqb (opc_at prog t) 0)
+
+abbrev pub jump_ok : List ℕ → ℕ → ℕ → ℕ → Bool
+jump_ok prog n pc off =
+  cond (ltb off (2 ^ 15)) (dest_ok prog n (pc + 1 + off))
+    (leb (2 ^ 16 - off) (pc + 1) && dest_ok prog n (pc + 1 - (2 ^ 16 - off)))
+
+-- One slot of a program with n slots. `callx` names its register in `imm` in version 0, and in
+-- `dst` in version 3, which `regs_ok` already keeps below r10.
+unfoldable pub insn_ok : Bool → List ℕ → ℕ → ℕ → Bool
+insn_ok v3 prog n pc = elim (decode v3 ((fetch prog pc).opc)) [
+    Alu32 op x ↦ (x || imm_ok 32 op ((fetch prog pc).imm)) && regs_ok (fetch prog pc) false
+  | Alu64 op x ↦ (x || imm_ok 64 op ((fetch prog pc).imm)) && regs_ok (fetch prog pc) false
+  | ToLe ↦ endian_ok ((fetch prog pc).imm) && regs_ok (fetch prog pc) false
+  | ToBe ↦ endian_ok ((fetch prog pc).imm) && regs_ok (fetch prog pc) false
+  | Lddw ↦ ltb (suc pc) n && eqb (opc_at prog (suc pc)) 0 && regs_ok (fetch prog pc) false
+  | Load ↦ regs_ok (fetch prog pc) false
+  | StoreImm ↦ regs_ok (fetch prog pc) true
+  | StoreReg ↦ regs_ok (fetch prog pc) true
+  | Jump c x ↦ jump_ok prog n pc ((fetch prog pc).off) && regs_ok (fetch prog pc) false
+  | Jump32 c x ↦ jump_ok prog n pc ((fetch prog pc).off) && regs_ok (fetch prog pc) false
+  | CallImm ↦ regs_ok (fetch prog pc) false
+  | CallReg ↦ (v3 || ltb ((fetch prog pc).imm) 10) && regs_ok (fetch prog pc) false
+  | Exit ↦ regs_ok (fetch prog pc) false
+  | Unknown ↦ false ]
+
+-- Walks the slots. `skip` marks the second half of an `lddw`, which isn't checked on its own.
+abbrev pub verify_from : Bool → List ℕ → ℕ → ℕ → ℕ → Bool → Bool
+verify_from v3 prog n zero pc skip = true
+verify_from v3 prog n (suc k) pc skip =
+  cond skip (verify_from v3 prog n k (suc pc) false)
+    (insn_ok v3 prog n pc && verify_from v3 prog n k (suc pc) (eqb (opc_at prog pc) 24))
+
+-- `RequisiteVerifier::verify` for version 0 or 3.
+abbrev pub verify : Bool → List ℕ → Bool
+verify v3 prog =
+  not (eqb (length prog) 0) && eqb (length prog % 8) 0
+    && verify_from v3 prog (length prog / 8) (length prog / 8) 0 false

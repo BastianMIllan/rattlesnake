@@ -1,0 +1,438 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Small programs, run by the spec when this file is checked. Each one pins down a rule that is
+-- easy to get wrong. The expected values follow anza-xyz/sbpf's interpreter for V0 and V3.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Rattle.vm.specs.Spec use run, sha256, syscall, verify
+from Rattle.vm.types use
+    AccessViolation, Aborted, BudgetExceeded, CallDepthExceeded, CallOutsideTextSegment, DivideByZero, ExceededMaxInstructions,
+    ExecutionOverrun, Exited, Fault, Faulted, Func, UnsupportedInstruction,
+    Outcome, Region, Running
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- One 8-byte slot: opcode, registers, offset and immediate, the last two as raw unsigned bits.
+abbrev ins : ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+ins opc d s off imm =
+  [ opc, d + 16 * s, off % 256, off / 256 % 256,
+    imm % 256, imm / 256 % 256, imm / 65536 % 256, imm / 16777216 % 256 ]
+
+abbrev zeros : List ℕ
+zeros = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+-- How a run ended, without its last state: r0 or the fault, and the instructions used.
+pub data Brief : Type 0 where
+  exited : ℕ → ℕ → Brief
+  faulted : Fault → ℕ → Brief
+  running : Brief
+
+abbrev pub brief : Outcome → Brief
+brief o = elim o [ Running s ↦ running | Exited r s ↦ exited r s.used | Faulted f s ↦ faulted f s.used ]
+
+abbrev pub memory : Outcome → List Region
+memory o = elim o [ Running s ↦ s.mem | Exited r s ↦ s.mem | Faulted f s ↦ s.mem ]
+
+abbrev go : List ℕ → Brief
+go prog = brief (run false prog 4294967296 [] [] 100 0 zeros [])
+
+-- Opcodes used below.
+abbrev EXIT : ℕ
+EXIT = 149
+
+abbrev MOV64_IMM : ℕ
+MOV64_IMM = 183
+
+-- mov64 r0, 42; exit
+pub mov-exit : go (ins MOV64_IMM 0 0 0 42 ++ ins EXIT 0 0 0 0) ≡ exited 42 2
+unfolding Rattle.vm.specs.Spec.step
+mov-exit = refl
+
+-- add32 sign-extends its result in V0: 0x7fffffff + 1 is 0xffffffff80000000.
+pub add32-sign-extends :
+  go (ins MOV64_IMM 0 0 0 2147483647 ++ ins 4 0 0 0 1 ++ ins EXIT 0 0 0 0)
+    ≡ exited 18446744071562067968 3
+unfolding Rattle.vm.specs.Spec.step
+add32-sign-extends = refl
+
+-- mov32 zero-extends: mov32 r0, 0xffffffff gives 0x00000000ffffffff.
+pub mov32-zero-extends : go (ins 180 0 0 0 4294967295 ++ ins EXIT 0 0 0 0) ≡ exited 4294967295 2
+unfolding Rattle.vm.specs.Spec.step
+mov32-zero-extends = refl
+
+-- mov64 sign-extends its immediate: mov64 r0, -1 gives 0xffffffffffffffff.
+pub mov64-sign-extends : go (ins MOV64_IMM 0 0 0 4294967295 ++ ins EXIT 0 0 0 0) ≡ exited 18446744073709551615 2
+unfolding Rattle.vm.specs.Spec.step
+mov64-sign-extends = refl
+
+-- div64 r0, r1 with r1 = 0 faults, and the faulting instruction counts.
+pub div-by-zero :
+  go (ins MOV64_IMM 1 0 0 0 ++ ins MOV64_IMM 0 0 0 5 ++ ins 63 0 1 0 0 ++ ins EXIT 0 0 0 0)
+    ≡ faulted DivideByZero 3
+unfolding Rattle.vm.specs.Spec.step
+div-by-zero = refl
+
+-- ja -1 loops until the budget of 100 runs out.
+pub loop-runs-out : go (ins 5 0 0 65535 0) ≡ faulted ExceededMaxInstructions 100
+unfolding Rattle.vm.specs.Spec.step
+loop-runs-out = refl
+
+-- Running past the last slot is an overrun, counted like an instruction.
+pub falls-off-the-end : go (ins MOV64_IMM 0 0 0 1) ≡ faulted ExecutionOverrun 2
+unfolding Rattle.vm.specs.Spec.step
+falls-off-the-end = refl
+
+-- lddw r0, 0x1122334455667788 takes two slots and counts once.
+pub lddw-joins-halves : go (ins 24 0 0 0 1432778632 ++ ins 0 0 0 0 287454020 ++ ins EXIT 0 0 0 0) ≡ exited 1234605616436508552 2
+unfolding Rattle.vm.specs.Spec.step
+lddw-joins-halves = refl
+
+-- jsgt r0, -1 is taken for r0 = 5, so the mov is skipped.
+pub signed-jump :
+  go (ins MOV64_IMM 0 0 0 5 ++ ins 101 0 0 1 4294967295 ++ ins MOV64_IMM 0 0 0 0 ++ ins EXIT 0 0 0 0)
+    ≡ exited 5 3
+unfolding Rattle.vm.specs.Spec.step
+signed-jump = refl
+
+-- jgt r0, -1 compares with 0xffffffffffffffff unsigned, so it isn't taken.
+pub unsigned-jump :
+  go (ins MOV64_IMM 0 0 0 5 ++ ins 37 0 0 1 4294967295 ++ ins MOV64_IMM 0 0 0 0 ++ ins EXIT 0 0 0 0)
+    ≡ exited 0 4
+unfolding Rattle.vm.specs.Spec.step
+unsigned-jump = refl
+
+-- arsh64 keeps the sign: -16 >> 2 is -4.
+pub arsh64-keeps-sign : go (ins MOV64_IMM 0 0 0 4294967280 ++ ins 199 0 0 0 2 ++ ins EXIT 0 0 0 0) ≡ exited 18446744073709551612 3
+unfolding Rattle.vm.specs.Spec.step
+arsh64-keeps-sign = refl
+
+-- be16 swaps the low two bytes: 0x1234 becomes 0x3412.
+pub be16-swaps : go (ins MOV64_IMM 0 0 0 4660 ++ ins 220 0 0 0 16 ++ ins EXIT 0 0 0 0) ≡ exited 13330 3
+unfolding Rattle.vm.specs.Spec.step
+be16-swaps = refl
+
+-- neg32 zero-extends in V0: -1 as 32 bits is 0xffffffff.
+pub neg32-zero-extends : go (ins MOV64_IMM 0 0 0 1 ++ ins 132 0 0 0 0 ++ ins EXIT 0 0 0 0) ≡ exited 4294967295 3
+unfolding Rattle.vm.specs.Spec.step
+neg32-zero-extends = refl
+
+-- Memory --------------------------------------------------------------------------------------
+
+-- 8 writable bytes at 0x2_0000_0000, where the stack starts, and 4 read-only ones at 0x1_0000_0000.
+abbrev stack : Region
+stack = record { start = 8589934592; bytes = [ 0, 0, 0, 0, 0, 0, 0, 0 ]; writable = true }
+
+abbrev code : Region
+code = record { start = 4294967296; bytes = [ 1, 2, 3, 4 ]; writable = false }
+
+abbrev with_memory : List ℕ → Outcome
+with_memory prog = run false prog 4294967296 [] [] 100 0 zeros [ code, stack ]
+
+-- lddw r1, 0x2_0000_0000; mov64 r2, 0x11223344; stxw [r1+2], r2; ldxh r0, [r1+3]; exit
+abbrev store_then_load : List ℕ
+store_then_load =
+  ins 24 1 0 0 0 ++ ins 0 0 0 0 2 ++ ins MOV64_IMM 2 0 0 287454020 ++ ins 99 1 2 2 0
+    ++ ins 105 0 1 3 0 ++ ins EXIT 0 0 0 0
+
+-- The word lands little-endian at bytes 2 to 5, and the halfword at 3 reads 0x2233 back.
+pub store-then-load : brief (with_memory store_then_load) ≡ exited 8755 5
+unfolding Rattle.vm.specs.Spec.step
+store-then-load = refl
+
+pub store-leaves-memory :
+  memory (with_memory store_then_load)
+    ≡ [ code, record { start = 8589934592; bytes = [ 0, 0, 68, 51, 34, 17, 0, 0 ]; writable = true } ]
+unfolding Rattle.vm.specs.Spec.step
+store-leaves-memory = refl
+
+-- lddw r1, 0x1_0000_0000; stb [r1+0], 7: the region is read-only.
+pub store-to-code-faults :
+  brief (with_memory (ins 24 1 0 0 0 ++ ins 0 0 0 0 1 ++ ins 114 1 0 0 7 ++ ins EXIT 0 0 0 0))
+    ≡ faulted (AccessViolation true 4294967296 1) 2
+unfolding Rattle.vm.specs.Spec.step
+store-to-code-faults = refl
+
+-- lddw r1, 0x1_0000_0000; ldxw r0, [r1+0]: reading code is fine.
+pub load-from-code :
+  brief (with_memory (ins 24 1 0 0 0 ++ ins 0 0 0 0 1 ++ ins 97 0 1 0 0 ++ ins EXIT 0 0 0 0))
+    ≡ exited 67305985 3
+unfolding Rattle.vm.specs.Spec.step
+load-from-code = refl
+
+-- lddw r1, 0x2_0000_0000; ldxdw r0, [r1+4]: bytes 4 to 11 run past the 8-byte region.
+pub load-past-the-end :
+  brief (with_memory (ins 24 1 0 0 0 ++ ins 0 0 0 0 2 ++ ins 121 0 1 4 0 ++ ins EXIT 0 0 0 0))
+    ≡ faulted (AccessViolation false 8589934596 8) 2
+unfolding Rattle.vm.specs.Spec.step
+load-past-the-end = refl
+
+-- A negative offset: lddw r1, 0x2_0000_0008; stb [r1-1], 9 writes the stack's last byte.
+pub negative-offset :
+  memory (with_memory (ins 24 1 0 0 8 ++ ins 0 0 0 0 2 ++ ins 114 1 0 65535 9 ++ ins EXIT 0 0 0 0))
+    ≡ [ code, record { start = 8589934592; bytes = [ 0, 0, 0, 0, 0, 0, 0, 9 ]; writable = true } ]
+unfolding Rattle.vm.specs.Spec.step
+negative-offset = refl
+
+-- Calls ---------------------------------------------------------------------------------------
+
+-- One function, with key 7, at slot 4.
+abbrev calling : List ℕ → Brief
+calling prog = brief (run false prog 4294967296 [ record { key = 7; pc = 4 } ] [] 100 0 zeros [])
+
+-- mov64 r6, 5; call 7; add64 r0, r6; exit. At slot 4: mov64 r0, 42; mov64 r6, 9; exit.
+-- The function's r6 is gone after the return, so r0 is 42 + 5, after 7 instructions.
+pub call-returns-and-restores :
+  calling (ins MOV64_IMM 6 0 0 5 ++ ins 133 0 0 0 7 ++ ins 15 0 6 0 0 ++ ins EXIT 0 0 0 0
+           ++ ins MOV64_IMM 0 0 0 42 ++ ins MOV64_IMM 6 0 0 9 ++ ins EXIT 0 0 0 0)
+    ≡ exited 47 7
+unfolding Rattle.vm.specs.Spec.step
+call-returns-and-restores = refl
+
+-- No function has key 8.
+pub call-unknown : calling (ins MOV64_IMM 0 0 0 1 ++ ins 133 0 0 0 8 ++ ins EXIT 0 0 0 0) ≡ faulted UnsupportedInstruction 2
+unfolding Rattle.vm.specs.Spec.step
+call-unknown = refl
+
+-- Key 7 is slot 4, past this program's end.
+pub call-outside : calling (ins 133 0 0 0 7 ++ ins EXIT 0 0 0 0) ≡ faulted CallOutsideTextSegment 1
+unfolding Rattle.vm.specs.Spec.step
+call-outside = refl
+
+-- A function at slot 0 that calls itself: the 64th call is one too deep.
+pub too-deep : brief (run false (ins 133 0 0 0 1) 4294967296 [ record { key = 1; pc = 0 } ] [] 100 0 zeros []) ≡ faulted CallDepthExceeded 64
+unfolding Rattle.vm.specs.Spec.step
+too-deep = refl
+
+-- lddw r1, 0x1_0000_0020; callx r1; exit. At slot 4: mov64 r0, r10; exit. The call goes to
+-- (r1 - 2 ^ 32) / 8 = 4, and moves r10 up by a frame of 4096.
+pub callx-moves-r10 :
+  go (ins 24 1 0 0 32 ++ ins 0 0 0 0 1 ++ ins 141 0 0 0 1 ++ ins EXIT 0 0 0 0
+      ++ ins 191 0 10 0 0 ++ ins EXIT 0 0 0 0)
+    ≡ exited 4096 5
+unfolding Rattle.vm.specs.Spec.step
+callx-moves-r10 = refl
+
+-- The same program with its text at 0x1_0000_0120, as an ELF's `.text` usually is: the address
+-- 0x1_0000_0020 is now 32 bytes before the text, so the call wraps to a slot far past the end.
+-- Moved to 0x1_0000_0140, the target is slot 4 again.
+pub callx-from-text :
+  brief (run false (ins 24 1 0 0 32 ++ ins 0 0 0 0 1 ++ ins 141 0 0 0 1 ++ ins EXIT 0 0 0 0
+              ++ ins 191 0 10 0 0 ++ ins EXIT 0 0 0 0) 4294967584 [] [] 100 0 zeros [])
+    ≡ faulted CallOutsideTextSegment 2
+unfolding Rattle.vm.specs.Spec.step
+callx-from-text = refl
+
+pub callx-from-text-moved :
+  brief (run false (ins 24 1 0 0 320 ++ ins 0 0 0 0 1 ++ ins 141 0 0 0 1 ++ ins EXIT 0 0 0 0
+              ++ ins 191 0 10 0 0 ++ ins EXIT 0 0 0 0) 4294967584 [] [] 100 0 zeros [])
+    ≡ exited 4096 5
+unfolding Rattle.vm.specs.Spec.step
+callx-from-text-moved = refl
+
+-- Syscalls ----------------------------------------------------------------------------------
+
+-- FIPS 180-4's examples: the empty message and "abc".
+pub sha256-empty :
+  sha256 []
+    ≡ [ 227, 176, 196, 66, 152, 252, 28, 20, 154, 251, 244, 200, 153, 111, 185, 36,
+        39, 174, 65, 228, 100, 155, 147, 76, 164, 149, 153, 27, 120, 82, 184, 85 ]
+unfolding sha256 Rattle.vm.specs.Spec.pad Rattle.vm.specs.Spec.compress
+sha256-empty = refl
+
+pub sha256-abc :
+  sha256 [ 97, 98, 99 ]
+    ≡ [ 186, 120, 22, 191, 143, 1, 207, 234, 65, 65, 64, 222, 93, 174, 34, 35,
+        176, 3, 97, 163, 150, 23, 122, 156, 180, 16, 255, 97, 242, 0, 21, 173 ]
+unfolding sha256 Rattle.vm.specs.Spec.pad Rattle.vm.specs.Spec.compress
+sha256-abc = refl
+
+-- mov64 r1, 1; call sol_log_64_; exit: three instructions and the syscall's 100 units.
+abbrev log64 : List ℕ
+log64 = ins MOV64_IMM 1 0 0 1 ++ ins 133 0 0 0 1546269048 ++ ins EXIT 0 0 0 0
+
+pub log64-costs-100 : brief (run false log64 4294967296 [] [ 1546269048 ] 1000 0 zeros []) ≡ exited 0 103
+unfolding syscall Rattle.vm.specs.Spec.step
+log64-costs-100 = refl
+
+-- With 50 units, the syscall can't pay: the meter runs dry.
+pub log64-out-of-units : brief (run false log64 4294967296 [] [ 1546269048 ] 50 0 zeros []) ≡ faulted BudgetExceeded 50
+unfolding syscall Rattle.vm.specs.Spec.step
+log64-out-of-units = refl
+
+-- A key the loader didn't register is no syscall.
+pub log64-unregistered : brief (run false log64 4294967296 [] [] 1000 0 zeros []) ≡ faulted UnsupportedInstruction 2
+unfolding Rattle.vm.specs.Spec.step
+log64-unregistered = refl
+
+-- `abort` costs nothing and stops the run.
+pub abort-stops : brief (run false (ins 133 0 0 0 3069975057) 4294967296 [] [ 3069975057 ] 1000 0 zeros []) ≡ faulted Aborted 1
+unfolding syscall Rattle.vm.specs.Spec.step
+abort-stops = refl
+
+-- The verifier ------------------------------------------------------------------------------
+
+pub accepts-mov-exit : verify false (ins MOV64_IMM 0 0 0 42 ++ ins EXIT 0 0 0 0) ≡ true
+unfolding Rattle.vm.specs.Spec.insn_ok
+accepts-mov-exit = refl
+
+pub accepts-loop : verify false (ins 5 0 0 65535 0) ≡ true
+unfolding Rattle.vm.specs.Spec.insn_ok
+accepts-loop = refl
+
+pub rejects-empty : verify false [] ≡ false
+rejects-empty = refl
+
+pub rejects-lddw-last : verify false (ins 24 0 0 0 0) ≡ false
+unfolding Rattle.vm.specs.Spec.insn_ok
+rejects-lddw-last = refl
+
+pub rejects-jump-out : verify false (ins 5 0 0 5 0 ++ ins EXIT 0 0 0 0) ≡ false
+unfolding Rattle.vm.specs.Spec.insn_ok
+rejects-jump-out = refl
+
+pub rejects-jump-into-lddw :
+  verify false (ins 5 0 0 1 0 ++ ins 24 0 0 0 0 ++ ins 0 0 0 0 0 ++ ins EXIT 0 0 0 0) ≡ false
+unfolding Rattle.vm.specs.Spec.insn_ok
+rejects-jump-into-lddw = refl
+
+pub rejects-div-by-zero-imm : verify false (ins 55 0 0 0 0 ++ ins EXIT 0 0 0 0) ≡ false
+unfolding Rattle.vm.specs.Spec.insn_ok
+rejects-div-by-zero-imm = refl
+
+pub rejects-write-r10 : verify false (ins MOV64_IMM 10 0 0 1 ++ ins EXIT 0 0 0 0) ≡ false
+unfolding Rattle.vm.specs.Spec.insn_ok
+rejects-write-r10 = refl
+
+pub rejects-shift-too-far : verify false (ins 103 0 0 0 64 ++ ins EXIT 0 0 0 0) ≡ false
+unfolding Rattle.vm.specs.Spec.insn_ok
+rejects-shift-too-far = refl
+
+-- callx names its register in `imm`, which must be below r10.
+pub rejects-callx-r10 : verify false (ins 141 0 0 0 10 ++ ins EXIT 0 0 0 0) ≡ false
+unfolding Rattle.vm.specs.Spec.insn_ok
+rejects-callx-r10 = refl
+
+-- A store may use r10 as its base, as a write to the stack does.
+pub accepts-store-to-r10 : verify false (ins 122 10 0 65528 0 ++ ins EXIT 0 0 0 0) ≡ true
+unfolding Rattle.vm.specs.Spec.insn_ok
+accepts-store-to-r10 = refl
+
+-- Version 3 ----------------------------------------------------------------------------------
+
+abbrev go3 : List ℕ → Brief
+go3 prog = brief (run true prog 4294967296 [] [] 100 0 zeros [])
+
+-- lddw r1, 0x1_0000_0005; jeq32 r1, 5, +1; mov64 r0, 1; exit. jeq32 (0x16) compares the low 32
+-- bits, so the jump is taken. Version 0 has no class 6.
+pub jeq32-low-bits :
+  go3 (ins 24 1 0 0 5 ++ ins 0 0 0 0 1 ++ ins 22 1 0 1 5 ++ ins MOV64_IMM 0 0 0 1 ++ ins EXIT 0 0 0 0)
+    ≡ exited 0 3
+unfolding Rattle.vm.specs.Spec.step
+jeq32-low-bits = refl
+
+pub jeq32-not-in-v0 :
+  go (ins 24 1 0 0 5 ++ ins 0 0 0 0 1 ++ ins 22 1 0 1 5 ++ ins MOV64_IMM 0 0 0 1 ++ ins EXIT 0 0 0 0)
+    ≡ faulted UnsupportedInstruction 2
+unfolding Rattle.vm.specs.Spec.step
+jeq32-not-in-v0 = refl
+
+-- mov32 r1, -1; jsgt32 r1, 0, +1; mov64 r0, 1; exit. As an i32, r1 is -1, so jsgt32 (0x66) is
+-- not taken, though r1 as a 64-bit number is 0xffffffff.
+pub jsgt32-signed :
+  go3 (ins 180 1 0 0 4294967295 ++ ins 102 1 0 1 0 ++ ins MOV64_IMM 0 0 0 1 ++ ins EXIT 0 0 0 0)
+    ≡ exited 1 4
+unfolding Rattle.vm.specs.Spec.step
+jsgt32-signed = refl
+
+-- The same with jgt32 (0x26): 0xffffffff as a u32 is above 0, so the jump is taken.
+pub jgt32-unsigned :
+  go3 (ins 180 1 0 0 4294967295 ++ ins 38 1 0 1 0 ++ ins MOV64_IMM 0 0 0 1 ++ ins EXIT 0 0 0 0)
+    ≡ exited 0 3
+unfolding Rattle.vm.specs.Spec.step
+jgt32-unsigned = refl
+
+-- jslt32 r1, r2 (0xce) with r1 = 0x1_8000_0000 and r2 = 1: the low half of r1 is i32::MIN.
+pub jslt32-reg :
+  go3 (ins 24 1 0 0 2147483648 ++ ins 0 0 0 0 1 ++ ins MOV64_IMM 2 0 0 1 ++ ins 206 1 2 1 0
+       ++ ins MOV64_IMM 0 0 0 1 ++ ins EXIT 0 0 0 0)
+    ≡ exited 0 4
+unfolding Rattle.vm.specs.Spec.step
+jslt32-reg = refl
+
+-- lddw r1, 0x1_0000_0020; callx r1, in dst; exit. At slot 4: mov64 r0, 9; exit.
+pub callx-reads-dst :
+  go3 (ins 24 1 0 0 32 ++ ins 0 0 0 0 1 ++ ins 141 1 0 0 0 ++ ins EXIT 0 0 0 0
+       ++ ins MOV64_IMM 0 0 0 9 ++ ins EXIT 0 0 0 0)
+    ≡ exited 9 5
+unfolding Rattle.vm.specs.Spec.step
+callx-reads-dst = refl
+
+-- call with src 1 goes to slot pc + 1 + imm: slot 0 calls slot 3, which returns 5.
+pub call-relative :
+  go3 (ins 133 0 1 0 2 ++ ins EXIT 0 0 0 0 ++ ins MOV64_IMM 0 0 0 1 ++ ins MOV64_IMM 0 0 0 5 ++ ins EXIT 0 0 0 0)
+    ≡ exited 5 4
+unfolding Rattle.vm.specs.Spec.step
+call-relative = refl
+
+-- ja +2; mov64 r0, 6; exit; call -3; exit. The call at slot 3 goes back to slot 1.
+pub call-relative-back :
+  go3 (ins 5 0 0 2 0 ++ ins MOV64_IMM 0 0 0 6 ++ ins EXIT 0 0 0 0 ++ ins 133 0 1 0 4294967293 ++ ins EXIT 0 0 0 0)
+    ≡ exited 6 5
+unfolding Rattle.vm.specs.Spec.step
+call-relative-back = refl
+
+-- A call past the end, or before slot 0, is unsupported, and pushes no frame.
+pub call-relative-past-end : go3 (ins 133 0 1 0 100 ++ ins EXIT 0 0 0 0) ≡ faulted UnsupportedInstruction 1
+unfolding Rattle.vm.specs.Spec.step
+call-relative-past-end = refl
+
+pub call-relative-before-start : go3 (ins 133 0 1 0 4294967294 ++ ins EXIT 0 0 0 0) ≡ faulted UnsupportedInstruction 1
+unfolding Rattle.vm.specs.Spec.step
+call-relative-before-start = refl
+
+-- In version 3 the table of functions plays no part: key 7 is a function, but call 7 with src 0
+-- is a syscall's key or nothing.
+pub call-ignores-functions :
+  brief (run true (ins 133 0 0 0 7 ++ ins EXIT 0 0 0 0) 4294967296 [ record { key = 7; pc = 1 } ] [] 100 0 zeros [])
+    ≡ faulted UnsupportedInstruction 1
+unfolding Rattle.vm.specs.Spec.step
+call-ignores-functions = refl
+
+-- A syscall with src 0 goes on to the next slot.
+pub syscall-v3 : brief (run true log64 4294967296 [] [ 1546269048 ] 1000 0 zeros []) ≡ exited 0 103
+unfolding syscall Rattle.vm.specs.Spec.step
+syscall-v3 = refl
+
+-- With src 1 the same key is a call to a slot far past the end.
+pub syscall-needs-src-0 :
+  brief (run true (ins 133 0 1 0 1546269048 ++ ins EXIT 0 0 0 0) 4294967296 [] [ 1546269048 ] 1000 0 zeros [])
+    ≡ faulted UnsupportedInstruction 1
+unfolding Rattle.vm.specs.Spec.step
+syscall-needs-src-0 = refl
+
+-- The verifier: class 6 only in version 3, with its jumps checked; callx names dst.
+pub accepts-jmp32-v3 : verify true (ins 22 1 0 0 5 ++ ins EXIT 0 0 0 0) ≡ true
+unfolding Rattle.vm.specs.Spec.insn_ok
+accepts-jmp32-v3 = refl
+
+pub rejects-jmp32-v0 : verify false (ins 22 1 0 0 5 ++ ins EXIT 0 0 0 0) ≡ false
+unfolding Rattle.vm.specs.Spec.insn_ok
+rejects-jmp32-v0 = refl
+
+pub rejects-jmp32-out : verify true (ins 22 1 0 5 5 ++ ins EXIT 0 0 0 0) ≡ false
+unfolding Rattle.vm.specs.Spec.insn_ok
+rejects-jmp32-out = refl
+
+pub rejects-ja32 : verify true (ins 6 0 0 0 0 ++ ins EXIT 0 0 0 0) ≡ false
+unfolding Rattle.vm.specs.Spec.insn_ok
+rejects-ja32 = refl
+
+pub accepts-callx-imm-10-v3 : verify true (ins 141 0 0 0 10 ++ ins EXIT 0 0 0 0) ≡ true
+unfolding Rattle.vm.specs.Spec.insn_ok
+accepts-callx-imm-10-v3 = refl
+
+pub rejects-callx-dst-r10-v3 : verify true (ins 141 10 0 0 0 ++ ins EXIT 0 0 0 0) ≡ false
+unfolding Rattle.vm.specs.Spec.insn_ok
+rejects-callx-dst-r10-v3 = refl

@@ -1,0 +1,521 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads a file of cases, runs each through the proved VM, and prints one line per case, as the
+//! Agave harness (`agave-run`) prints it:
+//!   `V E r0 used - depth memory`        it exits,
+//!   `V F code used pc depth memory`     the VM faults (codes 0 to 6, avL:addr:len, avS:addr:len),
+//!   `V F s:what used - depth memory`    a syscall fails,
+//!   `V F nm:key used - depth memory`    it calls a registered syscall that the spec doesn't model,
+//! followed by ` L hex,hex,...` when the program logged: each message's bytes in hex, as Agave's
+//! log collector holds them. V is 1 if the verifier accepts the program, `used` counts compute
+//! units, `pc` is the slot the run stopped at (Agave writes it back only for the VM's own faults),
+//! `depth` counts the calls not yet returned, and `memory` hashes every region's bytes after the run.
+//! A case is `len: u64, prog: [u8; len], budget: u64, regs: [u64; 11]`, then `count: u64` and
+//! that many regions of `start: u64, writable: u64, len: u64, bytes: [u8; len]`, then `count: u64`
+//! and that many functions of `key: u64, pc: u64`, all little-endian.
+//!
+//! This file is not proved: it reads the cases and turns the VM's log entries into Agave's text.
+//!
+//! Two more modes load real programs with the ELF loader in `elf.rt`:
+//!   `runner load elfs.bin`: for each ELF in the file (`len: u64, bytes`), one line, `0 - # why`
+//!     if the loader refuses it, else `1 ro_start ro_len ro_hash text text_len entry funcs
+//!     funcs_hash verified`, with the numbers that hash in hex.
+//!   `runner exec prog.so cases.bin`: the program's load line, then one answer line per case
+//!     (`budget: u64, heap: u64, len: u64, input: [u8; len]`), run with Agave's memory: the
+//!     read-only region at 2^32, a 256 KiB stack, the heap and the input, r1 at the input and
+//!     r10 at the top of the first frame.
+//!   `runner show prog.so cases.bin`: the same, with a line `M hex` after each answer: the input
+//!     region after the run, which holds the accounts as the program left them.
+//!   `runner time prog.so cases.bin`: runs the cases as `exec` does and prints one line,
+//!     `runs N units U ns T`, where T is the time spent inside `vm::run_table` alone.
+//!   `runner v3 cases.bin`: the default mode, for sBPF version 3 programs.
+#![dialect(Rust)]
+
+use std::env;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::time::Instant;
+use vm::{Entry, Fault, Func, Outcome, Region, State, Table};
+
+mod elf;
+
+/// The keys of the 28 syscalls that Agave 4.3.2's loader registers for version 0 with its
+/// default features: the 11 that the spec models first.
+fn registered() -> Vec<u64> {
+    vec![
+        3069975057, 1751159739, 544561597, 1546269048, 1387942038, 2129692874, 1904002211,
+        1128493560, 930151202, 1608310321, 301243782, 2213547663, 2474062396, 1213221432,
+        3615046331, 400819024, 3580583913, 597858913, 999798588, 3211888886, 4256836411,
+        2914578376, 2236820884, 2720453611, 1562527204, 2720767109, 3611594898, 1930933300,
+    ]
+}
+
+fn push_str(m: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        m.push(b[i]);
+        i += 1;
+    }
+}
+
+/// Base58, as `Pubkey`'s `Display` writes it.
+fn base58(bytes: &[u8]) -> String {
+    let alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".as_bytes();
+    let mut digits: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut carry = bytes[i] as u32;
+        let mut j = 0;
+        while j < digits.len() {
+            carry += digits[j] * 256;
+            digits[j] = carry % 58;
+            carry /= 58;
+            j += 1;
+        }
+        while carry > 0 {
+            digits.push(carry % 58);
+            carry /= 58;
+        }
+        i += 1;
+    }
+    let mut out = String::new();
+    let mut z = 0;
+    while z < bytes.len() && bytes[z] == 0 {
+        out.push('1');
+        z += 1;
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k -= 1;
+        out.push(alphabet[digits[k] as usize] as char);
+    }
+    out
+}
+
+/// A log entry as the text that Agave's syscall logs.
+fn message(e: &Entry) -> Vec<u8> {
+    let mut m = Vec::new();
+    match e {
+        Entry::LogText(text) => {
+            push_str(&mut m, "Program log: ");
+            let mut i = 0;
+            while i < text.len() {
+                m.push(text[i]);
+                i += 1;
+            }
+        }
+        Entry::LogWords(a, b, c, d, f) => {
+            push_str(&mut m, &format!("Program log: 0x{:x}, 0x{:x}, 0x{:x}, 0x{:x}, 0x{:x}", a, b, c, d, f));
+        }
+        Entry::LogUnits(n) => push_str(&mut m, &format!("Program consumption: {} units remaining", n)),
+        Entry::LogKey(key) => {
+            push_str(&mut m, "Program log: ");
+            push_str(&mut m, &base58(key));
+        }
+        Entry::LogSlices(n) => {
+            push_str(&mut m, &format!("Sha256 Hashing {} sequences in one syscall is over the limit 20000", n));
+        }
+    }
+    m
+}
+
+/// The log as Agave's `LogCollector` keeps it: past 10,000 bytes, one "Log truncated" instead.
+fn log_text(s: &State) -> String {
+    let mut out = String::new();
+    let mut written: usize = 0;
+    let mut warned = false;
+    let mut first = true;
+    let mut k = 0;
+    while k < s.log.len() {
+        let mut m = message(&s.log[k]);
+        let total = written + m.len();
+        let mut keep = true;
+        if total >= 10000 {
+            keep = !warned;
+            warned = true;
+            m = Vec::new();
+            push_str(&mut m, "Log truncated");
+        } else {
+            written = total;
+        }
+        if keep {
+            out.push_str(if first { " L " } else { "," });
+            first = false;
+            let mut i = 0;
+            while i < m.len() {
+                out.push_str(&format!("{:02x}", m[i]));
+                i += 1;
+            }
+        }
+        k += 1;
+    }
+    out
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    let mut value: u64 = 0;
+    let mut k = 8;
+    while k > 0 {
+        k -= 1;
+        value = value * 256 + bytes[at + k] as u64;
+    }
+    value
+}
+
+fn code(fault: Fault) -> String {
+    match fault {
+        Fault::ExceededMaxInstructions => format!("0"),
+        Fault::ExecutionOverrun => format!("1"),
+        Fault::DivideByZero => format!("2"),
+        Fault::InvalidInstruction => format!("3"),
+        Fault::UnsupportedInstruction => format!("4"),
+        Fault::CallDepthExceeded => format!("5"),
+        Fault::CallOutsideTextSegment => format!("6"),
+        Fault::AccessViolation(store, addr, len) => {
+            format!("av{}:{}:{}", if store { "S" } else { "L" }, addr, len)
+        }
+        Fault::Aborted => format!("s:abort"),
+        Fault::Panicked => format!("s:panic"),
+        Fault::InvalidString => format!("s:utf8"),
+        Fault::CopyOverlapping => format!("s:overlap"),
+        Fault::TooManySlices => format!("s:slices"),
+        Fault::BudgetExceeded => format!("s:budget"),
+        Fault::UnalignedPointer => format!("s:align"),
+        Fault::InvalidLength => format!("s:length"),
+        Fault::SyscallAccessViolation(store, addr, len) => {
+            format!("s:av{}:{}:{}", if store { "S" } else { "L" }, addr, len)
+        }
+        Fault::NotModeled(key) => format!("nm:{}", key),
+    }
+}
+
+/// FNV-1a over each region's bytes and then its length, as the harness computes it.
+fn hash(s: &State) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut k = 0;
+    while k < s.mem.len() {
+        let bytes = &s.mem[k].bytes;
+        let mut j = 0;
+        while j < bytes.len() {
+            h = (h ^ bytes[j] as u64).wrapping_mul(0x100_0000_01b3);
+            j += 1;
+        }
+        h = (h ^ bytes.len() as u64).wrapping_mul(0x100_0000_01b3);
+        k += 1;
+    }
+    h
+}
+
+/// The answer line of a run.
+fn answer(ok: u64, outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Exited(r0, s) => {
+            format!("{} E {} {} - {} {:x}{}\n", ok, r0, s.used, s.frames.len(), hash(&s), log_text(&s))
+        }
+        Outcome::Faulted(fault, s) => {
+            let c = code(fault);
+            let pc = if c.starts_with("s:") || c.starts_with("nm:") { format!("-") } else { format!("{}", s.pc) };
+            format!("{} F {} {} {} {} {:x}{}\n", ok, c, s.used, pc, s.frames.len(), hash(&s), log_text(&s))
+        }
+        Outcome::Running(_) => format!("{} R\n", ok),
+    }
+}
+
+fn read(path: &String) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    File::open(path).unwrap().read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+fn fnv(h: u64, bytes: &[u8]) -> u64 {
+    let mut h = h;
+    let mut j = 0;
+    while j < bytes.len() {
+        h = (h ^ bytes[j] as u64).wrapping_mul(0x100_0000_01b3);
+        j += 1;
+    }
+    h
+}
+
+/// The table of these functions in the order of their keys, as Agave's registry keeps them.
+/// The sort is stable, so where keys repeat, the first function with a key stays first, and
+/// `lookup` finds the same one. The VM checks the order itself, once, when it makes the table.
+fn by_key(funcs: &Vec<Func>) -> Table {
+    let mut out: Vec<Func> = Vec::new();
+    let mut k = 0;
+    while k < funcs.len() {
+        let f = funcs[k];
+        out.push(f);
+        let mut j = out.len() - 1;
+        while j > 0 && out[j - 1].key > f.key {
+            out[j] = out[j - 1];
+            j -= 1;
+        }
+        out[j] = f;
+        k += 1;
+    }
+    Table::new(out)
+}
+
+/// FNV-1a over the functions in the order of their keys: four bytes of key, eight of slot.
+fn funcs_hash(funcs: &Vec<Func>) -> u64 {
+    let mut order: Vec<usize> = Vec::new();
+    let mut k = 0;
+    while k < funcs.len() {
+        order.push(k);
+        k += 1;
+    }
+    // Selection sort by key: the tables are small.
+    let mut i = 0;
+    while i < order.len() {
+        let mut m = i;
+        let mut j = i + 1;
+        while j < order.len() {
+            if funcs[order[j]].key < funcs[order[m]].key {
+                m = j;
+            }
+            j += 1;
+        }
+        let t = order[i];
+        order[i] = order[m];
+        order[m] = t;
+        i += 1;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut k = 0;
+    while k < order.len() {
+        let f = &funcs[order[k]];
+        let mut b = Vec::new();
+        let mut j = 0;
+        while j < 4 {
+            b.push(((f.key >> (8 * j)) & 0xff) as u8);
+            j += 1;
+        }
+        let mut j = 0;
+        while j < 8 {
+            b.push(((f.pc >> (8 * j)) & 0xff) as u8);
+            j += 1;
+        }
+        h = fnv(h, &b);
+        k += 1;
+    }
+    h
+}
+
+/// The load line of an ELF.
+fn load_line(bytes: &[u8], sys: &[u64]) -> String {
+    match elf::load(bytes, sys) {
+        Ok(l) => {
+            let ok = if vm::verify(l.v3, &l.code[0..l.code.len()]) { 1 } else { 0 };
+            format!(
+                "1 {:x} {} {:x} {:x} {} {} {} {:x} {}\n",
+                l.ro_start,
+                l.ro.len(),
+                fnv(0xcbf2_9ce4_8422_2325, &l.ro),
+                l.text,
+                l.code.len(),
+                l.entry,
+                l.funcs.len(),
+                funcs_hash(&l.funcs),
+                ok
+            )
+        }
+        Err(why) => format!("0 - # {}\n", why),
+    }
+}
+
+fn load_all(path: &String) {
+    let input = read(path);
+    let sys = registered();
+    let mut out = String::new();
+    let mut at = 0;
+    while at < input.len() {
+        let len = u64_at(&input, at) as usize;
+        at += 8;
+        out.push_str(&load_line(&input[at..at + len], &sys));
+        at += len;
+    }
+    io::stdout().write_all(out.as_bytes()).unwrap();
+}
+
+/// `M` and the bytes of the run's last region (the input) in hex.
+fn input_text(outcome: &Outcome) -> String {
+    let s = match outcome {
+        Outcome::Exited(_, s) => s,
+        Outcome::Faulted(_, s) => s,
+        Outcome::Running(s) => s,
+    };
+    let mut out = String::new();
+    out.push_str("M ");
+    if s.mem.len() > 0 {
+        let bytes = &s.mem[s.mem.len() - 1].bytes;
+        let mut i = 0;
+        while i < bytes.len() {
+            out.push_str(&format!("{:02x}", bytes[i]));
+            i += 1;
+        }
+    }
+    out.push_str("\n");
+    out
+}
+
+/// The compute units a run used.
+fn used(outcome: &Outcome) -> u64 {
+    match outcome {
+        Outcome::Exited(_, s) => s.used,
+        Outcome::Faulted(_, s) => s.used,
+        Outcome::Running(s) => s.used,
+    }
+}
+
+fn exec(elf_path: &String, cases_path: &String, show: bool, time: bool) {
+    let mut runs: u64 = 0;
+    let mut units: u64 = 0;
+    let mut ns: u128 = 0;
+    let program = read(elf_path);
+    let input = read(cases_path);
+    let sys = registered();
+    let mut out = String::new();
+    out.push_str(&load_line(&program, &sys));
+    let loaded = elf::load(&program, &sys);
+    let table = match &loaded {
+        Ok(l) => by_key(&l.funcs),
+        Err(_) => by_key(&Vec::new()),
+    };
+    let mut at = 0;
+    while at < input.len() {
+        let budget = u64_at(&input, at);
+        let heap = u64_at(&input, at + 8) as usize;
+        let len = u64_at(&input, at + 16) as usize;
+        at += 24;
+        let mut data = Vec::new();
+        let mut j = 0;
+        while j < len {
+            data.push(input[at + j]);
+            j += 1;
+        }
+        at += len;
+        let line = match &loaded {
+            Ok(l) => {
+                let prog = &l.code[0..l.code.len()];
+                if vm::verify(l.v3, prog) {
+                    let mut ro = Vec::new();
+                    let mut j = 0;
+                    while j < l.ro.len() {
+                        ro.push(l.ro[j]);
+                        j += 1;
+                    }
+                    let mut stack = Vec::new();
+                    let mut j = 0;
+                    while j < 4096 * 64 {
+                        stack.push(0u8);
+                        j += 1;
+                    }
+                    let mut zeros = Vec::new();
+                    let mut j = 0;
+                    while j < heap {
+                        zeros.push(0u8);
+                        j += 1;
+                    }
+                    let mut mem = Vec::new();
+                    mem.push(Region { start: l.ro_start, bytes: ro, writable: false });
+                    mem.push(Region { start: 0x2_0000_0000, bytes: stack, writable: true });
+                    mem.push(Region { start: 0x3_0000_0000, bytes: zeros, writable: true });
+                    mem.push(Region { start: 0x4_0000_0000, bytes: data, writable: true });
+                    let mut regs = [0u64; 11];
+                    regs[1] = 0x4_0000_0000;
+                    regs[10] = 0x2_0000_0000 + 4096;
+                    let start = Instant::now();
+                    let outcome = vm::run_table(l.v3, prog, l.text, &table, &sys, budget, l.entry, regs, mem);
+                    ns += start.elapsed().as_nanos();
+                    runs += 1;
+                    units += used(&outcome);
+                    let after = if show { input_text(&outcome) } else { String::new() };
+                    let mut line = answer(1, outcome);
+                    line.push_str(&after);
+                    line
+                } else {
+                    format!("0 -\n")
+                }
+            }
+            Err(_) => format!("0 -\n"),
+        };
+        if !time {
+            out.push_str(&line);
+        }
+    }
+    if time {
+        out = format!("runs {} units {} ns {}\n", runs, units, ns);
+    }
+    io::stdout().write_all(out.as_bytes()).unwrap();
+}
+
+#[unconfined]
+fn main() {
+    let first = env::args().nth(1).unwrap();
+    if first.as_str() == "load" {
+        load_all(&env::args().nth(2).unwrap());
+        return;
+    }
+    if first.as_str() == "exec" || first.as_str() == "show" || first.as_str() == "time" {
+        let (show, time) = (first.as_str() == "show", first.as_str() == "time");
+        exec(&env::args().nth(2).unwrap(), &env::args().nth(3).unwrap(), show, time);
+        return;
+    }
+    // `runner v3 cases.bin` runs the cases as version 3 programs.
+    let v3 = first.as_str() == "v3";
+    let path = if v3 { env::args().nth(2).unwrap() } else { first };
+    let mut input = Vec::new();
+    File::open(&path).unwrap().read_to_end(&mut input).unwrap();
+    let mut out = String::new();
+    let sys = registered();
+    let mut at = 0;
+    while at < input.len() {
+        let len = u64_at(&input, at) as usize;
+        at += 8;
+        let prog = &input[at..at + len];
+        at += len;
+        let budget = u64_at(&input, at);
+        at += 8;
+        let mut regs = [0u64; 11];
+        let mut r = 0;
+        while r < 11 {
+            regs[r] = u64_at(&input, at);
+            at += 8;
+            r += 1;
+        }
+        let count = u64_at(&input, at);
+        at += 8;
+        let mut mem = Vec::new();
+        let mut k = 0;
+        while k < count {
+            let start = u64_at(&input, at);
+            let writable = u64_at(&input, at + 8) == 1;
+            let size = u64_at(&input, at + 16) as usize;
+            at += 24;
+            let mut bytes = Vec::new();
+            let mut j = 0;
+            while j < size {
+                bytes.push(input[at + j]);
+                j += 1;
+            }
+            at += size;
+            mem.push(Region { start: start, bytes: bytes, writable: writable });
+            k += 1;
+        }
+        let count = u64_at(&input, at);
+        at += 8;
+        let mut funcs = Vec::new();
+        let mut k = 0;
+        while k < count {
+            funcs.push(Func { key: u64_at(&input, at), pc: u64_at(&input, at + 8) });
+            at += 16;
+            k += 1;
+        }
+        let ok = if vm::verify(v3, prog) { 1 } else { 0 };
+        out.push_str(&answer(ok, vm::run_table(v3, prog, 0x1_0000_0000, &by_key(&funcs), &sys, budget, 0, regs, mem)));
+    }
+    io::stdout().write_all(out.as_bytes()).unwrap();
+}

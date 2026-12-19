@@ -1,0 +1,2312 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A Solana sBPF interpreter for versions 0 and 3 (arithmetic, jumps, 32-bit jumps in version 3,
+//! `lddw`, `exit`, loads and stores on memory regions, calls with their frames, relative calls and
+//! static syscalls in version 3, and the syscalls that log, copy, fill and compare memory, hash
+//! with SHA-256, abort and panic, with their compute costs).
+//!
+//! Each function's contract says that it returns what its twin in `specs/Spec.antt` returns,
+//! so the contract of `run` is the theorem: for every program, address of its text, table of
+//! functions, set of syscalls, budget, entry point, set of registers and memory, the machine code
+//! of `run` stops exactly as the spec says, with the same registers, memory, frames, compute units
+//! and log. `run_table` has the same theorem, with the functions in a `Table` that finds a call's
+//! function by halves when their keys ascend. `verify`'s contract does the same for the verifier.
+//! A syscall that the loader registers but the spec doesn't model yet stops the run with
+//! `NotModeled`.
+
+#![total]
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.core.specs.Text.Str use is_utf8 };
+ghost { from native.List use set };
+ghost { use Rattle.vm.specs.Spec as sbpf };
+ghost { from Rattle.vm.types use Running, Val };
+
+// ---- Types. The spec reads them as its own, under the same names.
+
+#[derive(Clone, Copy)]
+pub enum AluOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Or,
+    And,
+    Lsh,
+    Rsh,
+    Neg,
+    Mod,
+    Xor,
+    Mov,
+    Arsh,
+}
+
+#[derive(Clone, Copy)]
+pub enum Cmp {
+    Ja,
+    Jeq,
+    Jgt,
+    Jge,
+    Jset,
+    Jne,
+    Jsgt,
+    Jsge,
+    Jlt,
+    Jle,
+    Jslt,
+    Jsle,
+}
+
+/// What an opcode means. The `bool` is the source bit: true reads `src`, false reads `imm`.
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Alu32(AluOp, bool),
+    Alu64(AluOp, bool),
+    ToLe,
+    ToBe,
+    Lddw,
+    Load,
+    StoreImm,
+    StoreReg,
+    Jump(Cmp, bool),
+    Jump32(Cmp, bool),
+    CallImm,
+    CallReg,
+    Exit,
+    Unknown,
+}
+
+/// One 8-byte slot, with `off` and `imm` as the raw bits of their fields.
+#[derive(Clone, Copy)]
+pub struct Insn {
+    pub opc: u64,
+    pub dst: u64,
+    pub src: u64,
+    pub off: u64,
+    pub imm: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum Res {
+    Val(u64),
+    DivZero,
+    Invalid,
+}
+
+/// Bytes mapped from address `start` on. Only a `writable` region takes stores.
+#[derive(Drop)]
+pub struct Region {
+    pub start: u64,
+    pub bytes: Vec<u8>,
+    pub writable: bool,
+}
+
+/// A function that `call` can reach: its key in the loader's table, and its first slot.
+#[derive(Clone, Copy)]
+pub struct Func {
+    pub key: u64,
+    pub pc: u64,
+}
+
+/// A call's frame: the caller's r6 to r9 and r10, and the slot to return to.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub r6: u64,
+    pub r7: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub fp: u64,
+    pub ret: u64,
+}
+
+/// A line of the program's log. The runner prints each as Agave's log collector writes it.
+#[derive(Drop)]
+pub enum Entry {
+    /// `sol_log_`: "Program log: " and the text.
+    LogText(Vec<u8>),
+    /// `sol_log_64_`: "Program log: " and five numbers in hex.
+    LogWords(u64, u64, u64, u64, u64),
+    /// `sol_log_compute_units_`: the units left.
+    LogUnits(u64),
+    /// `sol_log_pubkey`: "Program log: " and 32 bytes in base58.
+    LogKey(Vec<u8>),
+    /// `sol_sha256` was asked for more than 20,000 slices.
+    LogSlices(u64),
+}
+
+/// `regs` holds r0 to r10, `used` counts the compute units used, `mem` lists the regions,
+/// `frames` the calls that haven't returned, innermost last, and `log` the log's lines.
+#[derive(Drop)]
+pub struct State {
+    pub regs: [u64; 11],
+    pub pc: u64,
+    pub used: u64,
+    pub mem: Vec<Region>,
+    pub frames: Vec<Frame>,
+    pub log: Vec<Entry>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Fault {
+    ExceededMaxInstructions,
+    ExecutionOverrun,
+    DivideByZero,
+    InvalidInstruction,
+    UnsupportedInstruction,
+    /// A store if true, then the address and the length.
+    AccessViolation(bool, u64, u64),
+    CallDepthExceeded,
+    CallOutsideTextSegment,
+    /// The syscall errors: `abort`, `sol_panic_`, text that isn't UTF-8, an overlapping
+    /// `sol_memcpy_`, too many slices for `sol_sha256`, too few units left, a misaligned pointer,
+    /// a length past `isize::MAX`, and an access violation (a store if true, address, length).
+    Aborted,
+    Panicked,
+    InvalidString,
+    CopyOverlapping,
+    TooManySlices,
+    BudgetExceeded,
+    UnalignedPointer,
+    InvalidLength,
+    SyscallAccessViolation(bool, u64, u64),
+    /// A syscall that the loader registered and the spec doesn't model, with its key.
+    NotModeled(u64),
+}
+
+/// Where a syscall's bytes are: in region k, or why they can't be used.
+#[derive(Clone, Copy)]
+pub enum Mapped {
+    At(usize),
+    Refused(Fault),
+}
+
+/// `sol_sha256`'s slices: the units used and the bytes, or why it stopped and the units used.
+#[derive(Drop)]
+pub enum Gather {
+    Gathered(u64, Vec<u8>),
+    Stopped(Fault, u64),
+}
+
+/// A run that stops gives back the state that it stopped in.
+#[derive(Drop)]
+pub enum Outcome {
+    Running(State),
+    /// r0, and the state.
+    Exited(u64, State),
+    Faulted(Fault, State),
+}
+
+// ---- Words
+
+#[inline(always)]
+fn sext16(x: u64) -> u64
+    requires { x < 2 ^ 16 }
+    ensures { result ≡ sbpf.sext 16 x }
+{
+    if x < 0x8000 { x } else { x + 0xffff_ffff_ffff_0000 }
+}
+
+#[inline(always)]
+fn sext32(x: u64) -> u64
+    requires { x < 2 ^ 32 }
+    ensures { result ≡ sbpf.sext 32 x }
+{
+    if x < 0x8000_0000 { x } else { x + 0xffff_ffff_0000_0000 }
+}
+
+#[inline(always)]
+fn flip(x: u64) -> u64
+    ensures { result ≡ sbpf.flip x }
+{
+    x.wrapping_add(0x8000_0000_0000_0000)
+}
+
+#[inline(always)]
+fn slt(a: u64, b: u64) -> bool
+    ensures { result ≡ sbpf.slt a b }
+{
+    flip(a) < flip(b)
+}
+
+#[inline(always)]
+fn sle(a: u64, b: u64) -> bool
+    ensures { result ≡ sbpf.sle a b }
+{
+    flip(a) <= flip(b)
+}
+
+#[inline(always)]
+fn sar32(x: u64, k: u64) -> u64
+    requires { x < 2 ^ 32 }
+    requires { k < 32 }
+    ensures { result ≡ sbpf.sar 32 x k }
+{
+    let q = x.wrapping_shr(k as u32);
+    if x < 0x8000_0000 {
+        q
+    } else {
+        (q + (0x1_0000_0000 - 1u64.wrapping_shl((32 - k) as u32))) % 0x1_0000_0000
+    }
+}
+
+#[inline(always)]
+fn sar64(x: u64, k: u64) -> u64
+    requires { k < 64 }
+    ensures { result ≡ sbpf.sar 64 x k }
+{
+    let q = x.wrapping_shr(k as u32);
+    if x < 0x8000_0000_0000_0000 {
+        q
+    } else if k == 0 {
+        x
+    } else {
+        q.wrapping_add(0u64.wrapping_sub(1u64.wrapping_shl((64 - k) as u32)))
+    }
+}
+
+#[inline(always)]
+fn bswap16(x: u64) -> u64
+    ensures { result ≡ sbpf.bswap 2 x }
+{
+    x % 256 * 0x100 + x / 256 % 256
+}
+
+#[inline(always)]
+fn bswap32(x: u64) -> u64
+    ensures { result ≡ sbpf.bswap 4 x }
+{
+    x % 256 * 0x100_0000
+        + x / 256 % 256 * 0x1_0000
+        + x / 256 / 256 % 256 * 0x100
+        + x / 256 / 256 / 256 % 256
+}
+
+#[inline(always)]
+fn bswap64(x: u64) -> u64
+    ensures { result ≡ sbpf.bswap 8 x }
+{
+    x % 256 * 0x100_0000_0000_0000
+        + x / 256 % 256 * 0x1_0000_0000_0000
+        + x / 256 / 256 % 256 * 0x100_0000_0000
+        + x / 256 / 256 / 256 % 256 * 0x1_0000_0000
+        + x / 256 / 256 / 256 / 256 % 256 * 0x100_0000
+        + x / 256 / 256 / 256 / 256 / 256 % 256 * 0x1_0000
+        + x / 256 / 256 / 256 / 256 / 256 / 256 % 256 * 0x100
+        + x / 256 / 256 / 256 / 256 / 256 / 256 / 256 % 256
+}
+
+// ---- Reading a program
+
+/// Byte k of the program, or 0 past its end.
+#[inline(always)]
+fn byte_at(prog: &[u8], k: u128) -> u8
+    ensures { result ≡ sbpf.byte_at prog.now k }
+{
+    if k < prog.len() as u128 { prog[k as usize] } else { 0 }
+}
+
+#[inline(always)]
+fn fetch(prog: &[u8], pc: u64) -> Insn
+    ensures { result ≡ sbpf.fetch prog.now pc }
+    ensures small { result.off < 2 ^ 16 × result.imm < 2 ^ 32 }
+{
+    let base = 8 * (pc as u128);
+    // A whole slot in the program: its bytes, with no check for the end on each.
+    if base + 8 <= prog.len() as u128 {
+        let b = base as usize;
+        let regs = prog[b + 1] as u64;
+        return Insn {
+            opc: prog[b] as u64,
+            dst: regs % 16,
+            src: regs / 16,
+            off: prog[b + 2] as u64 + 256 * (prog[b + 3] as u64),
+            imm: prog[b + 4] as u64
+                + 256 * (prog[b + 5] as u64 + 256 * (prog[b + 6] as u64 + 256 * (prog[b + 7] as u64))),
+        };
+    }
+    let regs = byte_at(prog, base + 1) as u64;
+    Insn {
+        opc: byte_at(prog, base) as u64,
+        dst: regs % 16,
+        src: regs / 16,
+        off: byte_at(prog, base + 2) as u64 + 256 * (byte_at(prog, base + 3) as u64),
+        imm: byte_at(prog, base + 4) as u64
+            + 256 * (byte_at(prog, base + 5) as u64
+                + 256 * (byte_at(prog, base + 6) as u64 + 256 * (byte_at(prog, base + 7) as u64))),
+    }
+}
+
+/// `fetch` for a slot wholly in the program: its bytes, with no check for the end.
+#[inline(always)]
+fn fetch_whole(prog: &[u8], pc: u64) -> Insn
+    requires { 8 * pc + 8 ≤ length prog.now }
+    ensures { result ≡ sbpf.fetch prog.now pc }
+    ensures small { result.off < 2 ^ 16 × result.imm < 2 ^ 32 }
+{
+    let b = 8 * (pc as usize);
+    let regs = prog[b + 1] as u64;
+    Insn {
+        opc: prog[b] as u64,
+        dst: regs % 16,
+        src: regs / 16,
+        off: prog[b + 2] as u64 + 256 * (prog[b + 3] as u64),
+        imm: prog[b + 4] as u64
+            + 256 * (prog[b + 5] as u64 + 256 * (prog[b + 6] as u64 + 256 * (prog[b + 7] as u64))),
+    }
+}
+
+fn opc_at(prog: &[u8], pc: u64) -> u64
+    ensures { result ≡ sbpf.opc_at prog.now pc }
+{
+    byte_at(prog, 8 * (pc as u128)) as u64
+}
+
+// ---- Decoding
+
+fn alu_op(op: u64) -> AluOp
+    ensures { result ≡ sbpf.alu_op op }
+{
+    match op {
+        0 => AluOp::Add,
+        1 => AluOp::Sub,
+        2 => AluOp::Mul,
+        3 => AluOp::Div,
+        4 => AluOp::Or,
+        5 => AluOp::And,
+        6 => AluOp::Lsh,
+        7 => AluOp::Rsh,
+        8 => AluOp::Neg,
+        9 => AluOp::Mod,
+        10 => AluOp::Xor,
+        11 => AluOp::Mov,
+        12 => AluOp::Arsh,
+        _ => AluOp::Add,
+    }
+}
+
+fn cmp_op(op: u64) -> Cmp
+    ensures { result ≡ sbpf.cmp_op op }
+{
+    match op {
+        1 => Cmp::Jeq,
+        2 => Cmp::Jgt,
+        3 => Cmp::Jge,
+        4 => Cmp::Jset,
+        5 => Cmp::Jne,
+        6 => Cmp::Jsgt,
+        7 => Cmp::Jsge,
+        10 => Cmp::Jlt,
+        11 => Cmp::Jle,
+        12 => Cmp::Jslt,
+        13 => Cmp::Jsle,
+        _ => Cmp::Ja,
+    }
+}
+
+fn decode_alu32(op: u64, x: bool) -> Kind
+    ensures { result ≡ sbpf.decode_alu32 op x }
+{
+    if op == 13 {
+        if x { Kind::ToBe } else { Kind::ToLe }
+    } else if op == 8 {
+        if x { Kind::Unknown } else { Kind::Alu32(AluOp::Neg, false) }
+    } else if op <= 12 {
+        Kind::Alu32(alu_op(op), x)
+    } else {
+        Kind::Unknown
+    }
+}
+
+fn decode_alu64(op: u64, x: bool) -> Kind
+    ensures { result ≡ sbpf.decode_alu64 op x }
+{
+    if op == 8 {
+        if x { Kind::Unknown } else { Kind::Alu64(AluOp::Neg, false) }
+    } else if op <= 12 {
+        Kind::Alu64(alu_op(op), x)
+    } else {
+        Kind::Unknown
+    }
+}
+
+fn decode_jmp(op: u64, x: bool) -> Kind
+    ensures { result ≡ sbpf.decode_jmp op x }
+{
+    if op == 0 {
+        if x { Kind::Unknown } else { Kind::Jump(Cmp::Ja, false) }
+    } else if op == 8 {
+        if x { Kind::CallReg } else { Kind::CallImm }
+    } else if op == 9 {
+        if x { Kind::Unknown } else { Kind::Exit }
+    } else if op <= 13 {
+        Kind::Jump(cmp_op(op), x)
+    } else {
+        Kind::Unknown
+    }
+}
+
+fn decode_jmp32(op: u64, x: bool) -> Kind
+    ensures { result ≡ sbpf.decode_jmp32 op x }
+{
+    if op == 0 || op == 8 || op == 9 {
+        Kind::Unknown
+    } else if op <= 13 {
+        Kind::Jump32(cmp_op(op), x)
+    } else {
+        Kind::Unknown
+    }
+}
+
+#[inline(always)]
+fn decode(v3: bool, c: u64) -> Kind
+    ensures { result ≡ sbpf.decode v3 c }
+{
+    let x = c / 8 % 2 == 1;
+    if c % 8 == 4 {
+        decode_alu32(c / 16, x)
+    } else if c % 8 == 7 {
+        decode_alu64(c / 16, x)
+    } else if c % 8 == 5 {
+        decode_jmp(c / 16, x)
+    } else if c == 24 {
+        Kind::Lddw
+    } else if c == 97 || c == 105 || c == 113 || c == 121 {
+        Kind::Load
+    } else if c == 98 || c == 106 || c == 114 || c == 122 {
+        Kind::StoreImm
+    } else if c == 99 || c == 107 || c == 115 || c == 123 {
+        Kind::StoreReg
+    } else if v3 && c % 8 == 6 {
+        decode_jmp32(c / 16, x)
+    } else {
+        Kind::Unknown
+    }
+}
+
+// ---- Arithmetic
+
+#[inline(always)]
+fn alu32_op(op: AluOp, a: u64, b: u64) -> Res
+    ensures { result ≡ sbpf.alu32_op op a b }
+{
+    let a32 = a % 0x1_0000_0000;
+    let b32 = b % 0x1_0000_0000;
+    match op {
+        AluOp::Add => Res::Val(sext32(a.wrapping_add(b) % 0x1_0000_0000)),
+        AluOp::Sub => Res::Val(sext32((a32 + 0x1_0000_0000 - b32) % 0x1_0000_0000)),
+        AluOp::Mul => Res::Val(sext32(a.wrapping_mul(b) % 0x1_0000_0000)),
+        AluOp::Div => if b32 == 0 { Res::DivZero } else { Res::Val(a32 / b32) },
+        AluOp::Or => Res::Val(a32 | b32),
+        AluOp::And => Res::Val(a32 & b32),
+        AluOp::Lsh => Res::Val(a32.wrapping_shl((b % 32) as u32) % 0x1_0000_0000),
+        AluOp::Rsh => Res::Val(a32.wrapping_shr((b % 32) as u32)),
+        AluOp::Neg => Res::Val((0x1_0000_0000 - a32) % 0x1_0000_0000),
+        AluOp::Mod => if b32 == 0 { Res::DivZero } else { Res::Val(a32 % b32) },
+        AluOp::Xor => Res::Val(a32 ^ b32),
+        AluOp::Mov => Res::Val(b32),
+        AluOp::Arsh => Res::Val(sar32(a32, b % 32)),
+    }
+}
+
+#[inline(always)]
+fn alu64_op(op: AluOp, a: u64, b: u64) -> Res
+    ensures { result ≡ sbpf.alu64_op op a b }
+{
+    match op {
+        AluOp::Add => Res::Val(a.wrapping_add(b)),
+        AluOp::Sub => Res::Val(a.wrapping_sub(b)),
+        AluOp::Mul => Res::Val(a.wrapping_mul(b)),
+        AluOp::Div => if b == 0 { Res::DivZero } else { Res::Val(a / b) },
+        AluOp::Or => Res::Val(a | b),
+        AluOp::And => Res::Val(a & b),
+        AluOp::Lsh => Res::Val(a.wrapping_shl((b % 64) as u32)),
+        AluOp::Rsh => Res::Val(a.wrapping_shr((b % 64) as u32)),
+        AluOp::Neg => Res::Val(a.wrapping_neg()),
+        AluOp::Mod => if b == 0 { Res::DivZero } else { Res::Val(a % b) },
+        AluOp::Xor => Res::Val(a ^ b),
+        AluOp::Mov => Res::Val(b),
+        AluOp::Arsh => Res::Val(sar64(a, b % 64)),
+    }
+}
+
+#[inline(always)]
+fn le_op(w: u64, x: u64) -> Res
+    ensures { result ≡ sbpf.le_op w x }
+{
+    if w == 16 {
+        Res::Val(x % 0x1_0000)
+    } else if w == 32 {
+        Res::Val(x % 0x1_0000_0000)
+    } else if w == 64 {
+        Res::Val(x)
+    } else {
+        Res::Invalid
+    }
+}
+
+#[inline(always)]
+fn be_op(w: u64, x: u64) -> Res
+    ensures { result ≡ sbpf.be_op w x }
+{
+    if w == 16 {
+        Res::Val(bswap16(x))
+    } else if w == 32 {
+        Res::Val(bswap32(x))
+    } else if w == 64 {
+        Res::Val(bswap64(x))
+    } else {
+        Res::Invalid
+    }
+}
+
+#[inline(always)]
+fn taken(c: Cmp, a: u64, b: u64) -> bool
+    ensures { result ≡ sbpf.taken c a b }
+{
+    match c {
+        Cmp::Ja => true,
+        Cmp::Jeq => a == b,
+        Cmp::Jgt => b < a,
+        Cmp::Jge => b <= a,
+        Cmp::Jset => a & b != 0,
+        Cmp::Jne => a != b,
+        Cmp::Jsgt => slt(b, a),
+        Cmp::Jsge => sle(b, a),
+        Cmp::Jlt => a < b,
+        Cmp::Jle => a <= b,
+        Cmp::Jslt => slt(a, b),
+        Cmp::Jsle => sle(a, b),
+    }
+}
+
+fn signed(c: Cmp) -> bool
+    ensures { result ≡ sbpf.signed c }
+{
+    match c {
+        Cmp::Jsgt => true,
+        Cmp::Jsge => true,
+        Cmp::Jslt => true,
+        Cmp::Jsle => true,
+        Cmp::Ja => false,
+        Cmp::Jeq => false,
+        Cmp::Jgt => false,
+        Cmp::Jge => false,
+        Cmp::Jset => false,
+        Cmp::Jne => false,
+        Cmp::Jlt => false,
+        Cmp::Jle => false,
+    }
+}
+
+/// The low 32 bits of v, as `u32`, or as `i32` widened to 64 bits for a signed test.
+#[inline(always)]
+fn low32(c: Cmp, v: u64) -> u64
+    ensures { result ≡ sbpf.low32 c v }
+{
+    if signed(c) { sext32(v % 0x1_0000_0000) } else { v % 0x1_0000_0000 }
+}
+
+// ---- Running
+
+#[inline(always)]
+fn reg(s: &State, r: u64) -> u64
+    ensures { result ≡ sbpf.reg s.now r }
+{
+    if r < 11 { s.regs[r as usize] } else { 0 }
+}
+
+fn apply(s: State, r: u64, res: Res) -> Outcome
+    requires { s.pc < 2 ^ 63 }
+    ensures { result ≡ sbpf.apply s r res }
+{
+    let mut t = s;
+    match res {
+        Res::Val(v) => {
+            if r < 11 {
+                t.regs[r as usize] = v;
+            }
+            t.pc = t.pc + 1;
+            Outcome::Running(t)
+        }
+        Res::DivZero => Outcome::Faulted(Fault::DivideByZero, t),
+        Res::Invalid => Outcome::Faulted(Fault::InvalidInstruction, t),
+    }
+}
+
+#[inline(always)]
+fn target(pc: u64, off: u64) -> u64
+    requires { off < 2 ^ 16 }
+    ensures { result ≡ sbpf.target pc off }
+{
+    pc.wrapping_add(1).wrapping_add(sext16(off))
+}
+
+// ---- Memory
+
+/// Whether bytes a to a + n all lie in the region.
+#[inline(always)]
+fn fits(r: &Region, a: u64, n: u64) -> bool
+    ensures { result ≡ sbpf.fits r.now a n }
+{
+    r.start <= a && a - r.start <= r.bytes.len() as u64 && n <= r.bytes.len() as u64 - (a - r.start)
+}
+
+/// The first region that holds bytes a to a + n, or the number of regions if none does.
+#[inline(always)]
+fn find(mem: &Vec<Region>, a: u64, n: u64) -> usize
+    ensures { result ≡ sbpf.find mem.now a n }
+    ensures fits { result < length mem.now → sbpf.fits (sbpf.region mem.now result) a n ≡ true }
+{
+    let mut k: usize = 0;
+    'regions: while k < mem.len() {
+        if fits(&mem[k], a, n) {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// An access's size from its opcode's size bits.
+#[inline(always)]
+fn width(opc: u64) -> u64
+    ensures { result ≡ sbpf.width opc }
+{
+    let sz = opc / 8 % 4;
+    if sz == 0 { 4 } else if sz == 1 { 2 } else if sz == 2 { 1 } else { 8 }
+}
+
+/// The little-endian number in the bytes from k on, as many as `opc` says.
+#[inline(always)]
+fn read(bytes: &[u8], k: u128, opc: u64) -> u64
+    requires { k < 2 ^ 64 }
+    ensures { result ≡ sbpf.le_bytes bytes.now k (sbpf.width opc) }
+{
+    // The whole access in the bytes: read them with no check for the end on each.
+    if bytes.len() >= 8 && (k as u64) <= (bytes.len() - 8) as u64 {
+        let b = k as usize;
+        let sz = opc / 8 % 4;
+        let b0 = bytes[b] as u64;
+        if sz == 2 {
+            return b0;
+        }
+        let b1 = bytes[b + 1] as u64;
+        if sz == 1 {
+            return b0 + 256 * b1;
+        }
+        let b2 = bytes[b + 2] as u64;
+        let b3 = bytes[b + 3] as u64;
+        if sz == 0 {
+            return b0 + 256 * (b1 + 256 * (b2 + 256 * b3));
+        }
+        let b4 = bytes[b + 4] as u64;
+        let b5 = bytes[b + 5] as u64;
+        let b6 = bytes[b + 6] as u64;
+        let b7 = bytes[b + 7] as u64;
+        return b0 + 256 * (b1 + 256 * (b2 + 256 * (b3 + 256 * (b4 + 256 * (b5 + 256 * (b6 + 256 * b7))))));
+    }
+    let sz = opc / 8 % 4;
+    let b0 = byte_at(bytes, k) as u64;
+    if sz == 2 {
+        return b0;
+    }
+    let b1 = byte_at(bytes, k + 1) as u64;
+    if sz == 1 {
+        return b0 + 256 * b1;
+    }
+    let b2 = byte_at(bytes, k + 2) as u64;
+    let b3 = byte_at(bytes, k + 3) as u64;
+    if sz == 0 {
+        return b0 + 256 * (b1 + 256 * (b2 + 256 * b3));
+    }
+    let b4 = byte_at(bytes, k + 4) as u64;
+    let b5 = byte_at(bytes, k + 5) as u64;
+    let b6 = byte_at(bytes, k + 6) as u64;
+    let b7 = byte_at(bytes, k + 7) as u64;
+    b0 + 256 * (b1 + 256 * (b2 + 256 * (b3 + 256 * (b4 + 256 * (b5 + 256 * (b6 + 256 * b7))))))
+}
+
+/// Writes the low bytes of v from k on, little-endian, as many as `opc` says.
+#[inline(always)]
+fn write(bytes: &mut Vec<u8>, k: u64, opc: u64, v: u64)
+    requires { k + sbpf.width opc ≤ length bytes.old }
+    ensures { bytes.new ≡ sbpf.put bytes.old k (sbpf.width opc) v }
+{
+    let sz = opc / 8 % 4;
+    let k = k as usize;
+    bytes[k] = (v % 256) as u8;
+    if sz == 2 {
+        return;
+    }
+    bytes[k + 1] = (v / 256 % 256) as u8;
+    if sz == 1 {
+        return;
+    }
+    bytes[k + 2] = (v / 256 / 256 % 256) as u8;
+    bytes[k + 3] = (v / 256 / 256 / 256 % 256) as u8;
+    if sz == 0 {
+        return;
+    }
+    bytes[k + 4] = (v / 256 / 256 / 256 / 256 % 256) as u8;
+    bytes[k + 5] = (v / 256 / 256 / 256 / 256 / 256 % 256) as u8;
+    bytes[k + 6] = (v / 256 / 256 / 256 / 256 / 256 / 256 % 256) as u8;
+    bytes[k + 7] = (v / 256 / 256 / 256 / 256 / 256 / 256 / 256 % 256) as u8;
+}
+
+/// `ldx`: dst gets the bytes at src + off, zero-extended.
+fn load(i: Insn, s: State) -> Outcome
+    requires { i.off < 2 ^ 16 }
+    requires { s.pc < 2 ^ 63 }
+    ensures { result ≡ sbpf.load i s }
+{
+    let a = reg(&s, i.src).wrapping_add(sext16(i.off));
+    let n = width(i.opc);
+    let k = find(&s.mem, a, n);
+    if k >= s.mem.len() {
+        return Outcome::Faulted(Fault::AccessViolation(false, a, n), s);
+    }
+    let v = read(s.mem[k].bytes.as_slice(), (a - s.mem[k].start) as u128, i.opc);
+    let mut t = s;
+    if i.dst < 11 {
+        t.regs[i.dst as usize] = v;
+    }
+    t.pc = t.pc + 1;
+    Outcome::Running(t)
+}
+
+/// `st` and `stx`: the low bytes of v go to dst + off, in a region that takes stores.
+fn store(i: Insn, v: u64, s: State) -> Outcome
+    requires { i.off < 2 ^ 16 }
+    requires { s.pc < 2 ^ 63 }
+    ensures { result ≡ sbpf.store i v s }
+{
+    let a = reg(&s, i.dst).wrapping_add(sext16(i.off));
+    let n = width(i.opc);
+    let k = find(&s.mem, a, n);
+    if k >= s.mem.len() || !s.mem[k].writable {
+        return Outcome::Faulted(Fault::AccessViolation(true, a, n), s);
+    }
+    let mut t = s;
+    let at = a - t.mem[k].start;
+    write(&mut t.mem[k].bytes, at, i.opc, v);
+    t.pc = t.pc + 1;
+    Outcome::Running(t)
+}
+
+// ---- Calls
+
+/// The first function with this key, or the number of functions if none has it.
+fn lookup(funcs: &[Func], key: u64) -> usize
+    ensures { result ≡ sbpf.lookup funcs.now key }
+{
+    let mut k: usize = 0;
+    'scan: while k < funcs.len() {
+        if funcs[k].key == key {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// Whether the keys strictly ascend.
+fn keys_ascend(funcs: &[Func]) -> bool
+    ensures { result ≡ sbpf.ascending funcs.now }
+{
+    if funcs.len() == 0 {
+        return true;
+    }
+    let mut k: usize = 1;
+    'pairs: while k < funcs.len() {
+        if funcs[k - 1].key >= funcs[k].key {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// `lookup` by halves, for keys that strictly ascend: the answer stays between `lo` and `hi`.
+fn search(funcs: &[Func], key: u64) -> usize
+    requires { sbpf.ascending funcs.now ≡ true }
+    ensures { result ≡ sbpf.lookup funcs.now key }
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = funcs.len();
+    'halves: while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let k = funcs[mid].key;
+        if k == key {
+            return mid;
+        }
+        if k < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    funcs.len()
+}
+
+/// A table of functions, with whether their keys strictly ascend, checked once when it is made.
+/// When they do, `run_table` finds a call's function by halves instead of one by one.
+#[derive(Drop)]
+pub struct Table {
+    funcs: Vec<Func>,
+    ascending: bool,
+    ghost ordered: { ascending ≡ true → sbpf.ascending funcs ≡ true },
+}
+
+impl Table {
+    /// The table of these functions.
+    pub fn new(funcs: Vec<Func>) -> Table
+        ensures { result.funcs ≡ funcs }
+    {
+        let ascending = keys_ascend(funcs.as_slice());
+        Table { funcs, ascending }
+    }
+}
+
+/// Where function k starts.
+fn func_pc(funcs: &[Func], k: usize) -> u64
+    requires { k < length funcs.now }
+    ensures { result ≡ (sbpf.func funcs.now k).pc }
+{
+    funcs[k].pc
+}
+
+/// `push_frame`: save r6 to r9, r10 and the return slot, then move r10 up to the next frame.
+/// The 64th frame is one too many.
+fn push(s: State) -> Outcome
+    requires { s.pc < 2 ^ 63 }
+    ensures { result ≡ sbpf.push s }
+{
+    let fp = reg(&s, 10);
+    let f = Frame {
+        r6: reg(&s, 6),
+        r7: reg(&s, 7),
+        r8: reg(&s, 8),
+        r9: reg(&s, 9),
+        fp: fp,
+        ret: s.pc + 1,
+    };
+    let mut t = s;
+    t.frames.push(f);
+    if t.frames.len() == 64 {
+        return Outcome::Faulted(Fault::CallDepthExceeded, t);
+    }
+    t.regs[10] = fp.wrapping_add(4096);
+    Outcome::Running(t)
+}
+
+/// A call to slot t: push a frame, then check that t is in the program.
+fn call_to(prog: &[u8], t: u64, s: State) -> Outcome
+    requires { s.pc < 2 ^ 63 }
+    ensures { result ≡ sbpf.call_to prog.now t s }
+{
+    match push(s) {
+        Outcome::Running(u) => {
+            if 8 * (t as u128 + 1) <= prog.len() as u128 {
+                let mut v = u;
+                v.pc = t;
+                Outcome::Running(v)
+            } else {
+                Outcome::Faulted(Fault::CallOutsideTextSegment, u)
+            }
+        }
+        Outcome::Exited(r, u) => Outcome::Exited(r, u),
+        Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+    }
+}
+
+/// `exit`: the program ends, or the innermost call returns with the caller's r6 to r10.
+fn ret(s: State) -> Outcome
+    ensures { result ≡ sbpf.ret s }
+{
+    if s.frames.len() == 0 {
+        let r0 = reg(&s, 0);
+        return Outcome::Exited(r0, s);
+    }
+    let mut t = s;
+    match t.frames.pop() {
+        Some(f) => {
+            t.regs[6] = f.r6;
+            t.regs[7] = f.r7;
+            t.regs[8] = f.r8;
+            t.regs[9] = f.r9;
+            t.regs[10] = f.fp;
+            t.pc = f.ret;
+            Outcome::Running(t)
+        }
+        // There was a frame to take.
+        None => Outcome::Running(t),
+    }
+}
+
+// ---- SHA-256 (FIPS 180-4)
+
+fn kconst() -> [u32; 64]
+    ensures { result ≡ sbpf.kconst }
+{
+    [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ]
+}
+
+fn hinit() -> [u32; 8]
+    ensures { result ≡ sbpf.hinit }
+{
+    [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+}
+
+fn ch(x: u32, y: u32, z: u32) -> u32
+    ensures { result ≡ sbpf.ch x y z }
+{
+    (x & y) ^ (!x & z)
+}
+
+fn maj(x: u32, y: u32, z: u32) -> u32
+    ensures { result ≡ sbpf.maj x y z }
+{
+    (x & y) ^ (x & z) ^ (y & z)
+}
+
+fn big_sigma0(x: u32) -> u32
+    ensures { result ≡ sbpf.big_sigma0 x }
+{
+    x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22)
+}
+
+fn big_sigma1(x: u32) -> u32
+    ensures { result ≡ sbpf.big_sigma1 x }
+{
+    x.rotate_right(6) ^ x.rotate_right(11) ^ x.rotate_right(25)
+}
+
+fn small_sigma0(x: u32) -> u32
+    ensures { result ≡ sbpf.small_sigma0 x }
+{
+    x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3u64)
+}
+
+fn small_sigma1(x: u32) -> u32
+    ensures { result ≡ sbpf.small_sigma1 x }
+{
+    x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10u64)
+}
+
+/// Word i of the list, or 0 past its end.
+fn word_at(w: &[u32], i: usize) -> u32
+    ensures { result ≡ sbpf.word w.now i }
+{
+    if i < w.len() { w[i] } else { 0 }
+}
+
+/// One round: `kw` is the round's constant plus its word of the schedule.
+fn round(v: [u32; 8], kw: u32) -> [u32; 8]
+    ensures { result ≡ sbpf.round v kw }
+{
+    let a = word_at(&v, 0);
+    let b = word_at(&v, 1);
+    let c = word_at(&v, 2);
+    let d = word_at(&v, 3);
+    let e = word_at(&v, 4);
+    let f = word_at(&v, 5);
+    let g = word_at(&v, 6);
+    let h = word_at(&v, 7);
+    let t1 = h.wrapping_add(big_sigma1(e)).wrapping_add(ch(e, f, g)).wrapping_add(kw);
+    let t2 = big_sigma0(a).wrapping_add(maj(a, b, c));
+    [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g]
+}
+
+/// The big-endian word at byte k.
+fn be32(m: &[u8], k: u128) -> u32
+    requires { k < 2 ^ 100 }
+    ensures { result ≡ sbpf.be32 m.now k }
+{
+    (byte_at(m, k) as u32) * 16777216
+        + (byte_at(m, k + 1) as u32) * 65536
+        + (byte_at(m, k + 2) as u32) * 256
+        + (byte_at(m, k + 3) as u32)
+}
+
+/// A schedule word after the first 16.
+fn next_word(w: &[u32]) -> u32
+    requires { 16 ≤ length w.now }
+    ensures { result ≡ sbpf.next_word w.now }
+{
+    let n = w.len();
+    small_sigma1(word_at(w, n - 2))
+        .wrapping_add(word_at(w, n - 7))
+        .wrapping_add(small_sigma0(word_at(w, n - 15)))
+        .wrapping_add(word_at(w, n - 16))
+}
+
+/// The 64 words of the schedule for the block at byte k of m.
+fn schedule(m: &[u8], k: u128) -> Vec<u32>
+    requires { k < 2 ^ 64 }
+    ensures { result ≡ sbpf.sched m.now k [] 64 }
+{
+    let mut w: Vec<u32> = Vec::new();
+    let mut left: u64 = 64;
+    'words: while left > 0 {
+        let x = if w.len() < 16 { be32(m, k + 4 * (w.len() as u128)) } else { next_word(w.as_slice()) };
+        w.push(x);
+        left -= 1;
+    }
+    w
+}
+
+/// The 64 rounds, from the hash value h.
+fn rounds(w: &Vec<u32>, h: [u32; 8]) -> [u32; 8]
+    ensures { result ≡ sbpf.rounds_from w.now 0 64 h }
+{
+    let kc = kconst();
+    let mut v = h;
+    let mut t: usize = 0;
+    let mut left: u64 = 64;
+    'rounds: while left > 0 {
+        let wt = word_at(w.as_slice(), t);
+        let kt = word_at(&kc, t);
+        v = round(v, kt.wrapping_add(wt));
+        t += 1;
+        left -= 1;
+    }
+    v
+}
+
+/// The hash value after the block at byte k of m.
+fn compress(h: [u32; 8], m: &[u8], k: u128) -> [u32; 8]
+    requires { k < 2 ^ 64 }
+    ensures { result ≡ sbpf.compress h m.now k }
+{
+    let w = schedule(m, k);
+    let v = rounds(&w, h);
+    [
+        word_at(&h, 0).wrapping_add(word_at(&v, 0)),
+        word_at(&h, 1).wrapping_add(word_at(&v, 1)),
+        word_at(&h, 2).wrapping_add(word_at(&v, 2)),
+        word_at(&h, 3).wrapping_add(word_at(&v, 3)),
+        word_at(&h, 4).wrapping_add(word_at(&v, 4)),
+        word_at(&h, 5).wrapping_add(word_at(&v, 5)),
+        word_at(&h, 6).wrapping_add(word_at(&v, 6)),
+        word_at(&h, 7).wrapping_add(word_at(&v, 7)),
+    ]
+}
+
+/// A 1 bit, zeros up to 56 bytes past a multiple of 64, and the length in bits.
+fn pad(msg: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ sbpf.pad msg }
+{
+    let len = msg.len() as u64;
+    let mut p = msg;
+    p.push(128);
+    let mut left = (119 - len % 64) % 64;
+    'zeros: while left > 0 {
+        p.push(0);
+        left -= 1;
+    }
+    let bits = len.wrapping_mul(8);
+    p.push(((bits >> 56u64) % 256) as u8);
+    p.push(((bits >> 48u64) % 256) as u8);
+    p.push(((bits >> 40u64) % 256) as u8);
+    p.push(((bits >> 32u64) % 256) as u8);
+    p.push(((bits >> 24u64) % 256) as u8);
+    p.push(((bits >> 16u64) % 256) as u8);
+    p.push(((bits >> 8u64) % 256) as u8);
+    p.push((bits % 256) as u8);
+    p
+}
+
+/// The eight words, big-endian.
+fn digest(h: [u32; 8]) -> [u8; 32]
+    ensures { result ≡ sbpf.digest h }
+{
+    [
+        ((h[0] >> 24u64) % 256) as u8, ((h[0] >> 16u64) % 256) as u8, ((h[0] >> 8u64) % 256) as u8, (h[0] % 256) as u8,
+        ((h[1] >> 24u64) % 256) as u8, ((h[1] >> 16u64) % 256) as u8, ((h[1] >> 8u64) % 256) as u8, (h[1] % 256) as u8,
+        ((h[2] >> 24u64) % 256) as u8, ((h[2] >> 16u64) % 256) as u8, ((h[2] >> 8u64) % 256) as u8, (h[2] % 256) as u8,
+        ((h[3] >> 24u64) % 256) as u8, ((h[3] >> 16u64) % 256) as u8, ((h[3] >> 8u64) % 256) as u8, (h[3] % 256) as u8,
+        ((h[4] >> 24u64) % 256) as u8, ((h[4] >> 16u64) % 256) as u8, ((h[4] >> 8u64) % 256) as u8, (h[4] % 256) as u8,
+        ((h[5] >> 24u64) % 256) as u8, ((h[5] >> 16u64) % 256) as u8, ((h[5] >> 8u64) % 256) as u8, (h[5] % 256) as u8,
+        ((h[6] >> 24u64) % 256) as u8, ((h[6] >> 16u64) % 256) as u8, ((h[6] >> 8u64) % 256) as u8, (h[6] % 256) as u8,
+        ((h[7] >> 24u64) % 256) as u8, ((h[7] >> 16u64) % 256) as u8, ((h[7] >> 8u64) % 256) as u8, (h[7] % 256) as u8,
+    ]
+}
+
+fn sha256(msg: Vec<u8>) -> [u8; 32]
+    ensures { result ≡ sbpf.sha256 msg }
+{
+    let p = pad(msg);
+    let mut left = p.len() / 64;
+    let mut h = hinit();
+    let mut b: u128 = 0;
+    'blocks: while left > 0 {
+        h = compress(h, p.as_slice(), 64 * b);
+        b += 1;
+        left -= 1;
+    }
+    digest(h)
+}
+
+// ---- Syscalls
+
+/// The position of a key in the list, or its length if the key isn't there.
+fn index(keys: &[u64], key: u64) -> usize
+    ensures { result ≡ sbpf.index keys.now key }
+{
+    let mut k: usize = 0;
+    'keys: while k < keys.len() {
+        if keys[k] == key {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+fn maxn(a: u64, b: u64) -> u64
+    ensures { result ≡ sbpf.maxn a b }
+{
+    if a <= b { b } else { a }
+}
+
+/// `consume_checked`: c more units, or all that are left and a fault.
+fn charge(budget: u64, c: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.charge budget c s }
+{
+    let mut t = s;
+    if (t.used as u128) + (c as u128) <= budget as u128 {
+        t.used = t.used + c;
+        Outcome::Running(t)
+    } else {
+        t.used = budget;
+        Outcome::Faulted(Fault::BudgetExceeded, t)
+    }
+}
+
+/// Appends n bytes of `bytes` from k on.
+fn append_from(out: &mut Vec<u8>, bytes: &[u8], k: u64, n: u64)
+    ensures { out.new ≡ sbpf.bytes_onto out.old bytes.now k n }
+{
+    // All n bytes in `bytes`: appended at once.
+    if (k as u128) + (n as u128) <= bytes.len() as u128 {
+        let i = k as usize;
+        out.extend_from_slice(&bytes[i..i + n as usize]);
+        return;
+    }
+    let mut at = k as u128;
+    let mut left = n;
+    'copy: while left > 0 {
+        out.push(byte_at(bytes, at));
+        at += 1;
+        left -= 1;
+    }
+}
+
+/// Writes x at byte `at`, if the bytes reach that far.
+fn set_byte(bytes: &mut Vec<u8>, at: u128, x: u8)
+    ensures { bytes.new ≡ set bytes.old at x }
+{
+    if at < bytes.len() as u128 {
+        bytes[at as usize] = x;
+    }
+}
+
+/// Writes `data` from k on, where the bytes reach.
+fn put_from(bytes: &mut Vec<u8>, k: u64, data: &[u8])
+    ensures { bytes.new ≡ sbpf.put_all bytes.old k data.now }
+{
+    // All of `data` inside `bytes`: written at once.
+    if (k as u128) + (data.len() as u128) <= bytes.len() as u128 {
+        let base = k as usize;
+        bytes[base..base + data.len()].copy_from_slice(data);
+        return;
+    }
+    let mut j: usize = 0;
+    'put: while j < data.len() {
+        set_byte(bytes, (k as u128) + (j as u128), byte_at(data, j as u128));
+        j += 1;
+    }
+}
+
+/// Writes n copies of c from k on, where the bytes reach.
+fn fill_from(bytes: &mut Vec<u8>, k: u64, n: u64, c: u8)
+    ensures { bytes.new ≡ sbpf.fill_onto bytes.old k n c }
+{
+    let mut at = k as u128;
+    let mut left = n;
+    'fill: while left > 0 {
+        set_byte(bytes, at, c);
+        at += 1;
+        left -= 1;
+    }
+}
+
+/// Appends the n bytes at a, in region k.
+fn append_read(out: &mut Vec<u8>, mem: &Vec<Region>, k: usize, a: u64, n: u64)
+    ensures { out.new ≡ sbpf.read_onto out.old mem.now k a n }
+{
+    if k < mem.len() {
+        let at = if a >= mem[k].start { a - mem[k].start } else { 0 };
+        append_from(out, mem[k].bytes.as_slice(), at, n);
+    } else {
+        append_from(out, &[], a, n);
+    }
+}
+
+/// The n bytes at a, in region k.
+fn read_at(mem: &Vec<Region>, k: usize, a: u64, n: u64) -> Vec<u8>
+    ensures { result ≡ sbpf.read mem.now k a n }
+{
+    // Room for all n bytes at once (up to 64 KiB), so pushing them never moves the buffer.
+    let mut out: Vec<u8> = Vec::with_capacity(if n <= 65536 { n as usize } else { 65536 });
+    append_read(&mut out, mem, k, a, n);
+    out
+}
+
+/// Writes `data` at a, in region k.
+fn write_at(mem: &mut Vec<Region>, k: usize, a: u64, data: &[u8])
+    ensures { mem.new ≡ sbpf.write mem.old k a data.now }
+{
+    if k < mem.len() {
+        let at = if a >= mem[k].start { a - mem[k].start } else { 0 };
+        put_from(&mut mem[k].bytes, at, data);
+    }
+}
+
+/// Writes n copies of c at a, in region k.
+fn fill_at(mem: &mut Vec<Region>, k: usize, a: u64, n: u64, c: u8)
+    ensures { mem.new ≡ sbpf.fill mem.old k a n c }
+{
+    if k < mem.len() {
+        let at = if a >= mem[k].start { a - mem[k].start } else { 0 };
+        fill_from(&mut mem[k].bytes, at, n, c);
+    }
+}
+
+/// Where region k starts, or 0 if there's no region k.
+fn start_of(mem: &Vec<Region>, k: usize) -> u64
+    ensures { result ≡ (sbpf.region mem.now k).start }
+{
+    if k < mem.len() { mem[k].start } else { 0 }
+}
+
+/// `translate_slice::<u8>` for a load of n bytes at a.
+fn map_load(mem: &Vec<Region>, a: u64, n: u64) -> Mapped
+    ensures { result ≡ sbpf.map_load mem.now a n }
+{
+    if n == 0 {
+        return Mapped::At(0);
+    }
+    if n >= 0x8000_0000_0000_0000 {
+        return Mapped::Refused(Fault::InvalidLength);
+    }
+    let k = find(mem, a, n);
+    if k < mem.len() {
+        Mapped::At(k)
+    } else {
+        Mapped::Refused(Fault::SyscallAccessViolation(false, a, n))
+    }
+}
+
+/// The same for a store, which `touch_slice_mut` maps first.
+fn map_store(mem: &Vec<Region>, a: u64, n: u64) -> Mapped
+    ensures { result ≡ sbpf.map_store mem.now a n }
+{
+    if n == 0 {
+        return Mapped::At(0);
+    }
+    let k = find(mem, a, n);
+    if k < mem.len() && mem[k].writable {
+        if n >= 0x8000_0000_0000_0000 {
+            Mapped::Refused(Fault::InvalidLength)
+        } else {
+            Mapped::At(k)
+        }
+    } else {
+        Mapped::Refused(Fault::SyscallAccessViolation(true, a, n))
+    }
+}
+
+/// Whether the bytes are UTF-8, as `core::str::from_utf8` decides.
+fn utf8(bytes: &[u8]) -> bool
+    ensures { result ≡ is_utf8 bytes.now }
+{
+    match core::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn sys_panic(budget: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.sys_panic budget s }
+{
+    let a = reg(&s, 1);
+    let n = reg(&s, 2);
+    match charge(budget, n, s) {
+        Outcome::Running(u) => match map_load(&u.mem, a, n) {
+            Mapped::At(k) => {
+                let text = read_at(&u.mem, k, a, n);
+                if utf8(text.as_slice()) {
+                    Outcome::Faulted(Fault::Panicked, u)
+                } else {
+                    Outcome::Faulted(Fault::InvalidString, u)
+                }
+            }
+            Mapped::Refused(f) => Outcome::Faulted(f, u),
+        },
+        Outcome::Exited(r, u) => Outcome::Exited(r, u),
+        Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+    }
+}
+
+fn sys_log(budget: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.sys_log budget s }
+{
+    let a = reg(&s, 1);
+    let n = reg(&s, 2);
+    match charge(budget, maxn(100, n), s) {
+        Outcome::Running(u) => match map_load(&u.mem, a, n) {
+            Mapped::At(k) => {
+                let text = read_at(&u.mem, k, a, n);
+                if utf8(text.as_slice()) {
+                    let mut v = u;
+                    v.log.push(Entry::LogText(text));
+                    Outcome::Running(v)
+                } else {
+                    Outcome::Faulted(Fault::InvalidString, u)
+                }
+            }
+            Mapped::Refused(f) => Outcome::Faulted(f, u),
+        },
+        Outcome::Exited(r, u) => Outcome::Exited(r, u),
+        Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+    }
+}
+
+fn sys_log64(budget: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.sys_log64 budget s }
+{
+    let e = Entry::LogWords(reg(&s, 1), reg(&s, 2), reg(&s, 3), reg(&s, 4), reg(&s, 5));
+    match charge(budget, 100, s) {
+        Outcome::Running(u) => {
+            let mut v = u;
+            v.log.push(e);
+            Outcome::Running(v)
+        }
+        Outcome::Exited(r, u) => Outcome::Exited(r, u),
+        Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+    }
+}
+
+fn sys_units(budget: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.sys_units budget s }
+{
+    match charge(budget, 100, s) {
+        Outcome::Running(u) => {
+            let left = if u.used <= budget { budget - u.used } else { 0 };
+            let mut v = u;
+            v.log.push(Entry::LogUnits(left));
+            Outcome::Running(v)
+        }
+        Outcome::Exited(r, u) => Outcome::Exited(r, u),
+        Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+    }
+}
+
+fn sys_pubkey(budget: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.sys_pubkey budget s }
+{
+    let a = reg(&s, 1);
+    match charge(budget, 100, s) {
+        Outcome::Running(u) => {
+            let k = find(&u.mem, a, 32);
+            if k < u.mem.len() {
+                let key = read_at(&u.mem, k, a, 32);
+                let mut v = u;
+                v.log.push(Entry::LogKey(key));
+                Outcome::Running(v)
+            } else {
+                Outcome::Faulted(Fault::SyscallAccessViolation(false, a, 32), u)
+            }
+        }
+        Outcome::Exited(r, u) => Outcome::Exited(r, u),
+        Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+    }
+}
+
+fn mem_cost(n: u64) -> u64
+    ensures { result ≡ sbpf.mem_cost n }
+{
+    maxn(10, n / 250)
+}
+
+/// `memmove`: the destination is mapped for a store first, then the source for a load.
+fn move_bytes(s: State, dst: u64, src: u64, n: u64) -> Outcome
+    ensures { result ≡ sbpf.move s dst src n }
+{
+    if n == 0 {
+        return Outcome::Running(s);
+    }
+    match map_store(&s.mem, dst, n) {
+        Mapped::At(kd) => match map_load(&s.mem, src, n) {
+            Mapped::At(ks) => {
+                let data = read_at(&s.mem, ks, src, n);
+                let mut t = s;
+                write_at(&mut t.mem, kd, dst, data.as_slice());
+                Outcome::Running(t)
+            }
+            Mapped::Refused(f) => Outcome::Faulted(f, s),
+        },
+        Mapped::Refused(f) => Outcome::Faulted(f, s),
+    }
+}
+
+/// `is_nonoverlapping(src, n, dst, n)`
+fn apart(src: u64, dst: u64, n: u64) -> bool
+    ensures { result ≡ sbpf.apart src dst n }
+{
+    if dst < src { n <= src - dst } else { n <= dst - src }
+}
+
+fn sys_memcpy(budget: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.sys_memcpy budget s }
+{
+    let dst = reg(&s, 1);
+    let src = reg(&s, 2);
+    let n = reg(&s, 3);
+    match charge(budget, mem_cost(n), s) {
+        Outcome::Running(u) => {
+            if apart(src, dst, n) {
+                move_bytes(u, dst, src, n)
+            } else {
+                Outcome::Faulted(Fault::CopyOverlapping, u)
+            }
+        }
+        Outcome::Exited(r, u) => Outcome::Exited(r, u),
+        Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+    }
+}
+
+fn sys_memmove(budget: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.sys_memmove budget s }
+{
+    let dst = reg(&s, 1);
+    let src = reg(&s, 2);
+    let n = reg(&s, 3);
+    match charge(budget, mem_cost(n), s) {
+        Outcome::Running(u) => move_bytes(u, dst, src, n),
+        Outcome::Exited(r, u) => Outcome::Exited(r, u),
+        Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+    }
+}
+
+fn sys_memset(budget: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.sys_memset budget s }
+{
+    let dst = reg(&s, 1);
+    let c = reg(&s, 2);
+    let n = reg(&s, 3);
+    match charge(budget, mem_cost(n), s) {
+        Outcome::Running(u) => {
+            if n == 0 {
+                return Outcome::Running(u);
+            }
+            match map_store(&u.mem, dst, n) {
+                Mapped::At(k) => {
+                    let mut v = u;
+                    fill_at(&mut v.mem, k, dst, n, (c % 256) as u8);
+                    Outcome::Running(v)
+                }
+                Mapped::Refused(f) => Outcome::Faulted(f, u),
+            }
+        }
+        Outcome::Exited(r, u) => Outcome::Exited(r, u),
+        Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+    }
+}
+
+/// The first difference between the two, as an i32's bits, or 0.
+fn diff(a: &[u8], b: &[u8]) -> u64
+    ensures { result ≡ sbpf.diff a.now b.now }
+{
+    let mut j: usize = 0;
+    'bytes: while j < a.len() && j < b.len() {
+        if a[j] != b[j] {
+            return ((a[j] as u64) + 0x1_0000_0000 - (b[j] as u64)) % 0x1_0000_0000;
+        }
+        j += 1;
+    }
+    0
+}
+
+fn sys_memcmp(budget: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.sys_memcmp budget s }
+{
+    let a = reg(&s, 1);
+    let b = reg(&s, 2);
+    let n = reg(&s, 3);
+    let out = reg(&s, 4);
+    match charge(budget, mem_cost(n), s) {
+        Outcome::Running(u) => match map_load(&u.mem, a, n) {
+            Mapped::At(ka) => match map_load(&u.mem, b, n) {
+                Mapped::At(kb) => match map_store(&u.mem, out, 4) {
+                    Mapped::At(ko) => {
+                        let start = start_of(&u.mem, ko);
+                        let off = if out >= start { out - start } else { 0 };
+                        if off % 4 == 0 {
+                            let x = read_at(&u.mem, ka, a, n);
+                            let y = read_at(&u.mem, kb, b, n);
+                            let d = diff(x.as_slice(), y.as_slice());
+                            let bytes = [
+                                (d % 256) as u8,
+                                (d / 256 % 256) as u8,
+                                (d / 256 / 256 % 256) as u8,
+                                (d / 256 / 256 / 256 % 256) as u8,
+                            ];
+                            let mut v = u;
+                            write_at(&mut v.mem, ko, out, &bytes);
+                            Outcome::Running(v)
+                        } else {
+                            Outcome::Faulted(Fault::UnalignedPointer, u)
+                        }
+                    }
+                    Mapped::Refused(f) => Outcome::Faulted(f, u),
+                },
+                Mapped::Refused(f) => Outcome::Faulted(f, u),
+            },
+            Mapped::Refused(f) => Outcome::Faulted(f, u),
+        },
+        Outcome::Exited(r, u) => Outcome::Exited(r, u),
+        Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+    }
+}
+
+/// The little-endian u64 at byte k.
+fn le64(bytes: &[u8], k: u128) -> u64
+    requires { k < 2 ^ 100 }
+    ensures { result ≡ sbpf.le_bytes bytes.now k 8 }
+{
+    let b0 = byte_at(bytes, k) as u64;
+    let b1 = byte_at(bytes, k + 1) as u64;
+    let b2 = byte_at(bytes, k + 2) as u64;
+    let b3 = byte_at(bytes, k + 3) as u64;
+    let b4 = byte_at(bytes, k + 4) as u64;
+    let b5 = byte_at(bytes, k + 5) as u64;
+    let b6 = byte_at(bytes, k + 6) as u64;
+    let b7 = byte_at(bytes, k + 7) as u64;
+    b0 + 256 * (b1 + 256 * (b2 + 256 * (b3 + 256 * (b4 + 256 * (b5 + 256 * (b6 + 256 * b7))))))
+}
+
+/// The little-endian u64 at byte k of region kv.
+fn le64_at(mem: &Vec<Region>, kv: usize, k: u128) -> u64
+    requires { k < 2 ^ 100 }
+    ensures { result ≡ sbpf.le_bytes (sbpf.region mem.now kv).bytes k 8 }
+{
+    if kv < mem.len() { le64(mem[kv].bytes.as_slice(), k) } else { le64(&[], k) }
+}
+
+/// `sol_sha256`'s slices: each is a pointer and a length at offset o of region kv.
+fn gather(budget: u64, mem: &Vec<Region>, kv: usize, o: u64, count: u64, used: u64) -> Gather
+    requires { count ≤ 20000 }
+    ensures { result ≡ sbpf.gather budget mem.now (sbpf.region mem.now kv).bytes o count used [] }
+{
+    let mut msg: Vec<u8> = Vec::new();
+    let mut spent = used;
+    let mut at = o as u128;
+    let mut left = count;
+    'slices: while left > 0 {
+        let p = le64_at(mem, kv, at);
+        let len = le64_at(mem, kv, at + 8);
+        match map_load(mem, p, len) {
+            Mapped::At(k) => {
+                let cost = maxn(10, len / 2);
+                if (spent as u128) + (cost as u128) <= budget as u128 {
+                    spent = spent + cost;
+                    append_read(&mut msg, mem, k, p, len);
+                } else {
+                    return Gather::Stopped(Fault::BudgetExceeded, budget);
+                }
+            }
+            Mapped::Refused(f) => return Gather::Stopped(f, spent),
+        }
+        at += 16;
+        left -= 1;
+    }
+    Gather::Gathered(spent, msg)
+}
+
+fn sys_sha256(budget: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.sys_sha256 budget s }
+{
+    let vals = reg(&s, 1);
+    let count = reg(&s, 2);
+    let out = reg(&s, 3);
+    if count > 20000 {
+        let mut t = s;
+        t.log.push(Entry::LogSlices(count));
+        return Outcome::Faulted(Fault::TooManySlices, t);
+    }
+    match charge(budget, 85, s) {
+        Outcome::Running(u) => match map_store(&u.mem, out, 32) {
+            Mapped::At(ko) => {
+                if count == 0 {
+                    let d = sha256(Vec::new());
+                    let mut v = u;
+                    write_at(&mut v.mem, ko, out, &d);
+                    return Outcome::Running(v);
+                }
+                match map_load(&u.mem, vals, 16 * count) {
+                    Mapped::At(kv) => {
+                        let start = start_of(&u.mem, kv);
+                        let off = if vals >= start { vals - start } else { 0 };
+                        if off % 8 == 0 {
+                            match gather(budget, &u.mem, kv, off, count, u.used) {
+                                Gather::Gathered(spent, msg) => {
+                                    let d = sha256(msg);
+                                    let mut v = u;
+                                    v.used = spent;
+                                    write_at(&mut v.mem, ko, out, &d);
+                                    Outcome::Running(v)
+                                }
+                                Gather::Stopped(f, spent) => {
+                                    let mut v = u;
+                                    v.used = spent;
+                                    Outcome::Faulted(f, v)
+                                }
+                            }
+                        } else {
+                            Outcome::Faulted(Fault::UnalignedPointer, u)
+                        }
+                    }
+                    Mapped::Refused(f) => Outcome::Faulted(f, u),
+                }
+            }
+            Mapped::Refused(f) => Outcome::Faulted(f, u),
+        },
+        Outcome::Exited(r, u) => Outcome::Exited(r, u),
+        Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+    }
+}
+
+/// The syscall with this key.
+fn syscall(budget: u64, key: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.syscall budget key s }
+{
+    if key == 3069975057 {
+        Outcome::Faulted(Fault::Aborted, s)
+    } else if key == 1751159739 {
+        sys_panic(budget, s)
+    } else if key == 544561597 {
+        sys_log(budget, s)
+    } else if key == 1546269048 {
+        sys_log64(budget, s)
+    } else if key == 1387942038 {
+        sys_units(budget, s)
+    } else if key == 2129692874 {
+        sys_pubkey(budget, s)
+    } else if key == 1904002211 {
+        sys_memcpy(budget, s)
+    } else if key == 1128493560 {
+        sys_memmove(budget, s)
+    } else if key == 930151202 {
+        sys_memset(budget, s)
+    } else if key == 1608310321 {
+        sys_memcmp(budget, s)
+    } else if key == 301243782 {
+        sys_sha256(budget, s)
+    } else {
+        Outcome::Faulted(Fault::NotModeled(key), s)
+    }
+}
+
+/// Slot pc + 1 + imm, with imm a signed 32-bit number (0 when that is below slot 0).
+fn rel(pc: u64, imm: u64) -> u64
+    requires { pc < 2 ^ 63 }
+    requires { imm < 2 ^ 32 }
+    ensures { result ≡ sbpf.rel pc imm }
+{
+    if imm < 0x8000_0000 {
+        pc + 1 + imm
+    } else if 0x1_0000_0000 - imm <= pc + 1 {
+        pc + 1 - (0x1_0000_0000 - imm)
+    } else {
+        0
+    }
+}
+
+/// Whether slot pc + 1 + imm is in the program.
+fn rel_ok(prog: &[u8], pc: u64, imm: u64) -> bool
+    requires { pc < 2 ^ 63 }
+    requires { imm < 2 ^ 32 }
+    ensures { result ≡ sbpf.rel_ok prog.now pc imm }
+{
+    (imm < 0x8000_0000 || 0x1_0000_0000 - imm <= pc + 1) && 8 * (rel(pc, imm) as u128 + 1) <= prog.len() as u128
+}
+
+/// After a syscall returns: a function with the same key, or the next slot.
+fn after(prog: &[u8], funcs: &[Func], key: u64, u: State) -> Outcome
+    requires { u.pc < 2 ^ 63 }
+    ensures { result ≡ sbpf.after prog.now funcs.now key u }
+{
+    let k = lookup(funcs, key);
+    if k < funcs.len() {
+        let t = func_pc(funcs, k);
+        call_to(prog, t, u)
+    } else {
+        let mut v = u;
+        v.pc = v.pc + 1;
+        Outcome::Running(v)
+    }
+}
+
+/// `call` in version 3: a syscall, or a call relative to the slot.
+fn call3(prog: &[u8], sys: &[u64], budget: u64, i: Insn, s: State) -> Outcome
+    requires { s.pc < 2 ^ 63 }
+    requires { i.imm < 2 ^ 32 }
+    ensures { result ≡ sbpf.call3 prog.now sys.now budget i s }
+{
+    if i.src == 0 && index(sys, i.imm) < sys.len() {
+        let pc = s.pc;
+        return match syscall(budget, i.imm, s) {
+            Outcome::Running(u) => {
+                let mut v = u;
+                v.regs[0] = 0;
+                v.pc = pc + 1;
+                Outcome::Running(v)
+            }
+            Outcome::Exited(r, u) => Outcome::Exited(r, u),
+            Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+        };
+    }
+    if i.src == 1 && rel_ok(prog, s.pc, i.imm) {
+        let t = rel(s.pc, i.imm);
+        call_to(prog, t, s)
+    } else {
+        Outcome::Faulted(Fault::UnsupportedInstruction, s)
+    }
+}
+
+fn execute(v3: bool, prog: &[u8], text: u64, funcs: &[Func], sys: &[u64], budget: u64, i: Insn, s: State) -> Outcome
+    requires { 8 * s.pc < length prog.now }
+    requires { i.off < 2 ^ 16 × i.imm < 2 ^ 32 }
+    ensures { result ≡ sbpf.execute v3 prog.now text funcs.now sys.now budget i s }
+{
+    match decode(v3, i.opc) {
+        Kind::Alu32(op, x) => {
+            let b = if x { reg(&s, i.src) } else { i.imm };
+            let res = alu32_op(op, reg(&s, i.dst), b);
+            apply(s, i.dst, res)
+        }
+        Kind::Alu64(op, x) => {
+            let b = if x { reg(&s, i.src) } else { sext32(i.imm) };
+            let res = alu64_op(op, reg(&s, i.dst), b);
+            apply(s, i.dst, res)
+        }
+        Kind::ToLe => {
+            let res = le_op(i.imm, reg(&s, i.dst));
+            apply(s, i.dst, res)
+        }
+        Kind::ToBe => {
+            let res = be_op(i.imm, reg(&s, i.dst));
+            apply(s, i.dst, res)
+        }
+        Kind::Lddw => {
+            let high = fetch(prog, s.pc + 1).imm;
+            let mut t = s;
+            if i.dst < 11 {
+                t.regs[i.dst as usize] = i.imm + high * 0x1_0000_0000;
+            }
+            t.pc = t.pc + 2;
+            Outcome::Running(t)
+        }
+        Kind::Load => load(i, s),
+        Kind::StoreImm => store(i, sext32(i.imm), s),
+        Kind::StoreReg => {
+            let v = reg(&s, i.src);
+            store(i, v, s)
+        }
+        Kind::Jump(c, x) => {
+            let b = if x { reg(&s, i.src) } else { sext32(i.imm) };
+            let go = taken(c, reg(&s, i.dst), b);
+            let mut t = s;
+            t.pc = if go { target(t.pc, i.off) } else { t.pc + 1 };
+            Outcome::Running(t)
+        }
+        Kind::Jump32(c, x) => {
+            let b = if x { reg(&s, i.src) } else { i.imm };
+            let go = taken(c, low32(c, reg(&s, i.dst)), low32(c, b));
+            let mut t = s;
+            t.pc = if go { target(t.pc, i.off) } else { t.pc + 1 };
+            Outcome::Running(t)
+        }
+        Kind::CallImm => {
+            if v3 {
+                return call3(prog, sys, budget, i, s);
+            }
+            if index(sys, i.imm) < sys.len() {
+                let pc = s.pc;
+                return match syscall(budget, i.imm, s) {
+                    Outcome::Running(u) => {
+                        let mut v = u;
+                        v.regs[0] = 0;
+                        v.pc = pc;
+                        after(prog, funcs, i.imm, v)
+                    }
+                    Outcome::Exited(r, u) => Outcome::Exited(r, u),
+                    Outcome::Faulted(f, u) => Outcome::Faulted(f, u),
+                };
+            }
+            let k = lookup(funcs, i.imm);
+            if k < funcs.len() {
+                let t = func_pc(funcs, k);
+                call_to(prog, t, s)
+            } else {
+                Outcome::Faulted(Fault::UnsupportedInstruction, s)
+            }
+        }
+        Kind::CallReg => {
+            let r = if v3 { i.dst } else { i.imm };
+            let t = reg(&s, r).wrapping_sub(text) / 8;
+            call_to(prog, t, s)
+        }
+        Kind::Exit => ret(s),
+        Kind::Unknown => Outcome::Faulted(Fault::UnsupportedInstruction, s),
+    }
+}
+
+/// `Interpreter::step`: check the meter, then the program's end, count the instruction, run it.
+fn step(v3: bool, prog: &[u8], text: u64, funcs: &[Func], sys: &[u64], budget: u64, s: State) -> Outcome
+    ensures { result ≡ sbpf.step v3 prog.now text funcs.now sys.now budget s }
+{
+    if budget <= s.used {
+        return Outcome::Faulted(Fault::ExceededMaxInstructions, s);
+    }
+    let mut t = s;
+    t.used = t.used + 1;
+    if prog.len() as u128 <= 8 * (t.pc as u128) {
+        return Outcome::Faulted(Fault::ExecutionOverrun, t);
+    }
+    let i = fetch(prog, t.pc);
+    execute(v3, prog, text, funcs, sys, budget, i, t)
+}
+
+/// A register write that `apply` makes, done in place on the counted state.
+#[inline(always)]
+fn set_in(s: &mut State, r: u64, v: u64)
+    requires { s.old.pc < 2 ^ 63 }
+    ensures { sbpf.apply s.old r (Val v) ≡ Running s.new }
+{
+    if r < 11 {
+        s.regs[r as usize] = v;
+    }
+    s.pc = s.pc + 1;
+}
+
+/// `lddw`'s write, in place: the register gets v and the run skips the second slot.
+#[inline(always)]
+fn lddw_in(s: &mut State, r: u64, v: u64)
+    requires { s.old.pc < 2 ^ 62 }
+    ensures { s.new ≡ record s.old { regs = set s.old.regs r v; pc = s.old.pc + 2 } }
+{
+    if r < 11 {
+        s.regs[r as usize] = v;
+    }
+    s.pc = s.pc + 2;
+}
+
+/// A call to slot t on the state after this step is counted, in place, when it doesn't fault:
+/// true, with `s` as `call_to` leaves that state; else false, with `s` as it was.
+#[inline(always)]
+fn call_in(prog: &[u8], t: u64, s: &mut State) -> bool
+    requires { s.old.pc < 2 ^ 63 }
+    requires { s.old.used + 1 < 2 ^ 64 }
+    ensures { result ≡ true → sbpf.call_to prog.now t (record s.old { used = s.old.used + 1 }) ≡ Running s.new }
+    ensures { result ≡ false → s.new ≡ s.old }
+{
+    if s.frames.len() + 1 >= 64 || t >= (prog.len() / 8) as u64 {
+        return false;
+    }
+    let fp = reg(s, 10);
+    let f = Frame {
+        r6: reg(s, 6),
+        r7: reg(s, 7),
+        r8: reg(s, 8),
+        r9: reg(s, 9),
+        fp: fp,
+        ret: s.pc + 1,
+    };
+    s.frames.push(f);
+    s.regs[10] = fp.wrapping_add(4096);
+    s.used = s.used + 1;
+    s.pc = t;
+    true
+}
+
+/// `exit` from a call, on the state after this step is counted, in place: true, with `s` as
+/// `ret` leaves that state; false, with `s` as it was, when no call is left to return from.
+#[inline(always)]
+fn ret_in(s: &mut State) -> bool
+    requires { s.old.used + 1 < 2 ^ 64 }
+    ensures { result ≡ true → sbpf.ret (record s.old { used = s.old.used + 1 }) ≡ Running s.new }
+    ensures { result ≡ false → s.new ≡ s.old }
+{
+    if s.frames.len() == 0 {
+        return false;
+    }
+    match s.frames.pop() {
+        Some(f) => {
+            s.regs[6] = f.r6;
+            s.regs[7] = f.r7;
+            s.regs[8] = f.r8;
+            s.regs[9] = f.r9;
+            s.regs[10] = f.fp;
+            s.used = s.used + 1;
+            s.pc = f.ret;
+            true
+        }
+        // There was a frame to take.
+        None => false,
+    }
+}
+
+/// A `load` on the state after this step is counted, in place: true, with `s` as `load` leaves
+/// that state, when a region holds the bytes; else false, with `s` as it was.
+#[inline(always)]
+fn load_in(i: Insn, s: &mut State) -> bool
+    requires { i.off < 2 ^ 16 }
+    requires { s.old.pc < 2 ^ 63 }
+    requires { s.old.used + 1 < 2 ^ 64 }
+    ensures { result ≡ true → sbpf.load i (record s.old { used = s.old.used + 1 }) ≡ Running s.new }
+    ensures { result ≡ false → s.new ≡ s.old }
+{
+    let a = reg(s, i.src).wrapping_add(sext16(i.off));
+    let n = width(i.opc);
+    let k = find(&s.mem, a, n);
+    if k >= s.mem.len() {
+        return false;
+    }
+    let v = read(s.mem[k].bytes.as_slice(), (a - s.mem[k].start) as u128, i.opc);
+    s.used = s.used + 1;
+    if i.dst < 11 {
+        s.regs[i.dst as usize] = v;
+    }
+    s.pc = s.pc + 1;
+    true
+}
+
+/// A `store` on the state after this step is counted, in place: true, with `s` as `store` leaves
+/// that state, when a writable region holds the bytes; else false, with `s` as it was.
+#[inline(always)]
+fn store_in(i: Insn, v: u64, s: &mut State) -> bool
+    requires { i.off < 2 ^ 16 }
+    requires { s.old.pc < 2 ^ 63 }
+    requires { s.old.used + 1 < 2 ^ 64 }
+    ensures { result ≡ true → sbpf.store i v (record s.old { used = s.old.used + 1 }) ≡ Running s.new }
+    ensures { result ≡ false → s.new ≡ s.old }
+{
+    let a = reg(s, i.dst).wrapping_add(sext16(i.off));
+    let n = width(i.opc);
+    let k = find(&s.mem, a, n);
+    if k >= s.mem.len() || !s.mem[k].writable {
+        return false;
+    }
+    let at = a - s.mem[k].start;
+    write(&mut s.mem[k].bytes, at, i.opc, v);
+    s.used = s.used + 1;
+    s.pc = s.pc + 1;
+    true
+}
+
+/// The common steps, taken in place rather than through `step`, which moves the whole state each
+/// time: arithmetic and byte swaps that don't fault, `lddw`, jumps, loads and stores that land in memory,
+/// and calls and returns that stay inside the program.
+/// It returns true when it took the step, leaving `s` as `step` would, still running; else false,
+/// with `s` as it was, and `step` takes it.
+#[inline(always)]
+fn quick(v3: bool, prog: &[u8], text: u64, funcs: &[Func], ordered: bool, sys: &[u64], budget: u64, s: &mut State) -> bool
+    requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
+    ensures { result ≡ true → sbpf.step v3 prog.now text funcs.now sys.now budget s.old ≡ Running s.new }
+    ensures { result ≡ false → s.new ≡ s.old }
+{
+    // A whole slot at pc, checked in 64 bits; a slot cut short by the end goes to `step`.
+    if budget <= s.used || s.pc >= (prog.len() / 8) as u64 {
+        return false;
+    }
+    let i = fetch_whole(prog, s.pc);
+    match decode(v3, i.opc) {
+        Kind::Alu64(op, x) => {
+            let b = if x { reg(s, i.src) } else { sext32(i.imm) };
+            match alu64_op(op, reg(s, i.dst), b) {
+                Res::Val(v) => {
+                    s.used = s.used + 1;
+                    set_in(s, i.dst, v);
+                    true
+                }
+                _ => false,
+            }
+        }
+        Kind::Alu32(op, x) => {
+            let b = if x { reg(s, i.src) } else { i.imm };
+            match alu32_op(op, reg(s, i.dst), b) {
+                Res::Val(v) => {
+                    s.used = s.used + 1;
+                    set_in(s, i.dst, v);
+                    true
+                }
+                _ => false,
+            }
+        }
+        Kind::ToLe => match le_op(i.imm, reg(s, i.dst)) {
+            Res::Val(v) => {
+                s.used = s.used + 1;
+                set_in(s, i.dst, v);
+                true
+            }
+            _ => false,
+        },
+        Kind::ToBe => match be_op(i.imm, reg(s, i.dst)) {
+            Res::Val(v) => {
+                s.used = s.used + 1;
+                set_in(s, i.dst, v);
+                true
+            }
+            _ => false,
+        },
+        Kind::Lddw => {
+            let high = fetch(prog, s.pc + 1).imm;
+            s.used = s.used + 1;
+            lddw_in(s, i.dst, i.imm + high * 0x1_0000_0000);
+            true
+        }
+        Kind::Jump(c, x) => {
+            let b = if x { reg(s, i.src) } else { sext32(i.imm) };
+            let go = taken(c, reg(s, i.dst), b);
+            s.used = s.used + 1;
+            s.pc = if go { target(s.pc, i.off) } else { s.pc + 1 };
+            true
+        }
+        Kind::Jump32(c, x) => {
+            let b = if x { reg(s, i.src) } else { i.imm };
+            let go = taken(c, low32(c, reg(s, i.dst)), low32(c, b));
+            s.used = s.used + 1;
+            s.pc = if go { target(s.pc, i.off) } else { s.pc + 1 };
+            true
+        }
+        Kind::Load => load_in(i, s),
+        Kind::Exit => ret_in(s),
+        Kind::CallReg => {
+            let r = if v3 { i.dst } else { i.imm };
+            let to = reg(s, r).wrapping_sub(text) / 8;
+            call_in(prog, to, s)
+        }
+        Kind::CallImm => {
+            if v3 {
+                if i.src == 1 && rel_ok(prog, s.pc, i.imm) {
+                    return call_in(prog, rel(s.pc, i.imm), s);
+                }
+                return false;
+            }
+            if index(sys, i.imm) < sys.len() {
+                return false;
+            }
+            let k = if ordered { search(funcs, i.imm) } else { lookup(funcs, i.imm) };
+            if k < funcs.len() {
+                let to = func_pc(funcs, k);
+                call_in(prog, to, s)
+            } else {
+                false
+            }
+        }
+        Kind::StoreImm => store_in(i, sext32(i.imm), s),
+        Kind::StoreReg => {
+            let v = reg(s, i.src);
+            store_in(i, v, s)
+        }
+        _ => false,
+    }
+}
+
+/// The theorem: `run` stops exactly as the spec's `run` says, for every input, in version 0
+/// (`v3` false) and in version 3.
+pub fn run(
+    v3: bool,
+    prog: &[u8],
+    text: u64,
+    funcs: &[Func],
+    sys: &[u64],
+    budget: u64,
+    entry: u64,
+    regs: [u64; 11],
+    mem: Vec<Region>,
+) -> Outcome
+    ensures { result ≡ sbpf.run v3 prog.now text funcs.now sys.now budget entry regs mem }
+{
+    run_with(v3, prog, text, funcs, false, sys, budget, entry, regs, mem)
+}
+
+/// The same theorem, with the functions in a `Table`: when their keys ascend, a call finds its
+/// function by halves.
+pub fn run_table(
+    v3: bool,
+    prog: &[u8],
+    text: u64,
+    table: &Table,
+    sys: &[u64],
+    budget: u64,
+    entry: u64,
+    regs: [u64; 11],
+    mem: Vec<Region>,
+) -> Outcome
+    ensures { result ≡ sbpf.run v3 prog.now text table.now.funcs sys.now budget entry regs mem }
+{
+    run_with(v3, prog, text, table.funcs.as_slice(), table.ascending, sys, budget, entry, regs, mem)
+}
+
+/// The steps of `run`, with `ordered` saying that the keys of `funcs` ascend.
+fn run_with(
+    v3: bool,
+    prog: &[u8],
+    text: u64,
+    funcs: &[Func],
+    ordered: bool,
+    sys: &[u64],
+    budget: u64,
+    entry: u64,
+    regs: [u64; 11],
+    mem: Vec<Region>,
+) -> Outcome
+    requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
+    ensures { result ≡ sbpf.run v3 prog.now text funcs.now sys.now budget entry regs mem }
+{
+    let mut s = State { regs: regs, pc: entry, used: 0, mem: mem, frames: Vec::new(), log: Vec::new() };
+    // The spec's `budget + 1` steps: the one at the top of the loop, then `fuel` more, so the
+    // count fits in 64 bits.
+    let mut fuel: u64 = budget;
+    'steps: loop {
+        if !quick(v3, prog, text, funcs, ordered, sys, budget, &mut s) {
+            match step(v3, prog, text, funcs, sys, budget, s) {
+                Outcome::Running(t) => s = t,
+                Outcome::Exited(r0, t) => return Outcome::Exited(r0, t),
+                Outcome::Faulted(f, t) => return Outcome::Faulted(f, t),
+            }
+        }
+        if fuel == 0 {
+            return Outcome::Faulted(Fault::ExceededMaxInstructions, s);
+        }
+        fuel -= 1;
+    }
+}
+
+// ---- The verifier
+
+fn regs_ok(i: Insn, store: bool) -> bool
+    ensures { result ≡ sbpf.regs_ok i store }
+{
+    i.src <= 10 && (i.dst <= 9 || (store && i.dst == 10))
+}
+
+fn imm_ok(w: u64, op: AluOp, imm: u64) -> bool
+    ensures { result ≡ sbpf.imm_ok w op imm }
+{
+    match op {
+        AluOp::Div => imm != 0,
+        AluOp::Mod => imm != 0,
+        AluOp::Lsh => imm < w,
+        AluOp::Rsh => imm < w,
+        AluOp::Arsh => imm < w,
+        AluOp::Add => true,
+        AluOp::Sub => true,
+        AluOp::Mul => true,
+        AluOp::Or => true,
+        AluOp::And => true,
+        AluOp::Neg => true,
+        AluOp::Xor => true,
+        AluOp::Mov => true,
+    }
+}
+
+fn endian_ok(w: u64) -> bool
+    ensures { result ≡ sbpf.endian_ok w }
+{
+    w == 16 || w == 32 || w == 64
+}
+
+fn dest_ok(prog: &[u8], n: u64, t: u64) -> bool
+    ensures { result ≡ sbpf.dest_ok prog.now n t }
+{
+    t < n && opc_at(prog, t) != 0
+}
+
+fn jump_ok(prog: &[u8], n: u64, pc: u64, off: u64) -> bool
+    requires { off < 2 ^ 16 }
+    requires { pc < n }
+    requires { n < 2 ^ 61 }
+    ensures { result ≡ sbpf.jump_ok prog.now n pc off }
+{
+    if off < 0x8000 {
+        dest_ok(prog, n, pc + 1 + off)
+    } else {
+        0x1_0000 - off <= pc + 1 && dest_ok(prog, n, pc + 1 - (0x1_0000 - off))
+    }
+}
+
+fn insn_ok(v3: bool, prog: &[u8], n: u64, pc: u64) -> bool
+    requires { pc < n }
+    requires { n < 2 ^ 61 }
+    ensures { result ≡ sbpf.insn_ok v3 prog.now n pc }
+{
+    let i = fetch(prog, pc);
+    match decode(v3, i.opc) {
+        Kind::Alu32(op, x) => (x || imm_ok(32, op, i.imm)) && regs_ok(i, false),
+        Kind::Alu64(op, x) => (x || imm_ok(64, op, i.imm)) && regs_ok(i, false),
+        Kind::ToLe => endian_ok(i.imm) && regs_ok(i, false),
+        Kind::ToBe => endian_ok(i.imm) && regs_ok(i, false),
+        Kind::Lddw => pc + 1 < n && opc_at(prog, pc + 1) == 0 && regs_ok(i, false),
+        Kind::Load => regs_ok(i, false),
+        Kind::StoreImm => regs_ok(i, true),
+        Kind::StoreReg => regs_ok(i, true),
+        Kind::Jump(_, _) => jump_ok(prog, n, pc, i.off) && regs_ok(i, false),
+        Kind::Jump32(_, _) => jump_ok(prog, n, pc, i.off) && regs_ok(i, false),
+        Kind::CallImm => regs_ok(i, false),
+        Kind::CallReg => (v3 || i.imm < 10) && regs_ok(i, false),
+        Kind::Exit => regs_ok(i, false),
+        Kind::Unknown => false,
+    }
+}
+
+/// `RequisiteVerifier::verify` for version 0 (`v3` false) or 3.
+pub fn verify(v3: bool, prog: &[u8]) -> bool
+    ensures { result ≡ sbpf.verify v3 prog.now }
+{
+    let len = prog.len() as u64;
+    if len == 0 || len % 8 != 0 {
+        return false;
+    }
+    let n = len / 8;
+    let mut pc: u64 = 0;
+    let mut skip = false;
+    'slots: while pc < n {
+        if skip {
+            skip = false;
+        } else {
+            if !insn_ok(v3, prog, n, pc) {
+                return false;
+            }
+            skip = opc_at(prog, pc) == 24;
+        }
+        pc += 1;
+    }
+    true
+}

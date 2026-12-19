@@ -1,0 +1,893 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! An ELF loader for sBPF version 0 and 3 programs, as Agave 4.3.2 loads one to run it:
+//! solana-sbpf 0.23's `Executable::load`, which for version 0 is the lenient parser, with
+//! `reject_broken_elfs` and `optimize_rodata` off, and for version 3 the strict parser of
+//! SIMD-0189, with `enable_symbol_and_section_labels` off.
+//!
+//! This module is not proved to match that loader. It is in the Rust dialect, so it is proved
+//! safe: a bad index or an overflow stops the program, and never reads or writes memory that it
+//! doesn't own. It checks each bound itself and refuses the file instead, as Agave does. The
+//! differential test compares what the two loaders make of real programs and of damaged copies
+//! of them. Only whether a file is refused is compared, and the reason is kept for reading.
+
+use vm::Func;
+
+/// A loaded program: its version, its read-only region and the address Agave maps it at, the
+/// text and its address, the entry slot, and the table of functions. In version 0 the region is
+/// at 2^32 and holds the text and the read-only data at the addresses the linker gave them. In
+/// version 3 it is at 0 and holds the read-only data alone; the text is at 2^32, and can't be
+/// read as data.
+pub struct Loaded {
+    pub v3: bool,
+    pub ro_start: u64,
+    pub ro: Vec<u8>,
+    pub code: Vec<u8>,
+    pub text: u64,
+    pub entry: u64,
+    pub funcs: Vec<Func>,
+}
+
+const REGION: u64 = 0x1_0000_0000;
+
+/// `ebpf::hash_symbol_name`: 32-bit MurmurHash3 with seed 0.
+pub fn murmur3(data: &[u8]) -> u32 {
+    let c1: u32 = 0xcc9e_2d51;
+    let c2: u32 = 0x1b87_3593;
+    let mut h: u32 = 0;
+    let n = data.len();
+    let mut i = 0;
+    while i + 4 <= n {
+        let mut k = (data[i] as u32)
+            | ((data[i + 1] as u32) << 8)
+            | ((data[i + 2] as u32) << 16)
+            | ((data[i + 3] as u32) << 24);
+        k = k.wrapping_mul(c1).rotate_left(15).wrapping_mul(c2);
+        h ^= k;
+        h = h.rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64);
+        i += 4;
+    }
+    let rest = n - i;
+    if rest > 0 {
+        let mut k: u32 = 0;
+        if rest == 3 {
+            k ^= (data[i + 2] as u32) << 16;
+        }
+        if rest >= 2 {
+            k ^= (data[i + 1] as u32) << 8;
+        }
+        k ^= data[i] as u32;
+        k = k.wrapping_mul(c1).rotate_left(15).wrapping_mul(c2);
+        h ^= k;
+    }
+    h ^= n as u32;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
+    h
+}
+
+/// The key of a function at slot `pc`: the hash of the slot's eight bytes, little-endian.
+fn pc_key(pc: u64) -> u32 {
+    let mut b = Vec::new();
+    let mut k = 0;
+    while k < 8 {
+        b.push(((pc >> (8 * k)) & 0xff) as u8);
+        k += 1;
+    }
+    murmur3(&b)
+}
+
+/// The `n`-byte little-endian number at `at`. The caller has checked the bounds.
+fn le(b: &[u8], at: usize, n: usize) -> u64 {
+    let mut v: u64 = 0;
+    let mut k = n;
+    while k > 0 {
+        k -= 1;
+        v = (v << 8) | b[at + k] as u64;
+    }
+    v
+}
+
+fn put(b: &mut Vec<u8>, at: usize, n: usize, v: u64) {
+    let mut k = 0;
+    while k < n {
+        b[at + k] = ((v >> (8 * k)) & 0xff) as u8;
+        k += 1;
+    }
+}
+
+fn add(a: u64, b: u64) -> Result<u64, String> {
+    match a.checked_add(b) {
+        Some(c) => Ok(c),
+        None => Err(format!("arithmetic overflow")),
+    }
+}
+
+fn sat(a: u64, b: u64) -> u64 {
+    a.saturating_add(b)
+}
+
+/// `slice.get(start..end)` succeeds.
+fn within(len: usize, start: u64, end: u64) -> bool {
+    start <= end && end <= len as u64
+}
+
+/// `Elf64::slice_from_bytes` for items of `size` bytes that are 8-aligned: whole items, in the
+/// file, and aligned (the file's copy starts 16-aligned).
+fn table(len: usize, start: u64, end: u64, size: u64) -> Result<(), String> {
+    let n = if end > start { end - start } else { 0 };
+    if n % size != 0 {
+        return Err(format!("invalid size"));
+    }
+    if !within(len, start, end) {
+        return Err(format!("out of bounds"));
+    }
+    if start % 8 != 0 {
+        return Err(format!("invalid alignment"));
+    }
+    Ok(())
+}
+
+/// `check_that_there_is_no_overlap`.
+fn apart(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    a1 <= b0 || b1 <= a0
+}
+
+#[derive(Clone, Copy)]
+struct Sh {
+    name: u64,
+    kind: u64,
+    flags: u64,
+    addr: u64,
+    offset: u64,
+    size: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Ph {
+    kind: u64,
+    offset: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+}
+
+fn sh_at(b: &[u8], at: usize) -> Sh {
+    Sh {
+        name: le(b, at, 4),
+        kind: le(b, at + 4, 4),
+        flags: le(b, at + 8, 8),
+        addr: le(b, at + 16, 8),
+        offset: le(b, at + 24, 8),
+        size: le(b, at + 32, 8),
+    }
+}
+
+fn ph_at(b: &[u8], at: usize) -> Ph {
+    Ph {
+        kind: le(b, at, 4),
+        offset: le(b, at + 8, 8),
+        vaddr: le(b, at + 16, 8),
+        filesz: le(b, at + 32, 8),
+        memsz: le(b, at + 40, 8),
+    }
+}
+
+/// `Elf64::get_string_in_section`: a string of fewer than `max` bytes, ended by a zero.
+fn string(b: &[u8], sh: Sh, at: u64, max: u64) -> Result<Vec<u8>, String> {
+    if sh.kind != 3 {
+        return Err(format!("invalid section header"));
+    }
+    let start = add(sh.offset, at)?;
+    let end_section = add(sh.offset, sh.size)?;
+    let end_max = add(start, max)?;
+    let end = if end_section < end_max { end_section } else { end_max };
+    if !within(b.len(), start, end) {
+        return Err(format!("out of bounds"));
+    }
+    let mut out = Vec::new();
+    let mut i = start as usize;
+    while i < end as usize {
+        if b[i] == 0 {
+            return Ok(out);
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    Err(format!("string too long"))
+}
+
+fn is(name: &Vec<u8>, text: &str) -> bool {
+    let t = text.as_bytes();
+    if name.len() != t.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < t.len() {
+        if name[i] != t[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn starts(name: &Vec<u8>, text: &str) -> bool {
+    let t = text.as_bytes();
+    if name.len() < t.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < t.len() {
+        if name[i] != t[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// What `Elf64::parse` finds: the headers, each section's name, the dynamic string table, and
+/// where the relocations and the dynamic symbols lie.
+struct Elf {
+    entry: u64,
+    phs: Vec<Ph>,
+    shs: Vec<Sh>,
+    names: Vec<Vec<u8>>,
+    dynstr: Option<Sh>,
+    rels: Option<(usize, usize)>,
+    syms: Option<(usize, usize)>,
+}
+
+fn parse(b: &[u8]) -> Result<Elf, String> {
+    let len = b.len();
+    if len < 64 {
+        return Err(format!("out of bounds"));
+    }
+    let phoff = le(b, 32, 8);
+    let shoff = le(b, 40, 8);
+    let phnum = le(b, 56, 2);
+    let shnum = le(b, 60, 2);
+    let shstrndx = le(b, 62, 2);
+    if !(b[0] == 0x7f && b[1] == 0x45 && b[2] == 0x4c && b[3] == 0x46)
+        || b[4] != 2
+        || b[5] != 1
+        || b[6] != 1
+        || le(b, 20, 4) != 1
+        || le(b, 52, 2) != 64
+        || le(b, 54, 2) != 56
+        || le(b, 58, 2) != 64
+        || shstrndx >= shnum
+    {
+        return Err(format!("invalid file header"));
+    }
+
+    let ph_end = add(phoff, 56 * phnum)?;
+    if !apart(0, 64, phoff, ph_end) {
+        return Err(format!("overlap"));
+    }
+    table(len, phoff, ph_end, 56)?;
+    let sh_end = add(shoff, 64 * shnum)?;
+    if !apart(0, 64, shoff, sh_end) || !apart(phoff, ph_end, shoff, sh_end) {
+        return Err(format!("overlap"));
+    }
+    table(len, shoff, sh_end, 64)?;
+
+    let mut phs = Vec::new();
+    let mut k = 0;
+    while k < phnum {
+        phs.push(ph_at(b, (phoff + 56 * k) as usize));
+        k += 1;
+    }
+    let mut shs = Vec::new();
+    let mut k = 0;
+    while k < shnum {
+        shs.push(sh_at(b, (shoff + 64 * k) as usize));
+        k += 1;
+    }
+    if shs[0].kind != 0 {
+        return Err(format!("invalid section header"));
+    }
+
+    let mut vaddr = 0;
+    let mut k = 0;
+    while k < phs.len() {
+        let p = phs[k];
+        if p.kind == 1 {
+            if p.vaddr < vaddr {
+                return Err(format!("invalid program header"));
+            }
+            if add(p.offset, p.filesz)? > len as u64 {
+                return Err(format!("out of bounds"));
+            }
+            vaddr = p.vaddr;
+        }
+        k += 1;
+    }
+
+    let mut offset = 0;
+    let mut k = 0;
+    while k < shs.len() {
+        let s = shs[k];
+        if s.kind != 8 {
+            let end = add(s.offset, s.size)?;
+            if !apart(s.offset, end, 0, 64) || !apart(s.offset, end, phoff, ph_end) || !apart(s.offset, end, shoff, sh_end) {
+                return Err(format!("overlap"));
+            }
+            if s.offset < offset {
+                return Err(format!("sections not in order"));
+            }
+            offset = end;
+            if offset > len as u64 {
+                return Err(format!("out of bounds"));
+            }
+        }
+        k += 1;
+    }
+
+    // `parse_sections`: every section has a name, and at most one is `.symtab`, `.strtab` or
+    // `.dynstr`.
+    if shstrndx == 0 {
+        return Err(format!("no section name string table"));
+    }
+    let shstrtab = shs[shstrndx as usize];
+    let mut names = Vec::new();
+    let (mut symtab, mut strtab, mut dynstr_seen) = (false, false, false);
+    let mut dynstr = None;
+    let mut k = 0;
+    while k < shs.len() {
+        let name = string(b, shstrtab, shs[k].name, 16)?;
+        if is(&name, ".symtab") {
+            if symtab {
+                return Err(format!("invalid section header"));
+            }
+            symtab = true;
+        }
+        if is(&name, ".strtab") {
+            if strtab {
+                return Err(format!("invalid section header"));
+            }
+            strtab = true;
+        }
+        if is(&name, ".dynstr") {
+            if dynstr_seen {
+                return Err(format!("invalid section header"));
+            }
+            dynstr_seen = true;
+            dynstr = Some(shs[k]);
+        }
+        names.push(name);
+        k += 1;
+    }
+
+    // `parse_dynamic`: the table that `PT_DYNAMIC` points to, or else the `SHT_DYNAMIC`
+    // section's.
+    let mut dynamic: Option<(u64, u64)> = None;
+    let mut k = 0;
+    while k < phs.len() {
+        let p = phs[k];
+        if p.kind == 2 {
+            match p.offset.checked_add(p.filesz) {
+                Some(end) => {
+                    if table(len, p.offset, end, 16).is_ok() {
+                        dynamic = Some((p.offset, end));
+                    }
+                }
+                None => {}
+            }
+            break;
+        }
+        k += 1;
+    }
+    if dynamic.is_none() {
+        let mut k = 0;
+        while k < shs.len() {
+            let s = shs[k];
+            if s.kind == 6 {
+                let end = match s.offset.checked_add(s.size) {
+                    Some(end) => end,
+                    None => return Err(format!("invalid dynamic section table")),
+                };
+                if table(len, s.offset, end, 16).is_err() {
+                    return Err(format!("invalid dynamic section table"));
+                }
+                dynamic = Some((s.offset, end));
+                break;
+            }
+            k += 1;
+        }
+    }
+    let mut rels = None;
+    let mut syms = None;
+    if let Some((start, end)) = dynamic {
+        let mut tags = Vec::new();
+        let mut k = 0;
+        while k < 35 {
+            tags.push(0u64);
+            k += 1;
+        }
+        let mut at = start;
+        while at < end {
+            let tag = le(b, at as usize, 8);
+            let val = le(b, at as usize + 8, 8);
+            if tag == 0 {
+                break;
+            }
+            if tag < 35 {
+                tags[tag as usize] = val;
+            }
+            at += 16;
+        }
+        rels = relocations(b, &phs, &shs, &tags)?;
+        syms = symbols(b, &shs, &tags)?;
+    }
+    Ok(Elf { entry: le(b, 24, 8), phs: phs, shs: shs, names: names, dynstr: dynstr, rels: rels, syms: syms })
+}
+
+/// `parse_dynamic_relocations`: the table at `DT_REL`, as (offset, count).
+fn relocations(b: &[u8], phs: &Vec<Ph>, shs: &Vec<Sh>, tags: &Vec<u64>) -> Result<Option<(usize, usize)>, String> {
+    let vaddr = tags[17];
+    if vaddr == 0 {
+        return Ok(None);
+    }
+    if tags[19] != 16 {
+        return Err(format!("invalid dynamic section table"));
+    }
+    let size = tags[18];
+    if size == 0 {
+        return Err(format!("invalid dynamic section table"));
+    }
+    let mut offset = None;
+    let mut k = 0;
+    while k < phs.len() {
+        let p = phs[k];
+        let end = add(p.vaddr, p.memsz)?;
+        if p.vaddr <= vaddr && vaddr < end {
+            offset = Some(add(vaddr - p.vaddr, p.offset)?);
+            break;
+        }
+        k += 1;
+    }
+    if offset.is_none() {
+        let mut k = 0;
+        while k < shs.len() {
+            if shs[k].addr == vaddr {
+                offset = Some(shs[k].offset);
+                break;
+            }
+            k += 1;
+        }
+    }
+    let start = match offset {
+        Some(o) => o,
+        None => return Err(format!("invalid dynamic section table")),
+    };
+    let end = add(start, size)?;
+    if table(b.len(), start, end, 16).is_err() {
+        return Err(format!("invalid dynamic section table"));
+    }
+    Ok(Some((start as usize, (size / 16) as usize)))
+}
+
+/// `parse_dynamic_symbol_table`: the section at `DT_SYMTAB`, as (offset, count).
+fn symbols(b: &[u8], shs: &Vec<Sh>, tags: &Vec<u64>) -> Result<Option<(usize, usize)>, String> {
+    let vaddr = tags[6];
+    if vaddr == 0 {
+        return Ok(None);
+    }
+    let mut k = 0;
+    while k < shs.len() {
+        let s = shs[k];
+        if s.addr == vaddr {
+            if s.kind != 2 && s.kind != 11 {
+                return Err(format!("invalid section header"));
+            }
+            let end = add(s.offset, s.size)?;
+            table(b.len(), s.offset, end, 24)?;
+            return Ok(Some((s.offset as usize, (s.size / 24) as usize)));
+        }
+        k += 1;
+    }
+    Err(format!("invalid dynamic section table"))
+}
+
+/// `register_function_hashed_legacy` and `register_function`: a function's key is the hash of
+/// its slot, or of "entrypoint". It must not be a syscall's, nor another slot's.
+fn register(funcs: &mut Vec<Func>, sys: &[u64], name: &Vec<u8>, pc: u64) -> Result<u32, String> {
+    let key = if is(name, "entrypoint") { murmur3(name) } else { pc_key(pc) };
+    let mut k = 0;
+    while k < sys.len() {
+        if sys[k] == key as u64 {
+            return Err(format!("symbol hash collision"));
+        }
+        k += 1;
+    }
+    let mut k = 0;
+    while k < funcs.len() {
+        if funcs[k].key == key as u64 {
+            if funcs[k].pc != pc {
+                return Err(format!("symbol hash collision"));
+            }
+            return Ok(key);
+        }
+        k += 1;
+    }
+    funcs.push(Func { key: key as u64, pc: pc });
+    Ok(key)
+}
+
+/// `Executable::load_with_strict_parser`, for a program of version 3: the file header, then one
+/// or two program headers, read-only data at 0 (which may be left out) and the text at 2^32,
+/// each where the last one ends. Nothing is relocated, and no function is registered.
+fn load3(b: &[u8]) -> Result<Loaded, String> {
+    let len = b.len() as u64;
+    if b.len() < 64 {
+        return Err(format!("out of bounds"));
+    }
+    let phnum = le(b, 56, 2);
+    let ph_end = 64 + 56 * phnum;
+    if le(b, 0, 4) != 0x464c_457f
+        || b[4] != 2
+        || b[5] != 1
+        || b[6] != 1
+        || b[7] != 0
+        || b[8] != 0
+        || le(b, 9, 7) != 0
+        || le(b, 18, 2) != 247
+        || le(b, 20, 4) != 1
+        || le(b, 32, 8) != 64
+        || le(b, 52, 2) != 64
+        || le(b, 54, 2) != 56
+        || phnum == 0
+        || ph_end > len
+    {
+        return Err(format!("invalid file header"));
+    }
+    // A first header that isn't read-only is the text's, and the read-only data is left out.
+    let skip = le(b, 68, 4) != 4;
+    if !skip && phnum < 2 {
+        return Err(format!("invalid file header"));
+    }
+    let count: u64 = if skip { 1 } else { 2 };
+    let mut expected = ph_end;
+    let mut k: u64 = 0;
+    while k < count {
+        let at = (64 + 56 * k) as usize;
+        let text = skip || k == 1;
+        let flags = if text { 1 } else { 4 };
+        let vaddr = if text { REGION } else { 0 };
+        let offset = le(b, at + 8, 8);
+        let filesz = le(b, at + 32, 8);
+        let memsz = le(b, at + 40, 8);
+        if le(b, at, 4) != 1
+            || le(b, at + 4, 4) != flags
+            || offset != expected
+            || offset >= len
+            || offset % 8 != 0
+            || le(b, at + 16, 8) != vaddr
+            || le(b, at + 24, 8) != vaddr
+            || filesz != memsz
+            || filesz > len - offset
+            || filesz % 8 != 0
+            || memsz >= REGION
+        {
+            return Err(format!("invalid program header"));
+        }
+        expected = sat(expected, filesz);
+        k += 1;
+    }
+    let mut ro = Vec::new();
+    if !skip {
+        let offset = le(b, 72, 8) as usize;
+        let filesz = le(b, 96, 8) as usize;
+        let mut j = 0;
+        while j < filesz {
+            ro.push(b[offset + j]);
+            j += 1;
+        }
+    }
+    let at = if skip { 64 } else { 120 };
+    let offset = le(b, at + 8, 8) as usize;
+    let filesz = le(b, at + 32, 8);
+    let mut code = Vec::new();
+    let mut j = 0;
+    while j < filesz as usize {
+        code.push(b[offset + j]);
+        j += 1;
+    }
+    // The entry's slot must lie in the text: `vm_range().contains(e_entry + 7)`, saturating.
+    let entry = le(b, 24, 8);
+    let last = sat(entry, 8) - 1;
+    if !(REGION <= last && last < sat(REGION, filesz)) || entry % 8 != 0 {
+        return Err(format!("invalid file header"));
+    }
+    let pc = if entry > REGION { (entry - REGION) / 8 } else { 0 };
+    Ok(Loaded { v3: true, ro_start: 0, ro: ro, code: code, text: REGION, entry: pc, funcs: Vec::new() })
+}
+
+/// `Executable::load`, for a program of version 0 or 3. `sys` holds the keys of the loader's
+/// syscalls. Other versions are refused here, though Agave loads versions 1 and 2.
+pub fn load(b: &[u8], sys: &[u64]) -> Result<Loaded, String> {
+    if b.len() < 52 {
+        return Err(format!("out of bounds"));
+    }
+    let version = le(b, 48, 4);
+    if version == 3 {
+        return load3(b);
+    }
+    if version != 0 {
+        return Err(format!("unsupported sBPF version"));
+    }
+    let elf = parse(b)?;
+    let shs = &elf.shs;
+    let names = &elf.names;
+
+    // `validate`
+    if b[7] != 0 {
+        return Err(format!("wrong ABI"));
+    }
+    let machine = le(b, 18, 2);
+    if machine != 247 && machine != 263 {
+        return Err(format!("wrong machine"));
+    }
+    if le(b, 16, 2) != 3 {
+        return Err(format!("wrong type"));
+    }
+    let mut texts = 0;
+    let mut text = shs[0];
+    let mut k = 0;
+    while k < shs.len() {
+        if is(&names[k], ".text") {
+            if texts == 0 {
+                text = shs[k];
+            }
+            texts += 1;
+        }
+        k += 1;
+    }
+    if texts != 1 {
+        return Err(format!("not one text section"));
+    }
+    let mut k = 0;
+    while k < shs.len() {
+        let name = &names[k];
+        let writable = shs[k].flags & 3 == 3;
+        if starts(name, ".bss") || (writable && starts(name, ".data") && !starts(name, ".data.rel")) {
+            return Err(format!("writable section not supported"));
+        }
+        k += 1;
+    }
+    let mut k = 0;
+    while k < shs.len() {
+        let end = match shs[k].offset.checked_add(shs[k].size) {
+            Some(end) => end,
+            None => return Err(format!("value out of bounds")),
+        };
+        if !within(b.len(), shs[k].offset, end) {
+            return Err(format!("value out of bounds"));
+        }
+        k += 1;
+    }
+    if !(text.addr <= elf.entry && elf.entry < sat(text.addr, text.size)) {
+        return Err(format!("entrypoint out of bounds"));
+    }
+
+    let text_vaddr = sat(text.addr, REGION);
+    if text_vaddr > 2 * REGION {
+        return Err(format!("value out of bounds"));
+    }
+
+    // `relocate`. The tables are read from the file as it was, and the instructions from the
+    // copy that the relocations change.
+    let mut work = Vec::new();
+    let mut k = 0;
+    while k < b.len() {
+        work.push(b[k]);
+        k += 1;
+    }
+    let mut funcs: Vec<Func> = Vec::new();
+    let (text_start, text_end) = if text.kind != 8 { (text.offset, sat(text.offset, text.size)) } else { (0, 0) };
+    if !within(work.len(), text_start, text_end) {
+        return Err(format!("value out of bounds"));
+    }
+    let count = (text_end - text_start) / 8;
+    let none = Vec::new();
+    let mut i = 0;
+    while i < count {
+        let at = (text_start + 8 * i) as usize;
+        let imm = le(&work, at + 4, 4);
+        if work[at] == 0x85 && imm != 0xffff_ffff {
+            let off = if imm >= 0x8000_0000 { imm as i128 - 0x1_0000_0000 } else { imm as i128 };
+            let target = i as i128 + 1 + off;
+            if target < 0 || target >= count as i128 {
+                return Err(format!("relative jump out of bounds"));
+            }
+            let key = register(&mut funcs, sys, &none, target as u64)?;
+            put(&mut work, at + 4, 4, key as u64);
+        }
+        i += 1;
+    }
+
+    if let Some((rel_at, rel_count)) = elf.rels {
+        let mut r = 0;
+        while r < rel_count {
+            let at = rel_at + 16 * r;
+            let r_offset = le(b, at, 8);
+            let r_info = le(b, at + 8, 8);
+            let kind = r_info & 0xffff_ffff;
+            let sym = r_info >> 32;
+            let imm_at = sat(r_offset, 4);
+            if kind == 1 {
+                // R_BPF_64_64: a `lddw` of a symbol's address, plus what it holds.
+                if !within(work.len(), imm_at, sat(imm_at, 4)) {
+                    return Err(format!("value out of bounds"));
+                }
+                let refd = le(&work, imm_at as usize, 4);
+                let value = symbol_value(b, &elf, sym)?;
+                let mut addr = sat(value, refd);
+                if addr < REGION {
+                    addr = sat(addr, REGION);
+                }
+                if !within(work.len(), imm_at, sat(imm_at, 4)) {
+                    return Err(format!("value out of bounds"));
+                }
+                put(&mut work, imm_at as usize, 4, addr & 0xffff_ffff);
+                let high = sat(imm_at, 8);
+                if !within(work.len(), high, sat(high, 4)) {
+                    return Err(format!("value out of bounds"));
+                }
+                put(&mut work, high as usize, 4, addr >> 32);
+            } else if kind == 8 {
+                // R_BPF_64_RELATIVE: in the text, a `lddw` of an address that may need 2^32
+                // added; elsewhere, eight bytes that become 2^32 plus the low four.
+                if text_start <= r_offset && r_offset < text_end {
+                    let high = sat(sat(r_offset, 8), 4);
+                    if !within(work.len(), imm_at, sat(imm_at, 4)) || !within(work.len(), high, sat(high, 4)) {
+                        return Err(format!("value out of bounds"));
+                    }
+                    let mut refd = (le(&work, high as usize, 4) << 32) | le(&work, imm_at as usize, 4);
+                    if refd == 0 {
+                        return Err(format!("invalid virtual address"));
+                    }
+                    if refd < REGION {
+                        refd = sat(refd, REGION);
+                    }
+                    put(&mut work, imm_at as usize, 4, refd & 0xffff_ffff);
+                    put(&mut work, high as usize, 4, refd >> 32);
+                } else {
+                    if !within(work.len(), imm_at, sat(imm_at, 4)) {
+                        return Err(format!("value out of bounds"));
+                    }
+                    let refd = REGION + le(&work, imm_at as usize, 4);
+                    if !within(work.len(), r_offset, sat(r_offset, 8)) {
+                        return Err(format!("value out of bounds"));
+                    }
+                    put(&mut work, r_offset as usize, 8, refd);
+                }
+            } else if kind == 10 {
+                // R_BPF_64_32: a call by name, to a function in the text or to a syscall.
+                let (st_name, st_info, st_value) = symbol(b, &elf, sym)?;
+                let strings = match elf.dynstr {
+                    Some(s) => s,
+                    None => return Err(format!("no dynamic string table")),
+                };
+                let name = string(b, strings, st_name, 64)?;
+                let key = if st_info & 0xf == 2 && st_value != 0 {
+                    if !(text.addr <= st_value && st_value < sat(text.addr, text.size)) {
+                        return Err(format!("value out of bounds"));
+                    }
+                    let pc = (st_value - text.addr) / 8;
+                    register(&mut funcs, sys, &name, pc)?
+                } else {
+                    murmur3(&name)
+                };
+                if !within(work.len(), imm_at, sat(imm_at, 4)) {
+                    return Err(format!("value out of bounds"));
+                }
+                put(&mut work, imm_at as usize, 4, key as u64);
+            } else {
+                return Err(format!("unknown relocation"));
+            }
+            r += 1;
+        }
+    }
+
+    // The entry point, registered under "entrypoint" in place of any function of that name.
+    let offset = if elf.entry > text.addr { elf.entry - text.addr } else { 0 };
+    if offset % 8 != 0 {
+        return Err(format!("invalid entrypoint"));
+    }
+    let entry = offset / 8;
+    let entry_name = "entrypoint".as_bytes().to_vec();
+    let entry_key = murmur3(&entry_name) as u64;
+    let mut kept = Vec::new();
+    let mut k = 0;
+    while k < funcs.len() {
+        if funcs[k].key != entry_key {
+            kept.push(Func { key: funcs[k].key, pc: funcs[k].pc });
+        }
+        k += 1;
+    }
+    let mut funcs = kept;
+    register(&mut funcs, sys, &entry_name, entry)?;
+
+    // `parse_ro_sections`: the text and read-only data, each at its address from 0, and zeros
+    // between them.
+    let mut highest: u64 = 0;
+    let mut k = 0;
+    while k < shs.len() {
+        let name = &names[k];
+        if is(name, ".text") || is(name, ".rodata") || is(name, ".data.rel.ro") || is(name, ".eh_frame") {
+            let s = shs[k];
+            if sat(s.addr, REGION) > 2 * REGION {
+                return Err(format!("value out of bounds"));
+            }
+            let (start, end) = if s.kind != 8 { (s.offset, sat(s.offset, s.size)) } else { (0, 0) };
+            if !within(work.len(), start, end) {
+                return Err(format!("value out of bounds"));
+            }
+            let top = sat(s.addr, end - start);
+            if top > highest {
+                highest = top;
+            }
+        }
+        k += 1;
+    }
+    if highest > work.len() as u64 {
+        return Err(format!("value out of bounds"));
+    }
+    let mut ro = Vec::new();
+    let mut k = 0;
+    while k < highest {
+        ro.push(0u8);
+        k += 1;
+    }
+    let mut k = 0;
+    while k < shs.len() {
+        let name = &names[k];
+        if is(name, ".text") || is(name, ".rodata") || is(name, ".data.rel.ro") || is(name, ".eh_frame") {
+            let s = shs[k];
+            let (start, end) = if s.kind != 8 { (s.offset, sat(s.offset, s.size)) } else { (0, 0) };
+            let mut j = 0;
+            while j < end - start {
+                ro[(s.addr + j) as usize] = work[(start + j) as usize];
+                j += 1;
+            }
+        }
+        k += 1;
+    }
+    let text_len = (text_end - text_start) as usize;
+    if text.addr + text_len as u64 > ro.len() as u64 {
+        return Err(format!("text outside the read-only region"));
+    }
+    let mut code = Vec::new();
+    let mut j = 0;
+    while j < text_len {
+        code.push(ro[text.addr as usize + j]);
+        j += 1;
+    }
+    Ok(Loaded { v3: false, ro_start: REGION, ro: ro, code: code, text: text_vaddr, entry: entry, funcs: funcs })
+}
+
+/// A dynamic symbol's name, type and value.
+fn symbol(b: &[u8], elf: &Elf, sym: u64) -> Result<(u64, u64, u64), String> {
+    match elf.syms {
+        Some((at, count)) => {
+            if sym >= count as u64 {
+                return Err(format!("unknown symbol"));
+            }
+            let s = at + 24 * sym as usize;
+            Ok((le(b, s, 4), b[s + 4] as u64, le(b, s + 8, 8)))
+        }
+        None => Err(format!("unknown symbol")),
+    }
+}
+
+fn symbol_value(b: &[u8], elf: &Elf, sym: u64) -> Result<u64, String> {
+    let (_, _, value) = symbol(b, elf, sym)?;
+    Ok(value)
+}
