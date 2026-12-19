@@ -24,6 +24,7 @@
 //! `runs N units U ns T`, where T is the time spent inside `execute_program` alone (the JIT's
 //! compilation, done once per program, is left out).
 //! With `AGAVE_JIT=1` every mode runs programs with Agave's JIT instead of its interpreter.
+//! With `AGAVE_TIME=1` running raw cases also prints that `runs N units U ns T` line.
 //!
 //! A case is `len: u64, prog: [u8; len], budget: u64, regs: [u64; 11]`, then `count: u64` and
 //! that many regions of `start: u64, writable: u64, len: u64, bytes: [u8; len]`, then `count: u64`
@@ -1123,6 +1124,12 @@ fn main() {
             let mut out = std::io::BufWriter::new(stdout.lock());
             for c in &all {
                 writeln!(out, "{}", run_guarded(&env, c, v3).line).unwrap();
+            }
+            // With AGAVE_TIME=1, also the time spent inside `execute_program` (as `time` prints it).
+            if std::env::var("AGAVE_TIME").is_ok_and(|v| v == "1") {
+                use std::sync::atomic::Ordering::Relaxed;
+                let (r, u, n) = (VM_RUNS.load(Relaxed), VM_UNITS.load(Relaxed), VM_NS.load(Relaxed));
+                writeln!(out, "runs {r} units {u} ns {n}").unwrap();
             }
         }
         None => panic!("usage: agave-run cases.bin | make-demo out.bin | syscalls"),
