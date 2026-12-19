@@ -1,0 +1,103 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each form that J1 compiles guarantees: registers under 11, 64-bit constants, and jumps
+-- that stay in the program.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Forms {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.jit.specs.Native use alu_ok, cmp_ok, form_at, form_of, raw, slots, source, source_ok
+from Rattle.jit.types use Form, Alu, Low, Branch, Const, Stop, Source, InReg, Fixed
+from Rattle.vm.types use
+    Insn, Kind, Alu32, Alu64, ToLe, ToBe, Lddw, Load, StoreImm, StoreReg, Jump, Jump32, CallImm,
+    CallReg, Exit, Unknown
+from Rattle.vm.specs.Spec use decode, fetch, sext, target
+from native.Bool use leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Path use refl, ◌≡◌
+
+-- Each byte of the program is a byte.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes prog = (k : ℕ) → get_or prog k 0 < 256
+
+abbrev pub SrcOk : Source → Type 0
+SrcOk (InReg r) = r < 11
+SrcOk (Fixed k) = k < 2 ^ 64
+
+-- n is the number of slots, and pc where the form is.
+abbrev pub FormOk : Form → (n pc : ℕ) → Type 0
+FormOk (Alu op d src) n pc = (alu_ok op ≡ true) × d < 11 × SrcOk src × pc < n
+FormOk (Low op d src) n pc = (alu_ok op ≡ true) × d < 11 × SrcOk src × pc < n
+FormOk (Branch c d src t) n pc =
+    (cmp_ok c ≡ true) × d < 11 × SrcOk src × t < n × suc pc < n
+FormOk (Const d v) n pc = d < 11 × v < 2 ^ 64 × suc (suc pc) < n
+FormOk Stop _ _ = Unit
+
+imm-small : (prog : List ℕ) (pc : ℕ) → Bytes prog → (fetch prog pc).imm < 2 ^ 32
+imm-small prog pc bytes =
+    let b0 = bytes (8 * pc + 4) in
+    let b1 = bytes (suc (8 * pc + 4)) in
+    let b2 = bytes (suc (suc (8 * pc + 4))) in
+    let b3 = bytes (suc (suc (suc (8 * pc + 4)))) in
+    omega
+
+sext-small : (x : ℕ) → x < 2 ^ 32 → sext 32 x < 2 ^ 64
+sext-small x small = grind_qf
+
+src-ok : (x : Bool) (i : Insn) → i.imm < 2 ^ 32 → source_ok (source x i) ≡ true
+    → SrcOk (source x i)
+src-ok true i _ ok = grind_qf
+src-ok false i small _ = sext-small i.imm small
+
+raw-ok : (x : Bool) (i : Insn) → i.imm < 2 ^ 32 → source_ok (raw x i) ≡ true
+    → SrcOk (raw x i)
+raw-ok true i _ ok = grind_qf
+raw-ok false i small _ = omega
+
+cond-ok : (b : Bool) (f : Form) (n pc : ℕ) → (b ≡ true → FormOk f n pc)
+    → FormOk (cond b f Stop) n pc
+cond-ok true _ _ _ ok = ok refl
+cond-ok false _ _ _ _ = tt
+
+form_of-ok : (k : Kind) (i : Insn) (hi pc n : ℕ) → i.imm < 2 ^ 32 → hi < 2 ^ 32 → pc < n
+    → FormOk (form_of k i hi pc n) n pc
+form_of-ok (Alu64 op x) i _ pc n small _ inside =
+    cond-ok (alu_ok op && leb i.dst 10 && source_ok (source x i)) (Alu op i.dst (source x i)) n
+      pc
+      (λ yes. (grind_qf, grind_qf, src-ok x i small grind_qf, inside))
+form_of-ok (Jump c x) i _ pc n small _ _ =
+    cond-ok
+      (cmp_ok c && leb i.dst 10 && source_ok (source x i) && ltb (target pc i.off) n
+        && ltb (suc pc) n)
+      (Branch c i.dst (source x i) (target pc i.off)) n pc
+      (λ yes. (grind_qf, grind_qf, src-ok x i small grind_qf, grind_qf, grind_qf))
+form_of-ok (Alu32 op x) i _ pc n small _ inside =
+    cond-ok (alu_ok op && leb i.dst 10 && source_ok (raw x i)) (Low op i.dst (raw x i)) n pc
+      (λ yes. (grind_qf, grind_qf, raw-ok x i small grind_qf, inside))
+form_of-ok ToLe _ _ _ _ _ _ _ = tt
+form_of-ok ToBe _ _ _ _ _ _ _ = tt
+form_of-ok Lddw i hi pc n small hi_small _ =
+    cond-ok (leb i.dst 10 && ltb (suc (suc pc)) n) (Const i.dst (i.imm + hi * 2 ^ 32)) n pc
+      (λ yes. (grind_qf, omega, grind_qf))
+form_of-ok Load _ _ _ _ _ _ _ = tt
+form_of-ok StoreImm _ _ _ _ _ _ _ = tt
+form_of-ok StoreReg _ _ _ _ _ _ _ = tt
+form_of-ok (Jump32 _ _) _ _ _ _ _ _ _ = tt
+form_of-ok CallImm _ _ _ _ _ _ _ = tt
+form_of-ok CallReg _ _ _ _ _ _ _ = tt
+form_of-ok Exit _ _ _ _ _ _ _ = tt
+form_of-ok Unknown _ _ _ _ _ _ _ = tt
+
+pub form-ok : (v3 : Bool) (prog : List ℕ) (pc : ℕ) → Bytes prog
+    → FormOk (form_at v3 prog pc) (slots prog) pc
+form-ok v3 prog pc bytes =
+    cond-ok (ltb pc (slots prog))
+      (form_of (decode v3 (fetch prog pc).opc) (fetch prog pc) (fetch prog (suc pc)).imm pc
+        (slots prog)) (slots prog) pc
+      (λ inside.
+        form_of-ok (decode v3 (fetch prog pc).opc) (fetch prog pc) (fetch prog (suc pc)).imm pc
+          (slots prog) (imm-small prog pc bytes) (imm-small prog (suc pc) bytes) grind_qf)

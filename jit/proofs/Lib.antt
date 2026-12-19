@@ -1,0 +1,274 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `demo`'s machine code meets its contract. `runs` holds for every block that `compile` makes,
+-- by induction on the block, so the same proof covers any program of these instructions.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+pub mod Labels
+pub mod Regs
+pub mod Forms
+pub mod Shifts
+pub mod Low
+pub mod Run
+pub mod Reference
+pub mod Agree
+pub mod Whole
+pub mod Native
+from Rattle.core.specs.Lemmas.Auto use with_powers
+use Rattle.jit.specs.Native as j1
+from Rattle.jit.crate.proofs.Run {𝓁} use blocks-good, final-valid, start-good, start-ok
+from Rattle.jit.crate.proofs.Reference {𝓁} use bytes-of
+use Rattle.jit.crate.assembly {𝓁} as assembly
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use IsValid, Kind, array, passed, unique, unsigned
+from RattleAssembly.Calls use Entry, IsExit, Passed, found_in, registers_at, saved
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.Notation use mem, mov, rax, store
+from RattleAssembly.Proofs.Running use Block, Contents, Job, begin, job, stored, within
+from RattleAssembly.State use Registers, lane, rdi, size64
+from Rattle.jit.specs.Jit use Allowed, Op, compile, demo, exec, slot, supported, two_of, value
+from Rattle.vm.types use AluOp, Add, Sub, Mul, Div, Or, And, Lsh, Rsh, Neg, Mod, Xor, Mov, Arsh
+from Rattle.vm.specs.Spec use alu64_op
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.List use
+    get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic =
+    (with_powers, get_elem?-eq-get_or, get_or-set-ne, get_or-set_same, length-set)
+
+abbrev Regs : Kind
+Regs = array (unsigned size64) 11
+
+abbrev IsRegs : List ℕ → Type 0
+IsRegs regs = IsValid Regs regs
+
+-- A supported operation on two 64-bit values gives a 64-bit value.
+alu-fits : (op : AluOp) (a b : ℕ)
+    → supported op ≡ true → a < 2 ^ 64 → b < 2 ^ 64 → value (alu64_op op a b) < 2 ^ 64
+alu-fits Add a b _ _ _ = omega
+alu-fits Sub a b _ _ _ = omega
+alu-fits Or a b _ small_a small_b = bit_or-lt-two-pow 64 a b small_a small_b
+alu-fits And a b _ small_a _ = let le = bit_and-le_left a b in omega
+alu-fits Xor a b _ small_a small_b = bit_xor-lt-two-pow 64 a b small_a small_b
+alu-fits Mov a b _ _ small_b = small_b
+alu-fits Mul _ _ never _ _ = absurd (cc only never)
+alu-fits Div _ _ never _ _ = absurd (cc only never)
+alu-fits Lsh _ _ never _ _ = absurd (cc only never)
+alu-fits Rsh _ _ never _ _ = absurd (cc only never)
+alu-fits Neg _ _ never _ _ = absurd (cc only never)
+alu-fits Mod _ _ never _ _ = absurd (cc only never)
+alu-fits Arsh _ _ never _ _ = absurd (cc only never)
+
+set-regs : (regs : List ℕ) (d v : ℕ) → d < 11 → IsRegs regs → v < 2 ^ 64 → IsRegs (set regs d v)
+set-regs regs d v is_d are small =
+    (grind (are.0, length-set),
+      λ i is_i. grind (are.0, are.1 i is_i, small, length-set, get_or-set_same, get_or-set-ne))
+
+exec-regs : (block : List Op) (regs : List ℕ) → Allowed block → IsRegs regs → IsRegs (exec block regs)
+exec-regs [] _ _ are = are
+exec-regs (it ∷ rest) regs ok are =
+    exec-regs rest _ ok.3
+      (set-regs regs it.1 _ ok.1 are
+        (alu-fits it.0 _ _ ok.0 (are.1 it.1 ok.1) (are.1 it.2 ok.2)))
+
+-- After the store, the area holds the registers with dst set.
+stored-shows : (regs : List ℕ) (c0 : ℕ → ℕ) (d x v : ℕ)
+    → IsRegs regs → d < 11 → x ≡ v → v < 2 ^ 64
+    → ((i : ℕ) → i < 11 → c0 i ≡ get_or regs i 0)
+    → (i : ℕ) → i < 11 → stored size64 d 1 x c0 i ≡ get_or (set regs d v) i 0
+unfolding stored lane
+stored-shows regs c0 d x v are is_d same small shows i is_i =
+    let cases : (i ≡ d) ⊎ (i ≡ d → ⊥) = omega in
+    elim cases [
+      | inl is_same ↦ grind (are.0, same, small, is_same, get_or-set_same)
+      | inr is_other ↦ grind (are.0, shows i is_i, is_other, get_or-set-ne)
+    ]
+
+mod _ (code : List Instruction) (entry : Entry) (start final : List ℕ) where
+  abbrev arguments : List Passed
+  arguments = passed [ unique Regs start ] (final, tt)
+
+  abbrev this : Job
+  this = job code arguments none entry
+
+  -- One instruction: load dst, combine it with src, store it back.
+  step : (op : AluOp) (d r : ℕ) (rest : List Instruction) (regs : List ℕ) (s : Registers)
+      (c : Contents)
+      → supported op ≡ true → d < 11 → r < 11 → IsRegs regs
+      → entry.general rdi + 8 * 11 < 2 ^ 64
+      → s.general rdi ≡ entry.general rdi
+      → ((i : ℕ) → i < 11 → c 0 i ≡ get_or regs i 0)
+      → ((s' : Registers) (c' : Contents)
+          → s'.general rdi ≡ s.general rdi
+          → saved s' ≡ saved s
+          → ((i : ℕ) → i < 11
+              → c' 0 i
+                ≡ get_or
+                    (set regs d (value (alu64_op op (get_or regs d 0) (get_or regs r 0)))) i 0)
+          → Block this rest s' c')
+      → Block this
+          (mov rax (mem (slot d)) ∷ two_of op rax (mem (slot r)) ∷ store size64 (slot d) rax ∷ rest)
+          s c
+  step Add d r rest regs s c _ is_d is_r are room is_rdi shows next =
+      let a = shows d is_d in
+      let b = shows r is_r in
+      within 0 d omega (within 0 r omega (within 0 d omega
+        (next _ _ refl refl
+          (stored-shows regs (c 0) d _ _ are is_d omega
+            (alu-fits Add _ _ refl (are.1 d is_d) (are.1 r is_r)) shows))))
+  step Sub d r rest regs s c _ is_d is_r are room is_rdi shows next =
+      let a = shows d is_d in
+      let b = shows r is_r in
+      within 0 d omega (within 0 r omega (within 0 d omega
+        (next _ _ refl refl
+          (stored-shows regs (c 0) d _ _ are is_d omega
+            (alu-fits Sub _ _ refl (are.1 d is_d) (are.1 r is_r)) shows))))
+  step Or d r rest regs s c _ is_d is_r are room is_rdi shows next =
+      let a = shows d is_d in
+      let b = shows r is_r in
+      within 0 d omega (within 0 r omega (within 0 d omega
+        (next _ _ refl refl
+          (stored-shows regs (c 0) d _ _ are is_d (grind_qf only (a, b))
+            (alu-fits Or _ _ refl (are.1 d is_d) (are.1 r is_r)) shows))))
+  step And d r rest regs s c _ is_d is_r are room is_rdi shows next =
+      let a = shows d is_d in
+      let b = shows r is_r in
+      within 0 d omega (within 0 r omega (within 0 d omega
+        (next _ _ refl refl
+          (stored-shows regs (c 0) d _ _ are is_d (grind_qf only (a, b))
+            (alu-fits And _ _ refl (are.1 d is_d) (are.1 r is_r)) shows))))
+  step Xor d r rest regs s c _ is_d is_r are room is_rdi shows next =
+      let a = shows d is_d in
+      let b = shows r is_r in
+      within 0 d omega (within 0 r omega (within 0 d omega
+        (next _ _ refl refl
+          (stored-shows regs (c 0) d _ _ are is_d (grind_qf only (a, b))
+            (alu-fits Xor _ _ refl (are.1 d is_d) (are.1 r is_r)) shows))))
+  step Mov d r rest regs s c _ is_d is_r are room is_rdi shows next =
+      let b = shows r is_r in
+      within 0 d omega (within 0 r omega (within 0 d omega
+        (next _ _ refl refl
+          (stored-shows regs (c 0) d _ _ are is_d b (are.1 r is_r) shows))))
+  step Mul _ _ _ _ _ _ never _ _ _ _ _ _ _ = absurd (cc only never)
+  step Div _ _ _ _ _ _ never _ _ _ _ _ _ _ = absurd (cc only never)
+  step Lsh _ _ _ _ _ _ never _ _ _ _ _ _ _ = absurd (cc only never)
+  step Rsh _ _ _ _ _ _ never _ _ _ _ _ _ _ = absurd (cc only never)
+  step Neg _ _ _ _ _ _ never _ _ _ _ _ _ _ = absurd (cc only never)
+  step Mod _ _ _ _ _ _ never _ _ _ _ _ _ _ = absurd (cc only never)
+  step Arsh _ _ _ _ _ _ never _ _ _ _ _ _ _ = absurd (cc only never)
+
+  -- Any block of supported instructions, from any registers.
+  runs : (block : List Op) (regs : List ℕ) (s : Registers) (c : Contents)
+      → Allowed block → IsRegs regs
+      → entry.general rdi + 8 * 11 < 2 ^ 64
+      → s.general rdi ≡ entry.general rdi
+      → saved s ≡ saved (registers_at entry)
+      → ((i : ℕ) → i < 11 → c 0 i ≡ get_or regs i 0)
+      → ((s' : Registers) (c' : Contents)
+          → saved s' ≡ saved (registers_at entry)
+          → ((i : ℕ) → i < 11 → c' 0 i ≡ get_or (exec block regs) i 0)
+          → IsExit entry arguments none s' c')
+      → Block this (compile block) s c
+  runs [] _ s c _ _ _ _ kept shows finish = finish s c kept shows
+  runs (it ∷ rest) regs s c ok are room is_rdi kept shows finish =
+      step it.0 it.1 it.2 (compile rest) regs s c ok.0 ok.1 ok.2 are room is_rdi shows
+        λ s' c' same_rdi same_saved shows'.
+          runs rest _ s' c' ok.3
+            (set-regs regs it.1 _ ok.1 are
+              (alu-fits it.0 _ _ ok.0 (are.1 it.1 ok.1) (are.1 it.2 ok.2)))
+            room (same_rdi ∙ is_rdi) (same_saved ∙ kept) shows' finish
+
+demo-allowed : Allowed demo
+demo-allowed =
+    (refl, omega, omega, (refl, omega, omega, (refl, omega, omega,
+      (refl, omega, omega, (refl, omega, omega, (refl, omega, omega, tt))))))
+
+pub demo-asm-by_hand : assembly.demo
+demo-asm-by_hand _ regs valid _ =
+    let final = exec demo regs.old in
+    record {
+      result = tt;
+      left = (final, tt);
+      is_valid = (tt, (exec-regs demo regs.old demo-allowed valid.0, tt));
+      is_allowed = refl;
+      is_only = λ _ _ _ same. (refl, λ i. (same i, tt));
+      computes = begin omega λ entry known.
+          let room : entry.general rdi + 8 * 11 < 2 ^ 64 = omega known.passes.0.0 in
+          runs (compile demo) entry regs.old final demo regs.old (registers_at entry)
+            (found_in entry (passed [ unique Regs regs.old ] (final, tt))) demo-allowed valid.0 room refl refl
+            (λ _ _. refl)
+            (λ _ _ kept shows. (kept, tt, (shows, tt)));
+    }
+
+-- ## J1: the bench loops
+
+-- `start-ok` holds for any program of the forms J1 compiles, so each loop needs only its
+-- size and that its numbers are bytes, which compute.
+
+pub alu_bench-asm-by_hand : assembly.alu_bench
+alu_bench-asm-by_hand _ st valid under =
+    let budget = get_or st.old 13 0 in
+    let ans = j1.blocks (suc budget) false j1.alu_bench budget (j1.state_of st.old) in
+    let small : j1.slots j1.alu_bench < 2 ^ 32 = omega in
+    let bytes = bytes-of j1.alu_bench refl in
+    let model =
+        blocks-good false j1.alu_bench st.old ans (suc budget) (j1.state_of st.old) small bytes
+          (start-good false j1.alu_bench st.old ans valid.0) under in
+    record {
+      result = tt;
+      left = (j1.array_of ans budget, tt);
+      is_valid =
+          (tt, (final-valid false j1.alu_bench st.old ans model.0 model.1 (valid.0.1 13 omega), tt));
+      is_allowed = refl;
+      is_only = λ _ _ _ same. (refl, λ i. (same i, tt));
+      computes = begin omega λ entry known.
+          start-ok false j1.alu_bench entry st.old ans small bytes known valid.0 under refl;
+    }
+
+pub branch_bench-asm-by_hand : assembly.branch_bench
+branch_bench-asm-by_hand _ st valid under =
+    let budget = get_or st.old 13 0 in
+    let ans = j1.blocks (suc budget) false j1.branch_bench budget (j1.state_of st.old) in
+    let small : j1.slots j1.branch_bench < 2 ^ 32 = omega in
+    let bytes = bytes-of j1.branch_bench refl in
+    let model =
+        blocks-good false j1.branch_bench st.old ans (suc budget) (j1.state_of st.old) small bytes
+          (start-good false j1.branch_bench st.old ans valid.0) under in
+    record {
+      result = tt;
+      left = (j1.array_of ans budget, tt);
+      is_valid =
+          (tt, (final-valid false j1.branch_bench st.old ans model.0 model.1 (valid.0.1 13 omega), tt));
+      is_allowed = refl;
+      is_only = λ _ _ _ same. (refl, λ i. (same i, tt));
+      computes = begin omega λ entry known.
+          start-ok false j1.branch_bench entry st.old ans small bytes known valid.0 under refl;
+    }
+
+pub mixed_bench-asm-by_hand : assembly.mixed_bench
+mixed_bench-asm-by_hand _ st valid under =
+    let budget = get_or st.old 13 0 in
+    let ans = j1.blocks (suc budget) false j1.mixed_bench budget (j1.state_of st.old) in
+    let small : j1.slots j1.mixed_bench < 2 ^ 32 = omega in
+    let bytes = bytes-of j1.mixed_bench refl in
+    let model =
+        blocks-good false j1.mixed_bench st.old ans (suc budget) (j1.state_of st.old) small bytes
+          (start-good false j1.mixed_bench st.old ans valid.0) under in
+    record {
+      result = tt;
+      left = (j1.array_of ans budget, tt);
+      is_valid =
+          (tt, (final-valid false j1.mixed_bench st.old ans model.0 model.1 (valid.0.1 13 omega), tt));
+      is_allowed = refl;
+      is_only = λ _ _ _ same. (refl, λ i. (same i, tt));
+      computes = begin omega λ entry known.
+          start-ok false j1.mixed_bench entry st.old ans small bytes known valid.0 under refl;
+    }

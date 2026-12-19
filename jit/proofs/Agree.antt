@@ -1,0 +1,472 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- J1's model agrees with the sBPF spec: each instruction that J1 compiles is one `step`, so
+-- running J1's blocks and then the spec from where they stop is the spec's `run`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Agree {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.jit.specs.Native use
+    alu_ok, blocks, block_len, cmp_ok, cpu_of, launch, state_of, value_of, form_at, form_of, jstep, len_of, resumed, run_block, run_len,
+    raw, slots, source, source_ok, then_of, val, value_in
+from Rattle.jit.crate.proofs.Reference {𝓁} use run_block-used
+from Rattle.jit.types use Cpu, Form, Source, Alu, Low, Branch, Const, Stop
+from Rattle.vm.types use
+    AluOp, Add, Sub, Mul, Div, Or, And, Lsh, Rsh, Neg, Mod, Xor, Mov, Arsh, Cmp,
+    Kind, Alu32, Alu64, ToLe, ToBe, Lddw, Load, StoreImm, StoreReg, Jump, Jump32, CallImm, CallReg,
+    Exit, Unknown, Insn, Region, Func, State, Outcome, Running, Exited, Faulted
+from Rattle.vm.specs.Spec use
+    alu32_op, alu64_op, apply, decode, execute, fetch, reg, run, run_for, sext, step, taken, target
+from native.Bool use leb, leb-eq-false_iff, ltb, ltb-eq-true_iff
+from native.List use get_or, length, length-set, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## One instruction
+
+-- A form other than `Stop` comes only from a test that passed.
+cond-form : (b : Bool) (x g : Form) → cond b x Stop ≡ g → ¬ (g ≡ Stop) → (b ≡ true) × (x ≡ g)
+cond-form true _ _ is _ = (refl, is)
+cond-form false _ _ is nstop = absurd (nstop (sym is))
+
+value-source : (regs : List ℕ) (x : Bool) (i : Insn)
+    → value_in regs (source x i) ≡ cond x (get_or regs i.src 0) (sext 32 i.imm)
+value-source _ true _ = refl
+value-source _ false _ = refl
+
+value-raw : (regs : List ℕ) (x : Bool) (i : Insn)
+    → value_in regs (raw x i) ≡ cond x (get_or regs i.src 0) i.imm
+value-raw _ true _ = refl
+value-raw _ false _ = refl
+
+-- The operations J1 compiles always give a value.
+apply-val : (s : State) (d : ℕ) (op : AluOp) (a b : ℕ) → alu_ok op ≡ true
+    → apply s d (alu64_op op a b)
+      ≡ Running (record s { regs = set s.regs d (val (alu64_op op a b)); pc = suc s.pc })
+apply-val _ _ Add _ _ _ = refl
+apply-val _ _ Sub _ _ _ = refl
+apply-val _ _ Mul _ _ _ = refl
+apply-val _ _ Or _ _ _ = refl
+apply-val _ _ And _ _ _ = refl
+apply-val _ _ Lsh _ _ _ = refl
+apply-val _ _ Rsh _ _ _ = refl
+apply-val _ _ Xor _ _ _ = refl
+apply-val _ _ Mov _ _ _ = refl
+apply-val _ _ Div _ _ never = absurd (cc only never)
+apply-val _ _ Neg _ _ _ = refl
+apply-val _ _ Mod _ _ never = absurd (cc only never)
+apply-val _ _ Arsh _ _ _ = refl
+
+apply-val32 : (s : State) (d : ℕ) (op : AluOp) (a b : ℕ) → alu_ok op ≡ true
+    → apply s d (alu32_op op a b)
+      ≡ Running (record s { regs = set s.regs d (val (alu32_op op a b)); pc = suc s.pc })
+apply-val32 _ _ Add _ _ _ = refl
+apply-val32 _ _ Sub _ _ _ = refl
+apply-val32 _ _ Mul _ _ _ = refl
+apply-val32 _ _ Or _ _ _ = refl
+apply-val32 _ _ And _ _ _ = refl
+apply-val32 _ _ Lsh _ _ _ = refl
+apply-val32 _ _ Rsh _ _ _ = refl
+apply-val32 _ _ Neg _ _ _ = refl
+apply-val32 _ _ Xor _ _ _ = refl
+apply-val32 _ _ Mov _ _ _ = refl
+apply-val32 _ _ Arsh _ _ _ = refl
+apply-val32 _ _ Div _ _ never = absurd (cc only never)
+apply-val32 _ _ Mod _ _ never = absurd (cc only never)
+
+exec-alu32 : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ)
+    (i : Insn) (s : State) (op : AluOp) (x : Bool) → decode v3 i.opc ≡ Alu32 op x
+    → execute v3 prog text funcs sys budget i s
+      ≡ apply s i.dst (alu32_op op (reg s i.dst) (cond x (reg s i.src) i.imm))
+exec-alu32 v3 prog text funcs sys budget i s op x dec = grind (dec)
+
+exec-alu : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ)
+    (i : Insn) (s : State) (op : AluOp) (x : Bool) → decode v3 i.opc ≡ Alu64 op x
+    → execute v3 prog text funcs sys budget i s
+      ≡ apply s i.dst (alu64_op op (reg s i.dst) (cond x (reg s i.src) (sext 32 i.imm)))
+exec-alu v3 prog text funcs sys budget i s op x dec = grind (dec)
+
+exec-jump : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ)
+    (i : Insn) (s : State) (c : Cmp) (x : Bool) → decode v3 i.opc ≡ Jump c x
+    → execute v3 prog text funcs sys budget i s
+      ≡ Running (record s {
+          pc = cond (taken c (reg s i.dst) (cond x (reg s i.src) (sext 32 i.imm)))
+                 (target s.pc i.off) (suc s.pc) })
+exec-jump v3 prog text funcs sys budget i s c x dec = grind (dec)
+
+exec-lddw : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ)
+    (i : Insn) (s : State) → decode v3 i.opc ≡ Lddw
+    → execute v3 prog text funcs sys budget i s
+      ≡ Running (record s {
+          regs = set s.regs i.dst (i.imm + (fetch prog (suc s.pc)).imm * 2 ^ 32);
+          pc = suc (suc s.pc) })
+exec-lddw v3 prog text funcs sys budget i s dec = grind (dec)
+
+-- Under the budget and in the program, `step` counts the instruction and runs it.
+step-counted : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ)
+    (budget : ℕ) (s : State) → leb budget s.used ≡ false → leb (length prog) (8 * s.pc) ≡ false
+    → step v3 prog text funcs sys budget s
+      ≡ execute v3 prog text funcs sys budget (fetch prog s.pc) (record s { used = suc s.used })
+unfolding step
+step-counted v3 prog text funcs sys budget s room inside = grind (room, inside)
+
+step-kind : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ)
+    (budget : ℕ) (s : State) (g : Form) (k : Kind) → decode v3 (fetch prog s.pc).opc ≡ k
+    → form_of k (fetch prog s.pc) (fetch prog (suc s.pc)).imm s.pc (slots prog) ≡ g → ¬ (g ≡ Stop)
+    → leb budget s.used ≡ false → leb (length prog) (8 * s.pc) ≡ false
+    → step v3 prog text funcs sys budget s ≡ Running (resumed (jstep g (cpu_of s)) s)
+step-kind v3 prog text funcs sys budget s g (Alu64 op x) dec is_g nstop room inside =
+    let i = fetch prog s.pc in
+    let parts =
+        cond-form (alu_ok op && leb i.dst 10 && source_ok (source x i)) (Alu op i.dst (source x i))
+          g is_g nstop in
+    let ok : alu_ok op ≡ true = grind (parts.0) in
+    let counted : State = record s { used = suc s.used } in
+    step-counted v3 prog text funcs sys budget s room inside
+    ∙ exec-alu v3 prog text funcs sys budget i counted op x dec
+    ∙ apply-val counted i.dst op (get_or s.regs i.dst 0)
+        (cond x (get_or s.regs i.src 0) (sext 32 i.imm)) ok
+    ∙ ap (λ b. Running (record s {
+          regs = set s.regs i.dst (val (alu64_op op (get_or s.regs i.dst 0) b));
+          pc = suc s.pc; used = suc s.used }))
+        (sym (value-source s.regs x i))
+    ∙ ap (λ h. Running (resumed (jstep h (cpu_of s)) s)) parts.1
+step-kind v3 prog text funcs sys budget s g (Jump c x) dec is_g nstop room inside =
+    let i = fetch prog s.pc in
+    let parts =
+        cond-form
+          (cmp_ok c && leb i.dst 10 && source_ok (source x i)
+            && ltb (target s.pc i.off) (slots prog) && ltb (suc s.pc) (slots prog))
+          (Branch c i.dst (source x i) (target s.pc i.off)) g is_g nstop in
+    let counted : State = record s { used = suc s.used } in
+    step-counted v3 prog text funcs sys budget s room inside
+    ∙ exec-jump v3 prog text funcs sys budget i counted c x dec
+    ∙ ap (λ b. Running (record s {
+          pc = cond (taken c (get_or s.regs i.dst 0) b) (target s.pc i.off) (suc s.pc);
+          used = suc s.used }))
+        (sym (value-source s.regs x i))
+    ∙ ap (λ h. Running (resumed (jstep h (cpu_of s)) s)) parts.1
+step-kind v3 prog text funcs sys budget s g (Alu32 op x) dec is_g nstop room inside =
+    let i = fetch prog s.pc in
+    let parts =
+        cond-form (alu_ok op && leb i.dst 10 && source_ok (raw x i)) (Low op i.dst (raw x i))
+          g is_g nstop in
+    let ok : alu_ok op ≡ true = grind (parts.0) in
+    let counted : State = record s { used = suc s.used } in
+    step-counted v3 prog text funcs sys budget s room inside
+    ∙ exec-alu32 v3 prog text funcs sys budget i counted op x dec
+    ∙ apply-val32 counted i.dst op (get_or s.regs i.dst 0)
+        (cond x (get_or s.regs i.src 0) i.imm) ok
+    ∙ ap (λ b. Running (record s {
+          regs = set s.regs i.dst (val (alu32_op op (get_or s.regs i.dst 0) b));
+          pc = suc s.pc; used = suc s.used }))
+        (sym (value-raw s.regs x i))
+    ∙ ap (λ h. Running (resumed (jstep h (cpu_of s)) s)) parts.1
+step-kind _ _ _ _ _ _ _ _ ToLe _ is_g nstop _ _ = absurd (nstop (sym is_g))
+step-kind _ _ _ _ _ _ _ _ ToBe _ is_g nstop _ _ = absurd (nstop (sym is_g))
+step-kind v3 prog text funcs sys budget s g Lddw dec is_g nstop room inside =
+    let i = fetch prog s.pc in
+    let hi = (fetch prog (suc s.pc)).imm in
+    let parts =
+        cond-form (leb i.dst 10 && ltb (suc (suc s.pc)) (slots prog))
+          (Const i.dst (i.imm + hi * 2 ^ 32)) g is_g nstop in
+    let counted : State = record s { used = suc s.used } in
+    step-counted v3 prog text funcs sys budget s room inside
+    ∙ exec-lddw v3 prog text funcs sys budget i counted dec
+    ∙ ap (λ h. Running (resumed (jstep h (cpu_of s)) s)) parts.1
+step-kind _ _ _ _ _ _ _ _ Load _ is_g nstop _ _ = absurd (nstop (sym is_g))
+step-kind _ _ _ _ _ _ _ _ StoreImm _ is_g nstop _ _ = absurd (nstop (sym is_g))
+step-kind _ _ _ _ _ _ _ _ StoreReg _ is_g nstop _ _ = absurd (nstop (sym is_g))
+step-kind _ _ _ _ _ _ _ _ (Jump32 _ _) _ is_g nstop _ _ = absurd (nstop (sym is_g))
+step-kind _ _ _ _ _ _ _ _ CallImm _ is_g nstop _ _ = absurd (nstop (sym is_g))
+step-kind _ _ _ _ _ _ _ _ CallReg _ is_g nstop _ _ = absurd (nstop (sym is_g))
+step-kind _ _ _ _ _ _ _ _ Exit _ is_g nstop _ _ = absurd (nstop (sym is_g))
+step-kind _ _ _ _ _ _ _ _ Unknown _ is_g nstop _ _ = absurd (nstop (sym is_g))
+
+-- Each instruction that J1 compiles is one step of the spec.
+pub step-jstep : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ)
+    (budget : ℕ) (s : State) (g : Form) → form_at v3 prog s.pc ≡ g → ¬ (g ≡ Stop)
+    → s.used < budget
+    → step v3 prog text funcs sys budget s ≡ Running (resumed (jstep g (cpu_of s)) s)
+step-jstep v3 prog text funcs sys budget s g is_g nstop room =
+    let parts =
+        cond-form (ltb s.pc (slots prog))
+          (form_of (decode v3 (fetch prog s.pc).opc) (fetch prog s.pc) (fetch prog (suc s.pc)).imm
+            s.pc (slots prog)) g is_g nstop in
+    let lt : s.pc < slots prog = (ltb-eq-true_iff s.pc (slots prog)).0 parts.0 in
+    let small : 8 * s.pc < length prog = omega in
+    step-kind v3 prog text funcs sys budget s g (decode v3 (fetch prog s.pc).opc) refl parts.1 nstop
+      ((leb-eq-false_iff budget s.used).1 room)
+      ((leb-eq-false_iff (length prog) (8 * s.pc)).1 small)
+
+-- ## Runs
+
+-- One step of `run_for` for an instruction that J1 compiles.
+run-step : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (k : ℕ) (s : State) (g : Form)
+    → form_at v3 prog s.pc ≡ g → ¬ (g ≡ Stop) → s.used < budget
+    → run_for v3 prog text funcs sys budget (suc k) s ≡ run_for v3 prog text funcs sys budget k (resumed (jstep g (cpu_of s)) s)
+run-step v3 prog text funcs sys budget k s g is_g nstop room =
+    ap (λ o. elim o [
+          Running t ↦ run_for v3 prog text funcs sys budget k t
+        | Exited r t ↦ Exited r t
+        | Faulted f t ↦ Faulted f t ])
+      (step-jstep v3 prog text funcs sys budget s g is_g nstop room)
+
+-- The block from slot pc, by its first form.
+run-at : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (k : ℕ) (s : State) (m : ℕ) (g : Form) → form_at v3 prog s.pc ≡ g
+    → s.used + len_of g (run_len k v3 prog (suc s.pc)) ≤ budget
+    → ((s' : State) (m' : ℕ) → s'.used + run_len k v3 prog s'.pc ≤ budget
+        → run_for v3 prog text funcs sys budget (run_len k v3 prog s'.pc + m') s'
+          ≡ run_for v3 prog text funcs sys budget m' (resumed (run_block k v3 prog (cpu_of s')) s'))
+    → run_for v3 prog text funcs sys budget (len_of g (run_len k v3 prog (suc s.pc)) + m) s
+      ≡ run_for v3 prog text funcs sys budget m (resumed (then_of g (run_block k v3 prog) (cpu_of s)) s)
+run-at v3 prog text funcs sys budget k s m (Alu op d src) is_g fits ih =
+    let r = run_len k v3 prog (suc s.pc) in
+    let room : s.used + suc r ≤ budget = fits in
+    let next : State = resumed (jstep (Alu op d src) (cpu_of s)) s in
+    let fits' : suc s.used + r ≤ budget = omega in
+    let fuel : suc r + m ≡ suc (r + m) = omega in
+    let low : s.used < budget = omega in
+    ap (λ f. run_for v3 prog text funcs sys budget f s) fuel
+    ∙ run-step v3 prog text funcs sys budget (r + m) s (Alu op d src) is_g (λ e. cc only e) low
+    ∙ ih next m fits'
+run-at v3 prog text funcs sys budget k s m (Low op d src) is_g fits ih =
+    let r = run_len k v3 prog (suc s.pc) in
+    let room : s.used + suc r ≤ budget = fits in
+    let next : State = resumed (jstep (Low op d src) (cpu_of s)) s in
+    let fits' : suc s.used + r ≤ budget = omega in
+    let fuel : suc r + m ≡ suc (r + m) = omega in
+    let low : s.used < budget = omega in
+    ap (λ f. run_for v3 prog text funcs sys budget f s) fuel
+    ∙ run-step v3 prog text funcs sys budget (r + m) s (Low op d src) is_g (λ e. cc only e) low
+    ∙ ih next m fits'
+run-at v3 prog text funcs sys budget k s m (Branch c d src t) is_g fits _ =
+    let room : s.used + 1 ≤ budget = fits in
+    let fuel : 1 + m ≡ suc m = omega in
+    let low : s.used < budget = omega in
+    ap (λ f. run_for v3 prog text funcs sys budget f s) fuel
+    ∙ run-step v3 prog text funcs sys budget m s (Branch c d src t) is_g (λ e. cc only e) low
+run-at v3 prog text funcs sys budget k s m (Const d v) is_g fits _ =
+    let room : s.used + 1 ≤ budget = fits in
+    let fuel : 1 + m ≡ suc m = omega in
+    let low : s.used < budget = omega in
+    ap (λ f. run_for v3 prog text funcs sys budget f s) fuel
+    ∙ run-step v3 prog text funcs sys budget m s (Const d v) is_g (λ e. cc only e) low
+run-at v3 prog text funcs sys budget k s m Stop _ _ _ =
+    let fuel : 0 + m ≡ m = omega in
+    ap (λ f. run_for v3 prog text funcs sys budget f s) fuel
+
+-- A block, k slots of fuel: as many steps of the spec as it has units.
+pub run-block : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (k : ℕ) (s : State) (m : ℕ)
+    → s.used + run_len k v3 prog s.pc ≤ budget
+    → run_for v3 prog text funcs sys budget (run_len k v3 prog s.pc + m) s
+      ≡ run_for v3 prog text funcs sys budget m (resumed (run_block k v3 prog (cpu_of s)) s)
+run-block v3 prog text funcs sys budget zero s m _ =
+    let fuel : 0 + m ≡ m = omega in
+    ap (λ f. run_for v3 prog text funcs sys budget f s) fuel
+run-block v3 prog text funcs sys budget (suc k) s m fits =
+    run-at v3 prog text funcs sys budget k s m (form_at v3 prog s.pc) refl fits (run-block v3 prog text funcs sys budget k)
+
+-- ## Blocks
+
+mono-step : (v3 : Bool) (prog : List ℕ) (budget f : ℕ) (c : Cpu) (b : Bool)
+    → (ltb 0 (block_len v3 prog c.pc) && leb (c.used + block_len v3 prog c.pc) budget) ≡ b
+    → ((c' : Cpu) → c'.used ≤ (blocks f v3 prog budget c').used)
+    → c.used ≤ (cond b (blocks f v3 prog budget (run_block (slots prog) v3 prog c)) c).used
+mono-step v3 prog budget f c true _ ih =
+    let u = run_block-used v3 prog (slots prog) c in
+    let more = ih (run_block (slots prog) v3 prog c) in
+    omega
+mono-step _ _ _ _ c false _ _ = omega
+
+-- Blocks only add units.
+blocks-mono : (v3 : Bool) (prog : List ℕ) (budget f : ℕ) (c : Cpu)
+    → c.used ≤ (blocks f v3 prog budget c).used
+blocks-mono _ _ _ zero c = omega
+blocks-mono v3 prog budget (suc f) c =
+    mono-step v3 prog budget f c
+      (ltb 0 (block_len v3 prog c.pc) && leb (c.used + block_len v3 prog c.pc) budget) refl
+      (blocks-mono v3 prog budget f)
+
+under-step : (v3 : Bool) (prog : List ℕ) (budget f : ℕ) (c : Cpu) (b : Bool)
+    → (ltb 0 (block_len v3 prog c.pc) && leb (c.used + block_len v3 prog c.pc) budget) ≡ b
+    → c.used ≤ budget
+    → ((c' : Cpu) → c'.used ≤ budget → (blocks f v3 prog budget c').used ≤ budget)
+    → (cond b (blocks f v3 prog budget (run_block (slots prog) v3 prog c)) c).used ≤ budget
+under-step v3 prog budget f c true is_b _ ih =
+    let fits : c.used + block_len v3 prog c.pc ≤ budget = grind (is_b) in
+    let u = run_block-used v3 prog (slots prog) c in
+    let first : (run_block (slots prog) v3 prog c).used ≤ budget = omega in
+    ih (run_block (slots prog) v3 prog c) first
+under-step _ _ _ _ _ false _ under _ = under
+
+-- Blocks stay within the budget.
+pub blocks-under : (v3 : Bool) (prog : List ℕ) (budget f : ℕ) (c : Cpu) → c.used ≤ budget
+    → (blocks f v3 prog budget c).used ≤ budget
+blocks-under _ _ _ zero _ under = under
+blocks-under v3 prog budget (suc f) c under =
+    under-step v3 prog budget f c
+      (ltb 0 (block_len v3 prog c.pc) && leb (c.used + block_len v3 prog c.pc) budget) refl under
+      (blocks-under v3 prog budget f)
+
+blocks-at : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (f : ℕ) (s : State) (m : ℕ) (b : Bool)
+    → (ltb 0 (block_len v3 prog s.pc) && leb (s.used + block_len v3 prog s.pc) budget) ≡ b
+    → s.used ≤ budget
+    → ((s' : State) (m' : ℕ) → s'.used ≤ budget
+        → run_for v3 prog text funcs sys budget (m' + ((blocks f v3 prog budget (cpu_of s')).used - s'.used)) s'
+          ≡ run_for v3 prog text funcs sys budget m' (resumed (blocks f v3 prog budget (cpu_of s')) s'))
+    → run_for v3 prog text funcs sys budget
+        (m + ((cond b (blocks f v3 prog budget (run_block (slots prog) v3 prog (cpu_of s)))
+                 (cpu_of s)).used - s.used)) s
+      ≡ run_for v3 prog text funcs sys budget m
+          (resumed (cond b (blocks f v3 prog budget (run_block (slots prog) v3 prog (cpu_of s)))
+             (cpu_of s)) s)
+blocks-at v3 prog text funcs sys budget f s m true is_b _ ih =
+    let first = run_block (slots prog) v3 prog (cpu_of s) in
+    let next : State = resumed first s in
+    let last = blocks f v3 prog budget first in
+    let fits : s.used + block_len v3 prog s.pc ≤ budget = grind (is_b) in
+    let u = run_block-used v3 prog (slots prog) (cpu_of s) in
+    let more = blocks-mono v3 prog budget f first in
+    let fuel : m + (last.used - s.used)
+        ≡ run_len (slots prog) v3 prog s.pc + (m + (last.used - first.used)) = omega in
+    let under : first.used ≤ budget = omega in
+    ap (λ x. run_for v3 prog text funcs sys budget x s) fuel
+    ∙ run-block v3 prog text funcs sys budget (slots prog) s (m + (last.used - first.used)) fits
+    ∙ ih next m under
+blocks-at v3 prog text funcs sys budget f s m false _ _ _ =
+    let fuel : m + (s.used - s.used) ≡ m = omega in
+    ap (λ x. run_for v3 prog text funcs sys budget x s) fuel
+
+-- Block after block: as many steps of the spec as they have units.
+pub blocks-run : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (f : ℕ) (s : State) (m : ℕ) → s.used ≤ budget
+    → run_for v3 prog text funcs sys budget (m + ((blocks f v3 prog budget (cpu_of s)).used - s.used)) s
+      ≡ run_for v3 prog text funcs sys budget m (resumed (blocks f v3 prog budget (cpu_of s)) s)
+blocks-run v3 prog text funcs sys budget zero s m _ =
+    let fuel : m + (s.used - s.used) ≡ m = omega in
+    ap (λ x. run_for v3 prog text funcs sys budget x s) fuel
+blocks-run v3 prog text funcs sys budget (suc f) s m under =
+    blocks-at v3 prog text funcs sys budget f s m
+      (ltb 0 (block_len v3 prog s.pc) && leb (s.used + block_len v3 prog s.pc) budget) refl under
+      (blocks-run v3 prog text funcs sys budget f)
+
+-- ## The whole run
+
+-- The interpreter's first state.
+abbrev pub start_of : List ℕ → ℕ → List Region → State
+start_of regs entry mem =
+    record { regs = regs; pc = entry; used = 0; mem = mem; frames = []; log = []; }
+
+-- What J1's code leaves, from the first state.
+abbrev pub handed : Bool → List ℕ → ℕ → List ℕ → ℕ → Cpu
+handed v3 prog budget regs entry =
+    blocks (suc budget) v3 prog budget (record { regs = regs; pc = entry; used = 0; })
+
+-- J1, then the spec from where J1 stops, is the spec's `run`: the units J1 used are steps of
+-- the spec, and the spec has the rest of them.
+pub jit-run : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (entry : ℕ) (regs : List ℕ) (mem : List Region)
+    → run v3 prog text funcs sys budget entry regs mem
+      ≡ run_for v3 prog text funcs sys budget (suc budget - (handed v3 prog budget regs entry).used)
+          (resumed (handed v3 prog budget regs entry) (start_of regs entry mem))
+jit-run v3 prog text funcs sys budget entry regs mem =
+    let r = handed v3 prog budget regs entry in
+    let zero_le : 0 ≤ budget = omega in
+    let under = blocks-under v3 prog budget (suc budget) (cpu_of (start_of regs entry mem)) zero_le in
+    let fuel : suc budget ≡ (suc budget - r.used) + (r.used - 0) = omega in
+    ap (λ x. run_for v3 prog text funcs sys budget x (start_of regs entry mem)) fuel
+    ∙ blocks-run v3 prog text funcs sys budget (suc budget) (start_of regs entry mem) (suc budget - r.used) zero_le
+
+-- ## Handing back
+
+-- J1 keeps r0 to r10.
+jstep-regs : (g : Form) (c : Cpu) → length (jstep g c).regs ≡ length c.regs
+jstep-regs (Alu op d src) c =
+    length-set c.regs d (val (alu64_op op (get_or c.regs d 0) (value_of c src)))
+jstep-regs (Low op d src) c =
+    length-set c.regs d (val (alu32_op op (get_or c.regs d 0) (value_of c src)))
+jstep-regs (Branch _ _ _ _) _ = refl
+jstep-regs (Const d v) c = length-set c.regs d v
+jstep-regs Stop _ = refl
+
+then-regs : (g : Form) (k : ℕ) (v3 : Bool) (prog : List ℕ) (c : Cpu)
+    → ((c' : Cpu) → length (run_block k v3 prog c').regs ≡ length c'.regs)
+    → length (then_of g (run_block k v3 prog) c).regs ≡ length c.regs
+then-regs (Alu op d src) k v3 prog c ih = ih (jstep (Alu op d src) c) ∙ jstep-regs (Alu op d src) c
+then-regs (Low op d src) k v3 prog c ih = ih (jstep (Low op d src) c) ∙ jstep-regs (Low op d src) c
+then-regs (Branch x d src t) _ _ _ c _ = jstep-regs (Branch x d src t) c
+then-regs (Const d v) _ _ _ c _ = jstep-regs (Const d v) c
+then-regs Stop _ _ _ _ _ = refl
+
+run_block-regs : (k : ℕ) (v3 : Bool) (prog : List ℕ) (c : Cpu)
+    → length (run_block k v3 prog c).regs ≡ length c.regs
+run_block-regs zero _ _ _ = refl
+run_block-regs (suc k) v3 prog c =
+    then-regs (form_at v3 prog c.pc) k v3 prog c (run_block-regs k v3 prog)
+
+regs-step : (v3 : Bool) (prog : List ℕ) (budget f : ℕ) (c : Cpu) (b : Bool)
+    → ((c' : Cpu) → length (blocks f v3 prog budget c').regs ≡ length c'.regs)
+    → length (cond b (blocks f v3 prog budget (run_block (slots prog) v3 prog c)) c).regs
+      ≡ length c.regs
+regs-step v3 prog budget f c true ih =
+    ih (run_block (slots prog) v3 prog c) ∙ run_block-regs (slots prog) v3 prog c
+regs-step _ _ _ _ _ false _ = refl
+
+pub blocks-regs : (v3 : Bool) (prog : List ℕ) (budget f : ℕ) (c : Cpu)
+    → length (blocks f v3 prog budget c).regs ≡ length c.regs
+blocks-regs _ _ _ zero _ = refl
+blocks-regs v3 prog budget (suc f) c =
+    regs-step v3 prog budget f c
+      (ltb 0 (block_len v3 prog c.pc) && leb (c.used + block_len v3 prog c.pc) budget)
+      (blocks-regs v3 prog budget f)
+
+-- A list of 11 is its r0 to r10.
+pub eleven : (l : List ℕ) → length l ≡ 11 → [ get_or l 0 0, get_or l 1 0, get_or l 2 0, get_or l 3 0, get_or l 4 0, get_or l 5 0, get_or l 6 0, get_or l 7 0, get_or l 8 0, get_or l 9 0, get_or l 10 0 ] ≡ l
+eleven (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ a7 ∷ a8 ∷ a9 ∷ a10 ∷ []) _ = refl
+eleven [] e = absurd (cc only e)
+eleven (_ ∷ []) e = absurd (cc only e)
+eleven (_ ∷ _ ∷ []) e = absurd (cc only e)
+eleven (_ ∷ _ ∷ _ ∷ []) e = absurd (cc only e)
+eleven (_ ∷ _ ∷ _ ∷ _ ∷ []) e = absurd (cc only e)
+eleven (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) e = absurd (cc only e)
+eleven (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) e = absurd (cc only e)
+eleven (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) e = absurd (cc only e)
+eleven (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) e = absurd (cc only e)
+eleven (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) e = absurd (cc only e)
+eleven (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) e = absurd (cc only e)
+eleven (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ rest) e =
+    absurd (omega e)
+
+-- J1's code from the launch words is `handed`.
+pub launch-handed : (v3 : Bool) (prog : List ℕ) (budget entry : ℕ) (regs : List ℕ)
+    → length regs ≡ 11
+    → blocks (suc budget) v3 prog budget (state_of (launch regs entry budget))
+      ≡ handed v3 prog budget regs entry
+launch-handed v3 prog budget entry regs len =
+    ap (λ l. blocks (suc budget) v3 prog budget (record { regs = l; pc = entry; used = 0; }))
+      (eleven regs len)
+
+-- From what J1's code handed back, the spec's `run_for` with the units left is `run`.
+pub finish-run : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (entry : ℕ) (regs : List ℕ) (mem : List Region)
+    → length regs ≡ 11
+    → run_for v3 prog text funcs sys budget (budget - (handed v3 prog budget regs entry).used + 1)
+        (record {
+          regs = [ get_or (handed v3 prog budget regs entry).regs 0 0, get_or (handed v3 prog budget regs entry).regs 1 0, get_or (handed v3 prog budget regs entry).regs 2 0, get_or (handed v3 prog budget regs entry).regs 3 0, get_or (handed v3 prog budget regs entry).regs 4 0, get_or (handed v3 prog budget regs entry).regs 5 0, get_or (handed v3 prog budget regs entry).regs 6 0, get_or (handed v3 prog budget regs entry).regs 7 0, get_or (handed v3 prog budget regs entry).regs 8 0, get_or (handed v3 prog budget regs entry).regs 9 0, get_or (handed v3 prog budget regs entry).regs 10 0 ];
+          pc = (handed v3 prog budget regs entry).pc;
+          used = (handed v3 prog budget regs entry).used;
+          mem = mem; frames = []; log = []; })
+      ≡ run v3 prog text funcs sys budget entry regs mem
+finish-run v3 prog text funcs sys budget entry regs mem len =
+    let r = handed v3 prog budget regs entry in
+    let zero_le : 0 ≤ budget = omega in
+    let under = blocks-under v3 prog budget (suc budget) (record { regs = regs; pc = entry; used = 0; }) zero_le in
+    let size : length r.regs ≡ 11 =
+        blocks-regs v3 prog budget (suc budget) (record { regs = regs; pc = entry; used = 0; }) ∙ len in
+    let fuel : budget - r.used + 1 ≡ suc budget - r.used = omega in
+    ap (λ l. run_for v3 prog text funcs sys budget (budget - r.used + 1)
+          (record { regs = l; pc = r.pc; used = r.used; mem = mem; frames = []; log = []; }))
+      (eleven r.regs size)
+    ∙ ap (λ x. run_for v3 prog text funcs sys budget x (resumed r (start_of regs entry mem))) fuel
+    ∙ sym (jit-run v3 prog text funcs sys budget entry regs mem)

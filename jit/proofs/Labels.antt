@@ -1,0 +1,246 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where J1's labels are, in the code for any program: what a jump to each one runs.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Labels {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleAssembly.Machine use Instruction, after_label, jump, jump_if, label, perform, ret
+from RattleAssembly.Notation use at, jmp, rdi, size64, store_imm
+from Rattle.jit.specs.Native use
+    block_at, block_body, block_code, block_label, branch_code, code_of, compile, each,
+    epilogue, exit_label, go_on, jset_code, refund_label, slots, stop_at, stop_label, stops,
+    test_code, is_ja, is_jset, condition, xreg, operand, form_at, block_len
+from Rattle.jit.types use Form, Alu, Low, Branch, Const, Stop, Source, InReg, Fixed
+from Rattle.vm.types use Cmp, Add, Sub, Mul, Div, Or, And, Lsh, Rsh, Neg, Mod, Xor, Mov, Arsh
+from RattleAssembly.Notation use add, below, cmp, equal, imm, jcc, r11, r15, sub
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Whether xs has the label n.
+abbrev pub has : ℕ → List Instruction → Bool
+has _ [] = false
+has n (label m ∷ rest) = cond (eqb m n) true (has n rest)
+has n (_ ∷ rest) = has n rest
+
+pub after-skips : (n : ℕ) (xs ys : List Instruction) → has n xs ≡ false
+    → after_label n (xs ++ ys) ≡ after_label n ys
+after-skips _ [] _ _ = refl
+after-skips n (label m ∷ xs) ys none =
+    let other : eqb m n ≡ false = grind_qf in
+    let rest : has n xs ≡ false = grind_qf in
+    ap (λ b. cond b (xs ++ ys) (after_label n (xs ++ ys))) other ∙ after-skips n xs ys rest
+after-skips n (jump _ ∷ xs) ys none = after-skips n xs ys none
+after-skips n (jump_if _ _ ∷ xs) ys none = after-skips n xs ys none
+after-skips n (ret ∷ xs) ys none = after-skips n xs ys none
+after-skips n (perform _ ∷ xs) ys none = after-skips n xs ys none
+
+pub after-here : (n : ℕ) (xs : List Instruction) → after_label n (label n ∷ xs) ≡ xs
+after-here n xs = ap (λ b. cond b xs (after_label n xs)) ((eqb-eq-true_iff n n).1 refl)
+
+pub has-app : (n : ℕ) (xs ys : List Instruction) → has n xs ≡ false → has n ys ≡ false
+    → has n (xs ++ ys) ≡ false
+has-app _ [] _ _ none = none
+has-app n (label m ∷ xs) ys none_x none_y =
+    let other : eqb m n ≡ false = grind_qf in
+    let rest : has n xs ≡ false = grind_qf in
+    ap (λ b. cond b true (has n (xs ++ ys))) other ∙ has-app n xs ys rest none_y
+has-app n (jump _ ∷ xs) ys none_x none_y = has-app n xs ys none_x none_y
+has-app n (jump_if _ _ ∷ xs) ys none_x none_y = has-app n xs ys none_x none_y
+has-app n (ret ∷ xs) ys none_x none_y = has-app n xs ys none_x none_y
+has-app n (perform _ ∷ xs) ys none_x none_y = has-app n xs ys none_x none_y
+
+pub has-cond : (n : ℕ) (b : Bool) (xs ys : List Instruction) → has n xs ≡ false
+    → has n ys ≡ false → has n (cond b xs ys) ≡ false
+has-cond _ true _ _ none _ = none
+has-cond _ false _ _ _ none = none
+
+-- ## No labels in a block's code
+
+has-jset : (n d : ℕ) (src : Source) → has n (jset_code d src) ≡ false
+has-jset _ _ (InReg _) = refl
+has-jset _ _ (Fixed _) = refl
+
+has-go_on : (n next : ℕ) (falls : Bool) → has n (go_on next falls) ≡ false
+has-go_on _ _ true = refl
+has-go_on _ _ false = refl
+
+has-branch : (n : ℕ) (c : Cmp) (d : ℕ) (src : Source) (t next : ℕ) (falls : Bool)
+    → has n (branch_code c d src t next falls) ≡ false
+has-branch n c d src t next falls =
+    has-cond n (is_ja c) (cond (falls && eqb t next) [] [ jmp (block_label t) ])
+      (test_code c d src ++ (jcc (condition c) (block_label t) ∷ go_on next falls))
+      (has-cond n (falls && eqb t next) [] [ jmp (block_label t) ] refl refl)
+      (has-app n (test_code c d src) (jcc (condition c) (block_label t) ∷ go_on next falls)
+        (has-cond n (is_jset c) (jset_code d src) [ cmp (xreg d) (operand src) ]
+          (has-jset n d src) refl)
+        (has-go_on n next falls))
+
+has-code_of : (n : ℕ) (f : Form) (rest : List Instruction) (start pc : ℕ) → has n rest ≡ false
+    → has n (code_of f rest start pc) ≡ false
+has-code_of _ (Alu _ _ _) _ _ _ none = none
+has-code_of _ (Low Add _ _) _ _ _ none = none
+has-code_of _ (Low Sub _ _) _ _ _ none = none
+has-code_of _ (Low Mul _ _) _ _ _ none = none
+has-code_of _ (Low Div _ _) _ _ _ none = none
+has-code_of _ (Low Or _ _) _ _ _ none = none
+has-code_of _ (Low And _ _) _ _ _ none = none
+has-code_of _ (Low Lsh _ _) _ _ _ none = none
+has-code_of _ (Low Rsh _ _) _ _ _ none = none
+has-code_of _ (Low Neg _ _) _ _ _ none = none
+has-code_of _ (Low Mod _ _) _ _ _ none = none
+has-code_of _ (Low Xor _ _) _ _ _ none = none
+has-code_of _ (Low Mov _ _) _ _ _ none = none
+has-code_of _ (Low Arsh _ _) _ _ _ none = none
+has-code_of n (Branch c d src t) _ start pc _ = has-branch n c d src t (suc pc) (eqb start pc)
+has-code_of _ (Const _ _) _ _ _ _ = refl
+has-code_of _ Stop _ _ _ _ = refl
+
+pub has-block_code : (n k : ℕ) (v3 : Bool) (prog : List ℕ) (start pc : ℕ)
+    → has n (block_code k v3 prog start pc) ≡ false
+has-block_code _ zero _ _ _ _ = refl
+has-block_code n (suc k) v3 prog start pc =
+    has-code_of n (form_at v3 prog pc) (block_code k v3 prog start (suc pc)) start pc
+      (has-block_code n k v3 prog start (suc pc))
+
+pub has-block_body : (n : ℕ) (v3 : Bool) (prog : List ℕ) (pc : ℕ)
+    → has n (block_body v3 prog pc) ≡ false
+has-block_body n v3 prog pc =
+    has-cond n (eqb (block_len v3 prog pc) 0) [ jmp (stop_label pc) ]
+      (sub r15 (imm (block_len v3 prog pc)) ∷ jcc below (refund_label pc)
+        ∷ block_code (slots prog) v3 prog pc pc)
+      refl (has-block_code n (slots prog) v3 prog pc pc)
+
+-- ## Through `each`
+
+after-each-skip : (n start count : ℕ) (f : ℕ → List Instruction) (rest : List Instruction)
+    → ((q : ℕ) → start ≤ q → q < start + count → has n (f q) ≡ false)
+    → after_label n (each start count f rest) ≡ after_label n rest
+after-each-skip _ _ zero _ _ _ = refl
+after-each-skip n start (suc count) f rest none =
+    after-skips n (f start) (each (suc start) count f rest) (none start omega omega)
+    ∙ after-each-skip n (suc start) count f rest (λ q low high. none q omega omega)
+
+-- `here` says what follows the label n in f target.
+after-each-at : (n start count : ℕ) (f : ℕ → List Instruction) (rest body : List Instruction)
+    (target later : ℕ)
+    → start ≤ target → start + count ≡ suc target + later
+    → ((q : ℕ) → start ≤ q → q < target → has n (f q) ≡ false)
+    → ((ys : List Instruction) → after_label n (f target ++ ys) ≡ body ++ ys)
+    → after_label n (each start count f rest) ≡ body ++ each (suc target) later f rest
+after-each-at _ start zero _ _ _ target later low sizes _ _ = absurd (omega (low, sizes))
+after-each-at n start (suc count) f rest body target later low sizes none here =
+    let cases : (start ≡ target) ⊎ (start < target) = omega in
+    elim cases [
+      | inl same ↦
+          let counts : count ≡ later = omega in
+          (λ i. after_label n (f (same i) ++ each (suc (same i)) (counts i) f rest))
+          ∙ here (each (suc target) later f rest)
+      | inr earlier ↦
+          after-skips n (f start) (each (suc start) count f rest) (none start omega earlier)
+          ∙ after-each-at n (suc start) count f rest body target later omega omega
+              (λ q low' high. none q omega high) here
+    ]
+
+-- ## The labels in the code
+
+-- The dispatch has no labels.
+abbrev pub dispatch_one : ℕ → List Instruction
+dispatch_one pc = [ cmp r11 (imm pc), jcc equal (block_label pc) ]
+
+-- The code from the blocks on: blocks, stops, epilogue.
+abbrev pub from_blocks : Bool → List ℕ → List Instruction
+from_blocks v3 prog = each 0 (slots prog) (block_at v3 prog) (stops v3 prog)
+
+-- To find a label after the dispatch, skip it.
+pub after-start : (n : ℕ) (v3 : Bool) (prog : List ℕ)
+    → after_label n (compile v3 prog) ≡ after_label n (from_blocks v3 prog)
+after-start n v3 prog =
+    after-each-skip n 0 (slots prog) dispatch_one (jmp exit_label ∷ from_blocks v3 prog)
+      (λ _ _ _. refl)
+
+-- What a jump to the block at pc runs.
+pub at-block : (v3 : Bool) (prog : List ℕ) (pc later : ℕ) → slots prog ≡ suc pc + later
+    → after_label (block_label pc) (compile v3 prog)
+      ≡ block_body v3 prog pc ++ each (suc pc) later (block_at v3 prog) (stops v3 prog)
+at-block v3 prog pc later sizes =
+    after-start (block_label pc) v3 prog
+    ∙ after-each-at (block_label pc) 0 (slots prog) (block_at v3 prog) (stops v3 prog)
+        (block_body v3 prog pc) pc later omega omega
+        (λ q _ before.
+          let other : eqb (block_label q) (block_label pc) ≡ false =
+            (eqb-eq-false_iff _ _).1 omega in
+          ap (λ b. cond b true (has (block_label pc) (block_body v3 prog q))) other
+          ∙ has-block_body (block_label pc) v3 prog q)
+        (λ ys. after-here (block_label pc) (block_body v3 prog pc ++ ys))
+
+has-block_at : (n : ℕ) (v3 : Bool) (prog : List ℕ) (q : ℕ) → block_label q ≢ n
+    → has n (block_at v3 prog q) ≡ false
+has-block_at n v3 prog q other =
+    ap (λ b. cond b true (has n (block_body v3 prog q))) ((eqb-eq-false_iff _ _).1 other)
+    ∙ has-block_body n v3 prog q
+
+has-stop_at : (n : ℕ) (v3 : Bool) (prog : List ℕ) (q : ℕ) → refund_label q ≢ n
+    → stop_label q ≢ n → has n (stop_at v3 prog q) ≡ false
+has-stop_at n v3 prog q other other' =
+    ap (λ b. cond b true (cond (eqb (stop_label q) n) true false))
+      ((eqb-eq-false_iff _ _).1 other)
+    ∙ ap (λ b. cond b true false) ((eqb-eq-false_iff _ _).1 other')
+
+-- The code from the stops on.
+after-stops : (n : ℕ) (v3 : Bool) (prog : List ℕ)
+    → ((q : ℕ) → block_label q ≢ n)
+    → after_label n (compile v3 prog) ≡ after_label n (stops v3 prog)
+after-stops n v3 prog other =
+    after-start n v3 prog
+    ∙ after-each-skip n 0 (slots prog) (block_at v3 prog) (stops v3 prog)
+        (λ q _ _. has-block_at n v3 prog q (other q))
+
+-- What a jump to the stop at pc runs.
+pub at-stop : (v3 : Bool) (prog : List ℕ) (pc later : ℕ) → suc (slots prog) ≡ suc pc + later
+    → after_label (stop_label pc) (compile v3 prog)
+      ≡ store_imm size64 (at rdi 88) pc ∷ jmp exit_label
+          ∷ each (suc pc) later (stop_at v3 prog) epilogue
+at-stop v3 prog pc later sizes =
+    after-stops (stop_label pc) v3 prog (λ q. omega)
+    ∙ after-each-at (stop_label pc) 0 (suc (slots prog)) (stop_at v3 prog) epilogue
+        [ store_imm size64 (at rdi 88) pc, jmp exit_label ] pc later omega omega
+        (λ q _ before. has-stop_at (stop_label pc) v3 prog q omega omega)
+        (λ ys.
+          ap (λ b. cond b (add r15 (imm (block_len v3 prog pc)) ∷ label (stop_label pc)
+                ∷ store_imm size64 (at rdi 88) pc ∷ jmp exit_label ∷ ys)
+              (after_label (stop_label pc) (add r15 (imm (block_len v3 prog pc))
+                ∷ label (stop_label pc) ∷ store_imm size64 (at rdi 88) pc ∷ jmp exit_label ∷ ys)))
+            ((eqb-eq-false_iff _ _).1 omega)
+          ∙ after-here (stop_label pc) (store_imm size64 (at rdi 88) pc ∷ jmp exit_label ∷ ys))
+
+-- What a jump to the refund at pc runs.
+pub at-refund : (v3 : Bool) (prog : List ℕ) (pc later : ℕ) → suc (slots prog) ≡ suc pc + later
+    → after_label (refund_label pc) (compile v3 prog)
+      ≡ add r15 (imm (block_len v3 prog pc)) ∷ label (stop_label pc)
+          ∷ store_imm size64 (at rdi 88) pc ∷ jmp exit_label
+          ∷ each (suc pc) later (stop_at v3 prog) epilogue
+at-refund v3 prog pc later sizes =
+    after-stops (refund_label pc) v3 prog (λ q. omega)
+    ∙ after-each-at (refund_label pc) 0 (suc (slots prog)) (stop_at v3 prog) epilogue
+        [ add r15 (imm (block_len v3 prog pc)), label (stop_label pc),
+          store_imm size64 (at rdi 88) pc, jmp exit_label ] pc later omega omega
+        (λ q _ before. has-stop_at (refund_label pc) v3 prog q omega omega)
+        (λ ys. after-here (refund_label pc) (add r15 (imm (block_len v3 prog pc))
+          ∷ label (stop_label pc) ∷ store_imm size64 (at rdi 88) pc ∷ jmp exit_label ∷ ys))
+
+abbrev pub exit_code : List Instruction
+exit_code = after_label exit_label epilogue
+
+-- What a jump to the exit runs.
+pub at-exit : (v3 : Bool) (prog : List ℕ)
+    → after_label exit_label (compile v3 prog) ≡ exit_code
+at-exit v3 prog =
+    after-stops exit_label v3 prog (λ q. omega)
+    ∙ after-each-skip exit_label 0 (suc (slots prog)) (stop_at v3 prog) epilogue
+        (λ q _ _. has-stop_at exit_label v3 prog q omega omega)

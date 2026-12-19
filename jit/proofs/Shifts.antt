@@ -1,0 +1,133 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `arsh`: the spec's `sar` and x86's signed shift right agree on 64-bit and 32-bit words. The spec adds the
+-- sign bits back as a number, the x86 model by inverting the word twice.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Shifts {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Operands use invert, right_signed, shifted
+from RattleAssembly.State use size32, size64
+from Rattle.vm.specs.Spec use sar
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use
+    add-mul-div_left, div-eq_of_lt, div-le_self, div-lt_iff_lt-mul, mod-add-div, mod-lt, mul-le-mul_left,
+    mul-one, mul-sub, pow-add
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A negative word, shifted right k places: the bits shifted in are ones.
+neg-part : (n k : ℕ) → n < 2 ^ 64 → k < 64
+    → (n / 2 ^ k + (2 ^ 64 - 2 ^ (64 - k))) % 2 ^ 64 ≡ 2 ^ 64 - 1 - (2 ^ 64 - 1 - n) / 2 ^ k
+neg-part n k fits small =
+    let q = 2 ^ k in
+    let m = 2 ^ (64 - k) in
+    let qpos : 0 < q = two-pow-pos k in
+    let sum : 64 ≡ k + (64 - k) = omega in
+    let whole : 2 ^ 64 ≡ q * m = ap (λ e. 2 ^ e) sum ∙ pow-add 2 k (64 - k) in
+    let m_le : m ≤ 2 ^ 64 = two-pow-le-two-pow (64 - k) 64 (omega) in
+    let a = n / q in
+    let r = n % q in
+    let split : r + q * a ≡ n = mod-add-div n q in
+    let r_lt : r < q = mod-lt n qpos in
+    let below : n < m * q = grind (fits, whole) in
+    let a_lt : a < m = (div-lt_iff_lt-mul qpos).1 below in
+    let top : q * (m - 1 - a) ≡ q * (m - 1) - q * a = mul-sub q (m - 1) a in
+    let top1 : q * (m - 1) ≡ q * m - q * 1 = mul-sub q m 1 in
+    let one : q * 1 ≡ q = mul-one q in
+    let room : q * (a + 1) ≤ q * m = mul-le-mul_left q (omega) in
+    let step : q * (a + 1) ≡ q * a + q * 1 = grind_qf in
+    let low : q - 1 - r < q = omega in
+    let inv : 2 ^ 64 - 1 - n ≡ (q - 1 - r) + q * (m - 1 - a) = omega in
+    let zero_add : 0 + (m - 1 - a) ≡ m - 1 - a = omega in
+    let quot : (2 ^ 64 - 1 - n) / q ≡ m - 1 - a =
+        ap (λ x. x / q) inv
+        ∙ add-mul-div_left (q - 1 - r) (m - 1 - a) qpos
+        ∙ ap (λ x. x + (m - 1 - a)) (div-eq_of_lt low)
+        ∙ zero_add in
+    let lhs : (a + (2 ^ 64 - m)) % 2 ^ 64 ≡ a + (2 ^ 64 - m) = omega in
+    lhs ∙ grind (quot, a_lt, m_le)
+
+sar-by : (n k : ℕ) (b : Bool) → ltb n (2 ^ 63) ≡ b → n < 2 ^ 64 → k < 64
+    → sar 64 n k ≡ shifted right_signed size64 n k
+sar-by n k true is _ _ =
+    let pos : leb (2 ^ 63) n ≡ false = (leb-eq-false_iff (2 ^ 63) n).1 ((ltb-eq-true_iff n (2 ^ 63)).0 is) in
+    grind (is, pos)
+sar-by n k false is fits small =
+    let neg : leb (2 ^ 63) n ≡ true = (leb-eq-true_iff (2 ^ 63) n).1 ((ltb-eq-false_iff n (2 ^ 63)).0 is) in
+    let part = neg-part n k fits small in
+    grind (is, neg, part)
+
+-- The spec's `sar` is x86's signed shift.
+pub sar-shifted : (n k : ℕ) → n < 2 ^ 64 → k < 64 → sar 64 n k ≡ shifted right_signed size64 n k
+sar-shifted n k fits small = sar-by n k (ltb n (2 ^ 63)) refl fits small
+
+fits-by : (n k : ℕ) (b : Bool) → ltb n (2 ^ 63) ≡ b → n < 2 ^ 64 → sar 64 n k < 2 ^ 64
+fits-by n k true is fits = let le = div-le_self n (2 ^ k) in grind (is, le, fits)
+fits-by n k false is _ =
+    let pos : 0 < 2 ^ 64 = omega in
+    let lt = mod-lt (n / 2 ^ k + (2 ^ 64 - 2 ^ (64 - k))) pos in
+    grind (is, lt)
+
+-- It stays a 64-bit word.
+pub sar-fits : (n k : ℕ) → n < 2 ^ 64 → sar 64 n k < 2 ^ 64
+sar-fits n k fits = fits-by n k (ltb n (2 ^ 63)) refl fits
+
+-- ## 32 bits, for ALU32
+
+neg-part32 : (n k : ℕ) → n < 2 ^ 32 → k < 32
+    → (n / 2 ^ k + (2 ^ 32 - 2 ^ (32 - k))) % 2 ^ 32 ≡ 2 ^ 32 - 1 - (2 ^ 32 - 1 - n) / 2 ^ k
+neg-part32 n k fits small =
+    let q = 2 ^ k in
+    let m = 2 ^ (32 - k) in
+    let qpos : 0 < q = two-pow-pos k in
+    let sum : 32 ≡ k + (32 - k) = omega in
+    let whole : 2 ^ 32 ≡ q * m = ap (λ e. 2 ^ e) sum ∙ pow-add 2 k (32 - k) in
+    let m_le : m ≤ 2 ^ 32 = two-pow-le-two-pow (32 - k) 32 (omega) in
+    let a = n / q in
+    let r = n % q in
+    let split : r + q * a ≡ n = mod-add-div n q in
+    let r_lt : r < q = mod-lt n qpos in
+    let below : n < m * q = grind (fits, whole) in
+    let a_lt : a < m = (div-lt_iff_lt-mul qpos).1 below in
+    let top : q * (m - 1 - a) ≡ q * (m - 1) - q * a = mul-sub q (m - 1) a in
+    let top1 : q * (m - 1) ≡ q * m - q * 1 = mul-sub q m 1 in
+    let one : q * 1 ≡ q = mul-one q in
+    let room : q * (a + 1) ≤ q * m = mul-le-mul_left q (omega) in
+    let step : q * (a + 1) ≡ q * a + q * 1 = grind_qf in
+    let low : q - 1 - r < q = omega in
+    let inv : 2 ^ 32 - 1 - n ≡ (q - 1 - r) + q * (m - 1 - a) = omega in
+    let zero_add : 0 + (m - 1 - a) ≡ m - 1 - a = omega in
+    let quot : (2 ^ 32 - 1 - n) / q ≡ m - 1 - a =
+        ap (λ x. x / q) inv
+        ∙ add-mul-div_left (q - 1 - r) (m - 1 - a) qpos
+        ∙ ap (λ x. x + (m - 1 - a)) (div-eq_of_lt low)
+        ∙ zero_add in
+    let lhs : (a + (2 ^ 32 - m)) % 2 ^ 32 ≡ a + (2 ^ 32 - m) = omega in
+    lhs ∙ grind (quot, a_lt, m_le)
+
+sar-by32 : (n k : ℕ) (b : Bool) → ltb n (2 ^ 31) ≡ b → n < 2 ^ 32 → k < 32
+    → sar 32 n k ≡ shifted right_signed size32 n k
+sar-by32 n k true is _ _ =
+    let pos : leb (2 ^ 31) n ≡ false = (leb-eq-false_iff (2 ^ 31) n).1 ((ltb-eq-true_iff n (2 ^ 31)).0 is) in
+    grind (is, pos)
+sar-by32 n k false is fits small =
+    let neg : leb (2 ^ 31) n ≡ true = (leb-eq-true_iff (2 ^ 31) n).1 ((ltb-eq-false_iff n (2 ^ 31)).0 is) in
+    let part = neg-part32 n k fits small in
+    grind (is, neg, part)
+
+pub sar32-shifted : (n k : ℕ) → n < 2 ^ 32 → k < 32 → sar 32 n k ≡ shifted right_signed size32 n k
+sar32-shifted n k fits small = sar-by32 n k (ltb n (2 ^ 31)) refl fits small
+
+fits-by32 : (n k : ℕ) (b : Bool) → ltb n (2 ^ 31) ≡ b → n < 2 ^ 32 → sar 32 n k < 2 ^ 32
+fits-by32 n k true is fits = let le = div-le_self n (2 ^ k) in grind (is, le, fits)
+fits-by32 n k false is _ =
+    let pos : 0 < 2 ^ 32 = omega in
+    let lt = mod-lt (n / 2 ^ k + (2 ^ 32 - 2 ^ (32 - k))) pos in
+    grind (is, lt)
+
+pub sar32-fits : (n k : ℕ) → n < 2 ^ 32 → sar 32 n k < 2 ^ 32
+sar32-fits n k fits = fits-by32 n k (ltb n (2 ^ 31)) refl fits

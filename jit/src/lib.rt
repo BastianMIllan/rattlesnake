@@ -1,0 +1,481 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! J0: a block of sBPF ALU64 instructions, compiled to x86-64 by `specs.compile`. Its machine
+//! code is proved to do to r0 to r10 what the sBPF spec's `alu64_op` does.
+
+#![total]
+#![targets("x86_64-linux")]
+
+ghost { use Rattle.vm.specs.Spec as sbpf };
+
+// ---- J1's types. The spec reads them as its own, under the same names.
+
+/// Where an operand comes from: a register, or a constant that is already sign-extended.
+#[derive(Clone, Copy)]
+pub enum Source {
+    InReg(u64),
+    Fixed(u64),
+}
+
+/// One instruction as J1 compiles it, or `Stop` where it hands back to the interpreter. `Const`
+/// is `lddw`, which takes two slots and ends its block.
+#[derive(Clone, Copy)]
+pub enum Form {
+    Alu(vm::AluOp, u64, Source),
+    Low(vm::AluOp, u64, Source),
+    Branch(vm::Cmp, u64, Source, u64),
+    Const(u64, u64),
+    Stop,
+}
+
+/// What J1's code keeps of the machine: r0 to r10, the slot it is at, and the units used.
+#[derive(Clone, Copy)]
+pub struct Cpu {
+    pub regs: [u64; 11],
+    pub pc: u64,
+    pub used: u64,
+}
+
+/// r1 += r2; r3 = r1; r1 ^= r3; r4 -= r2; r5 |= r4; r6 &= r5.
+pub asm fn demo(regs: &mut [u64; 11])
+    ensures { regs.new ≡ specs.exec specs.demo regs.old }
+    for "x86-64-v3" { specs.body specs.demo }
+{
+    regs[1] = regs[1].wrapping_add(regs[2]);
+    regs[3] = regs[1];
+    regs[1] ^= regs[3];
+    regs[4] = regs[4].wrapping_sub(regs[2]);
+    regs[5] |= regs[4];
+    regs[6] &= regs[5];
+}
+
+// ---- J1's reference: the model, block by block. The machine code is `specs.compile`'s.
+
+/// The program's 8-byte slots, the last perhaps short.
+#[inline(always)]
+fn slots(prog: &[u8]) -> u64
+    ensures { result ≡ specs.slots prog.now }
+{
+    ((prog.len() as u128 + 7) / 8) as u64
+}
+
+#[inline(always)]
+fn alu_ok(op: vm::AluOp) -> bool
+    ensures { result ≡ specs.alu_ok op }
+{
+    match op {
+        vm::AluOp::Add => true,
+        vm::AluOp::Sub => true,
+        vm::AluOp::Mul => true,
+        vm::AluOp::Div => false,
+        vm::AluOp::Or => true,
+        vm::AluOp::And => true,
+        vm::AluOp::Lsh => true,
+        vm::AluOp::Rsh => true,
+        vm::AluOp::Neg => true,
+        vm::AluOp::Mod => false,
+        vm::AluOp::Xor => true,
+        vm::AluOp::Mov => true,
+        vm::AluOp::Arsh => true,
+    }
+}
+
+#[inline(always)]
+fn cmp_ok(c: vm::Cmp) -> bool
+    ensures { result ≡ specs.cmp_ok c }
+{
+    match c {
+        vm::Cmp::Ja => true,
+        vm::Cmp::Jeq => true,
+        vm::Cmp::Jgt => true,
+        vm::Cmp::Jge => true,
+        vm::Cmp::Jset => true,
+        vm::Cmp::Jne => true,
+        vm::Cmp::Jsgt => true,
+        vm::Cmp::Jsge => true,
+        vm::Cmp::Jlt => true,
+        vm::Cmp::Jle => true,
+        vm::Cmp::Jslt => true,
+        vm::Cmp::Jsle => true,
+    }
+}
+
+/// The second operand: `src`, or `imm` sign-extended.
+#[inline(always)]
+fn source(x: bool, i: vm::Insn) -> Source
+    requires { i.imm < 2 ^ 32 }
+    ensures { result ≡ specs.source x i }
+{
+    if x { Source::InReg(i.src) } else { Source::Fixed(vm::sext32(i.imm)) }
+}
+
+/// ALU32's second operand: `src`, or `imm` as it is.
+#[inline(always)]
+fn raw(x: bool, i: vm::Insn) -> Source
+    ensures { result ≡ specs.raw x i }
+{
+    if x { Source::InReg(i.src) } else { Source::Fixed(i.imm) }
+}
+
+#[inline(always)]
+fn source_ok(src: Source) -> bool
+    ensures { result ≡ specs.source_ok src }
+{
+    match src {
+        Source::InReg(r) => r <= 10,
+        Source::Fixed(_) => true,
+    }
+}
+
+/// What J1 makes of the instruction at pc.
+#[inline(always)]
+fn form_of(k: vm::Kind, i: vm::Insn, hi: u64, pc: u64, n: u64) -> Form
+    requires { i.off < 2 ^ 16 }
+    requires { i.imm < 2 ^ 32 }
+    requires { hi < 2 ^ 32 }
+    requires { pc < n }
+    ensures { result ≡ specs.form_of k i hi pc n }
+{
+    match k {
+        vm::Kind::Alu64(op, x) => {
+            let src = source(x, i);
+            if alu_ok(op) && i.dst <= 10 && source_ok(src) { Form::Alu(op, i.dst, src) } else { Form::Stop }
+        }
+        vm::Kind::Jump(c, x) => {
+            let src = source(x, i);
+            let t = vm::target(pc, i.off);
+            if cmp_ok(c) && i.dst <= 10 && source_ok(src) && t < n && pc + 1 < n {
+                Form::Branch(c, i.dst, src, t)
+            } else {
+                Form::Stop
+            }
+        }
+        vm::Kind::Alu32(op, x) => {
+            let src = raw(x, i);
+            if alu_ok(op) && i.dst <= 10 && source_ok(src) { Form::Low(op, i.dst, src) } else { Form::Stop }
+        }
+        vm::Kind::ToLe => Form::Stop,
+        vm::Kind::ToBe => Form::Stop,
+        vm::Kind::Lddw => {
+            if i.dst <= 10 && n - pc > 2 { Form::Const(i.dst, i.imm + hi * 4294967296) } else { Form::Stop }
+        }
+        vm::Kind::Load => Form::Stop,
+        vm::Kind::StoreImm => Form::Stop,
+        vm::Kind::StoreReg => Form::Stop,
+        vm::Kind::Jump32(_, _) => Form::Stop,
+        vm::Kind::CallImm => Form::Stop,
+        vm::Kind::CallReg => Form::Stop,
+        vm::Kind::Exit => Form::Stop,
+        vm::Kind::Unknown => Form::Stop,
+    }
+}
+
+/// The form at slot pc, or `Stop` past the end.
+#[inline(always)]
+fn form_at(v3: bool, prog: &[u8], n: u64, pc: u64) -> Form
+    requires { n ≡ specs.slots prog.now }
+    ensures { result ≡ specs.form_at v3 prog.now pc }
+{
+    if pc < n {
+        let i = vm::fetch(prog, pc);
+        let hi = vm::fetch(prog, pc + 1).imm;
+        form_of(vm::decode(v3, i.opc), i, hi, pc, n)
+    } else {
+        Form::Stop
+    }
+}
+
+/// The units of the block at pc: its instructions up to its first jump, with that.
+fn block_len(v3: bool, prog: &[u8], n: u64, pc: u64) -> u64
+    requires { n ≡ specs.slots prog.now }
+    ensures { result ≡ specs.block_len v3 prog.now pc }
+    ensures short { result ≤ n }
+{
+    let mut len: u64 = 0;
+    let mut q = pc;
+    let mut k = n;
+    'scan: loop {
+        if k == 0 {
+            return len;
+        }
+        match form_at(v3, prog, n, q) {
+            Form::Alu(_, _, _) => {
+                len += 1;
+                q += 1;
+                k -= 1;
+            }
+            Form::Low(_, _, _) => {
+                len += 1;
+                q += 1;
+                k -= 1;
+            }
+            Form::Branch(_, _, _, _) => return len + 1,
+            Form::Const(_, _) => return len + 1,
+            Form::Stop => return len,
+        }
+    }
+}
+
+#[inline(always)]
+fn value(regs: [u64; 11], src: Source) -> u64
+    requires { specs.source_ok src ≡ true }
+    ensures { result ≡ specs.value_in regs src }
+{
+    match src {
+        Source::InReg(r) => regs[r as usize],
+        Source::Fixed(k) => k,
+    }
+}
+
+#[inline(always)]
+fn val(r: vm::Res) -> u64
+    ensures { result ≡ specs.val r }
+{
+    match r {
+        vm::Res::Val(v) => v,
+        vm::Res::DivZero => 0,
+        vm::Res::Invalid => 0,
+    }
+}
+
+/// The block at cpu's pc, each instruction counted.
+fn run_block(v3: bool, prog: &[u8], n: u64, cpu: &mut Cpu)
+    requires { n ≡ specs.slots prog.now }
+    requires { cpu.old.used + specs.block_len v3 prog.now cpu.old.pc < 2 ^ 64 }
+    ensures { cpu.new ≡ specs.run_block n v3 prog.now cpu.old }
+{
+    let mut k = n;
+    'run: loop {
+        if k == 0 {
+            return;
+        }
+        match form_at(v3, prog, n, cpu.pc) {
+            Form::Alu(op, d, src) => {
+                let a = cpu.regs[d as usize];
+                let b = value(cpu.regs, src);
+                cpu.regs[d as usize] = val(vm::alu64_op(op, a, b));
+                cpu.pc += 1;
+                cpu.used += 1;
+                k -= 1;
+            }
+            Form::Low(op, d, src) => {
+                let a = cpu.regs[d as usize];
+                let b = value(cpu.regs, src);
+                cpu.regs[d as usize] = val(vm::alu32_op(op, a, b));
+                cpu.pc += 1;
+                cpu.used += 1;
+                k -= 1;
+            }
+            Form::Branch(c, d, src, t) => {
+                let a = cpu.regs[d as usize];
+                let b = value(cpu.regs, src);
+                if vm::taken(c, a, b) {
+                    cpu.pc = t;
+                } else {
+                    cpu.pc += 1;
+                }
+                cpu.used += 1;
+                return;
+            }
+            Form::Const(d, v) => {
+                cpu.regs[d as usize] = v;
+                cpu.pc += 2;
+                cpu.used += 1;
+                return;
+            }
+            Form::Stop => return,
+        }
+    }
+}
+
+/// Block after block, while the next one fits whole in the budget.
+fn blocks(v3: bool, prog: &[u8], n: u64, budget: u64, cpu: &mut Cpu)
+    requires { n ≡ specs.slots prog.now }
+    requires { cpu.old.used ≤ budget }
+    ensures { cpu.new ≡ specs.blocks (budget + 1) v3 prog.now budget cpu.old }
+{
+    // The spec's `budget + 1` blocks: the one at the top of the loop, then `fuel` more.
+    let mut fuel = budget;
+    'blocks: loop {
+        let len = block_len(v3, prog, n, cpu.pc);
+        if len == 0 || len > budget - cpu.used {
+            return;
+        }
+        run_block(v3, prog, n, cpu);
+        if fuel == 0 {
+            return;
+        }
+        fuel -= 1;
+    }
+}
+
+/// What J1's code does to `st`: r0 to r10, then pc, the units used and the budget.
+fn reference(v3: bool, prog: &[u8], st: &mut [u64; 14])
+    requires { specs.under st.old }
+    ensures { st.new ≡ specs.result v3 prog.now st.old }
+{
+    let budget = st[13];
+    let mut cpu = Cpu {
+        regs: [st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10]],
+        pc: st[11],
+        used: st[12],
+    };
+    blocks(v3, prog, slots(prog), budget, &mut cpu);
+    *st = [
+        cpu.regs[0], cpu.regs[1], cpu.regs[2], cpu.regs[3], cpu.regs[4], cpu.regs[5], cpu.regs[6],
+        cpu.regs[7], cpu.regs[8], cpu.regs[9], cpu.regs[10], cpu.pc, cpu.used, budget,
+    ];
+}
+
+// ---- The bench's programs, each with its machine code.
+
+const ALU_BENCH: [u8; 88] = [
+    183, 1, 0, 0, 128, 240, 250, 2, 183, 6, 0, 0, 1, 0, 0, 0, 183, 7, 0, 0, 3, 0, 0, 0,
+    15, 98, 0, 0, 0, 0, 0, 0, 175, 35, 0, 0, 0, 0, 0, 0, 47, 116, 0, 0, 0, 0, 0, 0,
+    119, 4, 0, 0, 3, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0, 85, 1, 250, 255, 0, 0, 0, 0,
+    183, 0, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0,
+];
+
+const BRANCH_BENCH: [u8; 88] = [
+    183, 1, 0, 0, 128, 240, 250, 2, 183, 6, 0, 0, 1, 0, 0, 0, 183, 7, 0, 0, 3, 0, 0, 0,
+    21, 6, 1, 0, 0, 0, 0, 0, 7, 2, 0, 0, 1, 0, 0, 0, 45, 118, 0, 0, 0, 0, 0, 0,
+    5, 0, 0, 0, 0, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0, 85, 1, 250, 255, 0, 0, 0, 0,
+    183, 0, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0,
+];
+
+const MIXED_BENCH: [u8; 176] = [
+    183, 1, 0, 0, 128, 240, 250, 2, 183, 6, 0, 0, 1, 0, 0, 0, 183, 7, 0, 0, 3, 0, 0, 0,
+    24, 8, 0, 0, 240, 222, 188, 154, 0, 0, 0, 0, 120, 86, 52, 18, 24, 9, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 128, 12, 98, 0, 0, 0, 0, 0, 0, 44, 115, 0, 0, 0, 0, 0, 0,
+    4, 3, 0, 0, 5, 0, 0, 0, 172, 52, 0, 0, 0, 0, 0, 0, 196, 4, 0, 0, 3, 0, 0, 0,
+    135, 5, 0, 0, 0, 0, 0, 0, 28, 37, 0, 0, 0, 0, 0, 0, 207, 121, 0, 0, 0, 0, 0, 0,
+    100, 8, 0, 0, 1, 0, 0, 0, 205, 52, 1, 0, 0, 0, 0, 0, 132, 0, 0, 0, 0, 0, 0, 0,
+    23, 1, 0, 0, 1, 0, 0, 0, 101, 1, 241, 255, 0, 0, 0, 0, 188, 64, 0, 0, 0, 0, 0, 0,
+    149, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// bench's `alu` loop, 50,000,000 times round, as J1's machine code.
+pub asm fn alu_bench(st: &mut [u64; 14])
+    requires { specs.under st.old }
+    ensures { st.new ≡ specs.result false specs.alu_bench st.old }
+    for "x86-64-v3" { specs.native_body false specs.alu_bench }
+{
+    reference(false, &ALU_BENCH, st);
+}
+
+/// bench's `branch` loop, 50,000,000 times round, as J1's machine code.
+pub asm fn branch_bench(st: &mut [u64; 14])
+    requires { specs.under st.old }
+    ensures { st.new ≡ specs.result false specs.branch_bench st.old }
+    for "x86-64-v3" { specs.native_body false specs.branch_bench }
+{
+    reference(false, &BRANCH_BENCH, st);
+}
+
+/// bench's `mixed` loop, 50,000,000 times round, as J1's machine code: signed jumps, neg, arsh,
+/// lddw and ALU32.
+pub asm fn mixed_bench(st: &mut [u64; 14])
+    requires { specs.under st.old }
+    ensures { st.new ≡ specs.result false specs.mixed_bench st.old }
+    for "x86-64-v3" { specs.native_body false specs.mixed_bench }
+{
+    reference(false, &MIXED_BENCH, st);
+}
+
+// ---- Whole programs: J1's machine code, then the interpreter from where it stopped.
+
+/// The interpreter's part: from the 14 words that J1's code left, the run as the spec has it.
+fn finish(
+    v3: bool,
+    prog: &[u8],
+    text: u64,
+    funcs: &[vm::Func],
+    ordered: bool,
+    sys: &[u64],
+    budget: u64,
+    entry: u64,
+    regs: [u64; 11],
+    mem: Vec<vm::Region>,
+    st: [u64; 14],
+) -> vm::Outcome
+    requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
+    requires { st ≡ specs.result v3 prog.now (specs.launch regs entry budget) }
+    ensures { result ≡ sbpf.run v3 prog.now text funcs.now sys.now budget entry regs mem }
+{
+    let s = vm::State {
+        regs: [st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10]],
+        pc: st[11],
+        used: st[12],
+        mem: mem,
+        frames: Vec::new(),
+        log: Vec::new(),
+    };
+    vm::resume(v3, prog, text, funcs, ordered, sys, budget, budget - st[12], s)
+}
+
+/// bench's `alu` program, run whole. The same as the spec's `run`, for every input.
+pub fn run_alu(
+    text: u64,
+    funcs: &[vm::Func],
+    ordered: bool,
+    sys: &[u64],
+    budget: u64,
+    entry: u64,
+    regs: [u64; 11],
+    mem: Vec<vm::Region>,
+) -> vm::Outcome
+    requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
+    ensures { result ≡ sbpf.run false specs.alu_bench text funcs.now sys.now budget entry regs mem }
+{
+    let mut st = [
+        regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8], regs[9],
+        regs[10], entry, 0, budget,
+    ];
+    alu_bench(&mut st);
+    finish(false, &ALU_BENCH, text, funcs, ordered, sys, budget, entry, regs, mem, st)
+}
+
+/// bench's `branch` program, run whole. The same as the spec's `run`, for every input.
+pub fn run_branch(
+    text: u64,
+    funcs: &[vm::Func],
+    ordered: bool,
+    sys: &[u64],
+    budget: u64,
+    entry: u64,
+    regs: [u64; 11],
+    mem: Vec<vm::Region>,
+) -> vm::Outcome
+    requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
+    ensures { result ≡ sbpf.run false specs.branch_bench text funcs.now sys.now budget entry regs mem }
+{
+    let mut st = [
+        regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8], regs[9],
+        regs[10], entry, 0, budget,
+    ];
+    branch_bench(&mut st);
+    finish(false, &BRANCH_BENCH, text, funcs, ordered, sys, budget, entry, regs, mem, st)
+}
+
+/// bench's `mixed` program, run whole. The same as the spec's `run`, for every input.
+pub fn run_mixed(
+    text: u64,
+    funcs: &[vm::Func],
+    ordered: bool,
+    sys: &[u64],
+    budget: u64,
+    entry: u64,
+    regs: [u64; 11],
+    mem: Vec<vm::Region>,
+) -> vm::Outcome
+    requires { ordered ≡ true → sbpf.ascending funcs.now ≡ true }
+    ensures { result ≡ sbpf.run false specs.mixed_bench text funcs.now sys.now budget entry regs mem }
+{
+    let mut st = [
+        regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8], regs[9],
+        regs[10], entry, 0, budget,
+    ];
+    mixed_bench(&mut st);
+    finish(false, &MIXED_BENCH, text, funcs, ordered, sys, budget, entry, regs, mem, st)
+}

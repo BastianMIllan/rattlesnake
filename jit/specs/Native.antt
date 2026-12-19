@@ -1,0 +1,442 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- J1: an sBPF program compiled ahead of time to x86-64, with r0 to r10 in x86 registers, jumps
+-- between blocks, and compute units charged a block at a time. The code runs block after block
+-- while the next block fits whole in the budget. An instruction that it doesn't compile stops
+-- it there, with the registers, pc and units that the spec has at that instruction, so the
+-- interpreter can go on from there.
+--
+-- `st` holds r0 to r10, then pc, the units used and the budget.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use Body
+from RattleAssembly.Machine use perform
+from RattleAssembly.Operands use left, right, right_signed, width32, width64
+from RattleAssembly.Operations use scalar
+use RattleAssembly.Scalar as S
+from RattleAssembly.Notation use
+    Instruction, above, above_or_equal, add, at, below, below_or_equal, cmp, equal, greater,
+    greater_or_equal, imm, jcc, jmp, label, less, less_or_equal, mem, minus, mov, not_equal, r11, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi,
+    rdx, reg, ret, rsi, rsp, size64, store, store_imm, sub, test
+from RattleAssembly.Operands use Address, Operand
+from RattleAssembly.Scalar use Condition
+from RattleAssembly.State use Register, size32
+from Rattle.vm.types use
+    AluOp, Add, Sub, Mul, Or, And, Lsh, Rsh, Neg, Xor, Mov, Arsh,
+    Cmp, Ja, Jeq, Jgt, Jge, Jset, Jne, Jsgt, Jsge, Jlt, Jle, Jslt, Jsle,
+    Kind, Alu32, Alu64, Jump, Lddw, Insn, Res, Val
+from Rattle.jit.types use Cpu, Source, InReg, Fixed, Form, Alu, Low, Branch, Const, Stop
+from Rattle.vm.types use State
+from Rattle.vm.specs.Spec use alu32_op, alu64_op, decode, fetch, sext, taken, target
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ## What J1 compiles
+
+abbrev pub alu_ok : AluOp → Bool
+alu_ok Add = true
+alu_ok Sub = true
+alu_ok Mul = true
+alu_ok Or = true
+alu_ok And = true
+alu_ok Lsh = true
+alu_ok Rsh = true
+alu_ok Xor = true
+alu_ok Mov = true
+alu_ok Neg = true
+alu_ok Arsh = true
+alu_ok _ = false
+
+abbrev pub cmp_ok : Cmp → Bool
+cmp_ok Ja = true
+cmp_ok Jeq = true
+cmp_ok Jgt = true
+cmp_ok Jge = true
+cmp_ok Jset = true
+cmp_ok Jne = true
+cmp_ok Jlt = true
+cmp_ok Jle = true
+cmp_ok Jsgt = true
+cmp_ok Jsge = true
+cmp_ok Jslt = true
+cmp_ok Jsle = true
+
+abbrev pub source : Bool → Insn → Source
+source x i = cond x (InReg i.src) (Fixed (sext 32 i.imm))
+
+-- ALU32's second operand: `src`, or `imm` as it is.
+abbrev pub raw : Bool → Insn → Source
+raw x i = cond x (InReg i.src) (Fixed i.imm)
+
+abbrev pub source_ok : Source → Bool
+source_ok (InReg r) = leb r 10
+source_ok (Fixed _) = true
+
+-- Slot pc lies in the program when 8 pc < its length.
+abbrev pub slots : List ℕ → ℕ
+slots prog = (length prog + 7) / 8
+
+-- A jump has to stay in the program, and so does the slot after it. `lddw` takes two slots, and
+-- `hi` is the second one's imm; it ends its block, so the slot after it has to be in the program.
+abbrev pub form_of : Kind → Insn → (hi pc n : ℕ) → Form
+form_of (Alu64 op x) i _ pc n =
+    cond (alu_ok op && leb i.dst 10 && source_ok (source x i)) (Alu op i.dst (source x i)) Stop
+form_of (Alu32 op x) i _ pc n =
+    cond (alu_ok op && leb i.dst 10 && source_ok (raw x i)) (Low op i.dst (raw x i)) Stop
+form_of (Jump c x) i _ pc n =
+    cond
+      (cmp_ok c && leb i.dst 10 && source_ok (source x i) && ltb (target pc i.off) n
+        && ltb (suc pc) n)
+      (Branch c i.dst (source x i) (target pc i.off)) Stop
+form_of Lddw i hi pc n =
+    cond (leb i.dst 10 && ltb (suc (suc pc)) n) (Const i.dst (i.imm + hi * 2 ^ 32)) Stop
+form_of _ _ _ _ _ = Stop
+
+abbrev pub form_at : Bool → List ℕ → ℕ → Form
+form_at v3 prog pc =
+    cond (ltb pc (slots prog))
+      (form_of (decode v3 (fetch prog pc).opc) (fetch prog pc) (fetch prog (suc pc)).imm pc
+        (slots prog)) Stop
+
+-- ## What it does
+
+abbrev pub value_in : List ℕ → Source → ℕ
+value_in regs (InReg r) = get_or regs r 0
+value_in _ (Fixed k) = k
+
+abbrev pub value_of : Cpu → Source → ℕ
+value_of s src = value_in s.regs src
+
+abbrev pub val : Res → ℕ
+val (Val v) = v
+val _ = 0
+
+-- One instruction, counted.
+abbrev pub jstep : Form → Cpu → Cpu
+jstep (Alu op d src) s = record s {
+  regs = set s.regs d (val (alu64_op op (get_or s.regs d 0) (value_of s src)));
+  pc = suc s.pc;
+  used = suc s.used }
+jstep (Low op d src) s = record s {
+  regs = set s.regs d (val (alu32_op op (get_or s.regs d 0) (value_of s src)));
+  pc = suc s.pc;
+  used = suc s.used }
+jstep (Branch c d src t) s = record s {
+  pc = cond (taken c (get_or s.regs d 0) (value_of s src)) t (suc s.pc);
+  used = suc s.used }
+jstep (Const d v) s = record s { regs = set s.regs d v; pc = suc (suc s.pc); used = suc s.used }
+jstep Stop s = s
+
+-- The block at pc: instructions up to and with a jump, or up to one that J1 doesn't compile.
+-- `rest` is the length of the block from the next slot on.
+abbrev pub len_of : Form → (rest : ℕ) → ℕ
+len_of (Alu _ _ _) rest = suc rest
+len_of (Low _ _ _) rest = suc rest
+len_of (Branch _ _ _ _) _ = 1
+len_of (Const _ _) _ = 1
+len_of Stop _ = 0
+
+abbrev pub run_len : ℕ → Bool → List ℕ → ℕ → ℕ
+run_len zero _ _ _ = 0
+run_len (suc k) v3 prog pc = len_of (form_at v3 prog pc) (run_len k v3 prog (suc pc))
+
+abbrev pub block_len : Bool → List ℕ → ℕ → ℕ
+block_len v3 prog pc = run_len (slots prog) v3 prog pc
+
+-- `next` runs the rest of the block.
+abbrev pub then_of : Form → (next : Cpu → Cpu) → Cpu → Cpu
+then_of (Alu op d src) next s = next (jstep (Alu op d src) s)
+then_of (Low op d src) next s = next (jstep (Low op d src) s)
+then_of (Branch c d src t) _ s = jstep (Branch c d src t) s
+then_of (Const d v) _ s = jstep (Const d v) s
+then_of Stop _ s = s
+
+abbrev pub run_block : ℕ → Bool → List ℕ → Cpu → Cpu
+run_block zero _ _ s = s
+run_block (suc k) v3 prog s = then_of (form_at v3 prog s.pc) (run_block k v3 prog) s
+
+-- Block after block, while the next one fits whole in the budget.
+abbrev pub blocks : ℕ → Bool → List ℕ → (budget : ℕ) → Cpu → Cpu
+blocks zero _ _ _ s = s
+blocks (suc k) v3 prog budget s =
+    let n = block_len v3 prog s.pc in
+    cond (ltb 0 n && leb (s.used + n) budget)
+      (blocks k v3 prog budget (run_block (slots prog) v3 prog s)) s
+
+abbrev pub state_of : List ℕ → Cpu
+state_of st = record {
+  regs = [ get_or st 0 0, get_or st 1 0, get_or st 2 0, get_or st 3 0, get_or st 4 0, get_or st 5 0,
+    get_or st 6 0, get_or st 7 0, get_or st 8 0, get_or st 9 0, get_or st 10 0 ];
+  pc = get_or st 11 0;
+  used = get_or st 12 0 }
+
+abbrev pub array_of : Cpu → (budget : ℕ) → List ℕ
+array_of s budget =
+    [ get_or s.regs 0 0, get_or s.regs 1 0, get_or s.regs 2 0, get_or s.regs 3 0, get_or s.regs 4 0,
+      get_or s.regs 5 0, get_or s.regs 6 0, get_or s.regs 7 0, get_or s.regs 8 0, get_or s.regs 9 0,
+      get_or s.regs 10 0, s.pc, s.used, budget ]
+
+-- J1's 14 words at the start of a run: r0 to r10, the entry slot, no units used, the budget.
+abbrev pub launch : List ℕ → ℕ → ℕ → List ℕ
+launch regs entry budget =
+    [ get_or regs 0 0, get_or regs 1 0, get_or regs 2 0, get_or regs 3 0, get_or regs 4 0,
+      get_or regs 5 0, get_or regs 6 0, get_or regs 7 0, get_or regs 8 0, get_or regs 9 0,
+      get_or regs 10 0, entry, 0, budget ]
+
+-- What `st` has to hold: no more units used than the budget.
+abbrev pub under : List ℕ → Type 0
+under st = get_or st 12 0 ≤ get_or st 13 0
+
+-- Each of the program's numbers is a byte.
+abbrev pub bytes_ok : List ℕ → Bool
+bytes_ok [] = true
+bytes_ok (b ∷ rest) = ltb b 256 && bytes_ok rest
+
+-- What the code leaves in `st`.
+abbrev pub result : Bool → List ℕ → List ℕ → List ℕ
+result v3 prog st =
+    let budget = get_or st 13 0 in
+    array_of (blocks (suc budget) v3 prog budget (state_of st)) budget
+
+-- ## Handing back
+
+-- J1's part of an interpreter state: r0 to r10, the slot and the units used.
+abbrev pub cpu_of : State → Cpu
+cpu_of s = record { regs = s.regs; pc = s.pc; used = s.used }
+
+-- The interpreter's state once J1 hands back: memory, frames and log as they were.
+abbrev pub resumed : Cpu → State → State
+resumed c s = record s { regs = c.regs; pc = c.pc; used = c.used }
+
+-- ## The code
+
+-- Where r0 to r10 live. rdi points at `st`, r15 holds the units left, and r11 is scratch.
+abbrev pub xreg : ℕ → Register
+xreg i = get_or [ rax, rsi, rdx, rcx, r8, r9, rbx, r12, r13, r14, rbp ] i rax
+
+abbrev pub operand : Source → Operand
+operand (InReg r) = reg (xreg r)
+operand (Fixed k) = imm k
+
+-- One x86 operation for each ALU instruction that J1 compiles. As one `perform`, whatever the
+-- operation, the code's labels can be found without looking at it.
+abbrev pub alu_scalar : AluOp → ℕ → Source → S.Scalar
+alu_scalar Add d src = S.binary S.plus width64 (xreg d) (operand src)
+alu_scalar Sub d src = S.binary S.minus width64 (xreg d) (operand src)
+alu_scalar Or d src = S.binary S.or_bits width64 (xreg d) (operand src)
+alu_scalar And d src = S.binary S.and_bits width64 (xreg d) (operand src)
+alu_scalar Xor d src = S.binary S.xor_bits width64 (xreg d) (operand src)
+alu_scalar Mul d (InReg r) = S.multiply width64 (xreg d) (reg (xreg r))
+alu_scalar Mul d (Fixed k) = S.multiply_constant width64 (xreg d) (reg (xreg d)) k
+alu_scalar Lsh d (InReg r) = S.shift_by left width64 (xreg d) (reg (xreg d)) (xreg r)
+alu_scalar Lsh d (Fixed k) = S.shift left width64 (xreg d) (k % 64)
+alu_scalar Rsh d (InReg r) = S.shift_by right width64 (xreg d) (reg (xreg d)) (xreg r)
+alu_scalar Rsh d (Fixed k) = S.shift right width64 (xreg d) (k % 64)
+alu_scalar Neg d _ = S.unary S.negate width64 (xreg d)
+alu_scalar Arsh d (InReg r) = S.shift_by right_signed width64 (xreg d) (reg (xreg d)) (xreg r)
+alu_scalar Arsh d (Fixed k) = S.shift right_signed width64 (xreg d) (k % 64)
+alu_scalar _ d src = S.move size64 (xreg d) (operand src)
+
+abbrev pub alu_code : AluOp → ℕ → Source → List Instruction
+alu_code op d src = [ perform (scalar (alu_scalar op d src)) ]
+
+-- ALU32 works on the low 32 bits, and x86 zeroes the top ones. Shifts count mod 32.
+abbrev pub low_scalar : AluOp → ℕ → Source → S.Scalar
+low_scalar Add d src = S.binary S.plus width32 (xreg d) (operand src)
+low_scalar Sub d src = S.binary S.minus width32 (xreg d) (operand src)
+low_scalar Or d src = S.binary S.or_bits width32 (xreg d) (operand src)
+low_scalar And d src = S.binary S.and_bits width32 (xreg d) (operand src)
+low_scalar Xor d src = S.binary S.xor_bits width32 (xreg d) (operand src)
+low_scalar Mul d (InReg r) = S.multiply width32 (xreg d) (reg (xreg r))
+low_scalar Mul d (Fixed k) = S.multiply_constant width32 (xreg d) (reg (xreg d)) k
+low_scalar Lsh d (InReg r) = S.shift_by left width32 (xreg d) (reg (xreg d)) (xreg r)
+low_scalar Lsh d (Fixed k) = S.shift left width32 (xreg d) (k % 32)
+low_scalar Rsh d (InReg r) = S.shift_by right width32 (xreg d) (reg (xreg d)) (xreg r)
+low_scalar Rsh d (Fixed k) = S.shift right width32 (xreg d) (k % 32)
+low_scalar Neg d _ = S.unary S.negate width32 (xreg d)
+low_scalar Arsh d (InReg r) = S.shift_by right_signed width32 (xreg d) (reg (xreg d)) (xreg r)
+low_scalar Arsh d (Fixed k) = S.shift right_signed width32 (xreg d) (k % 32)
+low_scalar _ d src = S.move size32 (xreg d) (operand src)
+
+-- The spec sign-extends what add, sub and mul leave in the low half: `movsxd`.
+abbrev pub widen : ℕ → S.Scalar
+widen d = S.move_signed size32 (xreg d) (reg (xreg d))
+
+abbrev pub low_code : AluOp → ℕ → Source → List Instruction
+low_code Add d src = [ perform (scalar (low_scalar Add d src)), perform (scalar (widen d)) ]
+low_code Sub d src = [ perform (scalar (low_scalar Sub d src)), perform (scalar (widen d)) ]
+low_code Mul d src = [ perform (scalar (low_scalar Mul d src)), perform (scalar (widen d)) ]
+low_code op d src = [ perform (scalar (low_scalar op d src)) ]
+
+abbrev pub is_ja : Cmp → Bool
+is_ja Ja = true
+is_ja _ = false
+
+abbrev pub is_jset : Cmp → Bool
+is_jset Jset = true
+is_jset _ = false
+
+abbrev pub condition : Cmp → Condition
+condition Jeq = equal
+condition Jne = not_equal
+condition Jgt = above
+condition Jge = above_or_equal
+condition Jlt = below
+condition Jle = below_or_equal
+condition Jsgt = greater
+condition Jsge = greater_or_equal
+condition Jslt = less
+condition Jsle = less_or_equal
+condition _ = not_equal
+
+abbrev pub jset_code : ℕ → Source → List Instruction
+jset_code d (InReg r) = [ test (xreg d) (xreg r) ]
+jset_code d (Fixed k) = [ mov r11 (imm k), test (xreg d) r11 ]
+
+-- What sets the flags for a conditional jump.
+abbrev pub test_code : Cmp → ℕ → Source → List Instruction
+test_code c d src = cond (is_jset c) (jset_code d src) [ cmp (xreg d) (operand src) ]
+
+-- Labels: 0 is the exit, 3 pc + 1 the block at pc, 3 pc + 2 where its units go back, and
+-- 3 pc + 3 the stop at pc.
+abbrev pub exit_label : ℕ
+exit_label = 0
+
+abbrev pub block_label : ℕ → ℕ
+block_label pc = 3 * pc + 1
+
+abbrev pub refund_label : ℕ → ℕ
+refund_label pc = 3 * pc + 2
+
+abbrev pub stop_label : ℕ → ℕ
+stop_label pc = 3 * pc + 3
+
+-- After a conditional jump, on to the block at next: by falling into it, when it comes next.
+abbrev pub go_on : ℕ → Bool → List Instruction
+go_on next falls = cond falls [] [ jmp (block_label next) ]
+
+abbrev pub branch_code : Cmp → ℕ → Source → (to next : ℕ) → (falls : Bool) → List Instruction
+branch_code c d src t n falls =
+    cond (is_ja c) (cond (falls && eqb t n) [] [ jmp (block_label t) ])
+      (test_code c d src ++ (jcc (condition c) (block_label t) ∷ go_on n falls))
+
+-- `rest` is the code for the rest of the block. Only the block's first slot can fall into the
+-- next block: the code of the block at pc comes right before the block at pc + 1.
+abbrev pub code_of : Form → (rest : List Instruction) → (start pc : ℕ) → List Instruction
+code_of (Alu op d src) rest _ _ = alu_code op d src ++ rest
+code_of (Low op d src) rest _ _ = low_code op d src ++ rest
+code_of (Branch c d src t) _ start pc = branch_code c d src t (suc pc) (eqb start pc)
+code_of (Const d v) _ _ pc = [ mov (xreg d) (imm v), jmp (block_label (suc (suc pc))) ]
+code_of Stop _ _ pc = [ jmp (stop_label pc) ]
+
+abbrev pub block_code : ℕ → Bool → List ℕ → (start pc : ℕ) → List Instruction
+block_code zero _ _ _ pc = [ jmp (stop_label pc) ]
+block_code (suc k) v3 prog start pc =
+    code_of (form_at v3 prog pc) (block_code k v3 prog start (suc pc)) start pc
+
+-- r15 holds the units left. A block takes its units, and stops if there weren't enough.
+abbrev pub block_body : Bool → List ℕ → ℕ → List Instruction
+block_body v3 prog pc =
+    let n = block_len v3 prog pc in
+    cond (eqb n 0) [ jmp (stop_label pc) ]
+      (sub r15 (imm n) ∷ jcc below (refund_label pc) ∷ block_code (slots prog) v3 prog pc pc)
+
+abbrev pub block_at : Bool → List ℕ → ℕ → List Instruction
+block_at v3 prog pc = label (block_label pc) ∷ block_body v3 prog pc
+
+abbrev pub stop_at : Bool → List ℕ → ℕ → List Instruction
+stop_at v3 prog pc =
+    [ label (refund_label pc), add r15 (imm (block_len v3 prog pc)), label (stop_label pc),
+      store_imm size64 (at rdi 88) pc, jmp exit_label ]
+
+-- f start, f (start + 1), … for count of them, then `rest`.
+abbrev pub each : (start count : ℕ) → (ℕ → List Instruction) → (rest : List Instruction)
+    → List Instruction
+each _ zero _ rest = rest
+each start (suc count) f rest = f start ++ each (suc start) count f rest
+
+-- The registers that the code has to give back, saved at [rsp - 8 (i + 1)].
+abbrev pub kept : ℕ → Register
+kept i = get_or [ rbx, rbp, r12, r13, r14, r15 ] i rbx
+
+abbrev pub keep_at : ℕ → Address
+keep_at i = at rsp (minus (8 * (i + 1)))
+
+abbrev pub prologue : List Instruction → List Instruction
+prologue rest =
+    each 0 6 (λ i. [ store size64 (keep_at i) (kept i) ])
+      (each 0 11 (λ i. [ mov (xreg i) (mem (at rdi (8 * i))) ])
+        (mov r15 (mem (at rdi 104)) ∷ sub r15 (mem (at rdi 96)) ∷ mov r11 (mem (at rdi 88))
+          ∷ rest))
+
+abbrev pub dispatch : ℕ → List Instruction → List Instruction
+dispatch n rest =
+    each 0 n (λ pc. [ cmp r11 (imm pc), jcc equal (block_label pc) ]) (jmp exit_label ∷ rest)
+
+abbrev pub epilogue : List Instruction
+epilogue =
+    label exit_label
+      ∷ each 0 11 (λ i. [ store size64 (at rdi (8 * i)) (xreg i) ])
+          (mov r11 (mem (at rdi 104)) ∷ sub r11 (reg r15) ∷ store size64 (at rdi 96) r11
+            ∷ each 0 6 (λ i. [ mov (kept i) (mem (keep_at i)) ]) [ ret ])
+
+abbrev pub stops : Bool → List ℕ → List Instruction
+stops v3 prog = each 0 (suc (slots prog)) (stop_at v3 prog) epilogue
+
+abbrev pub compile : Bool → List ℕ → List Instruction
+compile v3 prog =
+    prologue (dispatch (slots prog) (each 0 (slots prog) (block_at v3 prog) (stops v3 prog)))
+
+abbrev pub native_body : Bool → List ℕ → Body
+native_body v3 prog = record { code = compile v3 prog; Claims = Unit }
+
+-- ## Programs
+
+-- bench/micro.py's `alu` loop: r1 counts down from 2,000,000; r2 += r6; r3 ^= r2; r4 *= r7;
+-- r4 >>= 3.
+abbrev pub alu_loop : List ℕ
+alu_loop =
+    [ 183, 1, 0, 0, 128, 132, 30, 0, 183, 6, 0, 0, 1, 0, 0, 0, 183, 7, 0, 0, 3, 0, 0, 0,
+      15, 98, 0, 0, 0, 0, 0, 0, 175, 35, 0, 0, 0, 0, 0, 0, 47, 116, 0, 0, 0, 0, 0, 0,
+      119, 4, 0, 0, 3, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0, 85, 1, 250, 255, 0, 0, 0, 0,
+      183, 0, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0 ]
+
+-- bench/micro.py's `branch` loop: a taken and an untaken branch, and a jump to the next slot.
+abbrev pub branch_loop : List ℕ
+branch_loop =
+    [ 183, 1, 0, 0, 128, 132, 30, 0, 183, 6, 0, 0, 1, 0, 0, 0, 183, 7, 0, 0, 3, 0, 0, 0,
+      21, 6, 1, 0, 0, 0, 0, 0, 7, 2, 0, 0, 1, 0, 0, 0, 45, 118, 0, 0, 0, 0, 0, 0,
+      5, 0, 0, 0, 0, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0, 85, 1, 250, 255, 0, 0, 0, 0,
+      183, 0, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0 ]
+
+-- The same loops, 50,000,000 times round, for timing.
+abbrev pub alu_bench : List ℕ
+alu_bench =
+    [ 183, 1, 0, 0, 128, 240, 250, 2, 183, 6, 0, 0, 1, 0, 0, 0, 183, 7, 0, 0, 3, 0, 0, 0,
+      15, 98, 0, 0, 0, 0, 0, 0, 175, 35, 0, 0, 0, 0, 0, 0, 47, 116, 0, 0, 0, 0, 0, 0,
+      119, 4, 0, 0, 3, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0, 85, 1, 250, 255, 0, 0, 0, 0,
+      183, 0, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub branch_bench : List ℕ
+branch_bench =
+    [ 183, 1, 0, 0, 128, 240, 250, 2, 183, 6, 0, 0, 1, 0, 0, 0, 183, 7, 0, 0, 3, 0, 0, 0,
+      21, 6, 1, 0, 0, 0, 0, 0, 7, 2, 0, 0, 1, 0, 0, 0, 45, 118, 0, 0, 0, 0, 0, 0,
+      5, 0, 0, 0, 0, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0, 85, 1, 250, 255, 0, 0, 0, 0,
+      183, 0, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0 ]
+
+-- signed jumps, neg, arsh, lddw and ALU32, 50,000,000 times round: a `lddw` in the loop,
+-- add32, mul32 and sub32 (sign-extended), xor32, arsh32, lsh32, neg32 and mov32, neg64 and
+-- arsh64, a `jslt`, and a `jsgt` to go round.
+abbrev pub mixed_bench : List ℕ
+mixed_bench =
+    [ 183, 1, 0, 0, 128, 240, 250, 2, 183, 6, 0, 0, 1, 0, 0, 0, 183, 7, 0, 0, 3, 0, 0, 0,
+      24, 8, 0, 0, 240, 222, 188, 154, 0, 0, 0, 0, 120, 86, 52, 18, 24, 9, 0, 0, 1, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 128, 12, 98, 0, 0, 0, 0, 0, 0, 44, 115, 0, 0, 0, 0, 0, 0,
+      4, 3, 0, 0, 5, 0, 0, 0, 172, 52, 0, 0, 0, 0, 0, 0, 196, 4, 0, 0, 3, 0, 0, 0,
+      135, 5, 0, 0, 0, 0, 0, 0, 28, 37, 0, 0, 0, 0, 0, 0, 207, 121, 0, 0, 0, 0, 0, 0,
+      100, 8, 0, 0, 1, 0, 0, 0, 205, 52, 1, 0, 0, 0, 0, 0, 132, 0, 0, 0, 0, 0, 0, 0,
+      23, 1, 0, 0, 1, 0, 0, 0, 101, 1, 241, 255, 0, 0, 0, 0, 188, 64, 0, 0, 0, 0, 0, 0,
+      149, 0, 0, 0, 0, 0, 0, 0 ]

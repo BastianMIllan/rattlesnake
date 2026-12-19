@@ -1,0 +1,148 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Times bench's `alu`, `branch` and `mixed` programs, 50,000,000 times round each, run whole by J1: its
+//! proved machine code for every block that fits, then the interpreter from where it stops, the
+//! pair proved equal to the sBPF spec's `run`. Checks that each ends as the proved interpreter
+//! ends: the same way, r0, r0 to r10, pc and units.
+
+use std::time::Instant;
+
+const BUDGET: u64 = 1_000_000_000;
+
+/// How a run ended (0 exited, 1 faulted, 2 still running), r0 on exit, r0 to r10, pc, units.
+#[unconfined]
+fn ending(outcome: vm::Outcome) -> (u64, u64, [u64; 11], u64, u64) {
+    match outcome {
+        vm::Outcome::Exited(r0, s) => (0, r0, s.regs, s.pc, s.used),
+        vm::Outcome::Faulted(_, s) => (1, 0, s.regs, s.pc, s.used),
+        vm::Outcome::Running(s) => (2, 0, s.regs, s.pc, s.used),
+    }
+}
+
+/// The interpreter's run of the program as a v0 program with no memory, and its time.
+#[unconfined]
+fn interpreted(prog: &[u8]) -> ((u64, u64, [u64; 11], u64, u64), u128) {
+    let start = Instant::now();
+    let outcome = vm::run(false, prog, 0x1_0000_0000, &[], &[], BUDGET, 0, [0; 11], Vec::new());
+    let ns = start.elapsed().as_nanos();
+    (ending(outcome), ns)
+}
+
+/// J1's whole run, from the same start, and its time in nanoseconds.
+#[unconfined]
+fn once(which: u64) -> ((u64, u64, [u64; 11], u64, u64), u128) {
+    let start = Instant::now();
+    let outcome = if which == 0 {
+        jit::run_alu(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new())
+    } else if which == 1 {
+        jit::run_branch(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new())
+    } else {
+        jit::run_mixed(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new())
+    };
+    let ns = start.elapsed().as_nanos();
+    (ending(outcome), ns)
+}
+
+/// The fastest of seven runs.
+#[unconfined]
+fn native(which: u64) -> ((u64, u64, [u64; 11], u64, u64), u128) {
+    let (end, mut best) = once(which);
+    let (_, ns) = once(which);
+    if ns < best {
+        best = ns;
+    }
+    let (_, ns) = once(which);
+    if ns < best {
+        best = ns;
+    }
+    let (_, ns) = once(which);
+    if ns < best {
+        best = ns;
+    }
+    let (_, ns) = once(which);
+    if ns < best {
+        best = ns;
+    }
+    let (_, ns) = once(which);
+    if ns < best {
+        best = ns;
+    }
+    let (_, ns) = once(which);
+    if ns < best {
+        best = ns;
+    }
+    (end, best)
+}
+
+#[unconfined]
+fn report(name: &str, which: u64, prog: &[u8]) -> bool {
+    let (j, jit_ns) = native(which);
+    let (v, vm_ns) = interpreted(prog);
+    let same = j.0 == v.0
+        && j.1 == v.1
+        && j.3 == v.3
+        && j.4 == v.4
+        && j.2[0] == v.2[0]
+        && j.2[1] == v.2[1]
+        && j.2[2] == v.2[2]
+        && j.2[3] == v.2[3]
+        && j.2[4] == v.2[4]
+        && j.2[5] == v.2[5]
+        && j.2[6] == v.2[6]
+        && j.2[7] == v.2[7]
+        && j.2[8] == v.2[8]
+        && j.2[9] == v.2[9]
+        && j.2[10] == v.2[10];
+    println!(
+        "{}: J1 {}.{} ms, interpreter {}.{} ms, {} units, pc {}, r0 {}, {}",
+        name,
+        jit_ns / 1_000_000,
+        jit_ns / 100_000 % 10,
+        vm_ns / 1_000_000,
+        vm_ns / 100_000 % 10,
+        j.4,
+        j.3,
+        j.1,
+        if same { "ends as the interpreter does" } else { "DIFFERENT" }
+    );
+    if !same {
+        println!("  J1 {:?}\n  vm {:?}", j, v);
+    }
+    same
+}
+
+#[unconfined]
+fn main() {
+    let alu = report("alu", 0, &ALU);
+    let branch = report("branch", 1, &BRANCH);
+    let mixed = report("mixed", 2, &MIXED);
+    if !(alu && branch && mixed) {
+        std::process::exit(1);
+    }
+}
+
+const ALU: [u8; 88] = [
+    183, 1, 0, 0, 128, 240, 250, 2, 183, 6, 0, 0, 1, 0, 0, 0, 183, 7, 0, 0, 3, 0, 0, 0,
+    15, 98, 0, 0, 0, 0, 0, 0, 175, 35, 0, 0, 0, 0, 0, 0, 47, 116, 0, 0, 0, 0, 0, 0,
+    119, 4, 0, 0, 3, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0, 85, 1, 250, 255, 0, 0, 0, 0,
+    183, 0, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0,
+];
+
+const BRANCH: [u8; 88] = [
+    183, 1, 0, 0, 128, 240, 250, 2, 183, 6, 0, 0, 1, 0, 0, 0, 183, 7, 0, 0, 3, 0, 0, 0,
+    21, 6, 1, 0, 0, 0, 0, 0, 7, 2, 0, 0, 1, 0, 0, 0, 45, 118, 0, 0, 0, 0, 0, 0,
+    5, 0, 0, 0, 0, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0, 85, 1, 250, 255, 0, 0, 0, 0,
+    183, 0, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0,
+];
+
+const MIXED: [u8; 176] = [
+    183, 1, 0, 0, 128, 240, 250, 2, 183, 6, 0, 0, 1, 0, 0, 0, 183, 7, 0, 0, 3, 0, 0, 0,
+    24, 8, 0, 0, 240, 222, 188, 154, 0, 0, 0, 0, 120, 86, 52, 18, 24, 9, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 128, 12, 98, 0, 0, 0, 0, 0, 0, 44, 115, 0, 0, 0, 0, 0, 0,
+    4, 3, 0, 0, 5, 0, 0, 0, 172, 52, 0, 0, 0, 0, 0, 0, 196, 4, 0, 0, 3, 0, 0, 0,
+    135, 5, 0, 0, 0, 0, 0, 0, 28, 37, 0, 0, 0, 0, 0, 0, 207, 121, 0, 0, 0, 0, 0, 0,
+    100, 8, 0, 0, 1, 0, 0, 0, 205, 52, 1, 0, 0, 0, 0, 0, 132, 0, 0, 0, 0, 0, 0, 0,
+    23, 1, 0, 0, 1, 0, 0, 0, 101, 1, 241, 255, 0, 0, 0, 0, 188, 64, 0, 0, 0, 0, 0, 0,
+    149, 0, 0, 0, 0, 0, 0, 0,
+];
