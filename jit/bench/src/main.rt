@@ -1,9 +1,9 @@
 // Copyright 2026 The rattlesnake Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Times bench's `alu`, `branch` and `mixed` programs, 50,000,000 times round each, run whole by J1: its
-//! proved machine code for every block that fits, then the interpreter from where it stops, the
-//! pair proved equal to the sBPF spec's `run`. Checks that each ends as the proved interpreter
+//! Times bench's `alu`, `branch`, `mixed`, `load` and `store` programs, 50,000,000 times round each, run
+//! whole by the JIT: its proved machine code for every block that fits, then the interpreter from
+//! where it stops, the pair proved equal to the sBPF spec's `run`. Checks that each ends as the proved interpreter
 //! ends: the same way, r0, r0 to r10, pc and units.
 
 use std::time::Instant;
@@ -20,25 +20,59 @@ fn ending(outcome: vm::Outcome) -> (u64, u64, [u64; 11], u64, u64) {
     }
 }
 
-/// The interpreter's run of the program as a v0 program with no memory, and its time.
+/// The 4096 bytes of input that `load` reads.
 #[unconfined]
-fn interpreted(prog: &[u8]) -> ((u64, u64, [u64; 11], u64, u64), u128) {
+fn data() -> Vec<u8>
+    ensures { length result < 2 ^ 32 }
+{
+    let mut d: Vec<u8> = Vec::new();
+    let mut i: u64 = 0;
+    while i < 4096 {
+        d.push(((i * 131 + 7) % 256) as u8);
+        i += 1;
+    }
+    if d.len() >= 0x1_0000_0000 {
+        std::process::exit(1);
+    }
+    d
+}
+
+/// The four regions that the JIT gives a program: no read-only data, stack or heap, and `input`.
+#[unconfined]
+fn regions(input: Vec<u8>) -> Vec<vm::Region> {
+    let mut m: Vec<vm::Region> = Vec::new();
+    m.push(vm::Region { start: 0x1_0000_0000, bytes: Vec::new(), writable: false });
+    m.push(vm::Region { start: 0x2_0000_0000, bytes: Vec::new(), writable: true });
+    m.push(vm::Region { start: 0x3_0000_0000, bytes: Vec::new(), writable: true });
+    m.push(vm::Region { start: 0x4_0000_0000, bytes: input, writable: true });
+    m
+}
+
+/// The interpreter's run of the program as a v0 program, and its time.
+#[unconfined]
+fn interpreted(prog: &[u8], which: u64) -> ((u64, u64, [u64; 11], u64, u64), u128) {
+    let mem = if which >= 3 { regions(data()) } else { Vec::new() };
     let start = Instant::now();
-    let outcome = vm::run(false, prog, 0x1_0000_0000, &[], &[], BUDGET, 0, [0; 11], Vec::new());
+    let outcome = vm::run(false, prog, 0x1_0000_0000, &[], &[], BUDGET, 0, [0; 11], mem);
     let ns = start.elapsed().as_nanos();
     (ending(outcome), ns)
 }
 
-/// J1's whole run, from the same start, and its time in nanoseconds.
+/// The JIT's whole run, from the same start, and its time in nanoseconds.
 #[unconfined]
 fn once(which: u64) -> ((u64, u64, [u64; 11], u64, u64), u128) {
+    let input = if which >= 3 { data() } else { Vec::new() };
     let start = Instant::now();
     let outcome = if which == 0 {
-        jit::run_alu(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new())
+        jit::run_alu(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new(), Vec::new(), Vec::new(), Vec::new())
     } else if which == 1 {
-        jit::run_branch(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new())
+        jit::run_branch(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    } else if which == 2 {
+        jit::run_mixed(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    } else if which == 3 {
+        jit::run_load(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new(), Vec::new(), Vec::new(), input)
     } else {
-        jit::run_mixed(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new())
+        jit::run_store(0x1_0000_0000, &[], false, &[], BUDGET, 0, [0; 11], Vec::new(), Vec::new(), Vec::new(), input)
     };
     let ns = start.elapsed().as_nanos();
     (ending(outcome), ns)
@@ -78,7 +112,7 @@ fn native(which: u64) -> ((u64, u64, [u64; 11], u64, u64), u128) {
 #[unconfined]
 fn report(name: &str, which: u64, prog: &[u8]) -> bool {
     let (j, jit_ns) = native(which);
-    let (v, vm_ns) = interpreted(prog);
+    let (v, vm_ns) = interpreted(prog, which);
     let same = j.0 == v.0
         && j.1 == v.1
         && j.3 == v.3
@@ -95,7 +129,7 @@ fn report(name: &str, which: u64, prog: &[u8]) -> bool {
         && j.2[9] == v.2[9]
         && j.2[10] == v.2[10];
     println!(
-        "{}: J1 {}.{} ms, interpreter {}.{} ms, {} units, pc {}, r0 {}, {}",
+        "{}: JIT {}.{} ms, interpreter {}.{} ms, {} units, pc {}, r0 {}, {}",
         name,
         jit_ns / 1_000_000,
         jit_ns / 100_000 % 10,
@@ -107,7 +141,7 @@ fn report(name: &str, which: u64, prog: &[u8]) -> bool {
         if same { "ends as the interpreter does" } else { "DIFFERENT" }
     );
     if !same {
-        println!("  J1 {:?}\n  vm {:?}", j, v);
+        println!("  JIT {:?}\n  vm  {:?}", j, v);
     }
     same
 }
@@ -117,7 +151,9 @@ fn main() {
     let alu = report("alu", 0, &ALU);
     let branch = report("branch", 1, &BRANCH);
     let mixed = report("mixed", 2, &MIXED);
-    if !(alu && branch && mixed) {
+    let load = report("load", 3, &LOAD);
+    let store = report("store", 4, &STORE);
+    if !(alu && branch && mixed && load && store) {
         std::process::exit(1);
     }
 }
@@ -145,4 +181,24 @@ const MIXED: [u8; 176] = [
     100, 8, 0, 0, 1, 0, 0, 0, 205, 52, 1, 0, 0, 0, 0, 0, 132, 0, 0, 0, 0, 0, 0, 0,
     23, 1, 0, 0, 1, 0, 0, 0, 101, 1, 241, 255, 0, 0, 0, 0, 188, 64, 0, 0, 0, 0, 0, 0,
     149, 0, 0, 0, 0, 0, 0, 0,
+];
+
+const LOAD: [u8; 168] = [
+    183, 1, 0, 0, 128, 240, 250, 2, 183, 3, 0, 0, 0, 0, 0, 0, 183, 8, 0, 0, 0, 0, 0, 0,
+    24, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 191, 130, 0, 0, 0, 0, 0, 0,
+    87, 2, 0, 0, 248, 15, 0, 0, 15, 146, 0, 0, 0, 0, 0, 0, 121, 36, 0, 0, 0, 0, 0, 0,
+    97, 37, 4, 0, 0, 0, 0, 0, 105, 38, 2, 0, 0, 0, 0, 0, 113, 39, 7, 0, 0, 0, 0, 0,
+    15, 67, 0, 0, 0, 0, 0, 0, 175, 83, 0, 0, 0, 0, 0, 0, 15, 99, 0, 0, 0, 0, 0, 0,
+    15, 115, 0, 0, 0, 0, 0, 0, 7, 8, 0, 0, 8, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0,
+    85, 1, 242, 255, 0, 0, 0, 0, 191, 48, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0,
+];
+
+const STORE: [u8; 168] = [
+    183, 1, 0, 0, 128, 240, 250, 2, 183, 3, 0, 0, 0, 0, 0, 0, 183, 8, 0, 0, 0, 0, 0, 0,
+    24, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 191, 130, 0, 0, 0, 0, 0, 0,
+    87, 2, 0, 0, 240, 15, 0, 0, 15, 146, 0, 0, 0, 0, 0, 0, 121, 36, 0, 0, 0, 0, 0, 0,
+    97, 37, 8, 0, 0, 0, 0, 0, 15, 67, 0, 0, 0, 0, 0, 0, 175, 83, 0, 0, 0, 0, 0, 0,
+    123, 50, 0, 0, 0, 0, 0, 0, 98, 2, 8, 0, 120, 86, 52, 18, 107, 18, 12, 0, 0, 0, 0, 0,
+    115, 50, 14, 0, 0, 0, 0, 0, 7, 8, 0, 0, 8, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0,
+    85, 1, 242, 255, 0, 0, 0, 0, 191, 48, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0,
 ];

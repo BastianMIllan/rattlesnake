@@ -17,18 +17,19 @@ from RattleAssembly.Operations use scalar
 use RattleAssembly.Scalar as S
 from RattleAssembly.Notation use
     Instruction, above, above_or_equal, add, at, below, below_or_equal, cmp, equal, greater,
-    greater_or_equal, imm, jcc, jmp, label, less, less_or_equal, mem, minus, mov, not_equal, r11, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi,
-    rdx, reg, ret, rsi, rsp, size64, store, store_imm, sub, test
+    greater_or_equal, imm, jcc, jmp, label, less, less_or_equal, mem, minus, mov, not_equal, r10, r11, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi,
+    rdx, reg, ret, rsi, rsp, size64, store, store_imm, sub, test, indexed, lea, movzx, shr
 from RattleAssembly.Operands use Address, Operand
 from RattleAssembly.Scalar use Condition
-from RattleAssembly.State use Register, size32
+from RattleAssembly.State use Register, Size, size16, size32, size8
 from Rattle.vm.types use
     AluOp, Add, Sub, Mul, Or, And, Lsh, Rsh, Neg, Xor, Mov, Arsh,
     Cmp, Ja, Jeq, Jgt, Jge, Jset, Jne, Jsgt, Jsge, Jlt, Jle, Jslt, Jsle,
-    Kind, Alu32, Alu64, Jump, Lddw, Insn, Res, Val
-from Rattle.jit.types use Cpu, Source, InReg, Fixed, Form, Alu, Low, Branch, Const, Stop
-from Rattle.vm.types use State
-from Rattle.vm.specs.Spec use alu32_op, alu64_op, decode, fetch, sext, taken, target
+    Kind, Alu32, Alu64, Jump, Lddw, Load, StoreImm, StoreReg, Insn, Res, Val
+from Rattle.jit.types use Core, Source, InReg, Fixed, Form, Alu, Low, Branch, Const, Read, Write, Stop
+from Rattle.vm.types use Region, State
+from Rattle.vm.specs.Spec use
+    alu32_op, alu64_op, decode, fetch, find, le_bytes, put, region, sext, taken, target, width
 from native.Bool use eqb, leb, ltb
 from native.List use get_or, length, set, take
 from std.Bool use Bool, cond, false, true, ◌&&◌
@@ -81,6 +82,12 @@ slots prog = (length prog + 7) / 8
 
 -- A jump has to stay in the program, and so does the slot after it. `lddw` takes two slots, and
 -- `hi` is the second one's imm; it ends its block, so the slot after it has to be in the program.
+-- A store: the opcode, dst, the value's source (src, or imm sign-extended), and the offset
+-- sign-extended. dst may be r10, the frame pointer.
+abbrev pub write_form : Bool → Insn → Form
+write_form x i =
+    cond (leb i.dst 10 && source_ok (source x i)) (Write i.opc i.dst (source x i) (sext 16 i.off)) Stop
+
 abbrev pub form_of : Kind → Insn → (hi pc n : ℕ) → Form
 form_of (Alu64 op x) i _ pc n =
     cond (alu_ok op && leb i.dst 10 && source_ok (source x i)) (Alu op i.dst (source x i)) Stop
@@ -93,6 +100,10 @@ form_of (Jump c x) i _ pc n =
       (Branch c i.dst (source x i) (target pc i.off)) Stop
 form_of Lddw i hi pc n =
     cond (leb i.dst 10 && ltb (suc (suc pc)) n) (Const i.dst (i.imm + hi * 2 ^ 32)) Stop
+form_of Load i _ _ _ =
+    cond (leb i.dst 10 && leb i.src 10) (Read i.opc i.dst i.src (sext 16 i.off)) Stop
+form_of StoreImm i _ _ _ = write_form false i
+form_of StoreReg i _ _ _ = write_form true i
 form_of _ _ _ _ _ = Stop
 
 abbrev pub form_at : Bool → List ℕ → ℕ → Form
@@ -107,6 +118,13 @@ abbrev pub value_in : List ℕ → Source → ℕ
 value_in regs (InReg r) = get_or regs r 0
 value_in _ (Fixed k) = k
 
+-- The model's machine: r0 to r10, the slot, the units used, and memory.
+pub record Cpu : Type 0 where
+  pub regs : List ℕ
+  pub pc : ℕ
+  pub used : ℕ
+  pub mem : List Region
+
 abbrev pub value_of : Cpu → Source → ℕ
 value_of s src = value_in s.regs src
 
@@ -115,6 +133,33 @@ val (Val v) = v
 val _ = 0
 
 -- One instruction, counted.
+-- A load's address: src plus the offset, which the form keeps sign-extended.
+abbrev pub load_address : List ℕ → (src x : ℕ) → ℕ
+load_address regs src x = (get_or regs src 0 + x) % 2 ^ 64
+
+-- Whether bytes a to a + n lie in the len bytes from start, as `fits` has it for a region.
+abbrev pub fits_in : (start len a n : ℕ) → Bool
+fits_in start len a n = leb start a && leb (a + n) (start + len)
+
+-- Whether a region holds the n bytes at a.
+abbrev pub holds_at : List Region → (a n : ℕ) → Bool
+holds_at m a n = ltb (find m a n) (length m)
+
+-- The n bytes at a, little-endian, from the first region that holds them.
+abbrev pub bytes_at : List Region → (a n : ℕ) → ℕ
+bytes_at m a n = le_bytes (region m (find m a n)).bytes (a - (region m (find m a n)).start) n
+
+-- Whether a store of n bytes at a goes through: the first region that holds them is writable.
+abbrev pub writes_at : List Region → (a n : ℕ) → Bool
+writes_at m a n = ltb (find m a n) (length m) && (region m (find m a n)).writable
+
+-- Memory with the n low bytes of v, little-endian, at a, in the first region that holds them.
+abbrev pub put_at : List Region → (a n v : ℕ) → List Region
+put_at m a n v =
+    set m (find m a n)
+      (record (region m (find m a n)) {
+        bytes = put (region m (find m a n)).bytes (a - (region m (find m a n)).start) n v })
+
 abbrev pub jstep : Form → Cpu → Cpu
 jstep (Alu op d src) s = record s {
   regs = set s.regs d (val (alu64_op op (get_or s.regs d 0) (value_of s src)));
@@ -128,6 +173,14 @@ jstep (Branch c d src t) s = record s {
   pc = cond (taken c (get_or s.regs d 0) (value_of s src)) t (suc s.pc);
   used = suc s.used }
 jstep (Const d v) s = record s { regs = set s.regs d v; pc = suc (suc s.pc); used = suc s.used }
+jstep (Read opc d src x) s = record s {
+  regs = set s.regs d (bytes_at s.mem (load_address s.regs src x) (width opc));
+  pc = suc s.pc;
+  used = suc s.used }
+jstep (Write opc d src x) s = record s {
+  mem = put_at s.mem (load_address s.regs d x) (width opc) (value_of s src);
+  pc = suc s.pc;
+  used = suc s.used }
 jstep Stop s = s
 
 -- The block at pc: instructions up to and with a jump, or up to one that J1 doesn't compile.
@@ -137,6 +190,8 @@ len_of (Alu _ _ _) rest = suc rest
 len_of (Low _ _ _) rest = suc rest
 len_of (Branch _ _ _ _) _ = 1
 len_of (Const _ _) _ = 1
+len_of (Read _ _ _ _) rest = suc rest
+len_of (Write _ _ _ _) rest = suc rest
 len_of Stop _ = 0
 
 abbrev pub run_len : ℕ → Bool → List ℕ → ℕ → ℕ
@@ -152,6 +207,15 @@ then_of (Alu op d src) next s = next (jstep (Alu op d src) s)
 then_of (Low op d src) next s = next (jstep (Low op d src) s)
 then_of (Branch c d src t) _ s = jstep (Branch c d src t) s
 then_of (Const d v) _ s = jstep (Const d v) s
+-- A load that no region holds stops the block there, with nothing changed: the interpreter
+-- faults on it.
+then_of (Read opc d src x) next s =
+    cond (holds_at s.mem (load_address s.regs src x) (width opc)) (next (jstep (Read opc d src x) s))
+      s
+-- So does a store that no writable region holds.
+then_of (Write opc d src x) next s =
+    cond (writes_at s.mem (load_address s.regs d x) (width opc)) (next (jstep (Write opc d src x) s))
+      s
 then_of Stop _ s = s
 
 abbrev pub run_block : ℕ → Bool → List ℕ → Cpu → Cpu
@@ -166,12 +230,27 @@ blocks (suc k) v3 prog budget s =
     cond (ltb 0 n && leb (s.used + n) budget)
       (blocks k v3 prog budget (run_block (slots prog) v3 prog s)) s
 
-abbrev pub state_of : List ℕ → Cpu
-state_of st = record {
+-- J1's registers, as the code's `st` starts them.
+abbrev pub core_of : List ℕ → Core
+core_of st = record {
   regs = [ get_or st 0 0, get_or st 1 0, get_or st 2 0, get_or st 3 0, get_or st 4 0, get_or st 5 0,
     get_or st 6 0, get_or st 7 0, get_or st 8 0, get_or st 9 0, get_or st 10 0 ];
   pc = get_or st 11 0;
   used = get_or st 12 0 }
+
+-- The model's machine: J1's registers, and memory.
+abbrev pub machine : Core → List Region → Cpu
+machine c memory = record { regs = c.regs; pc = c.pc; used = c.used; mem = memory }
+
+abbrev pub state_of : List ℕ → List Region → Cpu
+state_of st memory = machine (core_of st) memory
+
+-- The 14 words of `st` that J1's registers make, with the budget last.
+abbrev pub words : Core → (budget : ℕ) → List ℕ
+words c budget =
+    [ get_or c.regs 0 0, get_or c.regs 1 0, get_or c.regs 2 0, get_or c.regs 3 0, get_or c.regs 4 0,
+      get_or c.regs 5 0, get_or c.regs 6 0, get_or c.regs 7 0, get_or c.regs 8 0, get_or c.regs 9 0,
+      get_or c.regs 10 0, c.pc, c.used, budget ]
 
 abbrev pub array_of : Cpu → (budget : ℕ) → List ℕ
 array_of s budget =
@@ -195,21 +274,39 @@ abbrev pub bytes_ok : List ℕ → Bool
 bytes_ok [] = true
 bytes_ok (b ∷ rest) = ltb b 256 && bytes_ok rest
 
--- What the code leaves in `st`.
-abbrev pub result : Bool → List ℕ → List ℕ → List ℕ
-result v3 prog st =
+-- The runner's memory: the program's read-only data, the stack, the heap and the input, each
+-- from its own multiple of 2^32 on.
+abbrev pub regions : (ro stack heap input : List ℕ) → List Region
+regions ro stack heap input =
+    [ record { start = 2 ^ 32; bytes = ro; writable = false },
+      record { start = 2 * 2 ^ 32; bytes = stack; writable = true },
+      record { start = 3 * 2 ^ 32; bytes = heap; writable = true },
+      record { start = 4 * 2 ^ 32; bytes = input; writable = true } ]
+
+-- Where the code leaves the machine.
+abbrev pub final_of : Bool → List ℕ → List ℕ → (ro stack heap input : List ℕ) → Cpu
+final_of v3 prog st ro stack heap input =
     let budget = get_or st 13 0 in
-    array_of (blocks (suc budget) v3 prog budget (state_of st)) budget
+    blocks (suc budget) v3 prog budget (state_of st (regions ro stack heap input))
+
+-- What the code leaves in `st`.
+abbrev pub result : Bool → List ℕ → List ℕ → (ro stack heap input : List ℕ) → List ℕ
+result v3 prog st ro stack heap input =
+    array_of (final_of v3 prog st ro stack heap input) (get_or st 13 0)
+
+-- What the code leaves in region k: 1 is the stack, 2 the heap and 3 the input.
+abbrev pub bytes_left : ℕ → Bool → List ℕ → List ℕ → (ro stack heap input : List ℕ) → List ℕ
+bytes_left k v3 prog st ro stack heap input = (region (final_of v3 prog st ro stack heap input).mem k).bytes
 
 -- ## Handing back
 
--- J1's part of an interpreter state: r0 to r10, the slot and the units used.
+-- J1's part of an interpreter state: r0 to r10, the slot, the units used and memory.
 abbrev pub cpu_of : State → Cpu
-cpu_of s = record { regs = s.regs; pc = s.pc; used = s.used }
+cpu_of s = record { regs = s.regs; pc = s.pc; used = s.used; mem = s.mem }
 
--- The interpreter's state once J1 hands back: memory, frames and log as they were.
+-- The interpreter's state once J1 hands back: frames and log as they were.
 abbrev pub resumed : Cpu → State → State
-resumed c s = record s { regs = c.regs; pc = c.pc; used = c.used }
+resumed c s = record s { regs = c.regs; pc = c.pc; used = c.used; mem = c.mem }
 
 -- ## The code
 
@@ -325,11 +422,45 @@ branch_code c d src t n falls =
 
 -- `rest` is the code for the rest of the block. Only the block's first slot can fall into the
 -- next block: the code of the block at pc comes right before the block at pc + 1.
+-- A load's x86 size, from its opcode's size bits.
+abbrev pub load_size : ℕ → Size
+load_size opc =
+    cond (eqb (opc / 8 % 4) 0) size32
+      (cond (eqb (opc / 8 % 4) 1) size16 (cond (eqb (opc / 8 % 4) 2) size8 size64))
+
+-- A load. The address's high half picks a row of the region table: row k + 1 for region k, and
+-- row 0, of length 0, below them. Its low half, plus the width, has to be within that row's
+-- length; else the units go back and the run stops at the load, with nothing changed. r10 ends
+-- with the region's start, and r11 with the low half plus the width.
+abbrev pub read_code : (opc d src x pc : ℕ) → List Instruction
+read_code opc d src x pc =
+    [ lea r11 (at (xreg src) x), mov r10 (reg r11), shr r10 32, cmp r10 (imm 4),
+      jcc above (refund_label pc), movzx size32 r11 (reg r11), add r11 (imm (width opc)),
+      cmp r11 (mem (indexed rsp r10 size64 (minus 192))), jcc above (refund_label pc),
+      mov r10 (mem (indexed rsp r10 size64 (minus 128))),
+      movzx (load_size opc) (xreg d) (mem (indexed r10 r11 size8 (minus (width opc)))) ]
+
+-- A store: as a load, but against the table of writable lengths, where ro's row has length 0
+-- too.
+abbrev pub put_value : Size → Address → Source → Instruction
+put_value size a (InReg r) = store size a (xreg r)
+put_value size a (Fixed k) = store_imm size a k
+
+abbrev pub write_code : (opc d : ℕ) → Source → (x pc : ℕ) → List Instruction
+write_code opc d src x pc =
+    [ lea r11 (at (xreg d) x), mov r10 (reg r11), shr r10 32, cmp r10 (imm 4),
+      jcc above (refund_label pc), movzx size32 r11 (reg r11), add r11 (imm (width opc)),
+      cmp r11 (mem (indexed rsp r10 size64 (minus 256))), jcc above (refund_label pc),
+      mov r10 (mem (indexed rsp r10 size64 (minus 128))),
+      put_value (load_size opc) (indexed r10 r11 size8 (minus (width opc))) src ]
+
 abbrev pub code_of : Form → (rest : List Instruction) → (start pc : ℕ) → List Instruction
 code_of (Alu op d src) rest _ _ = alu_code op d src ++ rest
 code_of (Low op d src) rest _ _ = low_code op d src ++ rest
 code_of (Branch c d src t) _ start pc = branch_code c d src t (suc pc) (eqb start pc)
 code_of (Const d v) _ _ pc = [ mov (xreg d) (imm v), jmp (block_label (suc (suc pc))) ]
+code_of (Read opc d src x) rest _ pc = read_code opc d src x pc ++ rest
+code_of (Write opc d src x) rest _ pc = write_code opc d src x pc ++ rest
 code_of Stop _ _ pc = [ jmp (stop_label pc) ]
 
 abbrev pub block_code : ℕ → Bool → List ℕ → (start pc : ℕ) → List Instruction
@@ -365,12 +496,38 @@ kept i = get_or [ rbx, rbp, r12, r13, r14, r15 ] i rbx
 abbrev pub keep_at : ℕ → Address
 keep_at i = at rsp (minus (8 * (i + 1)))
 
+-- Where each region's start and length go: region k (ro, stack, heap, input for 0 to 3) is
+-- number k + 1 of an address's high half, and its row is k + 1. Row 0, below every region,
+-- has length 0, so that no access fits there.
+abbrev pub base_at : ℕ → Address
+base_at k = at rsp (minus (128 - 8 * k))
+
+abbrev pub len_at : ℕ → Address
+len_at k = at rsp (minus (192 - 8 * k))
+
+-- The lengths that a store may use: row 1, ro's, is 0 too.
+abbrev pub wlen_at : ℕ → Address
+wlen_at k = at rsp (minus (256 - 8 * k))
+
+-- The table, from the arguments: ro's start and length in rsi and rdx, the stack's in rcx and
+-- r8, the heap's start in r9 and the rest above the return address.
+abbrev pub table : List Instruction → List Instruction
+table rest =
+    store_imm size64 (len_at 0) 0 ∷ store_imm size64 (wlen_at 0) 0 ∷ store_imm size64 (wlen_at 1) 0
+    ∷ store size64 (base_at 1) rsi ∷ store size64 (len_at 1) rdx
+    ∷ store size64 (base_at 2) rcx ∷ store size64 (len_at 2) r8 ∷ store size64 (wlen_at 2) r8
+    ∷ store size64 (base_at 3) r9
+    ∷ mov r10 (mem (at rsp 8)) ∷ store size64 (len_at 3) r10 ∷ store size64 (wlen_at 3) r10
+    ∷ mov r10 (mem (at rsp 16)) ∷ store size64 (base_at 4) r10
+    ∷ mov r10 (mem (at rsp 24)) ∷ store size64 (len_at 4) r10 ∷ store size64 (wlen_at 4) r10
+    ∷ rest
+
 abbrev pub prologue : List Instruction → List Instruction
 prologue rest =
     each 0 6 (λ i. [ store size64 (keep_at i) (kept i) ])
-      (each 0 11 (λ i. [ mov (xreg i) (mem (at rdi (8 * i))) ])
+      (table (each 0 11 (λ i. [ mov (xreg i) (mem (at rdi (8 * i))) ])
         (mov r15 (mem (at rdi 104)) ∷ sub r15 (mem (at rdi 96)) ∷ mov r11 (mem (at rdi 88))
-          ∷ rest))
+          ∷ rest)))
 
 abbrev pub dispatch : ℕ → List Instruction → List Instruction
 dispatch n rest =
@@ -440,3 +597,27 @@ mixed_bench =
       100, 8, 0, 0, 1, 0, 0, 0, 205, 52, 1, 0, 0, 0, 0, 0, 132, 0, 0, 0, 0, 0, 0, 0,
       23, 1, 0, 0, 1, 0, 0, 0, 101, 1, 241, 255, 0, 0, 0, 0, 188, 64, 0, 0, 0, 0, 0, 0,
       149, 0, 0, 0, 0, 0, 0, 0 ]
+
+-- A checksum of a 4096-byte input, 50,000,000 times round: ldxdw, ldxw, ldxh and ldxb
+-- at a moving address, with add and xor.
+abbrev pub load_bench : List ℕ
+load_bench =
+    [ 183, 1, 0, 0, 128, 240, 250, 2, 183, 3, 0, 0, 0, 0, 0, 0, 183, 8, 0, 0, 0, 0, 0, 0,
+      24, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 191, 130, 0, 0, 0, 0, 0, 0,
+      87, 2, 0, 0, 248, 15, 0, 0, 15, 146, 0, 0, 0, 0, 0, 0, 121, 36, 0, 0, 0, 0, 0, 0,
+      97, 37, 4, 0, 0, 0, 0, 0, 105, 38, 2, 0, 0, 0, 0, 0, 113, 39, 7, 0, 0, 0, 0, 0,
+      15, 67, 0, 0, 0, 0, 0, 0, 175, 83, 0, 0, 0, 0, 0, 0, 15, 99, 0, 0, 0, 0, 0, 0,
+      15, 115, 0, 0, 0, 0, 0, 0, 7, 8, 0, 0, 8, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0,
+      85, 1, 242, 255, 0, 0, 0, 0, 191, 48, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0 ]
+
+-- 50,000,000 times round, at a moving address in a 4096-byte input: ldxdw and ldxw, then stxdw,
+-- stw, stxh and stxb of a running checksum, so each round reads what earlier rounds stored.
+abbrev pub store_bench : List ℕ
+store_bench =
+    [ 183, 1, 0, 0, 128, 240, 250, 2, 183, 3, 0, 0, 0, 0, 0, 0, 183, 8, 0, 0, 0, 0, 0, 0,
+      24, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 191, 130, 0, 0, 0, 0, 0, 0,
+      87, 2, 0, 0, 240, 15, 0, 0, 15, 146, 0, 0, 0, 0, 0, 0, 121, 36, 0, 0, 0, 0, 0, 0,
+      97, 37, 8, 0, 0, 0, 0, 0, 15, 67, 0, 0, 0, 0, 0, 0, 175, 83, 0, 0, 0, 0, 0, 0,
+      123, 50, 0, 0, 0, 0, 0, 0, 98, 2, 8, 0, 120, 86, 52, 18, 107, 18, 12, 0, 0, 0, 0, 0,
+      115, 50, 14, 0, 0, 0, 0, 0, 7, 8, 0, 0, 8, 0, 0, 0, 23, 1, 0, 0, 1, 0, 0, 0,
+      85, 1, 242, 255, 0, 0, 0, 0, 191, 48, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0 ]

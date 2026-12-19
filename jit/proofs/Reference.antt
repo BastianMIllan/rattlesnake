@@ -6,17 +6,26 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Reference {𝓁} ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Prim.Native.Nat use suc, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.jit.crate.needs use
+    run_block-returns-then-not-load4-goal, run_block-returns-then-not-store4-goal,
     block_len-returns-in-Branch-goal, run_block-returns-in-Branch-goal, run_block-run-preserved-goal,
     blocks-blocks-preserved-goal, reference-returns-goal
 from Rattle.jit.specs.Native use
-    blocks, block_len, bytes_ok, form_at, jstep, len_of, run_block, run_len, slots, then_of
+    array_of, core_of, final_of, machine, regions, state_of, blocks, block_len, bytes_ok, form_at, jstep, len_of, run_block, run_len, slots, then_of
 from Rattle.jit.crate.proofs.Forms {𝓁} use Bytes
-from Rattle.jit.types use Cpu, Form, Source, Alu, Low, Branch, Const, Stop
+from Rattle.jit.crate.proofs.Run {𝓁} use run_block-stuck, run_block-stuck-write
+from Rattle.vm.types use Region
+from Rattle.vm.specs.Spec use region
+from std.Option use some, some-injective
+from Rattle.jit.specs.Native use Cpu
+from Rattle.jit.types use Core, Form, Source, Alu, Low, Branch, Const, Read, Write, Stop
+from Rattle.jit.specs.Native use bytes_at, holds_at, jstep, load_address, put_at, value_in, writes_at
+from Rattle.vm.specs.Spec use width
+from Rattle.jit.crate.proofs.Forms {𝓁} use either-cpu
 from Rattle.vm.types use AluOp, Cmp
 from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
-from native.List use get_elem?-eq-get_or, get_or
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -41,6 +50,34 @@ run_len-low : (k : ℕ) (v3 : Bool) (prog : List ℕ) (q : ℕ) (op : AluOp) (d 
     → run_len (suc k) v3 prog q ≡ suc (run_len k v3 prog (suc q))
 run_len-low k v3 prog q _ _ _ is = ap (λ g. len_of g (run_len k v3 prog (suc q))) is
 
+run_len-read : (k : ℕ) (v3 : Bool) (prog : List ℕ) (q : ℕ) (opc d src x : ℕ)
+    → form_at v3 prog q ≡ Read opc d src x
+    → run_len (suc k) v3 prog q ≡ suc (run_len k v3 prog (suc q))
+run_len-read k v3 prog q _ _ _ _ is = ap (λ g. len_of g (run_len k v3 prog (suc q))) is
+
+-- A load that a region holds: one more unit, and on from the next slot.
+run_block-read : (k : ℕ) (v3 : Bool) (prog : List ℕ) (s : Cpu) (opc d src x : ℕ)
+    → form_at v3 prog s.pc ≡ Read opc d src x
+    → holds_at s.mem (load_address s.regs src x) (width opc) ≡ true
+    → run_block (suc k) v3 prog s ≡ run_block k v3 prog (jstep (Read opc d src x) s)
+run_block-read k v3 prog s opc d src x is goes =
+    ap (λ g. then_of g (run_block k v3 prog) s) is
+    ∙ ap (λ b. cond b (run_block k v3 prog (jstep (Read opc d src x) s)) s) goes
+
+run_len-write : (k : ℕ) (v3 : Bool) (prog : List ℕ) (q : ℕ) (opc d : ℕ) (src : Source) (x : ℕ)
+    → form_at v3 prog q ≡ Write opc d src x
+    → run_len (suc k) v3 prog q ≡ suc (run_len k v3 prog (suc q))
+run_len-write k v3 prog q _ _ _ _ is = ap (λ g. len_of g (run_len k v3 prog (suc q))) is
+
+-- A store that a writable region takes: one more unit, and on from the next slot.
+run_block-write : (k : ℕ) (v3 : Bool) (prog : List ℕ) (s : Cpu) (opc d : ℕ) (src : Source) (x : ℕ)
+    → form_at v3 prog s.pc ≡ Write opc d src x
+    → writes_at s.mem (load_address s.regs d x) (width opc) ≡ true
+    → run_block (suc k) v3 prog s ≡ run_block k v3 prog (jstep (Write opc d src x) s)
+run_block-write k v3 prog s opc d src x is goes =
+    ap (λ g. then_of g (run_block k v3 prog) s) is
+    ∙ ap (λ b. cond b (run_block k v3 prog (jstep (Write opc d src x) s)) s) goes
+
 run_block-branch : (k : ℕ) (v3 : Bool) (prog : List ℕ) (s : Cpu) (c : Cmp) (d : ℕ) (src : Source)
     (t : ℕ) → ¬ (k ≡ 0) → form_at v3 prog s.pc ≡ Branch c d src t
     → run_block k v3 prog s ≡ jstep (Branch c d src t) s
@@ -57,21 +94,55 @@ run_block-low : (k : ℕ) (v3 : Bool) (prog : List ℕ) (s : Cpu) (op : AluOp) (
     → run_block (suc k) v3 prog s ≡ run_block k v3 prog (jstep (Low op d src) s)
 run_block-low k v3 prog s _ _ _ is = ap (λ g. then_of g (run_block k v3 prog) s) is
 
-then-used : (v3 : Bool) (prog : List ℕ) (g : Form) (k : ℕ) (st : Cpu)
-    → ((st' : Cpu) → (run_block k v3 prog st').used ≡ st'.used + run_len k v3 prog st'.pc)
-    → (then_of g (run_block k v3 prog) st).used ≡ st.used + len_of g (run_len k v3 prog (suc st.pc))
-then-used v3 prog (Alu op d src) k st ih = let step = ih (jstep (Alu op d src) st) in omega
-then-used v3 prog (Low op d src) k st ih = let step = ih (jstep (Low op d src) st) in omega
-then-used _ _ (Branch _ _ _ _) _ st _ = omega
-then-used _ _ (Const _ _) _ st _ = omega
-then-used _ _ Stop _ st _ = omega
+then-mono : (v3 : Bool) (prog : List ℕ) (g : Form) (k : ℕ) (st : Cpu)
+    → ((st' : Cpu) → st'.used ≤ (run_block k v3 prog st').used)
+    → st.used ≤ (then_of g (run_block k v3 prog) st).used
+then-mono v3 prog (Alu op d src) k st ih = let step = ih (jstep (Alu op d src) st) in omega
+then-mono v3 prog (Low op d src) k st ih = let step = ih (jstep (Low op d src) st) in omega
+then-mono _ _ (Branch _ _ _ _) _ st _ = omega
+then-mono _ _ (Const _ _) _ st _ = omega
+then-mono v3 prog (Read opc d src x) k st ih =
+    either-cpu (λ r. st.used ≤ r.used) (holds_at st.mem (load_address st.regs src x) (width opc))
+      (run_block k v3 prog (jstep (Read opc d src x) st)) st
+      (λ _. let step = ih (jstep (Read opc d src x) st) in omega) (λ _. omega)
+then-mono v3 prog (Write opc d src x) k st ih =
+    either-cpu (λ r. st.used ≤ r.used) (writes_at st.mem (load_address st.regs d x) (width opc))
+      (run_block k v3 prog (jstep (Write opc d src x) st)) st
+      (λ _. let step = ih (jstep (Write opc d src x) st) in omega) (λ _. omega)
+then-mono _ _ Stop _ st _ = omega
 
--- A block counts each of its instructions.
-pub run_block-used : (v3 : Bool) (prog : List ℕ) (k : ℕ) (st : Cpu)
-    → (run_block k v3 prog st).used ≡ st.used + run_len k v3 prog st.pc
-run_block-used _ _ zero st = omega
-run_block-used v3 prog (suc k) st =
-    then-used v3 prog (form_at v3 prog st.pc) k st (run_block-used v3 prog k)
+-- A block only adds units.
+pub run_block-mono : (v3 : Bool) (prog : List ℕ) (k : ℕ) (st : Cpu)
+    → st.used ≤ (run_block k v3 prog st).used
+run_block-mono _ _ zero st = omega
+run_block-mono v3 prog (suc k) st =
+    then-mono v3 prog (form_at v3 prog st.pc) k st (run_block-mono v3 prog k)
+
+then-bound : (v3 : Bool) (prog : List ℕ) (g : Form) (k : ℕ) (st : Cpu)
+    → ((st' : Cpu) → (run_block k v3 prog st').used ≤ st'.used + run_len k v3 prog st'.pc)
+    → (then_of g (run_block k v3 prog) st).used ≤ st.used + len_of g (run_len k v3 prog (suc st.pc))
+then-bound v3 prog (Alu op d src) k st ih = let step = ih (jstep (Alu op d src) st) in omega
+then-bound v3 prog (Low op d src) k st ih = let step = ih (jstep (Low op d src) st) in omega
+then-bound _ _ (Branch _ _ _ _) _ st _ = omega
+then-bound _ _ (Const _ _) _ st _ = omega
+then-bound v3 prog (Read opc d src x) k st ih =
+    either-cpu (λ r. r.used ≤ st.used + suc (run_len k v3 prog (suc st.pc)))
+      (holds_at st.mem (load_address st.regs src x) (width opc))
+      (run_block k v3 prog (jstep (Read opc d src x) st)) st
+      (λ _. let step = ih (jstep (Read opc d src x) st) in omega) (λ _. omega)
+then-bound v3 prog (Write opc d src x) k st ih =
+    either-cpu (λ r. r.used ≤ st.used + suc (run_len k v3 prog (suc st.pc)))
+      (writes_at st.mem (load_address st.regs d x) (width opc))
+      (run_block k v3 prog (jstep (Write opc d src x) st)) st
+      (λ _. let step = ih (jstep (Write opc d src x) st) in omega) (λ _. omega)
+then-bound _ _ Stop _ st _ = omega
+
+-- A block counts each of its instructions that runs: at most its length.
+pub run_block-bound : (v3 : Bool) (prog : List ℕ) (k : ℕ) (st : Cpu)
+    → (run_block k v3 prog st).used ≤ st.used + run_len k v3 prog st.pc
+run_block-bound _ _ zero st = omega
+run_block-bound v3 prog (suc k) st =
+    then-bound v3 prog (form_at v3 prog st.pc) k st (run_block-bound v3 prog k)
 
 cond-and-true : (a b : Bool) (x y : Cpu) → a ≡ true → b ≡ true → cond (a && b) x y ≡ x
 cond-and-true true true _ _ _ _ = refl
@@ -118,7 +189,8 @@ run_block-returns-in-Branch known =
     let d = known.in-Branch.field-1 in
     let src = known.in-Branch.field-2 in
     let t = known.in-Branch.field-3 in
-    let cur : Cpu = record { regs = regs; pc = pc; used = used; } in
+    let cur : Cpu = record { regs = regs; pc = pc; used = used;
+        mem = regions known.args.ro.now known.run.stack known.run.heap known.run.input; } in
     let ends =
         run_block-branch known.run.k v3 prog cur c d src t known.if-k-eq0.is
           (sym known.form_at.ensures.value ∙ known.in-Branch.is) in
@@ -130,6 +202,59 @@ run_block-returns-in-Branch known =
 
 -- An ALU instruction, 64-bit or 32-bit: one more unit, and the rest of the block from the
 -- next slot.
+pub run_block-returns-then-not-load4 : run_block-returns-then-not-load4-goal {𝓁}
+run_block-returns-then-not-load4 known =
+    let v3 = known.args.v3 in
+    let prog = known.args.prog.now in
+    let regs = known.run.cpu-regs in
+    let pc = known.run.cpu-pc in
+    let used = known.run.cpu-used in
+    let opc = known.in-Read.field-0 in
+    let d = known.in-Read.field-1 in
+    let src = known.in-Read.field-2 in
+    let x = known.in-Read.field-3 in
+    let cur : Cpu = record { regs = regs; pc = pc; used = used;
+        mem = regions known.args.ro.now known.run.stack known.run.heap known.run.input; } in
+    let at : known.wrapping_add-a.result ≡ load_address regs src x =
+        grind (known.wrapping_add-a.ensures.value, known.element-cpu-regs.is,
+               get_elem?-eq-get_or regs 0 {n = src}) in
+    let stops : holds_at cur.mem (load_address regs src x) (width opc) ≡ false =
+        sym (ap (λ a. holds_at cur.mem a (width opc)) at) ∙ sym known.load4.ensures.value
+        ∙ known.if-not-load4.is in
+    let stuck =
+        run_block-stuck known.run.k v3 prog cur opc d src x known.if-k-eq0.is
+          (sym known.form_at.ensures.value ∙ known.in-Read.is) stops in
+    grind (known.run.invariant, stuck)
+
+pub run_block-returns-then-not-store4 : run_block-returns-then-not-store4-goal {𝓁}
+run_block-returns-then-not-store4 known =
+    let v3 = known.args.v3 in
+    let prog = known.args.prog.now in
+    let regs = known.run.cpu-regs in
+    let pc = known.run.cpu-pc in
+    let used = known.run.cpu-used in
+    let opc = known.in-Write.field-0 in
+    let d = known.in-Write.field-1 in
+    let src = known.in-Write.field-2 in
+    let x = known.in-Write.field-3 in
+    let cur : Cpu = record { regs = regs; pc = pc; used = used;
+        mem = regions known.args.ro.now known.run.stack known.run.heap known.run.input; } in
+    let at : known.wrapping_add-a-in-Write.result ≡ load_address regs d x =
+        grind (known.wrapping_add-a-in-Write.ensures.value, known.element-cpu-regs.is,
+               get_elem?-eq-get_or regs 0 {n = d}) in
+    let stops : writes_at cur.mem (load_address regs d x) (width opc) ≡ false =
+        sym (ap (λ a. writes_at cur.mem a (width opc)) at) ∙ sym known.store4.ensures.value
+        ∙ known.if-not-store4.is in
+    let same : regions known.args.ro.now known.borrow-store4-in-Write.new
+        known.borrow-store4-in-Write-2.new known.borrow-store4.new ≡ cur.mem =
+        known.store4.ensures.puts
+        ∙ ap (λ b. cond b (put_at cur.mem known.wrapping_add-a-in-Write.result (width opc)
+            known.value-v.result) cur.mem) known.if-not-store4.is in
+    let stuck =
+        run_block-stuck-write known.run.k v3 prog cur opc d src x known.if-k-eq0.is
+          (sym known.form_at.ensures.value ∙ known.in-Write.is) stops in
+    grind (known.run.invariant, stuck, same)
+
 pub run_block-run-preserved : run_block-run-preserved-goal {𝓁}
 run_block-run-preserved known =
     let v3 = known.args.v3 in
@@ -137,7 +262,8 @@ run_block-run-preserved known =
     let regs = known.run.cpu-regs in
     let pc = known.run.cpu-pc in
     let used = known.run.cpu-used in
-    let cur : Cpu = record { regs = regs; pc = pc; used = used; } in
+    let cur : Cpu = record { regs = regs; pc = pc; used = used;
+        mem = regions known.args.ro.now known.run.stack known.run.heap known.run.input; } in
     let inv = known.run.invariant in
     either known.match-form_at.branch
       (λ w.
@@ -152,50 +278,113 @@ run_block-run-preserved known =
         grind (inv.0, inv.1, step, len, w.cpu-regs-is, w.k-is,
                ap (λ m. run_block m v3 prog cur) kk, ap (λ m. run_len m v3 prog pc) kk,
                get_elem?-eq-get_or regs 0 {n = d}))
-      (λ w.
-        let op = w.in-Low.field-0 in
-        let d = w.in-Low.field-1 in
-        let src = w.in-Low.field-2 in
-        let k' = w.k.result in
-        let is_form = sym known.form_at.ensures.value ∙ w.in-Low.is in
-        let kk : known.run.k ≡ suc k' = grind (w.k.is, known.if-k-eq0.is) in
-        let step = run_block-low k' v3 prog cur op d src is_form in
-        let len = run_len-low k' v3 prog pc op d src is_form in
-        grind (inv.0, inv.1, step, len, w.cpu-regs-is, w.k-is,
-               ap (λ m. run_block m v3 prog cur) kk, ap (λ m. run_len m v3 prog pc) kk,
-               get_elem?-eq-get_or regs 0 {n = d}))
+      (λ w2. either w2
+        (λ w.
+          let op = w.in-Low.field-0 in
+          let d = w.in-Low.field-1 in
+          let src = w.in-Low.field-2 in
+          let k' = w.k.result in
+          let is_form = sym known.form_at.ensures.value ∙ w.in-Low.is in
+          let kk : known.run.k ≡ suc k' = grind (w.k.is, known.if-k-eq0.is) in
+          let step = run_block-low k' v3 prog cur op d src is_form in
+          let len = run_len-low k' v3 prog pc op d src is_form in
+          grind (inv.0, inv.1, step, len, w.cpu-regs-is, w.k-is,
+                 ap (λ m. run_block m v3 prog cur) kk, ap (λ m. run_len m v3 prog pc) kk,
+                 get_elem?-eq-get_or regs 0 {n = d}))
+        (λ w3. either w3
+          (λ w.
+            let opc = w.in-Read.field-0 in
+            let d = w.in-Read.field-1 in
+            let src = w.in-Read.field-2 in
+            let x = w.in-Read.field-3 in
+            let k' = w.k.result in
+            let is_form = sym known.form_at.ensures.value ∙ w.in-Read.is in
+            let kk : known.run.k ≡ suc k' = grind (w.k.is, known.if-k-eq0.is) in
+            let at : w.wrapping_add-a.result ≡ load_address regs src x =
+                grind (w.wrapping_add-a.ensures.value, w.element-cpu-regs.is,
+                       get_elem?-eq-get_or regs 0 {n = src}) in
+            let goes : holds_at cur.mem (load_address regs src x) (width opc) ≡ true =
+                sym (ap (λ a. holds_at cur.mem a (width opc)) at) ∙ sym w.load4.ensures.value
+                ∙ w.if-not-load4.is in
+            let v_is : w.borrow-load4.new ≡ bytes_at cur.mem (load_address regs src x) (width opc) =
+                w.load4.ensures.holds w.if-not-load4.is ∙ ap (λ a. bytes_at cur.mem a (width opc)) at in
+            let step = run_block-read k' v3 prog cur opc d src x is_form goes in
+            let len = run_len-read k' v3 prog pc opc d src x is_form in
+            grind (inv.0, inv.1, step, len, v_is, w.cpu-regs-is, w.k-is,
+                   ap (λ m. run_block m v3 prog cur) kk, ap (λ m. run_len m v3 prog pc) kk))
+          (λ w.
+            let opc = w.in-Write.field-0 in
+            let d = w.in-Write.field-1 in
+            let src = w.in-Write.field-2 in
+            let x = w.in-Write.field-3 in
+            let k' = w.k.result in
+            let is_form = sym known.form_at.ensures.value ∙ w.in-Write.is in
+            let kk : known.run.k ≡ suc k' = grind (w.k.is, known.if-k-eq0.is) in
+            let at : w.wrapping_add-a-in-Write.result ≡ load_address regs d x =
+                grind (w.wrapping_add-a-in-Write.ensures.value, w.element-cpu-regs.is,
+                       get_elem?-eq-get_or regs 0 {n = d}) in
+            let goes : writes_at cur.mem (load_address regs d x) (width opc) ≡ true =
+                sym (ap (λ a. writes_at cur.mem a (width opc)) at) ∙ sym w.store4.ensures.value
+                ∙ w.if-not-store4.is in
+            let v_is : w.value-v.result ≡ value_in regs src = w.value-v.ensures.value in
+            let mem_is : regions known.args.ro.now w.borrow-store4-in-Write.new
+                w.borrow-store4-in-Write-2.new w.borrow-store4.new
+                ≡ put_at cur.mem (load_address regs d x) (width opc) (value_in regs src) =
+                w.store4.ensures.puts
+                ∙ ap (λ b. cond b (put_at cur.mem w.wrapping_add-a-in-Write.result (width opc)
+                    w.value-v.result) cur.mem) w.if-not-store4.is
+                ∙ ap (λ a. put_at cur.mem a (width opc) w.value-v.result) at
+                ∙ ap (λ v. put_at cur.mem (load_address regs d x) (width opc) v) v_is in
+            let step = run_block-write k' v3 prog cur opc d src x is_form goes in
+            let len = run_len-write k' v3 prog pc opc d src x is_form in
+            grind (inv.0, inv.1, step, len, mem_is, w.cpu-regs-is, w.stack-is, w.heap-is,
+                   w.input-is, w.k-is,
+                   ap (λ m. run_block m v3 prog cur) kk, ap (λ m. run_len m v3 prog pc) kk))))
 
 pub blocks-blocks-preserved : blocks-blocks-preserved-goal {𝓁}
 blocks-blocks-preserved known =
     let v3 = known.args.v3 in
     let prog = known.args.prog.now in
     let budget = known.args.budget in
-    let cur = known.blocks.cpu in
+    let cur = machine known.blocks.cpu
+        (regions known.args.ro.now known.blocks.stack known.blocks.heap known.blocks.input) in
     let f = known.blocks.fuel in
     let inv = known.blocks.invariant in
     let some_len : 0 < block_len v3 prog cur.pc = grind_qf in
     let fits : cur.used + block_len v3 prog cur.pc ≤ budget = grind (inv.1) in
     let go = blocks-go f v3 prog budget cur some_len fits in
-    let used = run_block-used v3 prog (slots prog) cur in
+    let used = run_block-bound v3 prog (slots prog) cur in
     let n_is : known.args.n ≡ slots prog = grind_qf in
     let ff : known.fuel.result + 1 ≡ f = grind (known.fuel.is, known.if-fuel-eq0.is) in
-    grind (inv.0, inv.1, go, used, n_is, ff, ap (λ m. run_block m v3 prog cur) n_is,
-           ap (λ m. blocks m v3 prog budget known.borrow-run_block.new) ff)
+    let next = machine known.borrow-run_block-2.new
+        (regions known.args.ro.now known.borrow-run_block-3.new known.borrow-run_block-4.new
+          known.borrow-run_block.new) in
+    grind (inv.0, inv.1, go, used, n_is, ff, known.run_block.ensures.value,
+           ap (λ m. run_block m v3 prog cur) n_is, ap (λ m. blocks m v3 prog budget next) ff)
+
+-- ## The reference's answer
+
+-- The blocks from `st`'s registers and the four regions are the model's `final_of`.
+ref-final : (v3 : Bool) (prog st ro s0 h0 i0 s1 h1 i1 : List ℕ) (b : ℕ) (c0 c1 : Core)
+    → machine c1 (regions ro s1 h1 i1) ≡ blocks (b + 1) v3 prog b (machine c0 (regions ro s0 h0 i0))
+    → c0 ≡ core_of st → b ≡ get_or st 13 0
+    → machine c1 (regions ro s1 h1 i1) ≡ final_of v3 prog st ro s0 h0 i0
+ref-final v3 prog st ro s0 h0 i0 s1 h1 i1 b c0 c1 run core budget =
+    let one : get_or st 13 0 + 1 ≡ suc (get_or st 13 0) = omega in
+    run ∙ ap (λ c. blocks (b + 1) v3 prog b (machine c (regions ro s0 h0 i0))) core
+    ∙ ap (λ x. blocks (x + 1) v3 prog x (state_of st (regions ro s0 h0 i0))) budget
+    ∙ ap (λ f. blocks f v3 prog (get_or st 13 0) (state_of st (regions ro s0 h0 i0))) one
 
 pub reference-returns : reference-returns-goal {𝓁}
 reference-returns known =
     let st = known.args.st.old in
-    let r = known.borrow-blocks.new.regs in
-    grind (get_elem?-eq-get_or st 0 {n = 0}, get_elem?-eq-get_or st 0 {n = 1},
-           get_elem?-eq-get_or st 0 {n = 2}, get_elem?-eq-get_or st 0 {n = 3},
-           get_elem?-eq-get_or st 0 {n = 4}, get_elem?-eq-get_or st 0 {n = 5},
-           get_elem?-eq-get_or st 0 {n = 6}, get_elem?-eq-get_or st 0 {n = 7},
-           get_elem?-eq-get_or st 0 {n = 8}, get_elem?-eq-get_or st 0 {n = 9},
-           get_elem?-eq-get_or st 0 {n = 10}, get_elem?-eq-get_or st 0 {n = 11},
-           get_elem?-eq-get_or st 0 {n = 12}, get_elem?-eq-get_or st 0 {n = 13},
-           get_elem?-eq-get_or r 0 {n = 0}, get_elem?-eq-get_or r 0 {n = 1},
-           get_elem?-eq-get_or r 0 {n = 2}, get_elem?-eq-get_or r 0 {n = 3},
-           get_elem?-eq-get_or r 0 {n = 4}, get_elem?-eq-get_or r 0 {n = 5},
-           get_elem?-eq-get_or r 0 {n = 6}, get_elem?-eq-get_or r 0 {n = 7},
-           get_elem?-eq-get_or r 0 {n = 8}, get_elem?-eq-get_or r 0 {n = 9},
-           get_elem?-eq-get_or r 0 {n = 10})
+    let b = known.element-st.value in
+    let budget : b ≡ get_or st 13 0 =
+        grind only (known.element-st.is, get_elem?-eq-get_or st 0 {n = 13}, known.ranges.st-length) in
+    let fin = ref-final known.args.v3 known.args.prog.now st known.args.ro.now known.args.stack.old
+        known.args.heap.old known.args.input.old known.borrow-blocks-3.new known.borrow-blocks-4.new
+        known.borrow-blocks-2.new b known.core_of_words-cpu.result known.borrow-blocks.new
+        known.blocks.ensures.value known.core_of_words-cpu.ensures.value budget in
+    known.end-st ∙ known.words_of-st.ensures.value ∙ ap (λ m. array_of m b) fin
+    ∙ ap (λ x. array_of (final_of known.args.v3 known.args.prog.now st known.args.ro.now
+        known.args.stack.old known.args.heap.old known.args.input.old) x) budget

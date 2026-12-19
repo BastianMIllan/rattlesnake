@@ -9,7 +9,8 @@ mod Forms {𝓁} ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
 from Rattle.jit.specs.Native use alu_ok, cmp_ok, form_at, form_of, raw, slots, source, source_ok
-from Rattle.jit.types use Form, Alu, Low, Branch, Const, Stop, Source, InReg, Fixed
+from Rattle.jit.types use Form, Alu, Low, Branch, Const, Read, Write, Stop, Source, InReg, Fixed
+from Rattle.jit.specs.Native use Cpu
 from Rattle.vm.types use
     Insn, Kind, Alu32, Alu64, ToLe, ToBe, Lddw, Load, StoreImm, StoreReg, Jump, Jump32, CallImm,
     CallReg, Exit, Unknown
@@ -35,6 +36,8 @@ FormOk (Low op d src) n pc = (alu_ok op ≡ true) × d < 11 × SrcOk src × pc <
 FormOk (Branch c d src t) n pc =
     (cmp_ok c ≡ true) × d < 11 × SrcOk src × t < n × suc pc < n
 FormOk (Const d v) n pc = d < 11 × v < 2 ^ 64 × suc (suc pc) < n
+FormOk (Read opc d src x) n pc = d < 11 × src < 11 × x < 2 ^ 64 × pc < n
+FormOk (Write opc d src x) n pc = d < 11 × SrcOk src × x < 2 ^ 64 × pc < n
 FormOk Stop _ _ = Unit
 
 imm-small : (prog : List ℕ) (pc : ℕ) → Bytes prog → (fetch prog pc).imm < 2 ^ 32
@@ -47,6 +50,21 @@ imm-small prog pc bytes =
 
 sext-small : (x : ℕ) → x < 2 ^ 32 → sext 32 x < 2 ^ 64
 sext-small x small = grind_qf
+
+sext16-small : (x : ℕ) → x < 2 ^ 16 → sext 16 x < 2 ^ 64
+sext16-small x small = grind_qf
+
+off-small : (prog : List ℕ) (pc : ℕ) → Bytes prog → (fetch prog pc).off < 2 ^ 16
+off-small prog pc bytes =
+    let b0 = bytes (8 * pc + 2) in
+    let b1 = bytes (suc (8 * pc + 2)) in
+    omega
+
+-- A cond of machines, by its two sides.
+pub either-cpu : (P : Cpu → Type 0) (b : Bool) (x y : Cpu) → (b ≡ true → P x) → (b ≡ false → P y)
+    → P (cond b x y)
+either-cpu _ true _ _ px _ = px refl
+either-cpu _ false _ _ _ py = py refl
 
 src-ok : (x : Bool) (i : Insn) → i.imm < 2 ^ 32 → source_ok (source x i) ≡ true
     → SrcOk (source x i)
@@ -63,34 +81,42 @@ cond-ok : (b : Bool) (f : Form) (n pc : ℕ) → (b ≡ true → FormOk f n pc)
 cond-ok true _ _ _ ok = ok refl
 cond-ok false _ _ _ _ = tt
 
-form_of-ok : (k : Kind) (i : Insn) (hi pc n : ℕ) → i.imm < 2 ^ 32 → hi < 2 ^ 32 → pc < n
+form_of-ok : (k : Kind) (i : Insn) (hi pc n : ℕ) → i.imm < 2 ^ 32 → i.off < 2 ^ 16 → hi < 2 ^ 32 → pc < n
     → FormOk (form_of k i hi pc n) n pc
-form_of-ok (Alu64 op x) i _ pc n small _ inside =
+form_of-ok (Alu64 op x) i _ pc n small _ _ inside =
     cond-ok (alu_ok op && leb i.dst 10 && source_ok (source x i)) (Alu op i.dst (source x i)) n
       pc
       (λ yes. (grind_qf, grind_qf, src-ok x i small grind_qf, inside))
-form_of-ok (Jump c x) i _ pc n small _ _ =
+form_of-ok (Jump c x) i _ pc n small _ _ _ =
     cond-ok
       (cmp_ok c && leb i.dst 10 && source_ok (source x i) && ltb (target pc i.off) n
         && ltb (suc pc) n)
       (Branch c i.dst (source x i) (target pc i.off)) n pc
       (λ yes. (grind_qf, grind_qf, src-ok x i small grind_qf, grind_qf, grind_qf))
-form_of-ok (Alu32 op x) i _ pc n small _ inside =
+form_of-ok (Alu32 op x) i _ pc n small _ _ inside =
     cond-ok (alu_ok op && leb i.dst 10 && source_ok (raw x i)) (Low op i.dst (raw x i)) n pc
       (λ yes. (grind_qf, grind_qf, raw-ok x i small grind_qf, inside))
-form_of-ok ToLe _ _ _ _ _ _ _ = tt
-form_of-ok ToBe _ _ _ _ _ _ _ = tt
-form_of-ok Lddw i hi pc n small hi_small _ =
+form_of-ok ToLe _ _ _ _ _ _ _ _ = tt
+form_of-ok ToBe _ _ _ _ _ _ _ _ = tt
+form_of-ok Lddw i hi pc n small _ hi_small _ =
     cond-ok (leb i.dst 10 && ltb (suc (suc pc)) n) (Const i.dst (i.imm + hi * 2 ^ 32)) n pc
       (λ yes. (grind_qf, omega, grind_qf))
-form_of-ok Load _ _ _ _ _ _ _ = tt
-form_of-ok StoreImm _ _ _ _ _ _ _ = tt
-form_of-ok StoreReg _ _ _ _ _ _ _ = tt
-form_of-ok (Jump32 _ _) _ _ _ _ _ _ _ = tt
-form_of-ok CallImm _ _ _ _ _ _ _ = tt
-form_of-ok CallReg _ _ _ _ _ _ _ = tt
-form_of-ok Exit _ _ _ _ _ _ _ = tt
-form_of-ok Unknown _ _ _ _ _ _ _ = tt
+form_of-ok Load i _ pc n _ off_small _ inside =
+    cond-ok (leb i.dst 10 && leb i.src 10) (Read i.opc i.dst i.src (sext 16 i.off)) n pc
+      (λ yes. (grind_qf, grind_qf, sext16-small i.off off_small, inside))
+form_of-ok StoreImm i _ pc n small off_small _ inside =
+    cond-ok (leb i.dst 10 && source_ok (source false i))
+      (Write i.opc i.dst (source false i) (sext 16 i.off)) n pc
+      (λ yes. (grind_qf, src-ok false i small grind_qf, sext16-small i.off off_small, inside))
+form_of-ok StoreReg i _ pc n small off_small _ inside =
+    cond-ok (leb i.dst 10 && source_ok (source true i))
+      (Write i.opc i.dst (source true i) (sext 16 i.off)) n pc
+      (λ yes. (grind_qf, src-ok true i small grind_qf, sext16-small i.off off_small, inside))
+form_of-ok (Jump32 _ _) _ _ _ _ _ _ _ _ = tt
+form_of-ok CallImm _ _ _ _ _ _ _ _ = tt
+form_of-ok CallReg _ _ _ _ _ _ _ _ = tt
+form_of-ok Exit _ _ _ _ _ _ _ _ = tt
+form_of-ok Unknown _ _ _ _ _ _ _ _ = tt
 
 pub form-ok : (v3 : Bool) (prog : List ℕ) (pc : ℕ) → Bytes prog
     → FormOk (form_at v3 prog pc) (slots prog) pc
@@ -100,4 +126,5 @@ form-ok v3 prog pc bytes =
         (slots prog)) (slots prog) pc
       (λ inside.
         form_of-ok (decode v3 (fetch prog pc).opc) (fetch prog pc) (fetch prog (suc pc)).imm pc
-          (slots prog) (imm-small prog pc bytes) (imm-small prog (suc pc) bytes) grind_qf)
+          (slots prog) (imm-small prog pc bytes) (off-small prog pc bytes)
+          (imm-small prog (suc pc) bytes) grind_qf)
