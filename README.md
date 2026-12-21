@@ -6,6 +6,14 @@
 
 <p align="center">A Solana sBPF virtual machine whose interpreter is proved correct.</p>
 
+## Mainnet replay evidence
+
+[Audit 16 reconstructed Solana mainnet slots](research/mainnet-16/README.md) · 4,710 signed
+transactions, 1,491 expected failures, and 16 matching archived bank hashes. Agave JIT
+won all 60 paired comparisons against five hybrid candidates. The report includes raw
+timings, receipts and an offline verifier. These runs used the hybrid bank harness.
+The separate J3 compiler experiment below uses synthetic loops.
+
 ## J3 research preview
 
 [Read the J3 results and reproduce the experiment](jit/README.md). This branch adds a
