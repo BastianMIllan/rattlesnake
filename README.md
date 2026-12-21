@@ -6,6 +6,18 @@
 
 <p align="center">A Solana sBPF virtual machine whose interpreter is proved correct.</p>
 
+## J3 research preview
+
+[Read the J3 results and reproduce the experiment](jit/README.md). This branch adds a
+proved sBPF-to-x86-64 translation path and six fixed test programs. A shorter region lookup
+reduced execution time on all three memory loops. The largest change was **16.91% less
+time on the store loop** relative to the original J3 implementation. The mixed loop took
+1.36% longer. The experiment measures synthetic programs on one machine.
+
+The sections below describe the interpreter. Their Agave comparisons use a different harness.
+
+## Interpreter
+
 rattlesnake is written in [Rattle](https://github.com/anthropics/rattle), and its entry point
 carries a theorem: for every program, input and compute budget, the interpreter stops exactly
 where a formal specification of sBPF says it should, in the same state. Every build checks the
@@ -109,6 +121,7 @@ The JIT compiles programs to native code, which no interpreter is meant to match
 
 | Folder | What it holds |
 |---|---|
+| [`jit/`](jit) | J3 compiler, AnTT proofs, paired benchmark and raw measurements |
 | [`vm/`](vm) | The interpreter (`src/lib.rt`), the specification (`specs/`) and the proofs (`proofs/`) |
 | [`runner/`](runner) | The command-line runner: ELF loader, test-case reader, timing |
 | [`agave/`](agave) | `agave-run`, a harness that runs the same cases on Agave 4.3.2's interpreter and JIT |
