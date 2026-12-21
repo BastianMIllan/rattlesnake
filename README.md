@@ -1,8 +1,6 @@
-<p align="center">
-  <img src=".github/logo.svg" width="220" alt="A rattlesnake's tail, drawn in pixels">
-</p>
-
-<h1 align="center">rattlesnake</h1>
+<h1 align="center">
+  <img src=".github/banners/rattlesnake-j3.png" width="100%" alt="Rattlesnake J3">
+</h1>
 
 <p align="center">A Solana sBPF virtual machine whose interpreter is proved correct.</p>
 

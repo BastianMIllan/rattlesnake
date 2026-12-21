@@ -1,3 +1,5 @@
+<img src="../.github/banners/j3-benchmarks.png" width="100%" alt="J3 Benchmarks">
+
 # J3 · Verified sBPF memory access on x86-64
 
 How much of the cost of a guest load or store comes from finding its memory region?

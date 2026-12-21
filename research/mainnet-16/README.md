@@ -1,3 +1,5 @@
+<img src="../../.github/banners/mainnet-replay.png" width="100%" alt="Mainnet Replay">
+
 # Replay evidence · 16 consecutive Solana mainnet slots
 
 **The replay matched 4,710 transaction outcomes and all 16 archived bank hashes.
