@@ -5,6 +5,7 @@ These are the scripts as they were used on 22 December 2026, for reading and not
 
 Only private names were replaced: `/PROJECT`, `/OLD-PROJECT`, `/HOME`, `/CARGO` and `/dev/shm/PROJECT-` stand for folders, `HELPER-1` to `HELPER-4`, `PROJECT-FOLDER` and `PROJECT-FOLDER-2` for names of
 programs and folders. With the names put back, the files have the SHA-256 of the list in `../FINGERPRINTS.txt` (`freeze_list.sh` made that list and is not in it).
+In their comments "the lab" is our earlier replay program, and a "rival" is one of the other engines.
 
 | file | what it does |
 |---|---|

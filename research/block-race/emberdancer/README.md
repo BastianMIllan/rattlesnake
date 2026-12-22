@@ -19,7 +19,8 @@ has the program that drives it, the lines we added to its source, and the way to
 **Fang was 1.29 times as fast as Emberdancer [1.21, 1.42]**, and faster in every one of the 128 blocks. Without signature checks it was 1.21 times as fast [1.12, 1.35], inside programs 1.24 times
 [1.10, 1.42]. Emberdancer was clearly faster than Fang's compiler alone, because Agave does the work around the programs there. With Agave's signature checks instead of its own, Fang was slower than
 Emberdancer too: 0.89 times as fast [0.84, 0.95]. Emberdancer has signature checks of its own. They took about 420 ms, Fang's about 240 ms and Agave's about 980 ms. All contestants were
-slower in this series than in the race: Agave by 5 %, Fang's compiler alone by 3 %, Fang by 10 %.
+slower in this series than in the race: Agave by 5 %, Fang's compiler alone by 3 %, Fang by 10 %. One of the five runs with the token code off took 4,390 ms, the other four 2,184 to 2,510 ms. We do not know why, and no run
+was left out.
 Tables: [against Agave](../results/after-the-race/emberdancer.txt), [against Emberdancer](../results/after-the-race/emberdancer-as-base.txt).
 
 Every bank hash matched the chain in every run. For both settings one extra run compared the error and the compute units of all 47,120 transactions of the window with the chain and found no difference.
@@ -32,6 +33,8 @@ Both cover the signature checks, loading the accounts from memory, running the p
 - Emberdancer's harness has its own block clock. It also covers ordering the transactions, hashing the changed accounts and closing the block, on the same core. By that clock it needed 2,872 ms.
 - Emberdancer had replayed the same 192 blocks once before the clock started, in the same process, and its table of derived addresses was already filled. Fang and Agave did not get that.
 - Emberdancer's clock includes saving the old state of changed accounts for the hash of the block: 79 to 102 ms per run over all 192 blocks, a little under 3 % of its time (`capture` in the lines).
+- Emberdancer's harness checks signatures one by one (`fd_exec_wave.c`). Its validator collects up to eight and checks them together on a processor like ours (`fd_executor_txn_verify`). We ran the harness as it is, and did not
+  measure the other way on these blocks.
 
 ## The repair
 

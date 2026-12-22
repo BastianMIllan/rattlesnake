@@ -8,7 +8,11 @@ import sys, json, statistics as st
 from names import long
 opt = dict(a.split('=', 1) for a in sys.argv[1:] if '=' in a); files = [a for a in sys.argv[1:] if '=' not in a]
 if not files: sys.exit(__doc__)
-lo = int(opt.get('from', 0)); by = {}; rows = [r for f in files for r in map(json.loads, open(f)) if r.get('slots')]
+lo = int(opt.get('from', 0)); by = {}; rows = [r for f in files for r in map(json.loads, open(f))]
+bad = {r['spec'] for r in rows if not (r['match'] and r.get('slots'))} # RULES.md, line 30: no speed figure
+for n in sorted(bad): print(long(n) + ' is not right in every run, so no figures')
+if rows[0]['spec'] in bad: sys.exit('nothing can be compared with it')
+rows = [r for r in rows if r['spec'] not in bad]
 for r in rows:
     s = [x for x in r['slots'] if x['slot'] >= lo]; q = {k: sum(x[k] for x in s) for k in ('tx', 'nosig', 'vm', 'others', 'faults')}
     q.update(sig=q['tx'] - q['nosig'], rest=q['nosig'] - q['vm'], prefill=r['prefill'], rss=r['rss'], between=(r['whole'] - r['tx']) / len(r['slots']), per={x['slot']: x for x in s})
@@ -16,7 +20,7 @@ for r in rows:
 names = list(dict.fromkeys(long(r['spec']) for r in rows)); full = [by[k] for k in sorted(by) if len(by[k]) == len(names)]; A = names[0]
 med = lambda f: st.median(f(x) for x in full); times = lambda v: '%.2fx' % v
 slots = sorted(full[0][A]['per']); block = {n: {s: {k: st.median(f[n]['per'][s][k] for f in full) for k in ('tx', 'nosig', 'vm')} for s in slots} for n in names}
-total = lambda n, g, k: sum(block[n][s][k] for s in g)
+total = lambda n, g, k: sum(block[n][s][k] for s in g); together = lambda n, g: times(total(A, g, 'vm') / total(n, g, 'vm')) if g else '-'
 print('1. Milliseconds by part\n   %-42s %8s %8s %8s %8s   %s' % ('', 'tx', 'signat.', 'programs', 'rest', 'single blocks, tx, against ' + A))
 for n in names:
     z = sorted(block[A][s]['tx'] / block[n][s]['tx'] for s in slots); print('   %-42s %8.0f %8.0f %8.0f %8.0f   %s to %s' % (n, *(med(lambda f: f[n][k]) for k in ('tx', 'sig', 'vm', 'rest')), times(z[0]), times(z[-1])))
@@ -35,6 +39,6 @@ for n in names: v = [f[n]['prefill'] / 1e3 for f in full]; print('   %-42s %14.0
 print('5. Blocks in which a contestant was slower than %s, by the time inside programs' % A)
 for n in names[1:]:
     q = {s: block[A][s]['vm'] / block[n][s]['vm'] for s in slots}; g = [[s for s in slots if q[s] >= 1.5], [s for s in slots if q[s] < 1.5]]; w = sum(q[s] < 1 for s in slots)
-    if w: print('   %-42s %d of %d; %d blocks with 1.5x or more: together %s; %d blocks with less: together %s' % (n, w, len(slots), len(g[0]), times(total(A, g[0], 'vm') / total(n, g[0], 'vm')), len(g[1]), times(total(A, g[1], 'vm') / total(n, g[1], 'vm'))))
+    if w: print('   %-42s %d of %d; %d blocks with 1.5x or more: together %s; %d blocks with less: together %s' % (n, w, len(slots), len(g[0]), together(n, g[0]), len(g[1]), together(n, g[1])))
 f = sorted(r['foreign'] for r in rows if r.get('foreign') is not None); s = [r['gate']['frozen'] for r in rows if r.get('gate')]
 print('6. The machine: %.1f to %.1f processors (median %.1f) worked for others during a run' % (f[0], f[-1], st.median(f)) + ('; %d to %d processes of the project were stopped while a clock ran' % (min(s), max(s)) if s else ''))

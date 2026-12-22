@@ -1,0 +1,170 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -134,7 +134,7 @@
+ features = ["wincode"]
+ 
+ [dependencies.solana-sbpf]
+-version = "=0.27.0"
++version = "=0.29.0"
+ features = ["jit"]
+ default-features = false
+ 
+@@ -251,7 +251,7 @@
+ default-features = false
+ 
+ [dev-dependencies.solana-sbpf]
+-version = "=0.27.0"
++version = "=0.29.0"
+ features = ["dev-context-only-utils"]
+ default-features = false
+ 
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -33,3 +33,74 @@
+         },
+     };
+ }
++
++/// Measurement only: time spent in outermost `execute_program` calls (rdtsc), and the switches of the engine.
++pub mod vmclock {
++    use std::{cell::Cell, sync::{LazyLock, atomic::{AtomicU64, Ordering::Relaxed}}};
++    thread_local! { static DEPTH: Cell<u32> = const { Cell::new(0) }; }
++    static CYCLES: AtomicU64 = AtomicU64::new(0);
++    static RUNS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
++    /// PAR_ENGINE: which engine of the branch runs the programs. Without it: the JIT of parrot
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    pub enum Engine {
++        ParrotJit,
++        ParrotInterpreter,
++        OldJit,
++    }
++    static ENGINE: LazyLock<Engine> = LazyLock::new(|| match std::env::var("PAR_ENGINE").as_deref() {
++        Err(_) | Ok("parrot") => Engine::ParrotJit,
++        Ok("interpreter") => Engine::ParrotInterpreter,
++        Ok("jit") => Engine::OldJit,
++        Ok(x) => panic!("PAR_ENGINE={x}"),
++    });
++    /// PAR_NOOP: `Config::noop_instruction_rate`, one random no-op per so many instructions, 0 = none. Agave has 256
++    static NOOP: LazyLock<u32> = LazyLock::new(|| {
++        std::env::var("PAR_NOOP").map_or(256, |v| v.parse().expect("PAR_NOOP"))
++    });
++    /// PAR_BLIND=0: `Config::sanitize_user_provided_values` off. Agave has it on, parrot does not look at it
++    static BLIND: LazyLock<bool> = LazyLock::new(|| std::env::var("PAR_BLIND").map_or(true, |v| v != "0"));
++    pub fn engine() -> Engine {
++        *ENGINE
++    }
++    pub fn mode() -> solana_sbpf::vm::ExecutionMode {
++        match engine() {
++            Engine::ParrotInterpreter => solana_sbpf::vm::ExecutionMode::ParrotInterpreted,
++            _ => solana_sbpf::vm::ExecutionMode::PreferJit,
++        }
++    }
++    pub fn noop() -> u32 {
++        *NOOP
++    }
++    pub fn blind() -> bool {
++        *BLIND
++    }
++    static START: LazyLock<(std::time::Instant, u64)> =
++        LazyLock::new(|| (std::time::Instant::now(), unsafe { std::arch::x86_64::_rdtsc() }));
++    pub fn init() {
++        LazyLock::force(&START);
++    }
++    #[inline(always)]
++    pub fn begin() -> u64 {
++        let depth = DEPTH.get();
++        DEPTH.set(depth.wrapping_add(1));
++        RUNS[(depth > 0) as usize].fetch_add(1, Relaxed);
++        if depth == 0 { unsafe { std::arch::x86_64::_rdtsc() } } else { 0 }
++    }
++    #[inline(always)]
++    pub fn end(start: u64) {
++        let depth = DEPTH.get().wrapping_sub(1);
++        DEPTH.set(depth);
++        if depth == 0 {
++            CYCLES.fetch_add(unsafe { std::arch::x86_64::_rdtsc() }.wrapping_sub(start), Relaxed);
++        }
++    }
++    pub fn finish() -> String {
++        let hz = unsafe { std::arch::x86_64::_rdtsc() }.wrapping_sub(START.1) as f64
++            / START.0.elapsed().as_secs_f64();
++        format!(
++            "{{\"engine\":\"{:?}\",\"noop\":{},\"blind\":{},\"tsc_ghz\":{:.4},\"vm_ms\":{:.3},\"runs\":[{},{}]}}",
++            engine(), noop(), blind(), hz / 1e9, CYCLES.load(Relaxed) as f64 / hz * 1e3,
++            RUNS[0].load(Relaxed), RUNS[1].load(Relaxed)
++        )
++    }
++}
+--- a/src/program_cache_entry.rs
++++ b/src/program_cache_entry.rs
+@@ -222,7 +222,12 @@
+         #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
+         {
+             let jit_compile_time = solana_svm_measure::measure::Measure::start("jit_compile_time");
+-            executable.jit_compile()?;
++            // parrot for every program. The normal JIT is a measurement switch, not part of the port
++            match crate::vmclock::engine() {
++                // parrot's interpreter needs no compiled code, but the replay program insists that every program has some
++                crate::vmclock::Engine::ParrotJit | crate::vmclock::Engine::ParrotInterpreter => executable.parrot_compile()?,
++                crate::vmclock::Engine::OldJit => executable.jit_compile()?,
++            }
+             let jit_compile_time = jit_compile_time.end_as_us();
+             entry_stats.jit_compiled(jit_compile_time);
+             #[cfg(feature = "metrics")]
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -88,17 +88,7 @@
+         panic!("the regions vector must have at least three entries")
+     };
+     *ro_area = executable.get_ro_region();
+-    let sbpf_version = executable.get_sbpf_version();
+-    let config = executable.get_config();
+-    *stack_area = MemoryRegion::new_gapped(
+-        stack,
+-        MM_STACK_START,
+-        if sbpf_version.stack_frame_gaps() && config.enable_stack_frame_gaps {
+-            config.stack_frame_size as u64
+-        } else {
+-            0
+-        },
+-    );
++    *stack_area = MemoryRegion::new(stack, MM_STACK_START);
+     *heap_area = MemoryRegion::new(heap, MM_HEAP_START);
+     mapping
+         .initialize()
+@@ -287,8 +277,14 @@
+         )?
+     };
+ 
++    // this version of sbpf has no stack frame gaps. 0.27.0 used them only when this feature is off.
++    assert!(
++        virtual_address_space_adjustments,
++        "port to sbpf parrot/perf: stack frame gaps are not supported"
++    );
++
+     let execution_result = {
+-        let mut execution_mode = ExecutionMode::PreferJit;
++        let mut execution_mode = crate::vmclock::mode();
+ 
+         #[cfg(feature = "sbpf-debugger")]
+         if invoke_context.debug_port.is_some() {
+@@ -344,8 +340,10 @@
+ 
+         let mut call_frames =
+             MEMORY_POOL.with_borrow_mut(|memory_pool| memory_pool.get_call_frames());
++        let vm_timer = crate::vmclock::begin();
+         let (compute_units_consumed, result) =
+             vm.execute_program(executable, &mut execution_mode, &mut call_frames);
++        crate::vmclock::end(vm_timer);
+         let register_trace = std::mem::take(&mut vm.register_trace);
+         MEMORY_POOL.with_borrow_mut(|memory_pool| {
+             memory_pool.put_stack(stack);
+@@ -372,7 +370,7 @@
+         match execution_mode {
+             ExecutionMode::Interpreted => cache_entry.stats.interpreter_executed(this_call_us),
+             ExecutionMode::Jit => cache_entry.stats.jit_executed(this_call_us),
+-            ExecutionMode::PreferJit => { /* not actually executed? */ }
++            ExecutionMode::PreferJit | ExecutionMode::ParrotInterpreted => { /* not actually executed? */ }
+         }
+ 
+         ic_logger_msg!(

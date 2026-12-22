@@ -19,4 +19,4 @@ Every contestant compiles it against its own changed crates; `../engines/NAME/re
 
 **Not used in the race:** `pump.rs`, `router.rs`, `cpi_native.rs`, `bulk.rs`, `guard.rs`, `ranges.rs`, `marker.rs`, `positive.rs`, `bank_image.rs`, `measure.rs` and `stores.rs` are left from
 older experiments, some of them with hand-written code for single programs. They do nothing unless `PUMP_ENGINE` or `SLOT_WORKER` is set or the program is built with `save_observer`. The race sets none
-of these, and `race.py` passes only its own settings to a run. They are here because these are the raced files.
+of these, and `race.py` passes only its own settings to a run. They are here because these are the raced files. "The lab" in a comment of `main.rs` is our earlier replay program.

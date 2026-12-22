@@ -27,7 +27,7 @@ A run starts at the snapshot, so it replays the 64 open blocks first. Only the c
 Only for a few days. On 22 December 2026 the snapshot was still there, and `blocks/fetch.sh snapshot-484198446-3iQZKt6MHT2EkF8EVxLrXMWuec9h1mfPpu1bJgQ5MKYB.tar.zst` read it. The blocks stay in the public archive, but a snapshot of all accounts is deleted after a few days, and without it nobody can
 build the state before the first block. A replay does not need all of it: the raced window, with only the accounts that its blocks use, is 1.3 GB, or 242 MB packed.
 The packed file (`raced-window.tar.xz`, 242,042,032 bytes, SHA-256 `6d851581bfb19149227bc0f4de76990d50b5348d7c75aeec9e45b80ed91cd27d`) is too large for this repository.
-Open an issue if you want it. `RACED_URL=file:///PATH/TO/raced-window.tar.xz blocks/fetch.sh raced` unpacks it and compares every file with the list.
+Open an issue if you want it. `RACED_URL=file:///PATH/TO/raced-window.tar.xz blocks/fetch.sh raced` compares it with this SHA-256, unpacks it and compares every file with the list.
 
 Everybody can fetch a new window, though, and repeat the race on blocks that did not exist when the programs were frozen:
 
@@ -37,6 +37,8 @@ blocks/fetch.sh newest     # 192 blocks behind the newest one
 ```
 
 This reads one whole snapshot, about 130 GB, once from the public server and keeps only the accounts it needs. It took us about 80 minutes for the raced window.
+The public servers are `snapshots.vx.tools` (the snapshot), `files.old-faithful.net` (the blocks) and `api.mainnet-beta.solana.com` (the receipts a second time). They belong to others, so please fetch a window once and keep it.
+`fetch.sh` cannot take a window with a skipped slot or the end of an epoch in it. If it stops for that reason, take another FILE or a smaller COUNT. A complete run of it is still missing ([what we tested](../README.md#run-it-yourself)).
 
 ## How a window is checked
 

@@ -19,7 +19,8 @@ One run is one process: it reads the blocks, builds the parent state, compiles a
 In a round every contestant runs once. The order moves on by one contestant every two rounds and is reversed in every second round.
 No other program is stopped here: close what you can. How much the rest of the machine worked meanwhile stands in every line ("foreign", in processors).
 A run counts as right only if the program ended well, every bank hash and every receipt equals the recorded one, and the files with the written accounts
-equal those of agave on the same window. A run that is not right is written down and shown in the table, never dropped.
+equal those of agave on the same window. A run that is not right is written down and counted in the table, never dropped, and its contestant gets no figures there.
+If a check fails, or a planted mistake is not noticed, nothing is timed and this program ends with an error.
 Table: race/table.py results/mine.jsonl"""
 import argparse, hashlib, json, lzma, os, resource, shutil, subprocess, sys, time
 from pathlib import Path
@@ -118,16 +119,19 @@ def main():
     if any(x['window'] != win.name for x in old): sys.exit('STOP: %s has runs on other blocks (%s). Name a new file with --out' % (out, old[0]['window']))
     # ---- every contestant once with every comparison switched on; agave first, its account files are the reference
     info = json.loads((win / 'harness/window.json').read_text()); ref = ROOT / ('results/accounts-%d-%d.json' % (info['parent']['slot'], info['count'])); want = json.loads(ref.read_text()) if ref.exists() else None; checks = out.with_name(out.stem + '-checks.jsonl')
+    bad = False
     for n in (['agave'] if want is None and 'agave' not in names and not o.plant else []) + sorted(names, key=lambda n: n != 'agave'):
         d, files = run(n, dict(RS_AUDIT='1', **(dict(RS_SPOIL=o.plant) if o.plant else {})))
         if o.plant:
-            say('%-27s %s' % (n, 'DID NOT NOTICE the planted mistake' if d['match'] and want in (None, files) else 'noticed it: ' + json.dumps({k: d.get(k) for k in ('rc', 'differ', 'err')})[:900])); continue
+            missed = d['match'] and want in (None, files); bad |= missed
+            say('%-27s %s' % (n, 'DID NOT NOTICE the planted mistake' if missed else 'noticed it: ' + json.dumps({k: d.get(k) for k in ('rc', 'differ', 'err')})[:900])); continue
         if want is None:
             if not d['match']: sys.exit('STOP: agave itself does not reproduce these blocks here: %s' % json.dumps(d)[:1500])
             want = files; ref.write_text(json.dumps(files, indent=0))
-        d['accounts'] = files == want; d['match'] = d['match'] and d['accounts']; d.pop('slots', None)
+        d['accounts'] = files == want; d['match'] = d['match'] and d['accounts']; bad |= not d['match']; d.pop('slots', None)
         with open(checks, 'a') as f: f.write(json.dumps(dict(spec=n, program=sha(Path(o.bin) / all_[n][0]), **d)) + '\n')
         say('check %-27s %s' % (n, 'right: %d transactions, %d bank hashes, %d changed values noticed' % (d['judge']['transactions'], d['judge']['bank_hashes'], d['judge']['changes_noticed']) if d['match'] else 'NOT RIGHT ' + json.dumps({k: d.get(k) for k in ('rc', 'accounts', 'judge', 'differ', 'err')})[:1200]))
+    if bad: sys.exit('STOP: ' + ('a planted mistake was not noticed' if o.plant else 'a contestant is not right, so nothing is timed (RULES.md, line 30)'))
     if o.check or o.plant: return
     # ---- the race
     first = 1 + max([x['round'] for x in old] + [-1]); extra = dict(RS_RECORD='0') if o.nothing_recorded else {}

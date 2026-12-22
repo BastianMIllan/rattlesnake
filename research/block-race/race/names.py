@@ -10,7 +10,9 @@ NAMES = dict(
     ENGP='rattlesnake-engine, nothing else', ENGJ='rattlesnake-engine-jemalloc', OURSJ3='rattlesnake-jemalloc, sigs by agave, no account table',
     # emberdancer's settings on the 64 open blocks
     fix='emberdancer, repaired', off='emberdancer, token code off', fixp='repaired, prefetch', fixt='repaired, tiered code', fixl='repaired, accounts first', fixc='repaired, no conveyor', fixv='repaired, own vault code',
-    STOCKF='agave, lto', STOCKFH='agave, lto, 2 MB pages', ENGF='rattlesnake-engine, lto', TRJF='trjitt, lto', OURSF='rattlesnake, lto')
+    STOCKF='agave, lto', STOCKFH='agave, lto, 2 MB pages', ENGF='rattlesnake-engine, lto', TRJF='trjitt, lto', OURSF='rattlesnake, lto',
+    # Anza's branch parrot/perf, and lean-svm-jit with two limits for its machine code
+    PAR='agave-parrot', PARF='agave-parrot, lto', OLDN='agave-parrot-jit', LEAN4M='lean-svm-jit, 4 MiB', LEAN64M='lean-svm-jit, 64 MiB')
 def long(n):
     """a v at the end means: nothing recorded"""
     return NAMES.get(n) or (NAMES[n[:-1]] + ' (nothing recorded)' if n[:-1] in NAMES and n[-1] == 'v' else n)

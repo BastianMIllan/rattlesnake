@@ -5,6 +5,7 @@
 #
 #   ./setup.sh                      agave agave-next lean-svm-jit trjitt rattlesnake
 #   ./setup.sh agave rattlesnake    only these
+#   ./setup.sh agave-parrot         Agave with Anza's experimental branch parrot/perf of solana-sbpf, measured after the race
 #   ./setup.sh controls             also agave and rattlesnake with Agave's own allocator (jemalloc)
 #
 #   OFFLINE=1   no network: crates from the local cargo cache only, other sources must already be in work/src
@@ -75,6 +76,10 @@ tree(){ # ENGINE : work/ENGINE/patch (changed crates) and work/ENGINE/bank (repl
       clone lean-svm-jit https://github.com/aeyakovenko/lean-svm-jit ec0f91e5554dedd1ac675e524960830e1af5ca2e
       file lean_jit.rs https://raw.githubusercontent.com/aeyakovenko/sbpf/7cab76ec924d43ffaeb3dd5c3e71045959bfbf60/src/lean_jit.rs 5f22dd46abc680d61e952b323ea1f5b160271d6a12d3de1044c6d0c1257e7314
       cp "$WORK/src/lean_jit.rs" "$T/patch/sbpf/src/lean_authors.rs"; patch -s -F0 --no-backup-if-mismatch "$T/patch/sbpf/src/lean_authors.rs" "$E/patches/lean_authors.rs.patch";;
+    agave-parrot) # the branch parrot/perf of solana-sbpf: the files that its Cargo.toml would publish, and the clock of the race
+      clone anza-sbpf https://github.com/anza-xyz/sbpf 927ed7ed277d29e9d920554a37941e318399f49b
+      git -C "$WORK/src/anza-sbpf" archive 927ed7ed277d29e9d920554a37941e318399f49b Cargo.toml LICENSE-APACHE LICENSE-MIT README.md src benches examples tests | tar -x -C "$T/patch/sbpf"
+      patch -s -p1 -F0 --no-backup-if-mismatch -d "$T/patch/sbpf" < "$E/patches/sbpf.patch";;
     trjitt)
       clone trjitt https://github.com/emberian/trjitt 07b430f6ffdf41b4d631d20aa6b7232373addcc5
       git -C "$WORK/src/trjitt" show HEAD:scripts/validator-bench/trjitt_023.rs > "$T/patch/sbpf/src/trjitt_jit.rs"
@@ -95,7 +100,7 @@ tree(){ # ENGINE : work/ENGINE/patch (changed crates) and work/ENGINE/bank (repl
   (cd "$T/patch"; sha256sum -c --quiet "$E/patch.sha256") || die "$e: the patched crates differ from the raced ones"
   (cd "$T/bank"; sha256sum -c --quiet "$E/bank.sha256") || die "$e: the replay program differs from the raced one"
   [ "$(find "$T/patch" -type f | wc -l)" = "$(wc -l < "$E/patch.sha256")" ] || die "$e: a file too many in $T/patch"
-  say "   $(wc -l < "$E/patch.sha256") files of the changed crates and $(wc -l < "$E/bank.sha256") files of the replay program equal the raced ones"
+  say "   $(wc -l < "$E/patch.sha256") files of the changed crates and $(wc -l < "$E/bank.sha256") files of the replay program equal the lists in engines/$e"
   if [ "$RACED" != 1 ]; then patch -s -p1 -F0 --no-backup-if-mismatch -d "$T/bank" < "$HERE/replay/other-machine.patch"; fi
   echo "$mark" > "$T/complete"
 }
@@ -113,7 +118,7 @@ build(){ # TREE FEATURE : compile, copy to bin/TREE
   (cd "$WORK/$1/bank" && cargo build --profile $p --locked "${net[@]}" -j "$JOBS" --target-dir "$WORK/target" --features "$2")
   cp "$WORK/target/$p/ceiling-bank" "$BIN/$1.new"; mv "$BIN/$1.new" "$BIN/$1"; say "   $BIN/$1"
 }
-library(){ # libleansvm_jit.so of trjitt, built as for the race: Lean 4.36.0 and four repaired proofs (the authors name 4.37.0-rc2)
+library(){ # libleansvm_jit.so of trjitt, built as for the race: Lean 4.36.0 and six repaired proofs in four files (the author names 4.37.0-rc2)
   local s="$WORK/src/trjitt" p="$HERE/engines/trjitt/lean-4.36-proof-repairs.patch"
   if [ -n "${TRJITT_LIB:-}" ]; then cp "$TRJITT_LIB" "$BIN/libleansvm_jit.so"; return; fi
   if [ -f "$BIN/libleansvm_jit.so" ]; then return; fi

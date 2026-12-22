@@ -1,10 +1,12 @@
 # The two learned files
 
+The files are older than the name Fang: `rattlesnake` is Fang, and `rattlesnake-engine` is its compiler alone.
+
 rattlesnake can read two small files with facts about programs that it has seen before. They change the order and the shape of the machine code, never
-a result: every check stays in the code, whatever the files say. The contestants with `-nofiles` in their name run without them and stand in the same table.
+a result: every memory access is still checked, by a joined check or by its own, whatever the files say. The contestants with `-nofiles` in their name run without them and stand in the same table.
 
 Both files were made from **16 blocks only**, slots 483398302 to 483398317. These blocks are not in the race. They lie 800,000 slots before the raced ones, 2.0 days by the clock of the chain.
-They were finished at 03:48 on the day of the race; the download of the raced blocks began at about 07:13.
+They were finished at 03:48 on the day of the race. The raced blocks came onto our disk later: the first of the 128 at 05:47, the others from 07:08 on.
 
 | file | content | size | SHA-256 |
 |---|---|---|---|

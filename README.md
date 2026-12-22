@@ -14,9 +14,11 @@ millions of runs with no difference. On every program we benchmark, the proved i
 also faster than Agave's own interpreter.
 
 **New, and experimental:** [Fang](#fang), a compiler for sBPF programs and faster code around them.
-In a replay of 128 mainnet blocks on one core it was 4.4 times as fast as Agave, its compiler alone
-1.7 times. It is tested, not proved yet. The first piece of a proof is finished, about its [memory
-check](fang/memory).
+In a replay of 128 mainnet blocks on one core, with all programs compiled before the clock and the
+same small memory allocator for both, it was 4.4 times as fast as Agave, its compiler alone 1.7
+times. With Agave's own allocator and signature checks in both, and without our account table, it
+was 2.2 times. It is tested, not proved yet. The first piece of a proof is finished, about its
+[memory check](fang/memory). [The results page](https://rattlesnake.codes/race).
 
 ## The theorem
 
@@ -121,7 +123,7 @@ code and the settings were fixed before we replayed these blocks for the first t
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/block-race-dark.svg">
-  <img src=".github/block-race-light.svg" width="860" alt="Seconds for the transactions of 128 mainnet blocks on one core. Agave 4.5.1: 6.66. solana-sbpf 0.32.0: 5.59. lean-svm-jit: 5.37. trjitt: 4.77. Fang, compiler only: 3.91. Fang: 1.51.">
+  <img src=".github/block-race-light.svg" width="860" alt="Seconds for the transactions of 128 mainnet blocks on one core. Agave 4.5.1: 6.66. solana-sbpf 0.32.0: 5.59. lean-svm-jit (lazy mode, our adapter): 5.37. trjitt: 4.77. Fang, compiler only: 3.91. Fang: 1.51. All programs were compiled before the clock, with the same small memory allocator for all. With Agave's allocator and signature checks in both and without our account table Fang was 2.2 times as fast as Agave. Fang is experimental and not proved.">
 </picture>
 
 Fang was 4.38 times as fast as Agave (median of 10 rounds, 95 % interval 3.90 to 4.54), its
@@ -129,10 +131,12 @@ compiler alone 1.69 times. Every result we compared matched the chain: status, f
 logs, balances and the bank hash of every block. What the numbers mean:
 
 - The clock covers signature checks, loading, execution and commit. The accounts were in memory
-  and all programs were compiled before. It is not a whole validator.
+  and all programs were compiled before (lean-svm-jit compiled some code again inside the clock).
+  It is not a whole validator.
 - With Agave's own memory allocator in both, Fang was 3.7 times as fast. With Agave's own
   signature checks in both, it was 2.8 times. Without our account table, which cannot run in a
-  validator yet, it was 3.5 times. With all three at once, it was 2.2 times.
+  validator yet, it was 3.5 times. With all three at once, it was 2.2 times (95 % interval 1.5 to
+  2.4).
 - Fang used two small files with facts about programs, learned from 16 older blocks. Without them
   it was 4.1 times as fast.
 - Much of the gain comes from the work around the compiler. Agave could adopt most of that, but

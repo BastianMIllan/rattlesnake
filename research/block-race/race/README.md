@@ -5,7 +5,7 @@ The files are older than the name Fang: `rattlesnake` is Fang, and `rattlesnake-
 | file | what it is |
 |---|---|
 | `race.py` | runs the contestants in turn and writes one line per run |
-| `table.py` | makes the table from these lines |
+| `table.py` | makes the table from these lines; several series can go into one table |
 | `facts.py` | the other numbers of our texts, from the same lines: time by part, round by round, other ways to count |
 | `names.py` | the short labels in our result lines and what they mean |
 | `contestants.txt` | the contestants with their settings, as they were frozen before the race, and at the end the controls |
@@ -79,19 +79,20 @@ run, 0.3 to 12.5 processors of 32 worked for somebody else (`foreign` in every l
   groups of four consecutive blocks (one leader's turn) again and again. It says how much the result depends on which blocks were taken.
 - The ratio is not the quotient of the two medians in milliseconds, so the two can differ a little.
 - `table.py` rounds once. The frozen one (`../original/table.py`) rounded to three digits and then to two, so in `../results/final.txt` a last digit can be off by one: the 1.3946 of trjitt is 1.40 there.
-- No run was dropped. A run that is not right is shown as such in the column "right".
+- No run was dropped. A run that is not right is counted in the column "right", and its contestant gets no figures. If a check fails, `race.py` ends with an error and times nothing.
 
 ## The settings in `contestants.txt`
 
 All contestants: `RS_TIGHT=1` replays the transactions of a block one after the other in block order. `RS_CHUNK=16` checks the signatures of 16
-transactions and then runs these 16, so that a transaction is still in the caches when it runs.
+transactions and then runs these 16, so that a transaction is still in the caches when it runs. Every transaction is a batch of its own, for all contestants.
 
 | contestant | setting | meaning |
 |---|---|---|
 | `lean-svm-jit` | `SBPF_JIT_BACKEND=lean-lazy` | functions are compiled when they are called for the first time |
-| | `RS_WARM=1` | right before the clock of a block, all its transactions are executed once without effect, so that everything is compiled and in the caches. Only this contestant gets it |
+| | `RS_WARM=1` | right before the clock of a block, all its transactions are executed once without effect, so that their code is compiled and in the caches. One large program does not fit into its space and is compiled [again inside the clock](../engines/README.md#the-other-projects). Only this contestant gets it |
 | | `LEAN_FILL=64/0/1/1/1` | how our adapter fills the engine's table of memory regions; chosen on open blocks |
 | `trjitt` | `TRJITT_OPT_PRESET=full`, `TRJITT_ABI=host` | its strongest preset; `host` was a little faster here than `elf` |
+| `agave-parrot`, `agave-parrot-jit` | `PAR_ENGINE`, `PAR_NOOP`, `PAR_BLIND` | after the race: [`../engines/README.md`](../engines/README.md#the-branch-parrotperf) |
 
 rattlesnake's settings are sums of bits. Without them its program runs Agave's own code. Each bit is described at the top of the file named here
 (paths inside `engines/rattlesnake/files` or, for changed crates, in the patches).
@@ -121,6 +122,8 @@ and the other engines 1,080 to 1,135 ms. With Agave's time for that part its res
 **What only rattlesnake got.** `RS_HUGETEXT=1` is set for `rattlesnake` and `rattlesnake-nofiles` only. The replay program of the others has the same switch,
 and it was off. In a short series after the race (4 rounds, same blocks, `results/after-the-race/pages.txt`) Agave with it was
 1.05 times as fast as without [0.93, 1.10], and rattlesnake without it was still 4.12 times as fast as Agave without it [3.37, 4.34].
+The compiled sBPF programs of `rattlesnake` and `rattlesnake-engine` lie on 2 MB pages too (32768 in `RS_OPT`). `trjitt` asks Linux for the same and got it for 740 of its 1,143 MB (the last two numbers of `cs` in the line
+`f-TRJ` of `results/checks.jsonl`). The compilers of solana-sbpf and lean-svm-jit do not ask. We did not measure what this brings.
 
 **What would not run in a validator.** `RSX_FLAT` has a short way for a transaction that is loaded, executed and committed alone (`flat_batch`). It is taken only
 if nobody asks for a callback between execution and commit. Agave's validator does (`execute_batch` in `transaction_execution.rs`), the replay program here does not,

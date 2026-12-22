@@ -10,17 +10,22 @@
 #
 # The result is blocks/SLOT, SLOT being the slot of the snapshot. It takes about 130 GB of traffic, because the whole snapshot is read once (it is not
 # stored), and about 12 MB of disk per block. The snapshots stay on the server for a few days only. An interrupted fetch goes on where it stopped.
-# Needs curl, python3 with the package "cryptography", and libzstd.so.1; "raced" needs only curl, tar and xz. PARTS=N: how many pieces are read at the same time (default 6).
+# Servers: snapshots.vx.tools (snapshot), files.old-faithful.net (blocks), api.mainnet-beta.solana.com (public RPC). They belong to others: please fetch a window once and keep it.
+# A window with a skipped slot or the end of an epoch in it cannot be taken. If the script stops for that reason, take another FILE or a smaller COUNT.
+# Needs curl, python3 with the package "cryptography", and libzstd.so.1; "raced" needs only curl, sha256sum, tar and xz. PARTS=N: how many pieces are read at the same time (default 6).
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); C=(python3 -B "$HERE/collect.py")
 RACED_URL=${RACED_URL:-} # address of raced-window.tar.xz (see README.md in this folder); empty as long as the file is not published
+RACED_SHA=6d851581bfb19149227bc0f4de76990d50b5348d7c75aeec9e45b80ed91cd27d # its SHA-256, compared before it is unpacked
 [ "${1:-}" = raced ] || python3 -c 'import cryptography, ctypes; ctypes.CDLL("libzstd.so.1")' || { echo "STOP: python3 needs the package cryptography, and libzstd.so.1 has to be installed"; exit 1; }
 case "${1:-list}" in
   list) "${C[@]}" check --go --out "$HERE"; echo "USABLE: blocks/fetch.sh can fetch it now. no: the server has deleted the snapshot (HTTP 404), or the block archive of its epoch is not there yet"; exit;;
   raced)
     [ -n "$RACED_URL" ] || { echo "STOP: the packed file of the raced window is not in this repository, see blocks/README.md. To fetch another window: blocks/fetch.sh newest"; exit 1; }
-    mkdir -p "$HERE/484198446"; curl -fL --retry 3 "$RACED_URL" | tar -xJf - -C "$HERE/484198446"
-    cd "$HERE/484198446" && sha256sum -c --quiet "$HERE/raced-window.sha256" && echo "all files are those of the race: $HERE/484198446"; exit;;
+    D="$HERE/484198446"; P="$D/raced-window.tar.xz.part"; mkdir -p "$D"; curl -fL --retry 3 -o "$P" "$RACED_URL" || { rm -f "$P"; echo "STOP: no file from $RACED_URL"; exit 1; }
+    [ "$(sha256sum < "$P")" = "$RACED_SHA  -" ] || { rm -f "$P"; echo "STOP: this is not the packed file of the race, its SHA-256 is another one. Nothing was unpacked"; exit 1; }
+    tar -xJf "$P" -C "$D"; rm -f "$P"
+    cd "$D" && sha256sum -c --quiet "$HERE/raced-window.sha256" && echo "all files are those of the race: $D"; exit;;
   newest)
     L=$("${C[@]}" check --go --out "$HERE"); echo "$L"; N=$(awk '$1=="USABLE" && n=="" {n=$NF} END {print n}' <<< "$L"); [ -n "$N" ] || { echo "STOP: no usable snapshot right now, try again tomorrow"; exit 1; };;
   *) N=$1;;
