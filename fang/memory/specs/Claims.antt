@@ -1,0 +1,239 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is proved: `CheckRight`, `LoadRight` and `StoreRight`. The proofs are in lemmas/Theorems.antt.
+--
+-- How to read this file, if you have never seen AnTT:
+--
+--   (x : A) → B       for every x in A, B holds
+--   A → B             if A holds, then B holds
+--   (x : A) × B       there is an x in A for which B holds
+--   A × B,  A ⊎ B     A and B,  A or B
+--   a ≡ b             a and b are equal
+--   A → ⊥             A does not hold
+--   record            several facts that all hold, each with a name
+--   ℕ, ℤ              natural numbers and integers, without a largest one; `%` is the remainder
+--   λ last. P         P, as a property of the state `last`
+--
+-- In a claim, everything before `Reaches` is a premise. The property behind it says where the thread
+-- ends and what has changed.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembly_theory.specs.Follows use HasBytes, IsVersion3
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.machine.specs.Sizes use width as bits_of
+from Rattle.memory.specs.Code use
+    Source, check, class_of, constant, count_of, held, load_from, machine_code, place, rdi, store_to,
+    to_last
+from Rattle.memory.specs.Memory use
+    CanRead, CanWrite, Covers, Holds, Homes, TablesRight, guess_for, limit, row_of_guess, word
+from Rattle.memory.specs.Reaches use Reaches
+from Rattle.vm.specs.Spec use load, reg as guest_reg, sext, store, width
+from Rattle.vm.types use Insn, Region, Running, State
+from Rattle.x64.specs.Places use imm_val, imm_width
+from Rattle.x64.specs.Valid use FitImm
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from RattleLemmas.Widths use FitsSigned, of_ℤ, w32, w64
+from RattleLemmas.Words use displace, low_part
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.State.Regs use Gpr-ofNumber
+from native.List use length, set
+from std.Bool use Bool, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## The state of the processor
+
+-- What general register number n holds, and the address of the next instruction.
+abbrev pub general : Cpu Real → ℕ → ℕ
+general cpu n = toNat (Table.get cpu.registers.gpr (Gpr-ofNumber n))
+
+abbrev pub rip : Cpu Real → ℕ
+rip cpu = toNat cpu.registers.rip
+
+-- All general registers have kept their numbers, but maybe those that `but` names.
+abbrev pub Kept : (but : ℕ → Type 0) (before after : Cpu Real) → Type 0
+Kept but before after = (n : ℕ) → n < 16 → (but n → ⊥) → general after n ≡ general before n
+
+-- The row that the guess for an address names.
+abbrev pub row_for : Cpu Real → (address : ℕ) → ℕ
+row_for cpu address = row_of_guess cpu.bytes (general cpu rdi) (guess_for address)
+
+-- The row refuses the `count` bytes from address `a` on: its limit is not above the byte that the check
+-- compares, counted from where the row begins.
+abbrev pub Refuses : (bytes : ℕ → ℕ) (row : ℕ) (writes : Bool) (a count : ℕ) → Type 0
+Refuses bytes row writes a count =
+    word bytes (row + limit writes (class_of count))
+    ≤ (a + 2 ^ 64 - word bytes row) % 2 ^ 64 + to_last count
+
+-- ## Premises
+
+-- The memory and the tables are right when the thread comes to the check. To see to this is the task of
+-- all code that fills or changes the tables, and it is not proved. Most of it is Rust code. But machine
+-- code writes new guesses on the cold path, and it lets stores into one more stack frame when a program
+-- goes one call deeper than before.
+pub record Ready (cpu : Cpu Real) (mem : List Region) (homes : Homes) (own readable : ℕ → Bool)
+    : Type 0 where
+  pub are_bytes : (address : ℕ) → cpu.bytes address < 256
+  pub holds : Holds mem homes own cpu.bytes
+  pub tables : TablesRight mem homes own readable cpu.bytes (general cpu rdi)
+
+-- The numbers in the check: `count` bytes from `base + first` on, with the cold path `gap` bytes behind
+-- the check.
+pub record IsCheck (base : ℕ) (first : ℤ) (count gap : ℕ) : Type 0 where
+  pub is_real : base < 16
+  -- The check needs r10 and r11 for itself.
+  pub is_kept : (base ≡ 10 → ⊥) × (base ≡ 11 → ⊥)
+  pub disp_fits : FitsSigned w32 first
+  pub count_fits : (0 < count) × (count ≤ 256)
+  pub gap_fits : gap + 32 < 2 ^ 31
+
+-- The numbers in the load or store: `size` bytes from `base + disp` on. The check may be for more
+-- bytes, since one check often serves several accesses. This access begins `skip` bytes behind the
+-- first byte of the check and ends inside of it.
+pub record IsWithin (base : ℕ) (first disp : ℤ) (count size : ℕ) : Type 0 where
+  -- x86-64 can't add rsp as the second register of an address.
+  pub not_rsp : base ≡ 4 → ⊥
+  pub disp_fits : FitsSigned w32 disp
+  pub skip : ℕ
+  pub is_behind : disp ≡ first +ℤ pos skip
+  pub to_end : skip + size ≤ count
+
+-- What a store may write: a register that the check does not change, or a constant that fits.
+abbrev pub IsSource : Source → Type 0
+IsSource (held from) = (from < 16) × (from ≡ 10 → ⊥) × (from ≡ 11 → ⊥)
+IsSource (constant c) = FitImm c
+
+-- The source has the low bytes of `v`, as many as the store writes.
+abbrev pub Gives : Cpu Real → X.Width → (from : Source) → (v : ℕ) → Type 0
+Gives cpu _ (held from) v = general cpu from ≡ v
+Gives _ w (constant c) v = (imm_width c ≡ bits_of w) × (imm_val c ≡ low_part (bits_of w) v)
+
+-- The program's instruction `i` in the program's state `s` is this access: the same memory, the same
+-- number in the register with the address, the same offset, the same number of bytes. `source` is the
+-- program's register with the address.
+pub record SameAccess (cpu : Cpu Real) (mem : List Region) (base : ℕ) (disp : ℤ) (size : ℕ)
+    (s : State) (i : Insn) (source : ℕ) : Type 0 where
+  pub same_memory : s.mem ≡ mem
+  pub same_base : guest_reg s source ≡ general cpu base
+  pub same_offset : sext 16 i.off ≡ of_ℤ w64 disp
+  pub same_width : width i.opc ≡ size
+
+-- ## The claims
+
+-- The check alone. The bytes `machine_code (check ..)` are at address `start`, and the thread is in
+-- front of them. It comes to one of two places:
+--
+-- - Behind the check, only if one region of the guest has all `count` bytes and allows the access. r11
+--   has the distance from this region's guest addresses to its host addresses.
+-- - The cold path, only if the row that the guess names refuses the bytes. r10 names this row, and the
+--   address can be found again from r11.
+--
+-- The check changes no memory and no general register but r10 and r11. (It does change the flags.) Of
+-- the engine's data it reads only guesses and rows: the claim holds for each `readable`, so also for
+-- the one that allows nothing else.
+abbrev pub CheckRight : Type 0
+CheckRight =
+    (base : ℕ) (first : ℤ) (count : ℕ) (writes : Bool) (gap : ℕ)
+    → IsCheck base first count gap
+    → (host : Host) (image : Image) (start : ℕ) (own readable writable : ℕ → Bool) (cpu : Cpu Real)
+      (mem : List Region) (homes : Homes)
+    → IsVersion3 host
+    → HasBytes image start (machine_code (check base first count writes gap))
+    → let end = start + length (machine_code (check base first count writes gap)) in
+      let a = displace (general cpu base) first in
+      end + gap < 2 ^ 47
+    → rip cpu ≡ start
+    → Ready cpu mem homes own readable
+    → Reaches host image (plain readable writable)
+        (λ last.
+          (last.bytes ≡ cpu.bytes)
+          × Kept (λ n. (n ≡ 10) ⊎ (n ≡ 11)) cpu last
+          × ((rip last ≡ end) × Covers mem homes writes a count (general last 11)
+            ⊎ (rip last ≡ end + gap)
+              × Refuses cpu.bytes (row_for cpu a) writes a count
+              × ((general cpu rdi + general last 10) % 2 ^ 64 ≡ row_for cpu a)
+              × ((general last 11 + (2 ^ 64 - to_last count) + word cpu.bytes (row_for cpu a))
+                    % 2 ^ 64
+                ≡ a)))
+        cpu
+
+-- The check with a load right behind it. The thread comes behind the load, and then the specification
+-- says that the program's load goes on with the number that the register `to` has now. Or it comes to
+-- the cold path, only if the row refuses the bytes of the check. Memory never changes.
+abbrev pub LoadRight : Type 0
+LoadRight =
+    (w : X.Width) (to base : ℕ) (first disp : ℤ) (count : ℕ) (writes : Bool) (gap : ℕ)
+    → to < 16
+    → IsCheck base first count gap
+    → IsWithin base first disp count (count_of w)
+    → (host : Host) (image : Image) (start : ℕ) (own readable writable : ℕ → Bool) (cpu : Cpu Real)
+      (mem : List Region) (homes : Homes) (s : State) (i : Insn)
+    → IsVersion3 host
+    → let test = machine_code (check base first count writes gap) in
+      let access = machine_code [ load_from w to (place base disp) ] in
+      HasBytes image start (test ++ access)
+    -- The cold path does not begin inside the load.
+    → length access ≤ gap
+    → start + length test + gap < 2 ^ 47
+    → rip cpu ≡ start
+    → Ready cpu mem homes own readable
+    → CanRead mem homes readable
+    → SameAccess cpu mem base disp (count_of w) s i i.src
+    → Reaches host image (plain readable writable)
+        (λ last.
+          (last.bytes ≡ cpu.bytes)
+          × ((rip last ≡ start + length test + length access)
+              × Kept (λ n. (n ≡ 10) ⊎ (n ≡ 11) ⊎ (n ≡ to)) cpu last
+              × (load i s
+                ≡ Running (record s { regs = set s.regs i.dst (general last to); pc = suc s.pc }))
+            ⊎ (rip last ≡ start + length test + gap)
+              × Kept (λ n. (n ≡ 10) ⊎ (n ≡ 11)) cpu last
+              × (let a = displace (general cpu base) first in
+                Refuses cpu.bytes (row_for cpu a) writes a count)))
+        cpu
+
+-- The check with a store right behind it. The thread comes behind the store, and then the specification
+-- says that the program's store goes on with the memory `left`, the host has just this memory, and the
+-- tables are still right. The engine's own bytes have not changed. The claim holds for each `own` that
+-- has the tables and no byte of a region, so also for the one that has every other byte of the process.
+-- Or the thread comes to the cold path, only if the row refuses the bytes of the check, and memory has
+-- not changed.
+abbrev pub StoreRight : Type 0
+StoreRight =
+    (w : X.Width) (from : Source) (base : ℕ) (first disp : ℤ) (count gap : ℕ)
+    → IsSource from
+    → IsCheck base first count gap
+    → IsWithin base first disp count (count_of w)
+    → (host : Host) (image : Image) (start : ℕ) (own readable writable : ℕ → Bool) (cpu : Cpu Real)
+      (mem : List Region) (homes : Homes) (v : ℕ) (s : State) (i : Insn)
+    → IsVersion3 host
+    → Gives cpu w from v
+    → let test = machine_code (check base first count true gap) in
+      let access = machine_code [ store_to w from (place base disp) ] in
+      HasBytes image start (test ++ access)
+    -- The cold path does not begin inside the store.
+    → length access ≤ gap
+    → start + length test + gap < 2 ^ 47
+    → rip cpu ≡ start
+    → Ready cpu mem homes own readable
+    → CanWrite mem homes writable
+    → SameAccess cpu mem base disp (count_of w) s i i.dst
+    → Reaches host image (plain readable writable)
+        (λ last.
+          Kept (λ n. (n ≡ 10) ⊎ (n ≡ 11)) cpu last
+          × ((rip last ≡ start + length test + length access)
+              × ((left : List Region)
+                × (store i v s ≡ Running (record s { mem = left; pc = suc s.pc }))
+                × Holds left homes own last.bytes
+                × TablesRight left homes own readable last.bytes (general cpu rdi)
+                × ((address : ℕ) → own address ≡ true → last.bytes address ≡ cpu.bytes address))
+            ⊎ (rip last ≡ start + length test + gap)
+              × (last.bytes ≡ cpu.bytes)
+              × (let a = displace (general cpu base) first in
+                Refuses cpu.bytes (row_for cpu a) true a count)))
+        cpu

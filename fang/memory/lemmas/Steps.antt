@@ -1,0 +1,186 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One step for each kind of instruction in the check. Each rule gives the facts that the next step
+-- needs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembly_theory.specs.Follows use HasBytes
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.memory.specs.Code use jump_over, machine_code
+from Rattle.memory.specs.Lemmas.Walks use Walks, goes, permitted
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.parts.specs.Spells use Encodable, bytes_of
+from Rattle.parts.specs.Table use Fit
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use Flags, holds
+from Rattle.x64.specs.State use Core, State, address
+from Rattle.x86_processor.specs.Instruction use Host, is_code
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_allows, permissions
+use Rattle.x86_processor.specs.Lemmas.Execute
+from Rattle.x86_processor.specs.Lemmas.Execute use CanRun, HasInst, is_special
+from RattleFunction.Processor use Image, plain
+from RattleLemmas.Memory use Permission, allowed, can_read, update
+from RattleLemmas.Processor use at
+from native.Bool use eqb, ltb
+from native.List use get_or-append, get_or-append_right, length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+pub by_bool : {P : Type 0} (b : Bool) → (b ≡ true → P) → (b ≡ false → P) → P
+by_bool true if_true _ = if_true refl
+by_bool false _ if_false = if_false refl
+
+-- ## The code that is left
+
+-- From `pc` on there is `code`, which ends at `end`.
+pub record Left (image : Image) (pc : ℕ) (code : List X.Inst) (end : ℕ) : Type 0 where
+  pub has : HasBytes image pc (machine_code code)
+  pub ends : pc + length (machine_code code) ≡ end
+
+pub split : {image : Image} {pc : ℕ} (xs ys : List ℕ)
+    → HasBytes image pc (xs ++ ys)
+    → HasBytes image pc xs × HasBytes image (pc + length xs) ys
+split {pc} xs ys has =
+    let total : length (xs ++ ys) ≡ length xs + length ys = length-append xs ys in
+    (record {
+      each =
+          λ j inside. rw (get_or-append xs ys 0 j inside) at (has.each j (omega (total, inside)));
+      is_low = omega (total, has.is_low);
+    },
+      record {
+        each = λ j inside.
+            let place : pc + (length xs + j) ≡ pc + length xs + j = omega in
+            let index : length xs + j - length xs ≡ j = omega in
+            rw (get_or-append_right xs ys 0 (length xs + j) omega, index, place) at
+              (has.each (length xs + j) (omega (total, inside)));
+        is_low = omega (total, has.is_low);
+      })
+
+-- What has to be known of an instruction besides its bytes.
+pub record CanStep (host : Host) (i : X.Inst) : Type 0 where
+  pub fit : Fit i
+  pub real : Encodable i
+  pub can_run : CanRun host i
+  pub is_simple : is_special i ≡ false
+
+placed : {host : Host} {image : Image} {pc : ℕ} (i : X.Inst)
+    → HasBytes image pc (bytes_of i)
+    → CanStep host i
+    → HasInst host image pc i (pc + length (bytes_of i))
+placed i has ready = record {
+  bytes = bytes_of i;
+  in_image = has.each;
+  ends = (refl, has.is_low);
+  encodes = ((encodes i ready.fit ready.real).0, record { fit = ready.fit; real = ready.real });
+  can_run = ready.can_run;
+  is_simple = ready.is_simple;
+}
+
+-- ## Rights
+
+pub may_read : (image : Image) (readable writable : ℕ → Bool) (count address : ℕ)
+    → ((k : ℕ) → k < count → readable (address + k) ≡ true)
+    → allowed can_read (permissions image (plain readable writable)) count address ≡ true
+unfolding allowed
+may_read _ _ _ zero _ _ = refl
+may_read image readable writable (suc count) address each =
+    let here : address + 0 ≡ address = omega in
+    let can : readable address ≡ true = rw here at (each 0 omega) in
+    let first : can_read (permissions image (plain readable writable) address) ≡ true =
+      (permission_allows (writable address) (is_code image address) (readable address)).0
+      ∙ grind_qf only can in
+    rw first (
+      may_read image readable writable count (suc address) λ k inside.
+        let same : suc address + k ≡ address + suc k = omega in rw same (each (suc k) omega))
+
+-- ## Rules
+
+-- One register has a new value. The rest is as before, but maybe the flags.
+pub record Wrote (before after : Core) (d v : ℕ) : Type 0 where
+  pub new : after.gpr d ≡ v
+  pub old : (n : ℕ) → eqb n d ≡ false → after.gpr n ≡ before.gpr n
+  pub mem : after.mem ≡ before.mem
+
+mod _ {host : Host} {image : Image} {readable writable : ℕ → Bool} {Goal : Core → ℕ → Type 0} where
+  abbrev pub perm : ℕ → Permission
+  perm = permissions image (plain readable writable)
+
+  abbrev pub given : Core → Core
+  given = permitted image readable writable
+
+  abbrev pub Goes : Core → ℕ → Type 0
+  Goes = Walks host image readable writable Goal
+
+  pub step : {core : Core} {pc end : ℕ} (i : X.Inst) {after : State} {rest : List X.Inst}
+      → Left image pc (i ∷ rest) end
+      → CanStep host i
+      → exec i (pc + length (bytes_of i)) (given core) ≡ some after
+      → (Left image (pc + length (bytes_of i)) rest end → Goes after.core after.pc)
+      → Goes core pc
+  step i {rest} left ready ran then =
+      let parts = split (bytes_of i) (machine_code rest) left.has in
+      goes (placed i parts.0 ready) ran (
+        then (record {
+          has = parts.1;
+          ends = omega (left.ends, length-append (bytes_of i) (machine_code rest));
+        }))
+
+  -- An instruction that writes register `d`, and flags perhaps.
+  pub writes :
+      {core : Core} {pc end : ℕ} (i : X.Inst) (d v : ℕ) (flags : Flags) {rest : List X.Inst}
+      → Left image pc (i ∷ rest) end
+      → CanStep host i
+      → ((next : ℕ)
+          → exec i next (given core)
+            ≡ some (at next (record (given core) { gpr = update core.gpr d v; flags = flags })))
+      → ((new : Core) (to : ℕ)
+          → Wrote core new d v
+          → new.flags ≡ flags
+          → Left image to rest end
+          → Goes new to)
+      → Goes core pc
+  unfolding update
+  writes i d v flags left ready ran then = step i left ready (ran _) (
+      then _ _
+        (record {
+          new = let same : eqb d d ≡ true = grind_qf in rw same refl;
+          old = λ n other. rw other refl;
+          mem = refl;
+        })
+        refl)
+
+  -- A jump to `gap` bytes behind the end.
+  pub jumps : {core : Core} {pc end : ℕ} (c : X.Cond) (gap : ℕ) (way : Bool) {rest : List X.Inst}
+      → Left image pc (jump_over c (length (machine_code rest) + gap) ∷ rest) end
+      → length (machine_code rest) + gap < 2 ^ 31
+      → end + gap < 2 ^ 47
+      → holds c core.flags ≡ some way
+      → (way ≡ true → Goes (given core) (end + gap))
+      → (way ≡ false → (to : ℕ) → Left image to rest end → Goes (given core) to)
+      → Goes core pc
+  unfolding exec
+  jumps {core} {pc} {end} c gap way {rest} left near low test taken falls = by_way way refl
+    where
+      i : X.Inst
+      i = jump_over c (length (machine_code rest) + gap)
+
+      ready : CanStep host i
+      ready = record {
+        fit = record { fits = near };
+        real = tt;
+        can_run = Execute.runs_baseline host i refl refl;
+        is_simple = refl;
+      }
+
+      by_way : (it : Bool) → way ≡ it → Goes core pc
+      by_way true goes_there =
+          let parts = split (bytes_of i) (machine_code rest) left.has in
+          let target : (pc + length (bytes_of i) + (length (machine_code rest) + gap)) % 2 ^ 64
+              ≡ end + gap =
+            omega (left.ends, length-append (bytes_of i) (machine_code rest), low) in
+          let is_low : ltb (end + gap) (2 ^ 47) ≡ true = grind_qf only low in
+          step i left ready (rw (test, goes_there, target, is_low) refl) λ _. taken goes_there
+      by_way false stays = step i left ready (rw (test, stays) refl) (falls stays _)

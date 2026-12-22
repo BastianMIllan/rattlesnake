@@ -1,0 +1,137 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine code: the check, and the load or store behind it.
+--
+-- For a load of 8 bytes at rsi + 16 into rax it is
+--
+--   lea    r11, [rsi + 16]              the address; `mov r11, rsi` if the number is 0
+--   rorx   r10, r11, 13                 the number of its guess ..
+--   and    r10d, 0x3fffff               .. which has 22 bits
+--   movsxd r10, [rdi + r10*4 + 124]     the guess: where the row is, counted from rdi
+--   sub    r11, [rdi + r10]             the address, counted from where the row begins
+--   cmp    r11, [rdi + r10 + 32]        is it below the limit for loads of 8 bytes?
+--   jae    cold                         no: take the cold path
+--   mov    r11, [rdi + r10 + 8]         yes: r11 = the distance from guest to host addresses
+--
+--   mov    rax, [r11 + rsi + 16]        the load
+--
+-- A check of 1, 4 or 8 bytes has these eight instructions. Any other check is made for the last of its
+-- bytes, with two more instructions behind `sub`: `add r11, count - 1` and `jb cold`.
+--
+-- The instructions are those of Rattle's list, `X`. `bytes_of` gives the bytes of one of them. A
+-- register is a number, as in the machine code: 4 is rsp, 6 is rsi, 7 is rdi, 10 is r10 and 11 is r11.
+-- `disp` is the number that is added to a register in an address.
+
+from Prim.Native.Nat use zero, ℕ, ◌+◌, ◌-◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.machine.specs.Sizes use width as bits_of
+from Rattle.memory.specs.Memory use GUESSES, limit
+from Rattle.parts.specs.Spells use bytes_of
+from RattleIntegers.Integer use pos, ℤ
+from RattleLemmas.Widths use bytes
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ## Parts
+
+abbrev pub reg : ℕ → X.Reg
+reg n = record { n = n }
+
+-- The register with the address of the engine's state block.
+abbrev pub rdi : ℕ
+rdi = 7
+
+abbrev pub op : X.Op → X.Inst
+op it = X.Inst.Op X.Coding.Plain it
+
+abbrev pub machine_code : List X.Inst → List ℕ
+machine_code [] = []
+machine_code (it ∷ rest) = bytes_of it ++ machine_code rest
+
+-- Which limit a check uses: 0 is the one for 1 byte, 1 for 4 bytes, 2 for 8 bytes.
+abbrev pub class_of : (count : ℕ) → ℕ
+class_of count = cond (eqb count 4) 1 (cond (eqb count 8) 2 0)
+
+-- What a check adds to come to the byte that it compares.
+abbrev pub to_last : (count : ℕ) → ℕ
+to_last count = cond (eqb count 4) 0 (cond (eqb count 8) 0 (count - 1))
+
+-- [rdi + r10 + disp], a number in the row that r10 names
+abbrev pub field : (disp : ℕ) → X.Rm
+field disp = X.Rm.Mem (X.Mem.Indexed (reg rdi) (reg 10) X.Scale.X1 (pos disp))
+
+-- A jump over the next `by` bytes.
+abbrev pub jump_over : X.Cond → ℕ → X.Inst
+jump_over c by = X.Inst.Jcc c (X.Rel.Near (pos by))
+
+-- ## The check
+
+-- mov r11, base       or  lea r11, [base + disp]
+abbrev pub span_start : (base : ℕ) (disp : ℤ) → X.Inst
+span_start base (pos zero) = op (X.Op.Mov X.Size.S64 (reg 11) (X.Rm.Reg (reg base)))
+span_start base disp = op (X.Op.Lea X.Size.S64 (reg 11) (X.Mem.Base (reg base) disp))
+
+-- rorx, and, movsxd
+abbrev pub guess : List X.Inst
+guess = [
+  op (X.Op.Rorx X.Size.S64 (reg 10) (X.Rm.Reg (reg 11)) 13),
+  op (X.Op.AluImm X.AluOp.And (X.Rm.Reg (reg 10)) (X.Imm.I32 (GUESSES - 1))),
+  op (
+    X.Op.Movsxd (reg 10) (X.Rm.Mem (X.Mem.Indexed (reg rdi) (reg 10) X.Scale.X4 (pos 124)))) ]
+
+-- mov r11, [rdi + r10 + 8]
+abbrev pub take : List X.Inst
+take = [ op (X.Op.Mov X.Size.S64 (reg 11) (field 8)) ]
+
+-- cmp, jae, mov. The cold path begins `gap` bytes behind the check.
+abbrev pub compare : (count : ℕ) (writes : Bool) (gap : ℕ) → List X.Inst
+compare count writes gap =
+    op (X.Op.Alu X.AluOp.Cmp X.Width.W64 (reg 11) (field (limit writes (class_of count))))
+    ∷ jump_over X.Cond.Ae (length (machine_code take) + gap)
+    ∷ take
+
+-- add, jb: only in a check that looks at its last byte.
+abbrev pub go_to_last : (count : ℕ) (writes : Bool) (gap : ℕ) → List X.Inst
+go_to_last count writes gap =
+    cond (eqb (to_last count) 0) []
+      [ op (X.Op.AluImm X.AluOp.Add (X.Rm.Reg (reg 11)) (X.Imm.I64 (pos (to_last count)))),
+        jump_over X.Cond.B (length (machine_code (compare count writes gap)) + gap) ]
+
+-- The whole check of `count` bytes from `base + disp` on, for a load or, with `writes`, for a store.
+abbrev pub check :
+    (base : ℕ) (disp : ℤ) (count : ℕ) (writes : Bool) (gap : ℕ) → List X.Inst
+check base disp count writes gap =
+    span_start base disp
+    ∷ guess
+    ++ op (X.Op.Alu X.AluOp.Sub X.Width.W64 (reg 11) (field 0))
+    ∷ go_to_last count writes gap
+    ++ compare count writes gap
+
+-- ## The load or store
+
+-- [r11 + base + disp]
+abbrev pub place : (base : ℕ) (disp : ℤ) → X.Mem
+place base disp = X.Mem.Indexed (reg 11) (reg base) X.Scale.X1 disp
+
+-- movzx or mov, into the register `to`
+abbrev pub load_from : X.Width → (to : ℕ) → X.Mem → X.Inst
+load_from X.Width.W8 to m = op (X.Op.Movzx X.Narrow.N8 (reg to) (X.Rm.Mem m))
+load_from X.Width.W16 to m = op (X.Op.Movzx X.Narrow.N16 (reg to) (X.Rm.Mem m))
+load_from X.Width.W32 to m = op (X.Op.Mov X.Size.S32 (reg to) (X.Rm.Mem m))
+load_from X.Width.W64 to m = op (X.Op.Mov X.Size.S64 (reg to) (X.Rm.Mem m))
+
+-- What a store writes: a register, or a constant of the program.
+pub data Source : Type 0 where
+  held : ℕ → Source
+  constant : X.Imm → Source
+
+abbrev pub store_to : X.Width → (from : Source) → X.Mem → X.Inst
+store_to w (held from) m = op (X.Op.Store w m (reg from))
+store_to _ (constant c) m = op (X.Op.StoreImm m c)
+
+-- How many bytes a load or store has: 1, 2, 4 or 8.
+abbrev pub count_of : X.Width → ℕ
+count_of w = bytes (bits_of w)

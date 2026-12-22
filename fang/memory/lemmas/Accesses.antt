@@ -1,0 +1,703 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A load or store inside the span of a check, the bytes that the check is for, does what the program's
+-- instruction does.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembly_theory.specs.Follows use HasBytes, IsVersion3
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.machine.specs.Sizes use width as bits_of
+from Rattle.memory.specs.Claims use Gives, IsSource, Kept, general, rip
+from Rattle.memory.specs.Code use
+    Source, constant, count_of, held, load_from, machine_code, op, place, store_to
+from Rattle.memory.specs.Lemmas.Passes use apart, eventually
+from Rattle.memory.specs.Lemmas.Steps use CanStep, by_bool, may_read, step, writes
+from Rattle.memory.specs.Lemmas.Walks use comes, permitted, reaches
+from Rattle.memory.specs.Memory use CanRead, CanWrite, Covers, Holds, Homes, size_of
+from Rattle.memory.specs.Reaches use Reaches
+from Rattle.vm.specs.Spec use
+    addr, find, fits, le_bytes, load, put, reg as guest_reg, region, sext, store, width
+from Rattle.vm.types use Insn, Region, Running, State
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.Places use imm_val, imm_width
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Valid use FitImm
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real, is_code
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_allows, permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use core_of, runs_baseline, shows_its_core
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Processor use at
+from RattleLemmas.Proofs.Memory use load_bytes-lt, store_bytes_inside, store_bytes_outside
+from RattleLemmas.Widths use FitsSigned, bytes, of_ℤ, w32, w64
+from RattleLemmas.Words use displace, low_part
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from native.Nat use div-div-eq-div-mul, mod-eq_of_lt, pow-add
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The statements
+
+-- The same regions with the same sizes and rights, whatever their bytes.
+pub record IsAlike (old new : List Region) : Type 0 where
+  pub as_many : length new ≡ length old
+  pub same_start : (j : ℕ) → (region new j).start ≡ (region old j).start
+  pub same_size : (j : ℕ) → size_of new j ≡ size_of old j
+  pub same_right : (j : ℕ) → (region new j).writable ≡ (region old j).writable
+
+-- The access is the one that instruction `i` of the guest makes in state `s`, inside the `span` bytes
+-- from `a` on that a check has covered.
+pub record IsInside (cpu : Cpu Real) (mem : List Region) (homes : Homes) (writes : Bool)
+    (a span count base : ℕ) (disp : ℤ) (s : State) (i : Insn) (source : ℕ) : Type 0 where
+  pub covers : Covers mem homes writes a span (general cpu 11)
+  pub from_first : a ≤ displace (general cpu base) disp
+  pub to_last : displace (general cpu base) disp + count ≤ a + span
+  pub same_memory : s.mem ≡ mem
+  pub same_base : guest_reg s source ≡ general cpu base
+  pub same_offset : sext 16 i.off ≡ of_ℤ w64 disp
+  pub same_width : width i.opc ≡ count
+
+abbrev pub LoadInside : (w : X.Width) (to base : ℕ) (disp : ℤ) → Type 0
+LoadInside w to base disp =
+    (host : Host) (image : Image) (start : ℕ) (own readable writable : ℕ → Bool) (cpu : Cpu Real)
+    (mem : List Region) (homes : Homes) (writes : Bool) (a span : ℕ) (s : State) (i : Insn)
+    → IsVersion3 host
+    → HasBytes image start (machine_code [ load_from w to (place base disp) ])
+    → rip cpu ≡ start
+    → ((address : ℕ) → cpu.bytes address < 256)
+    → Holds mem homes own cpu.bytes
+    → CanRead mem homes readable
+    → IsInside cpu mem homes writes a span (count_of w) base disp s i i.src
+    → Reaches host image (plain readable writable)
+        (λ last.
+          (rip last ≡ start + length (machine_code [ load_from w to (place base disp) ]))
+          × (last.bytes ≡ cpu.bytes)
+          × Kept (λ n. n ≡ to) cpu last
+          × (load i s
+              ≡ Running (record s { regs = set s.regs i.dst (general last to); pc = suc s.pc })))
+        cpu
+
+abbrev pub StoreInside : (w : X.Width) (from : Source) (base : ℕ) (disp : ℤ) → Type 0
+StoreInside w from base disp =
+    (host : Host) (image : Image) (start : ℕ) (own readable writable : ℕ → Bool) (cpu : Cpu Real)
+    (mem : List Region) (homes : Homes) (a span v : ℕ) (s : State) (i : Insn)
+    → IsVersion3 host
+    → HasBytes image start (machine_code [ store_to w from (place base disp) ])
+    → Gives cpu w from v
+    → rip cpu ≡ start
+    → ((address : ℕ) → cpu.bytes address < 256)
+    → Holds mem homes own cpu.bytes
+    → CanWrite mem homes writable
+    → IsInside cpu mem homes true a span (count_of w) base disp s i i.dst
+    → Reaches host image (plain readable writable)
+        (λ last.
+          (rip last ≡ start + length (machine_code [ store_to w from (place base disp) ]))
+          × Kept (λ _. ⊥) cpu last
+          × ((left : List Region) × (store i v s ≡ Running (record s { mem = left; pc = suc s.pc }))
+              × IsAlike mem left
+              × Holds left homes own last.bytes
+              -- Nothing of the engine's own has changed, so the tables are still right.
+              × ((address : ℕ) → own address ≡ true → last.bytes address ≡ cpu.bytes address)))
+        cpu
+
+-- ## The specification's region
+
+-- `find` picks j when region j fits and none before it does.
+find_at : (m : List Region) (a n j : ℕ)
+    → j < length m
+    → fits (region m j) a n ≡ true
+    → ((i : ℕ) → i < j → fits (region m i) a n ≡ false)
+    → find m a n ≡ j
+find_at [] _ _ _ never _ _ = absurd (grind never)
+find_at (r ∷ rs) a n zero _ hit _ = ap (λ b. cond b 0 (suc (find rs a n))) hit
+find_at (r ∷ rs) a n (suc j) lt hit before =
+    let not_this = before 0 omega in
+    let ih = find_at rs a n j (grind lt) hit λ i is_i. before (suc i) (omega is_i) in
+    ap (λ b. cond b 0 (suc (find rs a n))) not_this ∙ ap suc ih
+
+is_found : {mem : List Region} {homes : Homes} {own : ℕ → Bool} {bytes : ℕ → ℕ} (j a n : ℕ)
+    → Holds mem homes own bytes
+    → j < length mem
+    → 0 < n
+    → (region mem j).start ≤ a
+    → a + n ≤ (region mem j).start + size_of mem j
+    → find mem a n ≡ j
+is_found {mem} j a n holds exists some_byte from to =
+    find_at mem a n j exists (grind_qf only (from, to)) λ i before.
+      by_bool (fits (region mem i) a n)
+        (λ it.
+          let from_i : (region mem i).start ≤ a = grind_qf only it in
+          let to_i : a + n ≤ (region mem i).start + size_of mem i = grind_qf only it in
+          let same =
+            holds.guest_apart i j (a - (region mem i).start) (a - (region mem j).start)
+              (omega (before, exists)) exists (omega (from_i, to_i, some_byte))
+              (omega (from, to, some_byte)) (omega (from_i, from)) in
+          absurd (omega (same, before)))
+        λ not_it. not_it
+
+-- ## Bytes and numbers
+
+same_bytes : (bytes : ℕ → ℕ) (list : List ℕ) (home k n : ℕ)
+    → ((m : ℕ) → m < n → bytes (home + k + m) ≡ get_or list (k + m) 0)
+    → load_bytes bytes n (home + k) ≡ le_bytes list k n
+unfolding load_bytes
+same_bytes _ _ _ _ zero _ = refl
+same_bytes bytes list home k (suc n) each =
+    let at_home : home + k + 0 ≡ home + k = omega in
+    let at_k : k + 0 ≡ k = omega in
+    let here : bytes (home + k) ≡ get_or list k 0 = rw (at_home, at_k) at (each 0 omega) in
+    let next : suc (home + k) ≡ home + suc k = omega in
+    let rest = same_bytes bytes list home (suc k) n λ m inside.
+      let one : home + suc k + m ≡ home + k + suc m = omega in
+      let two : suc k + m ≡ k + suc m = omega in rw (one, two) (each (suc m) (omega inside)) in
+    rw (here, next, rest) refl
+
+digit : (w : X.Width) (v o : ℕ)
+    → o < count_of w
+    → low_part (bits_of w) v / 256 ^ o % 256 ≡ v / 2 ^ (8 * o) % 256
+digit X.Width.W8 v zero _ = omega
+digit X.Width.W8 v (suc o) never = absurd (omega never)
+digit X.Width.W16 v zero _ = omega
+digit X.Width.W16 v (suc zero) _ = omega
+digit X.Width.W16 v (suc (suc o)) never = absurd (omega never)
+digit X.Width.W32 v zero _ = omega
+digit X.Width.W32 v (suc zero) _ = omega
+digit X.Width.W32 v (suc (suc zero)) _ = omega
+digit X.Width.W32 v (suc (suc (suc zero))) _ = omega
+digit X.Width.W32 v (suc (suc (suc (suc o)))) never = absurd (omega never)
+digit X.Width.W64 v zero _ = omega
+digit X.Width.W64 v (suc zero) _ = omega
+digit X.Width.W64 v (suc (suc zero)) _ = omega
+digit X.Width.W64 v (suc (suc (suc zero))) _ = omega
+digit X.Width.W64 v (suc (suc (suc (suc zero)))) _ = omega
+digit X.Width.W64 v (suc (suc (suc (suc (suc zero))))) _ = omega
+digit X.Width.W64 v (suc (suc (suc (suc (suc (suc zero)))))) _ = omega
+digit X.Width.W64 v (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = omega
+digit X.Width.W64 v (suc (suc (suc (suc (suc (suc (suc (suc o)))))))) never = absurd (omega never)
+
+fits_low : (w : X.Width) (v : ℕ) → v < 256 ^ count_of w → low_part (bits_of w) v ≡ v
+fits_low X.Width.W8 v small = mod-eq_of_lt (omega small)
+fits_low X.Width.W16 v small = mod-eq_of_lt (omega small)
+fits_low X.Width.W32 v small = mod-eq_of_lt (omega small)
+fits_low X.Width.W64 v small = refl
+
+pub some_bytes : (w : X.Width) → 0 < count_of w
+some_bytes X.Width.W8 = omega
+some_bytes X.Width.W16 = omega
+some_bytes X.Width.W32 = omega
+some_bytes X.Width.W64 = omega
+
+length_put : (n : ℕ) (b : List ℕ) (k v : ℕ) → length (put b k n v) ≡ length b
+length_put zero _ _ _ = refl
+length_put (suc n) b k v =
+    length_put n (set b k (v % 256)) (suc k) (v / 256) ∙ length-set b k (v % 256)
+
+-- The bytes that `put` leaves: v's, little-endian, from k on.
+get_or_put : (n : ℕ) (b : List ℕ) (k v i : ℕ)
+    → k + n ≤ length b
+    → get_or (put b k n v) i 0
+      ≡ cond (leb k i && ltb i (k + n)) (v / 2 ^ (8 * (i - k)) % 256) (get_or b i 0)
+get_or_put zero b k v i _ = by_bool (leb k i) (λ le. grind le) λ gt. grind gt
+get_or_put (suc n) b k v i fits =
+    let b' = set b k (v % 256) in
+    let len : length b' ≡ length b = length-set b k (v % 256) in
+    let ih = get_or_put n b' (suc k) (v / 256) i (omega (len, fits)) in
+    by_bool (ltb k i)
+      (λ lt.
+        let ki : k < i = grind lt in
+        let ne_fact : get_or b' i 0 ≡ get_or b i 0 =
+          get_or-set-ne b k i (v % 256) 0 λ e. omega (e, ki) in
+        let step : v / 256 / 2 ^ (8 * (i - suc k)) ≡ v / (256 * 2 ^ (8 * (i - suc k))) =
+          div-div-eq-div-mul v 256 (2 ^ (8 * (i - suc k))) in
+        let e8 : 8 * (i - k) ≡ 8 + 8 * (i - suc k) = omega in
+        let pw : 2 ^ (8 * (i - k)) ≡ 2 ^ 8 * 2 ^ (8 * (i - suc k)) =
+          ap (λ e. 2 ^ e) e8 ∙ pow-add 2 8 (8 * (i - suc k)) in
+        grind (ih, ne_fact, step, pw, ki))
+      λ ge.
+        by_bool (eqb k i)
+          (λ same.
+            let ki : k ≡ i = grind same in
+            let here : get_or b' k 0 ≡ v % 256 = get_or-set_same b k (v % 256) 0 omega in
+            grind (ih, here, ki))
+          λ ne.
+            let ik : i < k = grind (ge, ne) in
+            let ne_fact : get_or b' i 0 ≡ get_or b i 0 =
+              get_or-set-ne b k i (v % 256) 0 λ e. omega (e, ik) in
+            grind (ih, ne_fact, ik)
+
+-- ## The two instructions
+
+mod _ (image : Image) (readable writable : ℕ → Bool) (core : Core) (m : X.Mem) (a : ℕ)
+    (is_there : address core.gpr m ≡ a) where
+  abbrev given : Core
+  given = permitted image readable writable core
+
+  load_row : (w : X.Width) (to : ℕ)
+      → allowed can_read given.perm (count_of w) a ≡ true
+      → (next : ℕ)
+      → exec (load_from w to m) next given
+        ≡ some (
+            at next (record given {
+              gpr = update core.gpr to (low_part (bits_of w) (load_bytes core.mem (count_of w) a));
+            }))
+  unfolding exec perform meaning
+  load_row X.Width.W8 _ may _ = rw (is_there, may) refl
+  load_row X.Width.W16 _ may _ = rw (is_there, may) refl
+  load_row X.Width.W32 _ may _ = rw (is_there, may) refl
+  load_row X.Width.W64 _ may _ = rw (is_there, may) refl
+
+  held_row : (w : X.Width) (from : ℕ)
+      → allowed can_write given.perm (count_of w) a ≡ true
+      → (next : ℕ)
+      → exec (store_to w (held from) m) next given
+        ≡ some (
+            at next (record given {
+              mem = store_bytes core.mem (count_of w) a (low_part (bits_of w) (core.gpr from));
+            }))
+  unfolding exec perform meaning
+  held_row X.Width.W8 _ may _ = rw (is_there, may) refl
+  held_row X.Width.W16 _ may _ = rw (is_there, may) refl
+  held_row X.Width.W32 _ may _ = rw (is_there, may) refl
+  held_row X.Width.W64 _ may _ = rw (is_there, may) refl
+
+  constant_row : (c : X.Imm)
+      → allowed can_write given.perm (bytes (imm_width c)) a ≡ true
+      → (next : ℕ)
+      → exec (op (X.Op.StoreImm m c)) next given
+        ≡ some (
+            at next
+              (record given { mem = store_bytes core.mem (bytes (imm_width c)) a (imm_val c) }))
+  unfolding exec perform meaning
+  constant_row (X.Imm.I8 _) may _ = rw (is_there, may) refl
+  constant_row (X.Imm.I16 _) may _ = rw (is_there, may) refl
+  constant_row (X.Imm.I32 _) may _ = rw (is_there, may) refl
+  constant_row (X.Imm.I64 _) may _ = rw (is_there, may) refl
+
+may_write : (image : Image) (readable writable : ℕ → Bool) (count address : ℕ)
+    → ((k : ℕ) → k < count → writable (address + k) ≡ true)
+    → allowed can_write (permissions image (plain readable writable)) count address ≡ true
+unfolding allowed
+may_write _ _ _ zero _ _ = refl
+may_write image readable writable (suc count) address each =
+    let here : address + 0 ≡ address = omega in
+    let can : writable address ≡ true = rw here at (each 0 omega) in
+    let first : can_write (permissions image (plain readable writable) address) ≡ true =
+      (permission_allows (writable address) (is_code image address) (readable address)).1 ∙ can in
+    rw first (
+      may_write image readable writable count (suc address) λ k inside.
+        let same : suc address + k ≡ address + suc k = omega in rw same (each (suc k) omega))
+
+-- ## Where the access is
+
+record Placed (mem : List Region) (homes : Homes) (writes : Bool) (guest host n : ℕ) : Type 0 where
+  which : ℕ
+  exists : which < length mem
+  from : (region mem which).start ≤ guest
+  to : guest + n ≤ (region mem which).start + size_of mem which
+  may : writes ≡ true → (region mem which).writable ≡ true
+  far : host ≡ homes which + (guest - (region mem which).start)
+
+is_placed :
+    {cpu : Cpu Real} {mem : List Region} {homes : Homes} {writes : Bool} {a span n base : ℕ}
+    {disp : ℤ} {s : State} {i : Insn} {source : ℕ}
+    → 0 < n
+    → IsInside cpu mem homes writes a span n base disp s i source
+    → Placed mem homes writes
+        (displace (general cpu base) disp)
+        (address (general cpu) (place base disp))
+        n
+is_placed {cpu} {mem} {base} {disp} some_byte it =
+    let guest = displace (general cpu base) disp in
+    let which = it.covers.which in
+    let start = (region mem which).start in
+    let from : start ≤ guest = omega (it.covers.from_start, it.from_first) in
+    let to : guest + _ ≤ start + size_of mem which = omega (it.covers.to_end, it.to_last) in
+    record {
+      which = which;
+      exists = it.covers.exists;
+      from = from;
+      to = to;
+      may = it.covers.may_write;
+      far =
+          let there = it.covers.is_far (guest - start) (omega (from, to, some_byte)) in
+          let whole : start + (guest - start) ≡ guest = omega from in omega (there, whole);
+    }
+
+-- ## Loads
+
+mod _ (w : X.Width) (to base : ℕ) (disp : ℤ) (start : ℕ) (cpu : Cpu Real) (value : ℕ) where
+  abbrev Loaded : Core → ℕ → Type 0
+  Loaded new pc =
+      (pc ≡ start + length (machine_code [ load_from w to (place base disp) ]))
+      × (new.mem ≡ cpu.bytes)
+      × ((j : ℕ) → eqb j to ≡ false → new.gpr j ≡ general cpu j)
+      × (new.gpr to ≡ value)
+
+load_ready : (host : Host) (w : X.Width) (to base : ℕ) (disp : ℤ)
+    → to < 16
+    → base < 16
+    → (base ≡ 4 → ⊥)
+    → FitsSigned w32 disp
+    → CanStep host (load_from w to (place base disp))
+load_ready host X.Width.W8 to base disp to_real base_real not_sp fits = record {
+  fit = tt;
+  real = (to_real, (omega, base_real, not_sp, fits));
+  can_run = runs_baseline host (load_from X.Width.W8 to (place base disp)) refl refl;
+  is_simple = refl;
+}
+load_ready host X.Width.W16 to base disp to_real base_real not_sp fits = record {
+  fit = tt;
+  real = (to_real, (omega, base_real, not_sp, fits));
+  can_run = runs_baseline host (load_from X.Width.W16 to (place base disp)) refl refl;
+  is_simple = refl;
+}
+load_ready host X.Width.W32 to base disp to_real base_real not_sp fits = record {
+  fit = tt;
+  real = (to_real, (omega, base_real, not_sp, fits));
+  can_run = runs_baseline host (load_from X.Width.W32 to (place base disp)) refl refl;
+  is_simple = refl;
+}
+load_ready host X.Width.W64 to base disp to_real base_real not_sp fits = record {
+  fit = tt;
+  real = (to_real, (omega, base_real, not_sp, fits));
+  can_run = runs_baseline host (load_from X.Width.W64 to (place base disp)) refl refl;
+  is_simple = refl;
+}
+
+pub load_inside : (w : X.Width) (to base : ℕ) (disp : ℤ)
+    → to < 16
+    → base < 16
+    → (base ≡ 4 → ⊥)
+    → FitsSigned w32 disp
+    → LoadInside w to base disp
+load_inside w to base disp to_real base_real not_sp fits host image start own readable writable cpu
+      mem homes writes_it a span s i is_recent has is_at are_bytes holds may it =
+    let n = count_of w in
+    let guest = displace (general cpu base) disp in
+    let spot = is_placed (some_bytes w) it in
+    let which = spot.which in
+    let r = region mem which in
+    let k = guest - r.start in
+    let home = homes which + k in
+    let inside : k + n ≤ length r.bytes = omega (spot.from, spot.to) in
+    let value = le_bytes r.bytes k n in
+    let same : load_bytes cpu.bytes n home ≡ value =
+      same_bytes cpu.bytes r.bytes (homes which) k n λ m is_m.
+        let one : homes which + k + m ≡ homes which + (k + m) = omega in
+        rw one (holds.same which (k + m) spot.exists (omega (is_m, inside))) in
+    let small : value < 256 ^ n =
+      subst (λ v. v < 256 ^ n) same (load_bytes-lt cpu.bytes are_bytes n home) in
+    let guest_is : addr (guest_reg s i.src) i.off ≡ guest =
+      rw (it.same_base, it.same_offset) refl in
+    let found : find mem guest n ≡ which =
+      is_found which guest n holds spot.exists (some_bytes w) spot.from spot.to in
+    let exists : ltb which (length mem) ≡ true = grind_qf only spot.exists in
+    let loads : load i s ≡ Running (record s { regs = set s.regs i.dst value; pc = suc s.pc }) =
+      rw (guest_is, it.same_width, it.same_memory, found, exists) refl in
+    let Goal = Loaded w to base disp start cpu value in
+    eventually
+      (λ last ended.
+        let new = ended.0 in
+        let shown = ended.2 in
+        let goal = ended.3 in
+        (shown.rip ∙ goal.0, (λ j address. shown.bytes address j) ∙ goal.1,
+          λ j is_real other. shown.gpr j is_real ∙ goal.2 j (apart j to other),
+          loads
+            ∙ ap (λ v. Running (record s { regs = set s.regs i.dst v; pc = suc s.pc }))
+                (sym (shown.gpr to to_real ∙ goal.3))))
+      (reaches host image readable writable {Goal = Goal}
+        (writes (load_from w to (place base disp)) to
+          (low_part (bits_of w) (load_bytes cpu.bytes n home)) _ {rest = []}
+          (record { has = has; ends = refl })
+          (load_ready host w to base disp to_real base_real not_sp fits)
+          (load_row image readable writable (core_of cpu) (place base disp) home spot.far w to (
+            may_read image readable writable n home λ m is_m.
+              let one : homes which + k + m ≡ homes which + (k + m) = omega in
+              rw one (may which (k + m) spot.exists (omega (is_m, inside)))))
+          λ new pc wrote _ left.
+            comes
+              (omega left.ends, wrote.mem, wrote.old, wrote.new ∙ rw same (fits_low w value small)))
+        cpu (subst (λ pc. Shows host view (core_of cpu) pc cpu) is_at (shows_its_core host cpu)))
+
+-- ## Stores
+
+mod _ {mem : List Region} {homes : Homes} {own : ℕ → Bool} {bytes : ℕ → ℕ}
+    (holds : Holds mem homes own bytes) (which k n v : ℕ) (exists : which < length mem)
+    (inside : k + n ≤ size_of mem which) where
+  abbrev left : List Region
+  left = set mem which (record (region mem which) { bytes = put (region mem which).bytes k n v })
+
+  as_many : length left ≡ length mem
+  as_many = length-set mem which _
+
+  the_one :
+      region left which ≡ record (region mem which) { bytes = put (region mem which).bytes k n v }
+  the_one = get_or-set_same mem which _ _ exists
+
+  another : (j : ℕ) → eqb j which ≡ false → region left j ≡ region mem j
+  another j other = get_or-set-ne mem which j _ _ λ same. grind_qf only (other, same)
+
+  same_start : (j : ℕ) → (region left j).start ≡ (region mem j).start
+  same_start j =
+      by_bool (eqb j which)
+        (λ it.
+          let is_it : j ≡ which = grind_qf only it in
+          rw is_it (ap (λ (r : Region). r.start) the_one))
+        λ other. ap (λ (r : Region). r.start) (another j other)
+
+  same_size : (j : ℕ) → size_of left j ≡ size_of mem j
+  same_size j =
+      by_bool (eqb j which)
+        (λ it.
+          let is_it : j ≡ which = grind_qf only it in
+          rw is_it (
+            ap (λ (r : Region). length r.bytes) the_one
+            ∙ length_put n (region mem which).bytes k v))
+        λ other. ap (λ (r : Region). length r.bytes) (another j other)
+
+  same_right : (j : ℕ) → (region left j).writable ≡ (region mem j).writable
+  same_right j =
+      by_bool (eqb j which)
+        (λ it.
+          let is_it : j ≡ which = grind_qf only it in
+          rw is_it (ap (λ (r : Region). r.writable) the_one))
+        λ other. ap (λ (r : Region). r.writable) (another j other)
+
+  alike : IsAlike mem left
+  alike = record {
+    as_many = as_many;
+    same_start = same_start;
+    same_size = same_size;
+    same_right = same_right;
+  }
+
+  -- A byte that is not the store's is before it or behind it.
+  beside : {P : Type 0} (p : ℕ)
+      → ((o : ℕ) → o < n → p ≡ homes which + k + o → P)
+      → ((p < homes which + k) ⊎ (homes which + k + n ≤ p) → P)
+      → P
+  beside p if_in if_out =
+      by_bool (ltb p (homes which + k)) (λ low. if_out (inl (grind_qf only low)))
+        λ not_low.
+          by_bool (leb (homes which + k + n) p) (λ high. if_out (inr (grind_qf only high)))
+            λ not_high.
+              let from : homes which + k ≤ p = grind_qf only not_low in
+              let to : p < homes which + k + n = grind_qf only not_high in
+              if_in (p - (homes which + k)) (omega (from, to)) (omega from)
+
+  mod _ (after : ℕ → ℕ)
+      (new : (o : ℕ) → o < n → after (homes which + k + o) ≡ v / 2 ^ (8 * o) % 256)
+      (old : (p : ℕ) → (p < homes which + k) ⊎ (homes which + k + n ≤ p) → after p ≡ bytes p) where
+    same_after : (j m : ℕ)
+        → j < length mem
+        → m < size_of mem j
+        → after (homes j + m) ≡ get_or (region left j).bytes m 0
+    same_after j m is_j is_m =
+        by_bool (eqb j which)
+          (λ it.
+            let is_it : j ≡ which = grind_qf only it in
+            let in_it : m < size_of mem which = rw is_it at is_m in
+            let puts = get_or_put n (region mem which).bytes k v m inside in
+            rw (is_it, the_one, puts)
+              (by_bool (leb k m && ltb m (k + n))
+                (λ in_store.
+                  let from : k ≤ m = grind_qf only in_store in
+                  let to : m < k + n = grind_qf only in_store in
+                  let spot : homes which + m ≡ homes which + k + (m - k) = omega from in
+                  rw (in_store, spot) (new (m - k) (omega (from, to))))
+                λ not_in_store. rw not_in_store (
+                  beside (homes which + m)
+                    (λ o is_o same.
+                      let in_store : (leb k m && ltb m (k + n)) ≡ true =
+                        grind_qf only (is_o, same) in
+                      absurd (grind_qf only (in_store, not_in_store)))
+                    λ out. old (homes which + m) out ∙ holds.same which m exists in_it)))
+          λ other. rw (another j other) (
+            beside (homes j + m)
+              (λ o is_o same.
+                let it =
+                  holds.host_apart j which m (k + o) is_j exists is_m (omega (is_o, inside))
+                    (omega same) in
+                absurd (grind_qf only (it, other)))
+              λ out. old (homes j + m) out ∙ holds.same j m is_j is_m)
+
+    still_holds : Holds left homes own after
+    still_holds = record {
+      same = λ j m is_j is_m. same_after j m (rw as_many at is_j) (rw (same_size j) at is_m);
+      guest_end = λ j is_j. rw (same_start j, same_size j) (holds.guest_end j (rw as_many at is_j));
+      host_end = λ j is_j. rw (same_size j) (holds.host_end j (rw as_many at is_j));
+      guest_apart = λ i j a b is_i is_j is_a is_b same.
+          holds.guest_apart i j a b (rw as_many at is_i) (rw as_many at is_j)
+            (rw (same_size i) at is_a) (rw (same_size j) at is_b)
+            (rw (same_start i, same_start j) at same);
+      host_apart = λ i j a b is_i is_j is_a is_b same.
+          holds.host_apart i j a b (rw as_many at is_i) (rw as_many at is_j)
+            (rw (same_size i) at is_a) (rw (same_size j) at is_b) same;
+      is_guests =
+          λ j m is_j is_m. holds.is_guests j m (rw as_many at is_j) (rw (same_size j) at is_m);
+    }
+
+    own_stays : (p : ℕ) → own p ≡ true → after p ≡ bytes p
+    own_stays p is_own =
+        beside p
+          (λ o is_o same.
+            let spot : homes which + k + o ≡ homes which + (k + o) = omega in
+            let not_own = holds.is_guests which (k + o) exists (omega (is_o, inside)) in
+            absurd (grind_qf only (rw (same, spot) at is_own, not_own)))
+          (old p)
+
+mod _ (w : X.Width) (from : Source) (base : ℕ) (disp : ℤ) (start home v : ℕ) (cpu : Cpu Real) where
+  abbrev Stored : Core → ℕ → Type 0
+  Stored new pc =
+      (pc ≡ start + length (machine_code [ store_to w from (place base disp) ]))
+      × (new.mem ≡ store_bytes cpu.bytes (count_of w) home (low_part (bits_of w) v))
+      × ((j : ℕ) → new.gpr j ≡ general cpu j)
+
+held_ready : (host : Host) (w : X.Width) (from base : ℕ) (disp : ℤ)
+    → from < 16
+    → base < 16
+    → (base ≡ 4 → ⊥)
+    → FitsSigned w32 disp
+    → CanStep host (store_to w (held from) (place base disp))
+held_ready host X.Width.W8 from base disp from_real base_real not_sp fits = record {
+  fit = tt;
+  real = (from_real, (omega, base_real, not_sp, fits));
+  can_run = runs_baseline host (store_to X.Width.W8 (held from) (place base disp)) refl refl;
+  is_simple = refl;
+}
+held_ready host X.Width.W16 from base disp from_real base_real not_sp fits = record {
+  fit = tt;
+  real = (from_real, (omega, base_real, not_sp, fits));
+  can_run = runs_baseline host (store_to X.Width.W16 (held from) (place base disp)) refl refl;
+  is_simple = refl;
+}
+held_ready host X.Width.W32 from base disp from_real base_real not_sp fits = record {
+  fit = tt;
+  real = (from_real, (omega, base_real, not_sp, fits));
+  can_run = runs_baseline host (store_to X.Width.W32 (held from) (place base disp)) refl refl;
+  is_simple = refl;
+}
+held_ready host X.Width.W64 from base disp from_real base_real not_sp fits = record {
+  fit = tt;
+  real = (from_real, (omega, base_real, not_sp, fits));
+  can_run = runs_baseline host (store_to X.Width.W64 (held from) (place base disp)) refl refl;
+  is_simple = refl;
+}
+
+constant_ready : (host : Host) (c : X.Imm) (base : ℕ) (disp : ℤ)
+    → FitImm c
+    → base < 16
+    → (base ≡ 4 → ⊥)
+    → FitsSigned w32 disp
+    → CanStep host (op (X.Op.StoreImm (place base disp) c))
+constant_ready host (X.Imm.I8 n) base disp fit base_real not_sp fits = record {
+  fit = fit;
+  real = (omega, (omega, base_real, not_sp, fits));
+  can_run = runs_baseline host (op (X.Op.StoreImm (place base disp) (X.Imm.I8 n))) refl refl;
+  is_simple = refl;
+}
+constant_ready host (X.Imm.I16 n) base disp fit base_real not_sp fits = record {
+  fit = fit;
+  real = (omega, (omega, base_real, not_sp, fits));
+  can_run = runs_baseline host (op (X.Op.StoreImm (place base disp) (X.Imm.I16 n))) refl refl;
+  is_simple = refl;
+}
+constant_ready host (X.Imm.I32 n) base disp fit base_real not_sp fits = record {
+  fit = fit;
+  real = (omega, (omega, base_real, not_sp, fits));
+  can_run = runs_baseline host (op (X.Op.StoreImm (place base disp) (X.Imm.I32 n))) refl refl;
+  is_simple = refl;
+}
+constant_ready host (X.Imm.I64 z) base disp fit base_real not_sp fits = record {
+  fit = fit;
+  real = (omega, (omega, base_real, not_sp, fits));
+  can_run = runs_baseline host (op (X.Op.StoreImm (place base disp) (X.Imm.I64 z))) refl refl;
+  is_simple = refl;
+}
+
+store_ready : (host : Host) (w : X.Width) (from : Source) (base : ℕ) (disp : ℤ)
+    → IsSource from
+    → base < 16
+    → (base ≡ 4 → ⊥)
+    → FitsSigned w32 disp
+    → CanStep host (store_to w from (place base disp))
+store_ready host w (held from) base disp real = held_ready host w from base disp real.0
+store_ready host _ (constant c) base disp fit = constant_ready host c base disp fit
+
+store_row : (image : Image) (readable writable : ℕ → Bool) (cpu : Cpu Real) (m : X.Mem) (a : ℕ)
+    → address (core_of cpu).gpr m ≡ a
+    → (w : X.Width) (from : Source) (v : ℕ) → Gives cpu w from v
+    → allowed can_write (permitted image readable writable (core_of cpu)).perm (count_of w) a ≡ true
+    → (next : ℕ)
+    → exec (store_to w from m) next (permitted image readable writable (core_of cpu))
+      ≡ some (
+          at next (record (permitted image readable writable (core_of cpu)) {
+            mem = store_bytes cpu.bytes (count_of w) a (low_part (bits_of w) v);
+          }))
+store_row image readable writable cpu m a is_there w (held from) v gives may next =
+    rw gives at (held_row image readable writable (core_of cpu) m a is_there w from may next)
+store_row image readable writable cpu m a is_there w (constant c) v gives may next =
+    let same : bytes (imm_width c) ≡ count_of w = ap bytes gives.0 in
+    rw (same, gives.1) at
+      (constant_row image readable writable (core_of cpu) m a is_there c (rw same may) next)
+
+pub store_inside : (w : X.Width) (from : Source) (base : ℕ) (disp : ℤ)
+    → IsSource from
+    → base < 16
+    → (base ≡ 4 → ⊥)
+    → FitsSigned w32 disp
+    → StoreInside w from base disp
+store_inside w from base disp from_real base_real not_sp fits host image start own readable writable
+      cpu mem homes a span v s i is_recent has gives is_at are_bytes holds may it =
+    let n = count_of w in
+    let guest = displace (general cpu base) disp in
+    let spot = is_placed (some_bytes w) it in
+    let which = spot.which in
+    let r = region mem which in
+    let k = guest - r.start in
+    let home = homes which + k in
+    let inside : k + n ≤ length r.bytes = omega (spot.from, spot.to) in
+    let may_store : r.writable ≡ true = spot.may refl in
+    let guest_is : addr (guest_reg s i.dst) i.off ≡ guest =
+      rw (it.same_base, it.same_offset) refl in
+    let found : find mem guest n ≡ which =
+      is_found which guest n holds spot.exists (some_bytes w) spot.from spot.to in
+    let exists : ltb which (length mem) ≡ true = grind_qf only spot.exists in
+    let stores : store i v s
+        ≡ Running (record s { mem = left holds which k n v spot.exists inside; pc = suc s.pc }) =
+      rw (guest_is, it.same_width, it.same_memory, found, exists, may_store) refl in
+    let Goal = Stored w from base disp start home v cpu in
+    let after = store_bytes cpu.bytes n home (low_part (bits_of w) v) in
+    let new : (o : ℕ) → o < n → after (homes which + k + o) ≡ v / 2 ^ (8 * o) % 256 = λ o is_o.
+      store_bytes_inside cpu.bytes n home (low_part (bits_of w) v) o is_o ∙ digit w v o is_o in
+    let old = store_bytes_outside cpu.bytes n home (low_part (bits_of w) v) in
+    eventually
+      (λ last ended.
+        let shown = ended.2 in
+        let goal = ended.3 in
+        let same_bytes : last.bytes ≡ after = (λ j address. shown.bytes address j) ∙ goal.1 in
+        (shown.rip ∙ goal.0, λ j is_real _. shown.gpr j is_real ∙ goal.2 j,
+          (left holds which k n v spot.exists inside, stores,
+          alike holds which k n v spot.exists inside,
+          rw same_bytes (still_holds holds which k n v spot.exists inside after new old),
+          rw same_bytes (own_stays holds which k n v spot.exists inside after new old))))
+      (reaches host image readable writable {Goal = Goal}
+        (step (store_to w from (place base disp)) {rest = []} (record { has = has; ends = refl })
+          (store_ready host w from base disp from_real base_real not_sp fits)
+          (store_row image readable writable cpu (place base disp) home spot.far w from v gives
+            (may_write image readable writable n home λ m is_m.
+              let one : homes which + k + m ≡ homes which + (k + m) = omega in
+              rw one (may which (k + m) spot.exists (omega (is_m, inside)) may_store))
+            _)
+          λ left_over. comes (omega left_over.ends, refl, λ _. refl))
+        cpu (subst (λ pc. Shows host view (core_of cpu) pc cpu) is_at (shows_its_core host cpu)))

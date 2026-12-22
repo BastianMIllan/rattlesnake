@@ -1,0 +1,430 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The way of the thread through the check, from its first byte to its end or to the cold path.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembly_theory.specs.Follows use IsVersion3
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.memory.specs.Claims use IsCheck, Refuses
+from Rattle.memory.specs.Code use
+    check, class_of, compare, field, guess, jump_over, machine_code, op, reg, span_start, take, to_last
+from Rattle.memory.specs.Lemmas.Checks use
+    add_carries, add_row, class_small, compare_row, covers, extend_row, extended, is_above,
+    last_small, lea_row, limit_low, load_row, mask_row, masked_is, move_row, spans, subtract_row,
+    turn_row
+from Rattle.memory.specs.Lemmas.Steps use Left, CanStep, Wrote, by_bool, jumps, may_read, step, writes
+from Rattle.memory.specs.Lemmas.Walks use Walks, permitted
+from Rattle.memory.specs.Memory use
+    Covers, TablesRight, Holds, Homes, GUESSES, row_of_guess, limit, guess_for, word
+from Rattle.memory.specs.Reaches use Reaches, arrived, steps
+from Rattle.parts.specs.Lay use lay_disp, lay_head, lay_rm, little
+from Rattle.parts.specs.Spells use Encodable
+from Rattle.parts.specs.Table use Fit
+from Rattle.vm.specs.Spec use sext
+from Rattle.vm.types use Region
+from Rattle.x64.specs.Bitwise use rorx_val
+from Rattle.x64.specs.Flags use holds
+from Rattle.x64.specs.Needs use beyond, state
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use alu_flags, alu_val, extend_val
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is, sub_is
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Execute use is_special, runs_baseline
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleLemmas.Widths use FitsSigned, w32, w64
+from RattleLemmas.Words use displace
+from X86.Syntax.Operand use Encoding
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Sizes
+
+take_size : length (machine_code take) ≡ 5
+unfolding lay_head lay_rm lay_disp little
+take_size = refl
+
+compare_size :
+    (count : ℕ) (writes : Bool) (gap : ℕ) → length (machine_code (compare count writes gap)) ≡ 16
+unfolding lay_head lay_rm lay_disp little
+compare_size count true gap =
+    by_bool (eqb count 4) (λ four. rw four refl)
+      λ not_four.
+        by_bool (eqb count 8) (λ eight. rw (not_four, eight) refl)
+          λ not_eight. rw (not_four, not_eight) refl
+compare_size count false gap =
+    by_bool (eqb count 4) (λ four. rw four refl)
+      λ not_four.
+        by_bool (eqb count 8) (λ eight. rw (not_four, eight) refl)
+          λ not_eight. rw (not_four, not_eight) refl
+
+add_real :
+    (n : ℕ) → Encodable (op (X.Op.AluImm X.AluOp.Add (X.Rm.Reg (reg 11)) (X.Imm.I64 (pos n))))
+add_real n = by_bool (ltb n 128) (λ short. rw short (omega, omega)) λ long. rw long (omega, omega)
+
+field_at : (g : ℕ → ℕ) (row d : ℕ)
+    → (g 7 + g 10) % 2 ^ 64 ≡ row
+    → row + 64 < 2 ^ 47
+    → d < 64
+    → address g (X.Mem.Indexed (reg 7) (reg 10) X.Scale.X1 (pos d)) ≡ row + d
+field_at g row d names low small =
+    let it : (g 7 + g 10 * 1 + d) % 2 ^ 64 ≡ row + d = omega (names, low, small) in it
+
+pub eventually :
+    {host : Host} {image : Image} {rights : Rights} {G H : Cpu Real → Type 0} {cpu : Cpu Real}
+    → ((last : Cpu Real) → G last → H last)
+    → Reaches host image rights G cpu
+    → Reaches host image rights H cpu
+eventually turn (arrived goal) = arrived (turn _ goal)
+eventually turn (steps may rest) = steps may λ after step. eventually turn (rest after step)
+
+pub apart : (n k : ℕ) → (n ≡ k → ⊥) → eqb n k ≡ false
+apart n k differ = by_bool (eqb n k) (λ same. absurd (differ (grind_qf only same))) λ other. other
+
+mod _ {host : Host} (is_recent : IsVersion3 host) {image : Image} {readable writable : ℕ → Bool}
+    {Goal : Core → ℕ → Type 0} where
+  abbrev Goes : Core → ℕ → Type 0
+  Goes = Walks host image readable writable Goal
+
+  baseline : (i : X.Inst)
+      → beyond i ≡ []
+      → state i ≡ Encoding.legacy
+      → is_special i ≡ false
+      → Fit i
+      → Encodable i
+      → CanStep host i
+  baseline i none legacy simple fit real = record {
+    fit = fit;
+    real = real;
+    can_run = runs_baseline host i none legacy;
+    is_simple = simple;
+  }
+
+  -- ## The span's first address
+
+  leas : {core : Core} {pc end : ℕ} (base : ℕ) (disp : ℤ) {rest : List X.Inst}
+      → base < 16
+      → FitsSigned w32 disp
+      → Left image pc (op (X.Op.Lea X.Size.S64 (reg 11) (X.Mem.Base (reg base) disp)) ∷ rest) end
+      → ((new : Core) (to : ℕ)
+          → Wrote core new 11 (displace (core.gpr base) disp)
+          → Left image to rest end
+          → Goes new to)
+      → Goes core pc
+  leas {core} base disp real fits left then =
+      writes (op (X.Op.Lea X.Size.S64 (reg 11) (X.Mem.Base (reg base) disp))) 11
+        (displace (core.gpr base) disp) core.flags left
+        (baseline _ refl refl refl tt (omega, (real, fits)))
+        (lea_row image readable writable core 11 base disp)
+        λ new to wrote _ later. then new to wrote later
+
+  starts : {core : Core} {pc end : ℕ} (base : ℕ) (disp : ℤ) {rest : List X.Inst}
+      → base < 16
+      → FitsSigned w32 disp
+      → core.gpr base < 2 ^ 64
+      → Left image pc (span_start base disp ∷ rest) end
+      → ((new : Core) (to : ℕ)
+          → Wrote core new 11 (displace (core.gpr base) disp)
+          → Left image to rest end
+          → Goes new to)
+      → Goes core pc
+  starts {core} base (pos zero) real _ small left then =
+      let same : core.gpr base ≡ (core.gpr base + 0) % 2 ^ 64 = omega small in
+      writes (op (X.Op.Mov X.Size.S64 (reg 11) (X.Rm.Reg (reg base)))) 11 (core.gpr base) core.flags
+        left (baseline _ refl refl refl tt (omega, real))
+        (move_row image readable writable core 11 base)
+        λ new to wrote _ later. then new to (subst (Wrote core new 11) same wrote) later
+  starts base (pos (suc n)) real fits _ left then = leas base (pos (suc n)) real fits left then
+  starts base (negsuc n) real fits _ left then = leas base (negsuc n) real fits left then
+
+  -- ## The guess
+
+  guesses :
+      {core : Core} {pc end : ℕ} {rest : List X.Inst} {mem : List Region} {homes : Homes}
+      {own : ℕ → Bool}
+      → ((address : ℕ) → core.mem address < 256)
+      → TablesRight mem homes own readable core.mem (core.gpr 7)
+      → core.gpr 11 < 2 ^ 64
+      → Left image pc (guess ++ rest) end
+      → ((new : Core) (to : ℕ)
+          → (core.gpr 7 + new.gpr 10) % 2 ^ 64
+            ≡ row_of_guess core.mem (core.gpr 7) (guess_for (core.gpr 11))
+          → ((n : ℕ) → eqb n 10 ≡ false → new.gpr n ≡ core.gpr n)
+          → new.mem ≡ core.mem
+          → Left image to rest end
+          → Goes new to)
+      → Goes core pc
+  guesses {core} {rest} are_bytes table first_small left then =
+      writes (op (X.Op.Rorx X.Size.S64 (reg 10) (X.Rm.Reg (reg 11)) 13)) 10
+        (rorx_val w64 (core.gpr 11) 13) core.flags left
+        (record {
+          fit = omega;
+          real = (omega, omega, omega);
+          can_run = (λ one. grind_qf only (host.has_baseline one, is_recent.has_features one), tt);
+          is_simple = refl;
+        })
+        (turn_row image readable writable core 10 11 13)
+        λ turned _ wrote1 _ left1.
+          writes (op (X.Op.AluImm X.AluOp.And (X.Rm.Reg (reg 10)) (X.Imm.I32 (GUESSES - 1)))) 10
+            (alu_val X.AluOp.And 0 w32 (turned.gpr 10 % 2 ^ 32) ((GUESSES - 1) % 2 ^ 32))
+            (alu_flags X.AluOp.And 0 w32 (turned.gpr 10 % 2 ^ 32) ((GUESSES - 1) % 2 ^ 32)) left1
+            (baseline _ refl refl refl omega (omega, omega))
+            (mask_row image readable writable turned 10 (GUESSES - 1))
+            λ masked _ wrote2 _ left2.
+              let i = masked.gpr 10 in
+              let is_page : i ≡ guess_for (core.gpr 11) =
+                wrote2.new ∙ rw wrote1.new (masked_is (core.gpr 11) first_small) in
+              let small : i < GUESSES = omega is_page in
+              let same_state : masked.gpr 7 ≡ core.gpr 7 = wrote2.old 7 refl ∙ wrote1.old 7 refl in
+              let same_mem : masked.mem ≡ core.mem = wrote2.mem ∙ wrote1.mem in
+              let place = core.gpr 7 + 124 + 4 * i in
+              let there : (masked.gpr 7 + masked.gpr 10 * 4 + 124) % 2 ^ 64 ≡ place =
+                omega (same_state, small, table.guesses_low) in
+              let four = load_bytes core.mem 4 place in
+              let four_small : four < 2 ^ 32 = omega (load_bytes-lt core.mem are_bytes 4 place) in
+              let value : extend_val w32 w64 (load_bytes masked.mem 4 place % 2 ^ 32)
+                  ≡ sext 32 four =
+                rw (same_mem, mod-eq_of_lt four_small) (extended four four_small) in
+              writes
+                (op (
+                  X.Op.Movsxd (reg 10)
+                    (X.Rm.Mem (X.Mem.Indexed (reg 7) (reg 10) X.Scale.X4 (pos 124)))))
+                10 (extend_val w32 w64 (load_bytes masked.mem 4 place % 2 ^ 32)) masked.flags left2
+                (baseline _ refl refl refl tt
+                  (omega, (omega, omega, λ same. omega only same, record { fits = omega })))
+                (extend_row image readable writable masked 10
+                  (X.Mem.Indexed (reg 7) (reg 10) X.Scale.X4 (pos 124)) place there
+                  (may_read image readable writable 4 place λ k inside.
+                    let same : place + k ≡ core.gpr 7 + 124 + (4 * i + k) = omega in
+                    rw same (table.guesses_own (4 * i + k) (omega (small, inside))).1))
+                λ new to wrote3 _ left3.
+                  then new to
+                    (ap (λ v. (core.gpr 7 + v) % 2 ^ 64) (wrote3.new ∙ value)
+                      ∙ ap (row_of_guess core.mem (core.gpr 7)) is_page)
+                    (λ n other. wrote3.old n other ∙ wrote2.old n other ∙ wrote1.old n other)
+                    (wrote3.mem ∙ same_mem) left3
+
+  -- ## The limit
+
+  mod _ (count : ℕ) (writes_it : Bool) (gap row : ℕ) {end : ℕ} (near : gap + 32 < 2 ^ 31)
+      (low : end + gap < 2 ^ 47) (row_low : row + 64 < 2 ^ 47)
+      (may : (k : ℕ) → k < 64 → readable (row + k) ≡ true) where
+    may_field : (d : ℕ) → d + 8 ≤ 64 → (k : ℕ) → k < 8 → readable (row + d + k) ≡ true
+    may_field d room k inside =
+        let same : row + d + k ≡ row + (d + k) = omega in
+        rw same (may (d + k) (omega (room, inside)))
+
+    compares : {core : Core} {pc : ℕ}
+        → core.gpr 11 < 2 ^ 64
+        → (core.gpr 7 + core.gpr 10) % 2 ^ 64 ≡ row
+        → ((address : ℕ) → core.mem address < 256)
+        → Left image pc (compare count writes_it gap) end
+        → ((new : Core)
+            → new.mem ≡ core.mem
+            → ((n : ℕ) → eqb n 11 ≡ false → new.gpr n ≡ core.gpr n)
+            → new.gpr 11 ≡ word core.mem (row + 8)
+            → core.gpr 11 < word core.mem (row + limit writes_it (class_of count))
+            → Goes new end)
+        → ((new : Core)
+            → new.mem ≡ core.mem
+            → ((n : ℕ) → new.gpr n ≡ core.gpr n)
+            → word core.mem (row + limit writes_it (class_of count)) ≤ core.gpr 11
+            → Goes new (end + gap))
+        → Goes core pc
+    compares {core} small names are_bytes left passes fails =
+        let d = limit writes_it (class_of count) in
+        let room : d + 8 ≤ 64 = limit_low writes_it (class_of count) (class_small count) in
+        let most = word core.mem (row + d) in
+        let most_small : most < 2 ^ 64 = omega (load_bytes-lt core.mem are_bytes 8 (row + d)) in
+        let given = permitted image readable writable in
+        let compared : Core =
+          given (record (given core) { flags = alu_flags X.AluOp.Cmp 0 w64 (core.gpr 11) most }) in
+        step (op (X.Op.Alu X.AluOp.Cmp X.Width.W64 (reg 11) (field d))) left
+          (baseline _ refl refl refl tt
+            (omega, (omega, omega, λ same. omega only same, record { fits = omega room })))
+          (compare_row image readable writable core 11 _ (row + d)
+            (field_at core.gpr row d names row_low (omega room))
+            (may_read image readable writable 8 (row + d) (may_field d room)) _)
+          λ left1.
+            jumps X.Cond.Ae gap (not (ltb (core.gpr 11) most)) left1 (omega (take_size, near)) low
+              (is_above (core.gpr 11) most small most_small)
+              (λ above. fails _ refl (λ _. refl) (grind_qf only above))
+              λ falls to left2.
+                writes (op (X.Op.Mov X.Size.S64 (reg 11) (field 8))) 11 (word core.mem (row + 8)) _
+                  left2
+                  (baseline _ refl refl refl tt
+                    (omega, (omega, omega, λ same. omega only same, record { fits = omega })))
+                  (load_row image readable writable compared 11 _ (row + 8)
+                    (field_at core.gpr row 8 names row_low omega)
+                    (may_read image readable writable 8 (row + 8) (may_field 8 omega)))
+                  λ new at_end wrote _ left3.
+                    let is_end : at_end ≡ end = omega left3.ends in
+                    subst (Goes new) (sym is_end)
+                      (passes new wrote.mem wrote.old wrote.new (grind_qf only falls))
+
+    lasts : (none : Bool) {core : Core} {pc : ℕ}
+        → eqb (to_last count) 0 ≡ none
+        → count ≤ 256
+        → core.gpr 11 < 2 ^ 64
+        → Left image pc
+            (cond none []
+                [ op
+                    (X.Op.AluImm X.AluOp.Add (X.Rm.Reg (reg 11)) (X.Imm.I64 (pos (to_last count)))),
+                  jump_over X.Cond.B (length (machine_code (compare count writes_it gap)) + gap) ]
+              ++ compare count writes_it gap)
+            end
+        → ((new : Core) (to : ℕ)
+            → new.mem ≡ core.mem
+            → ((n : ℕ) → eqb n 11 ≡ false → new.gpr n ≡ core.gpr n)
+            → new.gpr 11 ≡ core.gpr 11 + to_last count
+            → new.gpr 11 < 2 ^ 64
+            → Left image to (compare count writes_it gap) end
+            → Goes new to)
+        → ((new : Core)
+            → new.mem ≡ core.mem
+            → ((n : ℕ) → eqb n 11 ≡ false → new.gpr n ≡ core.gpr n)
+            → new.gpr 11 ≡ (core.gpr 11 + to_last count) % 2 ^ 64
+            → 2 ^ 64 ≤ core.gpr 11 + to_last count
+            → Goes new (end + gap))
+        → Goes core pc
+    lasts true {core} {pc} none _ small left then _ =
+        then core pc refl (λ _ _. refl)
+          (let it : to_last count ≡ 0 = grind_qf only none in omega it) small left
+    lasts false {core} _ count_small small left then over =
+        let last = to_last count in
+        let short : last < 2 ^ 31 = omega (last_small count, count_small) in
+        let same : last % 2 ^ 64 ≡ last = omega short in
+        let sum : alu_val X.AluOp.Add 0 w64 (core.gpr 11) (last % 2 ^ 64)
+            ≡ (core.gpr 11 + last) % 2 ^ 64 =
+          add_is w64 (core.gpr 11) (last % 2 ^ 64) ∙ ap (λ n. (core.gpr 11 + n) % 2 ^ 64) same in
+        writes (op (X.Op.AluImm X.AluOp.Add (X.Rm.Reg (reg 11)) (X.Imm.I64 (pos last)))) 11
+          (alu_val X.AluOp.Add 0 w64 (core.gpr 11) (last % 2 ^ 64))
+          (alu_flags X.AluOp.Add 0 w64 (core.gpr 11) (last % 2 ^ 64)) left
+          (baseline _ refl refl refl (record { fits = short }) (add_real last))
+          (add_row image readable writable core 11 last)
+          λ added _ wrote flags left1.
+            jumps X.Cond.B gap (leb (2 ^ 64) (core.gpr 11 + last % 2 ^ 64)) left1
+              (omega (compare_size count writes_it gap, near)) low
+              (ap (holds X.Cond.B) flags
+                ∙ add_carries (core.gpr 11) (last % 2 ^ 64) small (omega short))
+              (λ carries.
+                over _ wrote.mem wrote.old (wrote.new ∙ sum) (grind_qf only (carries, same)))
+              λ falls to left2.
+                let fits : core.gpr 11 + last < 2 ^ 64 = grind_qf only (falls, same) in
+                let value : added.gpr 11 ≡ core.gpr 11 + last =
+                  wrote.new ∙ sum ∙ mod-eq_of_lt fits in
+                then _ to wrote.mem wrote.old value (omega (value, fits)) left2
+
+  -- ## All of it
+
+  pub walks :
+      (base : ℕ) (disp : ℤ) (count : ℕ) (writes_it : Bool) (gap : ℕ) {core : Core} {pc end : ℕ}
+      {mem : List Region} {homes : Homes} {own : ℕ → Bool}
+      → IsCheck base disp count gap
+      → Left image pc (check base disp count writes_it gap) end
+      → end + gap < 2 ^ 47
+      → core.gpr base < 2 ^ 64
+      → ((address : ℕ) → core.mem address < 256)
+      → Holds mem homes own core.mem
+      → TablesRight mem homes own readable core.mem (core.gpr 7)
+      → ((new : Core)
+          → new.mem ≡ core.mem
+          → ((n : ℕ) → eqb n 10 ≡ false → eqb n 11 ≡ false → new.gpr n ≡ core.gpr n)
+          → Covers mem homes writes_it (displace (core.gpr base) disp) count (new.gpr 11)
+          → Goes new end)
+      → ((new : Core)
+          → new.mem ≡ core.mem
+          → ((n : ℕ) → eqb n 10 ≡ false → eqb n 11 ≡ false → new.gpr n ≡ core.gpr n)
+          → let first = displace (core.gpr base) disp in
+            let row = row_of_guess core.mem (core.gpr 7) (guess_for first) in
+            Refuses core.mem row writes_it first count
+            → (core.gpr 7 + new.gpr 10) % 2 ^ 64 ≡ row
+            → (new.gpr 11 + (2 ^ 64 - to_last count) + word core.mem row) % 2 ^ 64 ≡ first
+            → Goes new (end + gap))
+      → Goes core pc
+  walks base disp count writes_it gap {core} {end} {mem} {homes} {own} ok left low small are_bytes
+        holds_it table passes fails =
+      let first = displace (core.gpr base) disp in
+      let first_small : first < 2 ^ 64 = omega in
+      starts base disp ok.is_real ok.disp_fits small left λ c1 _ wrote1 left1.
+        let state1 : c1.gpr 7 ≡ core.gpr 7 = wrote1.old 7 refl in
+        guesses {mem = mem} {homes = homes} {own = own} (rw wrote1.mem are_bytes)
+          (rw (wrote1.mem, state1) table) (rw wrote1.new first_small) left1
+          λ c2 _ names2 old2 mem2 left2.
+            let same2 : c2.mem ≡ core.mem = mem2 ∙ wrote1.mem in
+            let i = guess_for first in
+            let i_small : i < GUESSES = omega in
+            let row = row_of_guess core.mem (core.gpr 7) i in
+            let names : (core.gpr 7 + c2.gpr 10) % 2 ^ 64 ≡ row =
+              rw (state1, wrote1.mem, wrote1.new) at names2 in
+            let state2 : c2.gpr 7 ≡ core.gpr 7 = old2 7 refl ∙ state1 in
+            let names7 : (c2.gpr 7 + c2.gpr 10) % 2 ^ 64 ≡ row = rw state2 names in
+            let eleven2 : c2.gpr 11 ≡ first = old2 11 refl ∙ wrote1.new in
+            let row_low = table.rows_low i i_small in
+            let may : (k : ℕ) → k < 64 → readable (row + k) ≡ true =
+              λ k inside. (table.rows_own i k i_small inside).1 in
+            let may_first : (k : ℕ) → k < 8 → readable (row + 0 + k) ≡ true = λ k inside.
+              let same : row + 0 + k ≡ row + k = omega in rw same (may k (omega inside)) in
+            let begin = word core.mem row in
+            let begin_small : begin < 2 ^ 64 = omega (load_bytes-lt core.mem are_bytes 8 row) in
+            let from_row : word c2.mem (row + 0) ≡ begin =
+              let same : row + 0 ≡ row = omega in rw (same2, same) refl in
+            writes (op (X.Op.Alu X.AluOp.Sub X.Width.W64 (reg 11) (field 0))) 11
+              (alu_val X.AluOp.Sub 0 w64 (c2.gpr 11) (word c2.mem (row + 0)))
+              (alu_flags X.AluOp.Sub 0 w64 (c2.gpr 11) (word c2.mem (row + 0))) left2
+              (baseline _ refl refl refl tt
+                (omega, (omega, omega, λ same. omega only same, record { fits = omega })))
+              (subtract_row image readable writable c2 11 _ (row + 0)
+                (field_at c2.gpr row 0 names7 row_low omega)
+                (may_read image readable writable 8 (row + 0) may_first))
+              λ c3 _ wrote3 _ left3.
+                let same3 : c3.mem ≡ core.mem = wrote3.mem ∙ same2 in
+                let x = (first + 2 ^ 64 - begin) % 2 ^ 64 in
+                let eleven3 : c3.gpr 11 ≡ x =
+                  wrote3.new ∙ rw (eleven2, from_row) (sub_is w64 first begin begin_small) in
+                let old3 : (n : ℕ) → eqb n 10 ≡ false → eqb n 11 ≡ false → c3.gpr n ≡ core.gpr n =
+                  λ n not_10 not_11. wrote3.old n not_11 ∙ old2 n not_10 ∙ wrote1.old n not_11 in
+                let names3 : (c3.gpr 7 + c3.gpr 10) % 2 ^ 64 ≡ row =
+                  rw (wrote3.old 7 refl, wrote3.old 10 refl) names7 in
+                let names10 : (core.gpr 7 + c3.gpr 10) % 2 ^ 64 ≡ row =
+                  rw (wrote3.old 10 refl) names in
+                lasts count writes_it gap row ok.gap_fits low row_low may (eqb (to_last count) 0)
+                  refl ok.count_fits.1 (omega eleven3) left3
+                  (λ c4 _ mem4 old4 eleven4 small4 left4.
+                    let same4 : c4.mem ≡ core.mem = mem4 ∙ same3 in
+                    let names4 : (c4.gpr 7 + c4.gpr 10) % 2 ^ 64 ≡ row =
+                      rw (old4 7 refl, old4 10 refl) names3 in
+                    compares count writes_it gap row ok.gap_fits low row_low may small4 names4
+                      (rw same4 are_bytes) left4
+                      (λ new mem5 old5 far passed.
+                        passes new (mem5 ∙ same4)
+                          (λ n not_10 not_11. old5 n not_11 ∙ old4 n not_11 ∙ old3 n not_10 not_11)
+                          (subst⁻¹ (Covers mem homes writes_it first count)
+                            (far ∙ ap (λ m. word m (row + 8)) same4)
+                            (covers writes_it first x (to_last count) (class_of count) count
+                              holds_it (table.each_row i i_small) first_small begin_small refl
+                              (class_small count) (spans count ok.count_fits.0)
+                              (rw (eleven4, eleven3, same4) at passed))))
+                      λ new mem5 old5 above.
+                        fails new (mem5 ∙ same4)
+                          (λ n not_10 not_11. old5 n ∙ old4 n not_11 ∙ old3 n not_10 not_11)
+                          (rw (eleven4, eleven3, same4) at above)
+                          (rw (old5 10, old4 10 refl) names10)
+                          (rw (old5 11, eleven4, eleven3)
+                            (omega (first_small, begin_small, last_small count, ok.count_fits.1))))
+                  λ new mem4 old4 eleven4 carries.
+                    fails new (mem4 ∙ same3)
+                      (λ n not_10 not_11. old4 n not_11 ∙ old3 n not_10 not_11)
+                      (omega (rw eleven3 at carries,
+                        load_bytes-lt core.mem are_bytes 8
+                          (row + limit writes_it (class_of count))))
+                      (rw (old4 10 refl) names10)
+                      (rw (eleven4, eleven3)
+                        (omega (first_small, begin_small, last_small count, ok.count_fits.1)))

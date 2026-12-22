@@ -1,6 +1,6 @@
 # The block race: Fang, Agave and three other engines
 
-> **Experimental, and not proved yet.** The theorem in this repository is about the interpreter in [`vm/`](../../vm). Fang does not use that interpreter. It is a prototype in Rust, made of changes to
+> **Experimental, and not proved yet.** The interpreter in [`vm/`](../../vm) has a proof, but Fang does not use it. Of Fang, only one piece has a proof so far, its memory check, and [`fang/memory`](../../fang/memory) says what this proof does not cover. Fang is a prototype in Rust, made of changes to
 > Agave and solana-sbpf.
 > Do not run it in a validator.
 
@@ -113,7 +113,7 @@ Counted in other ways, from the same runs ([`results/main-facts.txt`](results/ma
 - **A block holds only valid signatures**, so the race does not show that our signature checks refuse what Agave refuses. A separate test with 330,140 sound and damaged signatures found no difference; it is
   not in this folder.
 - **Not every engine is here.** Anza has an experimental branch of solana-sbpf, [`parrot/perf`](https://github.com/anza-xyz/sbpf/tree/parrot/perf), which we have not measured. Firedancer is not here either.
-- **Two of the others are ahead of Fang in proofs.** lean-svm-jit and trjitt come with machine-checked proofs for large parts of their code generation. Fang has none yet.
+- **Two of the others are ahead of Fang in proofs.** lean-svm-jit and trjitt come with machine-checked proofs for large parts of their code generation. Fang has one only for its memory check ([`fang/memory`](../../fang/memory)).
 - **It says little about the other engines elsewhere.** lean-svm-jit runs on an adapter that we wrote, because it was a little faster here than the one of its authors. In 96 of the 128 blocks
   its programs ran 1.70 times as fast as Agave's, in the other 32 together only 0.89 times ([why](engines/README.md#the-other-projects)), and the reason may lie in our adapter. With our adapter its eager mode did not give the right bank hashes. We do not know
   why, and the reason may be the adapter, so it ran in its lazy mode.

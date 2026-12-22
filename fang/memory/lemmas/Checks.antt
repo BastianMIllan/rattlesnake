@@ -1,0 +1,226 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each instruction of the check writes, and why a row that lets a span pass has all of it. The
+-- span is the bytes that the check is for.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.memory.specs.Code use class_of, op, reg, to_last
+from Rattle.memory.specs.Lemmas.Steps use by_bool, writes
+from Rattle.memory.specs.Lemmas.Walks use permitted
+from Rattle.memory.specs.Memory use
+    Covers, Holds, Homes, RowRight, GUESSES, limit, guess_for, size_of, bytes_after, word
+from Rattle.vm.specs.Spec use region, sext
+from Rattle.vm.types use Region
+from Rattle.x64.specs.Bitwise use rorx_val
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use Flags, holds
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use alu_flags, alu_val, extend_val
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_flags_is, and_is
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from Rattle.x64_theory.specs.Lemmas.Shifts use rorx_rol
+from Rattle.x64_theory.specs.Lemmas.Unary use extend_is
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_read, load_bytes, update
+from RattleLemmas.Processor use at
+from RattleLemmas.Widths use w32, w64
+from RattleLemmas.Words use displace
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, not, true
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## What each instruction leaves
+
+mod _ (image : Image) (readable writable : ℕ → Bool) where
+  abbrev given : Core → Core
+  given = permitted image readable writable
+
+  abbrev wrote : Core → (d v : ℕ) → Flags → Core
+  wrote core d v flags = record (given core) { gpr = update core.gpr d v; flags = flags }
+
+  pub move_row : (core : Core) (d b next : ℕ)
+      → exec (op (X.Op.Mov X.Size.S64 (reg d) (X.Rm.Reg (reg b)))) next (given core)
+        ≡ some (at next (wrote core d (core.gpr b) core.flags))
+  unfolding exec perform meaning
+  move_row _ _ _ _ = refl
+
+  pub lea_row : (core : Core) (d b : ℕ) (disp : ℤ) (next : ℕ)
+      → exec (op (X.Op.Lea X.Size.S64 (reg d) (X.Mem.Base (reg b) disp))) next (given core)
+        ≡ some (at next (wrote core d (displace (core.gpr b) disp) core.flags))
+  unfolding exec perform meaning
+  lea_row _ _ _ _ _ = refl
+
+  pub turn_row : (core : Core) (d s n next : ℕ)
+      → exec (op (X.Op.Rorx X.Size.S64 (reg d) (X.Rm.Reg (reg s)) n)) next (given core)
+        ≡ some (at next (wrote core d (rorx_val w64 (core.gpr s) n) core.flags))
+  unfolding exec perform meaning
+  turn_row _ _ _ _ _ = refl
+
+  pub mask_row : (core : Core) (d n next : ℕ)
+      → exec (op (X.Op.AluImm X.AluOp.And (X.Rm.Reg (reg d)) (X.Imm.I32 n))) next (given core)
+        ≡ some (
+            at next (
+              wrote core d
+                (alu_val X.AluOp.And 0 w32 (core.gpr d % 2 ^ 32) (n % 2 ^ 32))
+                (alu_flags X.AluOp.And 0 w32 (core.gpr d % 2 ^ 32) (n % 2 ^ 32))))
+  unfolding exec perform meaning
+  mask_row _ _ _ _ = refl
+
+  pub add_row : (core : Core) (d n next : ℕ)
+      → exec (op (X.Op.AluImm X.AluOp.Add (X.Rm.Reg (reg d)) (X.Imm.I64 (pos n)))) next (given core)
+        ≡ some (
+            at next (
+              wrote core d
+                (alu_val X.AluOp.Add 0 w64 (core.gpr d) (n % 2 ^ 64))
+                (alu_flags X.AluOp.Add 0 w64 (core.gpr d) (n % 2 ^ 64))))
+  unfolding exec perform meaning
+  add_row _ _ _ _ = refl
+
+  mod _ (core : Core) (d : ℕ) (m : X.Mem) (a : ℕ) (place : address core.gpr m ≡ a) where
+    pub extend_row :
+        allowed can_read (given core).perm 4 a ≡ true
+        → (next : ℕ)
+        → exec (op (X.Op.Movsxd (reg d) (X.Rm.Mem m))) next (given core)
+          ≡ some (
+              at next
+                (wrote core d (extend_val w32 w64 (load_bytes core.mem 4 a % 2 ^ 32)) core.flags))
+    unfolding exec perform meaning
+    extend_row may _ = rw (place, may) refl
+
+    pub load_row :
+        allowed can_read (given core).perm 8 a ≡ true
+        → (next : ℕ)
+        → exec (op (X.Op.Mov X.Size.S64 (reg d) (X.Rm.Mem m))) next (given core)
+          ≡ some (at next (wrote core d (load_bytes core.mem 8 a) core.flags))
+    unfolding exec perform meaning
+    load_row may _ = rw (place, may) refl
+
+    pub subtract_row :
+        allowed can_read (given core).perm 8 a ≡ true
+        → (next : ℕ)
+        → exec (op (X.Op.Alu X.AluOp.Sub X.Width.W64 (reg d) (X.Rm.Mem m))) next (given core)
+          ≡ some (
+              at next (
+                wrote core d
+                  (alu_val X.AluOp.Sub 0 w64 (core.gpr d) (load_bytes core.mem 8 a))
+                  (alu_flags X.AluOp.Sub 0 w64 (core.gpr d) (load_bytes core.mem 8 a))))
+    unfolding exec perform meaning
+    subtract_row may _ = rw (place, may) refl
+
+    pub compare_row :
+        allowed can_read (given core).perm 8 a ≡ true
+        → (next : ℕ)
+        → exec (op (X.Op.Alu X.AluOp.Cmp X.Width.W64 (reg d) (X.Rm.Mem m))) next (given core)
+          ≡ some (
+              at next (record (given core) {
+                flags = alu_flags X.AluOp.Cmp 0 w64 (core.gpr d) (load_bytes core.mem 8 a);
+              }))
+    unfolding exec perform meaning
+    compare_row may _ = rw (place, may) refl
+
+-- ## Numbers
+
+-- The turned address keeps its page in the low 22 bits.
+pub masked_is : (a : ℕ)
+    → a < 2 ^ 64
+    → alu_val X.AluOp.And 0 w32 (rorx_val w64 a 13 % 2 ^ 32) ((GUESSES - 1) % 2 ^ 32) ≡ guess_for a
+masked_is a small =
+    let turned : rorx_val w64 a 13 ≡ (a * 2 ^ 51 + a / 2 ^ 13) % 2 ^ 64 = rorx_rol w64 a small 13 in
+    let x = (a * 2 ^ 51 + a / 2 ^ 13) % 2 ^ 64 % 2 ^ 32 in
+    let cut : bit_and x (2 ^ 22 - 1) ≡ x % 2 ^ 22 = bit_and-two-pow-sub-one 22 x in
+    let low : x % 2 ^ 22 ≡ guess_for a = omega in
+    rw turned (and_is w32 x ((GUESSES - 1) % 2 ^ 32) omega ∙ cut ∙ low)
+
+pub extended : (x : ℕ) → x < 2 ^ 32 → extend_val w32 w64 x ≡ sext 32 x
+extended x small =
+    extend_is w32 w64 x omega small
+    ∙ by_bool (ltb x (2 ^ 31)) (λ low. rw low refl) λ high. rw high (omega small)
+
+pub add_carries : (a n : ℕ)
+    → a < 2 ^ 64
+    → n < 2 ^ 64
+    → holds X.Cond.B (alu_flags X.AluOp.Add 0 w64 a n) ≡ some (leb (2 ^ 64) (a + n))
+add_carries a n small other =
+    holds_is X.Cond.B _
+    ∙ ap (λ (f : Flags). f.cf) (alu_flags_is X.AluOp.Add false w64 a n small other)
+
+pub is_above : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → holds X.Cond.Ae (alu_flags X.AluOp.Cmp 0 w64 a b) ≡ some (not (ltb a b))
+is_above a b small other =
+    holds_is X.Cond.Ae _
+    ∙ ap (λ (f : Flags). f.cf >>= λ c. some (not c))
+        (alu_flags_is X.AluOp.Cmp false w64 a b small other)
+
+-- ## The span's limit
+
+pub class_small : (count : ℕ) → class_of count < 3
+class_small count =
+    by_bool (eqb count 4) (λ four. rw four omega)
+      λ not_four.
+        by_bool (eqb count 8) (λ eight. rw (not_four, eight) omega)
+          λ not_eight. rw (not_four, not_eight) omega
+
+pub spans : (count : ℕ) → 0 < count → to_last count + bytes_after (class_of count) + 1 ≡ count
+spans count some_byte =
+    by_bool (eqb count 4) (λ four. rw four (grind_qf only four))
+      λ not_four.
+        by_bool (eqb count 8) (λ eight. rw (not_four, eight) (grind_qf only eight))
+          λ not_eight. rw (not_four, not_eight) (omega some_byte)
+
+pub last_small : (count : ℕ) → to_last count ≤ count
+last_small count =
+    by_bool (eqb count 4) (λ four. rw four omega)
+      λ not_four.
+        by_bool (eqb count 8) (λ eight. rw (not_four, eight) omega)
+          λ not_eight. rw (not_four, not_eight) omega
+
+pub limit_low : (writes : Bool) (class : ℕ) → class < 3 → limit writes class + 8 ≤ 64
+limit_low true _ small = omega small
+limit_low false _ small = omega small
+
+-- ## A row that lets a span pass has it
+
+pub covers :
+    {mem : List Region} {homes : Homes} {own : ℕ → Bool} {bytes : ℕ → ℕ} {row : ℕ} (writes : Bool)
+    (first x last class count : ℕ)
+    → Holds mem homes own bytes
+    → RowRight mem homes bytes row
+    → first < 2 ^ 64
+    → word bytes row < 2 ^ 64
+    → x ≡ (first + 2 ^ 64 - word bytes row) % 2 ^ 64
+    → class < 3
+    → last + bytes_after class + 1 ≡ count
+    → x + last < word bytes (row + limit writes class)
+    → Covers mem homes writes first count (word bytes (row + 8))
+covers {mem} {homes} {bytes} {row} writes first x last class count holds is_row small word_small
+      is_x class_is spans passes =
+    let which = is_row.which in
+    let it = is_row.allows writes class (x + last) class_is passes in
+    let start = (region mem which).start in
+    let size = size_of mem which in
+    let same_start : word bytes row ≡ start + is_row.skipped = it.1 in
+    let same_far : word bytes (row + 8) ≡ (homes which + 2 ^ 64 - start) % 2 ^ 64 = it.2 in
+    let inside : is_row.skipped + (x + last) + bytes_after class < size = it.3 in
+    let guest : start + size ≤ 2 ^ 64 = holds.guest_end which it.0 in
+    let host : homes which + size < 2 ^ 47 = holds.host_end which it.0 in
+    let from_start : start ≤ first =
+      omega only (is_x, same_start, inside, guest, small, word_small) in
+    record {
+      which = which;
+      exists = it.0;
+      from_start = from_start;
+      to_end = omega only (is_x, same_start, inside, guest, small, from_start, spans);
+      may_write = it.4;
+      is_far = λ k is_in. rw same_far (omega only (guest, host, is_in));
+    }

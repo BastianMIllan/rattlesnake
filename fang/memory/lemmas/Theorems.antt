@@ -1,0 +1,276 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The three theorems: `check_right`, `load_right` and `store_right`. What they say is in
+-- specs/Claims.antt.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.memory.specs.Claims use
+    CheckRight, Gives, IsSource, IsWithin, Kept, LoadRight, Refuses, SameAccess, StoreRight, general,
+    row_for
+from Rattle.memory.specs.Code use
+    Source, check, constant, held, load_from, machine_code, place, store_to, to_last
+from Rattle.memory.specs.Lemmas.Accesses use
+    IsAlike, IsInside, load_inside, some_bytes, store_inside
+from Rattle.memory.specs.Lemmas.Checks use limit_low
+from Rattle.memory.specs.Lemmas.Passes use apart, eventually, walks
+from Rattle.memory.specs.Lemmas.Steps use split
+from Rattle.memory.specs.Lemmas.Walks use comes, reaches
+from Rattle.memory.specs.Memory use
+    Covers, GUESSES, Holds, Homes, RowRight, TablesRight, limit, row_of_guess, word
+from Rattle.memory.specs.Reaches use Reaches, arrived, steps
+from Rattle.vm.specs.Spec use sext
+from Rattle.vm.types use Insn, Region, State
+from Rattle.x64.specs.State use Core
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Execute use core_of, shows_its_core
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌+ℤ◌
+from RattleIntegers.Proofs.Integer use negative_part-difference, positive_part-difference
+from RattleLemmas.Proofs.Integers use same_parts
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from RattleLemmas.Widths use FitsSigned, w32
+from RattleLemmas.Words use displace
+from X86.Base.Bits use toNat
+from X86.Std.BitVec use toNat_lt
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The check
+
+mod _ (base : ℕ) (first : ℤ) (count : ℕ) (writes : Bool) (gap start : ℕ) (cpu : Cpu Real)
+    (mem : List Region) (homes : Homes) where
+  abbrev end : ℕ
+  end = start + length (machine_code (check base first count writes gap))
+
+  abbrev a : ℕ
+  a = displace (general cpu base) first
+
+  abbrev Ended : Core → ℕ → Type 0
+  Ended new to =
+      (new.mem ≡ cpu.bytes)
+      × ((n : ℕ) → eqb n 10 ≡ false → eqb n 11 ≡ false → new.gpr n ≡ general cpu n)
+      × ((to ≡ end) × Covers mem homes writes a count (new.gpr 11)
+          ⊎ (to ≡ end + gap)
+            × Refuses cpu.bytes (row_for cpu a) writes a count
+            × ((general cpu 7 + new.gpr 10) % 2 ^ 64 ≡ row_for cpu a)
+            × ((new.gpr 11 + (2 ^ 64 - to_last count) + word cpu.bytes (row_for cpu a)) % 2 ^ 64
+                ≡ a))
+
+  shows_the_end : {host : Host} (last : Cpu Real)
+      → (new : Core) × (to : ℕ) × Shows host view new to last × Ended new to
+      → (last.bytes ≡ cpu.bytes)
+        × Kept (λ n. (n ≡ 10) ⊎ (n ≡ 11)) cpu last
+        × ((toNat last.registers.rip ≡ end) × Covers mem homes writes a count (general last 11)
+            ⊎ (toNat last.registers.rip ≡ end + gap)
+              × Refuses cpu.bytes (row_for cpu a) writes a count
+              × ((general cpu 7 + general last 10) % 2 ^ 64 ≡ row_for cpu a)
+              × ((general last 11 + (2 ^ 64 - to_last count) + word cpu.bytes (row_for cpu a))
+                    % 2 ^ 64
+                  ≡ a))
+  shows_the_end last (new, to, shown, (same_mem, old, which)) =
+      ((λ j a. shown.bytes a j) ∙ same_mem,
+        λ n small neither.
+          shown.gpr n small
+          ∙ old n (apart n 10 λ it. neither (inl it)) (apart n 11 λ it. neither (inr it)),
+        rw (shown.rip, shown.gpr 11 omega, shown.gpr 10 omega) which)
+
+pub check_right : CheckRight
+check_right base first count writes gap numbers host image start own readable writable cpu mem homes
+      is_recent has low is_at ready =
+    let Goal = Ended base first count writes gap start cpu mem homes in
+    eventually (shows_the_end base first count writes gap start cpu mem homes) (
+      reaches host image readable writable {Goal = Goal}
+        (walks is_recent {Goal = Goal} base first count writes gap numbers
+          (record { has = has; ends = refl }) low (toNat_lt _) ready.are_bytes ready.holds
+          ready.tables (λ new same_mem old far. comes (same_mem, old, inl (refl, far)))
+          λ new same_mem old refuses names back.
+            comes (same_mem, old, inr (refl, refuses, names, back)))
+        cpu (subst (λ pc. Shows host view (core_of cpu) pc cpu) is_at (shows_its_core host cpu)))
+
+-- ## The tables after a store
+
+mod _ {mem left : List Region} {homes : Homes} {own readable : ℕ → Bool} {before after : ℕ → ℕ}
+    {state : ℕ} (tables : TablesRight mem homes own readable before state)
+    (alike : IsAlike mem left)
+    (kept : (address : ℕ) → own address ≡ true → after address ≡ before address) where
+  same_guess : (i : ℕ) → i < GUESSES → row_of_guess after state i ≡ row_of_guess before state i
+  same_guess i small =
+      ap (λ v. (state + sext 32 v) % 2 ^ 64)
+        (load_bytes_alike after before 4 (state + 124 + 4 * i) (state + 124 + 4 * i) λ o inside.
+          let spot : state + 124 + 4 * i + o ≡ state + 124 + (4 * i + o) = omega in
+          rw spot (kept _ (tables.guesses_own (4 * i + o) (omega (small, inside))).0))
+
+  same_word : (i d : ℕ)
+      → i < GUESSES
+      → d + 8 ≤ 64
+      → word after (row_of_guess before state i + d) ≡ word before (row_of_guess before state i + d)
+  same_word i d small inside =
+      let row = row_of_guess before state i in
+      load_bytes_alike after before 8 (row + d) (row + d) λ o is_o.
+        let spot : row + d + o ≡ row + (d + o) = omega in
+        rw spot (kept _ (tables.rows_own i (d + o) small (omega (inside, is_o))).0)
+
+  row_stays : (i : ℕ) → i < GUESSES → RowRight left homes after (row_of_guess before state i)
+  row_stays i small =
+      let row = row_of_guess before state i in
+      let old = tables.each_row i small in
+      let here : word after row ≡ word before row =
+        let same : row + 0 ≡ row = omega in rw same at (same_word i 0 small omega) in
+      record {
+        which = old.which;
+        skipped = old.skipped;
+        allows = λ writes class at is_class passes.
+            let it = old.allows writes class at is_class (
+              rw (same_word i (limit writes class) small (limit_low writes class is_class)) at
+                passes) in
+            (rw alike.as_many it.0,
+              here ∙ it.1 ∙ ap (λ (x : ℕ). x + old.skipped) (sym (alike.same_start old.which)),
+              rw (alike.same_start old.which) (same_word i 8 small omega ∙ it.2),
+              rw (alike.same_size old.which) it.3,
+              λ is_store. alike.same_right old.which ∙ it.4 is_store);
+      }
+
+  still_right : TablesRight left homes own readable after state
+  still_right = record {
+    each_row = λ i small. rw (same_guess i small) (row_stays i small);
+    guesses_own = tables.guesses_own;
+    rows_own = λ i k small inside. rw (same_guess i small) (tables.rows_own i k small inside);
+    guesses_low = tables.guesses_low;
+    rows_low = λ i small. rw (same_guess i small) (tables.rows_low i small);
+  }
+
+-- ## The access behind the check
+
+followed_by :
+    {host : Host} {image : Image} {rights : Rights} {Goal Next : Cpu Real → Type 0} {cpu : Cpu Real}
+    → Reaches host image rights Goal cpu
+    → ((last : Cpu Real) → Goal last → Reaches host image rights Next last)
+    → Reaches host image rights Next cpu
+followed_by (arrived goal) next = next _ goal
+followed_by (steps may rest) next = steps may λ after step. followed_by (rest after step) next
+
+either : {A B C : Type 0} → (A → C) → (B → C) → A ⊎ B → C
+either one _ (inl it) = one it
+either _ other (inr it) = other it
+
+-- `skip` bytes behind the first byte, if nothing wraps around.
+further : (g : ℕ) (first disp : ℤ) (skip : ℕ)
+    → FitsSigned w32 first
+    → disp ≡ first +ℤ pos skip
+    → displace g first + skip < 2 ^ 64
+    → displace g disp ≡ displace g first + skip
+further _ (pos _) (pos _) _ _ same low = omega (same_parts _ _ same, low)
+further _ (pos _) (negsuc _) _ _ same _ = omega (same_parts _ _ same)
+further _ (negsuc a) (pos _) skip fits same low = omega (same_parts _ _ same,
+    positive_part-difference skip (suc a), negative_part-difference skip (suc a), fits.fits, low)
+further _ (negsuc a) (negsuc _) skip fits same low = omega (same_parts _ _ same,
+    positive_part-difference skip (suc a), negative_part-difference skip (suc a), fits.fits, low)
+
+is_inside :
+    {cpu behind : Cpu Real} {mem : List Region} {homes : Homes} {own : ℕ → Bool}
+    {count size base : ℕ} {first disp : ℤ} {s : State} {i : Insn} {source : ℕ} (writes : Bool)
+    → Holds mem homes own cpu.bytes
+    → FitsSigned w32 first
+    → 0 < size
+    → IsWithin base first disp count size
+    → SameAccess cpu mem base disp size s i source
+    → general behind base ≡ general cpu base
+    → Covers mem homes writes (displace (general cpu base) first) count (general behind 11)
+    → IsInside behind mem homes writes
+        (displace (general cpu base) first)
+        count size base disp s i source
+is_inside {cpu} {behind} {base} {first} {disp} _ holds fits some within it same covers =
+    let a = displace (general cpu base) first in
+    let ends = holds.guest_end covers.which covers.exists in
+    let low : a + within.skip < 2 ^ 64 = omega (some, within.to_end, covers.to_end, ends) in
+    let here : displace (general behind base) disp ≡ a + within.skip =
+      ap (λ g. displace g disp) same
+      ∙ further (general cpu base) first disp within.skip fits within.is_behind low in
+    record {
+      covers = covers;
+      from_first = omega here;
+      to_last = omega (here, within.to_end);
+      same_memory = it.same_memory;
+      same_base = it.same_base ∙ sym same;
+      same_offset = it.same_offset;
+      same_width = it.same_width;
+    }
+
+pub load_right : LoadRight
+load_right w to base first disp count writes gap to_real numbers within host image start own
+      readable writable cpu mem homes s i is_recent has _ low is_at ready may it =
+    let test = machine_code (check base first count writes gap) in
+    let parts = split test (machine_code [ load_from w to (place base disp) ]) has in
+    followed_by
+      (check_right base first count writes gap numbers host image start own readable writable cpu
+        mem homes is_recent parts.0 low is_at ready)
+      λ behind passed.
+        let same_mem = passed.0 in
+        let kept = passed.1 in
+        either
+          (λ hit.
+            let same_base =
+              kept base numbers.is_real (either numbers.is_kept.0 numbers.is_kept.1) in
+            eventually
+              (λ last ended. (ended.1 ∙ same_mem,
+                inl (ended.0,
+                  λ m small none.
+                    ended.2 m small (λ is_to. none (inr (inr is_to)))
+                    ∙ kept m small (either (λ e. none (inl e)) λ e. none (inr (inl e))),
+                  ended.3)))
+              (load_inside w to base disp to_real numbers.is_real within.not_rsp within.disp_fits
+                host image (start + length test) own readable writable behind mem homes writes
+                (displace (general cpu base) first) count s i is_recent parts.1 hit.0
+                (rw same_mem ready.are_bytes) (rw same_mem ready.holds) may
+                (is_inside {cpu = cpu} writes ready.holds numbers.disp_fits (some_bytes w) within it
+                  same_base hit.1)))
+          (λ miss. arrived (same_mem, inr (miss.0, kept, miss.1))) passed.2
+
+-- The check leaves alone what the store writes.
+still_gives : {cpu behind : Cpu Real} (w : X.Width) (from : Source) (v : ℕ)
+    → IsSource from
+    → Kept (λ n. (n ≡ 10) ⊎ (n ≡ 11)) cpu behind
+    → Gives cpu w from v
+    → Gives behind w from v
+still_gives w (held from) v can kept gives = kept from can.0 (either can.1 can.2) ∙ gives
+still_gives w (constant _) v _ _ gives = gives
+
+pub store_right : StoreRight
+store_right w from base first disp count gap can numbers within host image start own readable
+      writable cpu mem homes v s i is_recent gives has _ low is_at ready may it =
+    let test = machine_code (check base first count true gap) in
+    let parts = split test (machine_code [ store_to w from (place base disp) ]) has in
+    followed_by
+      (check_right base first count true gap numbers host image start own readable writable cpu mem
+        homes is_recent parts.0 low is_at ready)
+      λ behind passed.
+        let same_mem = passed.0 in
+        let kept = passed.1 in
+        either
+          (λ hit.
+            let same_base =
+              kept base numbers.is_real (either numbers.is_kept.0 numbers.is_kept.1) in
+            eventually
+              (λ last ended.
+                let old : (address : ℕ) → own address ≡ true → last.bytes address ≡ cpu.bytes address =
+                  λ address is_own.
+                    ended.2.4 address is_own ∙ ap (λ (m : ℕ → ℕ). m address) same_mem in
+                (λ m small none. ended.1 m small (λ never. never) ∙ kept m small none,
+                  inl (ended.0, (ended.2.0, ended.2.1, ended.2.3,
+                    still_right ready.tables ended.2.2 old, old))))
+              (store_inside w from base disp can numbers.is_real within.not_rsp
+                within.disp_fits host image (start + length test) own readable writable behind mem
+                homes (displace (general cpu base) first) count v s i is_recent parts.1
+                (still_gives {cpu = cpu} {behind = behind} w from v can kept gives) hit.0
+                (rw same_mem ready.are_bytes) (rw same_mem ready.holds) may
+                (is_inside {cpu = cpu} true ready.holds numbers.disp_fits (some_bytes w) within it
+                  same_base hit.1)))
+          (λ miss. arrived (kept, inr (miss.0, same_mem, miss.1))) passed.2

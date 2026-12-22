@@ -1,0 +1,160 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the memory of a program lies, and the two tables that the check reads.
+--
+-- A program, the "guest", has a few memory regions: its constants, its stack, its heap and its input.
+-- The specification, vm/specs/Spec.antt, defines them. `mem` is the list of the regions, and
+-- `region mem j` is number j of it. A region has a guest address `start`, a list of `bytes`, and a mark
+-- `writable`. The engine keeps the bytes of each region somewhere in its own process, on the "host".
+--
+-- The definitions here say when the memory and the tables are right. The theorems start from there. The
+-- Rust code of the engine fills the memory and the tables. That it fills them right is not proved.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.vm.specs.Spec use region, sext
+from Rattle.vm.types use Region
+from RattleLemmas.Memory use load_bytes
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- ## The regions
+
+-- The host address of each region's first byte, by the number of the region.
+abbrev pub Homes : Type 0
+Homes = ℕ → ℕ
+
+-- How many bytes region number j has.
+abbrev pub size_of : List Region → ℕ → ℕ
+size_of mem j = length (region mem j).bytes
+
+-- The host has the guest's regions `mem` at `homes`. `bytes a` is the byte at host address a, and
+-- `own a` says that this byte belongs to the engine's own data.
+pub record Holds (mem : List Region) (homes : Homes) (own : ℕ → Bool) (bytes : ℕ → ℕ)
+    : Type 0 where
+  -- Byte k of region j is at `homes j + k`.
+  pub same : (j k : ℕ)
+      → j < length mem
+      → k < size_of mem j
+      → bytes (homes j + k) ≡ get_or (region mem j).bytes k 0
+  -- No region wraps around, and on the host each is in user space.
+  pub guest_end : (j : ℕ) → j < length mem → (region mem j).start + size_of mem j ≤ 2 ^ 64
+  pub host_end : (j : ℕ) → j < length mem → homes j + size_of mem j < 2 ^ 47
+  -- Two regions share no byte, on the guest or on the host.
+  pub guest_apart : (i j k l : ℕ)
+      → i < length mem
+      → j < length mem
+      → k < size_of mem i
+      → l < size_of mem j
+      → (region mem i).start + k ≡ (region mem j).start + l
+      → i ≡ j
+  pub host_apart : (i j k l : ℕ)
+      → i < length mem
+      → j < length mem
+      → k < size_of mem i
+      → l < size_of mem j
+      → homes i + k ≡ homes j + l
+      → i ≡ j
+  -- No byte of a region is the engine's own.
+  pub is_guests : (j k : ℕ) → j < length mem → k < size_of mem j → own (homes j + k) ≡ false
+
+-- One region has all of the `count` bytes from guest address `a` on, and it is writable if the access
+-- `writes`. `far` is the distance from its guest addresses to its host addresses, modulo 2 ^ 64.
+pub record Covers (mem : List Region) (homes : Homes) (writes : Bool) (a count far : ℕ)
+    : Type 0 where
+  pub which : ℕ
+  pub exists : which < length mem
+  pub from_start : (region mem which).start ≤ a
+  pub to_end : a + count ≤ (region mem which).start + size_of mem which
+  pub may_write : writes ≡ true → (region mem which).writable ≡ true
+  pub is_far : (k : ℕ)
+      → k < size_of mem which
+      → ((region mem which).start + k + far) % 2 ^ 64 ≡ homes which + k
+
+-- The thread may read every region on the host, and write to those that the guest may write to.
+abbrev pub CanRead : (mem : List Region) (homes : Homes) (readable : ℕ → Bool) → Type 0
+CanRead mem homes readable =
+    (j k : ℕ) → j < length mem → k < size_of mem j → readable (homes j + k) ≡ true
+
+abbrev pub CanWrite : (mem : List Region) (homes : Homes) (writable : ℕ → Bool) → Type 0
+CanWrite mem homes writable =
+    (j k : ℕ)
+    → j < length mem
+    → k < size_of mem j
+    → (region mem j).writable ≡ true
+    → writable (homes j + k) ≡ true
+
+-- ## The first table: rows
+
+-- Eight bytes as a number.
+abbrev pub word : (ℕ → ℕ) → ℕ → ℕ
+word bytes at = load_bytes bytes 8 at
+
+-- A row describes a region, or a part of one. It has eight numbers of eight bytes:
+--
+--   at 0           the guest address where the row begins
+--   at 8           the distance from guest addresses to host addresses
+--   at 16, 24, 32  the limits for loads of 1, 4 and 8 bytes
+--   at 40, 48, 56  the limits for stores of 1, 4 and 8 bytes
+--
+-- Bytes from address a on pass if a, counted from where the row begins, is below the limit for so many
+-- bytes. For any other number of bytes, the last of them has to pass the limit for 1 byte.
+abbrev pub limit : (writes : Bool) (class : ℕ) → ℕ
+limit writes class = cond writes 40 16 + 8 * class
+
+-- How many bytes come behind the one that is compared with the limit.
+abbrev pub bytes_after : (class : ℕ) → ℕ
+bytes_after class = get_or [ 0, 3, 7 ] class 0
+
+-- A row is right if all that passes one of its limits lies in one region, at the row's distance, and
+-- the region is writable if the limit is one for stores. The row may begin some bytes behind the
+-- region's start. A row whose limits are 0 lets nothing pass, so it is right whatever else it has.
+pub record RowRight (mem : List Region) (homes : Homes) (bytes : ℕ → ℕ) (row : ℕ) : Type 0 where
+  pub which : ℕ
+  pub skipped : ℕ
+  pub allows : (writes : Bool) (class at : ℕ)
+      → class < 3
+      → at < word bytes (row + limit writes class)
+      → (which < length mem)
+        × (word bytes row ≡ (region mem which).start + skipped)
+        × (word bytes (row + 8)
+          ≡ (homes which + 2 ^ 64 - (region mem which).start) % 2 ^ 64)
+        × (skipped + at + bytes_after class < size_of mem which)
+        × (writes ≡ true → (region mem which).writable ≡ true)
+
+-- ## The second table: guesses
+
+-- For each 8 KiB of guest addresses there is a guess: the row that will probably fit. The table has
+-- 2 ^ 22 guesses, so addresses that are a multiple of 2 ^ 35 apart share one.
+abbrev pub GUESSES : ℕ
+GUESSES = 2 ^ 22
+
+-- The number of the guess for an address.
+abbrev pub guess_for : (address : ℕ) → ℕ
+guess_for address = address / 2 ^ 13 % GUESSES
+
+-- The host address of the row that guess number i names. The table begins 124 bytes behind the engine's
+-- state block, which is at `state`. A guess has four bytes, a number with a sign: the distance from the
+-- state block to the row.
+abbrev pub row_of_guess : (bytes : ℕ → ℕ) (state i : ℕ) → ℕ
+row_of_guess bytes state i =
+    (state + sext 32 (load_bytes bytes 4 (state + 124 + 4 * i))) % 2 ^ 64
+
+-- The tables are right if every guess names a row that is right. A guess may name the wrong row: then
+-- the access is refused and takes the cold path.
+pub record TablesRight (mem : List Region) (homes : Homes) (own readable : ℕ → Bool)
+    (bytes : ℕ → ℕ) (state : ℕ) : Type 0 where
+  pub each_row : (i : ℕ) → i < GUESSES → RowRight mem homes bytes (row_of_guess bytes state i)
+  -- All guesses and rows are the engine's own, can be read, and are in user space.
+  pub guesses_own : (k : ℕ)
+      → k < 4 * GUESSES
+      → (own (state + 124 + k) ≡ true) × (readable (state + 124 + k) ≡ true)
+  pub rows_own : (i k : ℕ)
+      → i < GUESSES
+      → k < 64
+      → (own (row_of_guess bytes state i + k) ≡ true)
+        × (readable (row_of_guess bytes state i + k) ≡ true)
+  pub guesses_low : state + 124 + 4 * GUESSES < 2 ^ 47
+  pub rows_low : (i : ℕ) → i < GUESSES → row_of_guess bytes state i + 64 < 2 ^ 47

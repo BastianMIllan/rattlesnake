@@ -15,7 +15,8 @@ also faster than Agave's own interpreter.
 
 **New, and experimental:** [Fang](#fang), a compiler for sBPF programs and faster code around them.
 In a replay of 128 mainnet blocks on one core it was 4.4 times as fast as Agave, its compiler alone
-1.7 times. It is tested, not proved yet.
+1.7 times. It is tested, not proved yet. The first piece of a proof is finished, about its [memory
+check](fang/memory).
 
 ## The theorem
 
@@ -105,6 +106,14 @@ accounts, system calls and signature checks. It is written in Rust, as changes t
 solana-sbpf 0.27.0, and uses no code of the proved interpreter. **Fang is a prototype. It is
 tested, and the theorem above covers no part of it yet.**
 
+The first piece of a proof is in [`fang/memory`](fang/memory). It is about the memory check: the 8
+or 10 instructions in front of a load or store, and the load or store right behind them. With a
+small patch, which makes Fang write one instruction in the encoding that is proved, these are 28 %
+of the loads and stores that ran in the 16 mainnet blocks that Fang was tuned on. In the raced
+engine they are at most 12.5 %. Nothing else of Fang is proved. We are working on the rest: a
+checker, itself proved, that compares the machine code of every program with the program before it
+is used.
+
 On 22 December 2026 we replayed 128 consecutive mainnet blocks, 28,868 transactions, with Fang,
 with Agave and with three other engines, on one core of an AMD Ryzen 9 7950X3D under WSL2. All
 engines in the chart ran inside the same replay program, built from Agave 4.5.1. The rules, the
@@ -147,6 +156,8 @@ race does not show, and the steps to repeat it.
 - **The runner around the VM.** [`runner/`](runner) reads test cases and ELF files and prints
   the answers. It is written in Rattle's Rust dialect, so it is proved memory safe, but its ELF
   loader is not proved to match Agave's; the differential tests compare the two loaders instead.
+- **For the proof about Fang's memory check:** also Rattle's model of the x86-64 processor.
+  [`fang/memory`](fang/memory/README.md#what-is-not-proved) says what this model supposes.
 
 ## Layout
 
@@ -157,6 +168,7 @@ race does not show, and the steps to repeat it.
 | [`agave/`](agave) | `agave-run`, a harness that runs the same cases on Agave 4.3.2's interpreter and JIT |
 | [`difftest/`](difftest) | The case generators, the differential tests and the bug hunt |
 | [`bench/`](bench) | The benchmarks |
+| [`fang/memory/`](fang/memory) | The proof about Fang's memory check, the first piece of a proof for Fang |
 | [`research/block-race/`](research/block-race) | Fang, the experimental engine, and its race on real blocks. Not proved |
 
 ## Building
@@ -179,7 +191,8 @@ You need x86-64 Linux with AVX2, [Bazelisk](https://bazel.build/install/bazelisk
    bazel build //vm:vm //vm:vm.tests //runner:runner
    ```
 
-   The build fails if any proof does not check.
+   The build fails if any proof does not check. The proof about Fang's memory check is a target of
+   its own: `bazel build //fang/memory:memory`.
 
 3. Build Agave's harness and the case generator. `cargo fetch` also brings the prebuilt Solana
    programs and the test ELFs that the scripts read:
@@ -201,9 +214,9 @@ You need x86-64 Linux with AVX2, [Bazelisk](https://bazel.build/install/bazelisk
 ## Status
 
 rattlesnake is a research project. It builds on Rattle, which is itself a research preview. The
-proofs cover the interpreter and the verifier in `vm/`. Fang is a prototype without a proof. The
-project is not affiliated with Anthropic, Anza or the Solana Foundation, it has not been audited, and
-it is not meant to run in production.
+proofs cover the interpreter and the verifier in `vm/`. Fang is a prototype, and only its memory
+check has a proof. The project is not affiliated with Anthropic, Anza or the Solana Foundation, it
+has not been audited, and it is not meant to run in production.
 
 ## License
 
