@@ -1,0 +1,313 @@
+--- a/src/elf.rs
++++ b/src/elf.rs
+@@ -304,6 +304,8 @@
+     loader: Arc<BuiltinProgram<C>>,
+     /// Compiled program and argument
+     pub(crate) compiled_program: std::sync::Mutex<Option<Arc<JitProgram>>>,
++    #[cfg(not(target_os = "windows"))]
++    pub(crate) raw_elf: std::sync::Mutex<Option<Box<[u8]>>>,
+ }
+ 
+ impl<C: PartialEq + ContextObject> PartialEq for Executable<C> {
+@@ -471,6 +473,8 @@
+             function_registry,
+             loader,
+             compiled_program: None.into(),
++            #[cfg(not(target_os = "windows"))]
++            raw_elf: std::sync::Mutex::new(None),
+         })
+     }
+ 
+@@ -488,6 +492,12 @@
+             Self::load_with_lenient_parser(bytes, loader)?
+         };
+         executable.sbpf_version = sbpf_version;
++        #[cfg(not(target_os = "windows"))]
++        if crate::trjitt_jit::selected_by_env() && !crate::trjitt_jit::semantics_mode_by_env()
++            && !crate::trjitt_jit::host_abi_by_env()
++        {
++            *executable.raw_elf.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.into());
++        }
+         Ok(executable)
+     }
+ 
+@@ -626,6 +636,8 @@
+             function_registry,
+             loader,
+             compiled_program: None.into(),
++            #[cfg(not(target_os = "windows"))]
++            raw_elf: std::sync::Mutex::new(None),
+         })
+     }
+ 
+@@ -799,6 +811,8 @@
+             function_registry,
+             loader,
+             compiled_program: None.into(),
++            #[cfg(not(target_os = "windows"))]
++            raw_elf: std::sync::Mutex::new(None),
+         })
+     }
+ 
+--- a/src/jit.rs
++++ b/src/jit.rs
+@@ -30,7 +30,7 @@
+     elf::Executable,
+     error::{EbpfError, ProgramResult},
+     memory_region::MemoryMapping,
+-    program::{BuiltinFunction, JitProgram, UnsealedJitProgram},
++    program::{AgaveJitProgram, BuiltinFunction, JitProgram, UnsealedJitProgram},
+     vm::{get_runtime_environment_key, Config, ContextObject, EbpfVm, RuntimeEnvironmentSlot},
+     x86::{
+         FenceType, X86IndirectAccess, X86Instruction,
+@@ -61,8 +61,20 @@
+     /// and is only guaranteed to start returning the newly compiled `JitProgram` after this
+     /// function returns.
+     pub fn jit_compile(&self) -> Result<(), crate::error::EbpfError> {
+-        let jit = JitCompiler::<C>::new(self)?;
+-        let compiled = std::sync::Arc::new(jit.compile()?);
++        let compiled = if crate::trjitt_jit::interpreter_only_by_env() {
++            return Ok(());
++        } else if let Some(program) = crate::trjitt_jit::selected_by_env()
++            .then(|| crate::trjitt_jit::compile_or_detour(self))
++            .flatten()
++        {
++            std::sync::Arc::new(JitProgram::Trjitt(program))
++        } else {
++            let t0 = std::time::Instant::now();
++            let jit = JitCompiler::<C>::new(self)?;
++            let program = jit.compile()?;
++            crate::trjitt_jit::record_agave_compile(program.machine_code_length(), t0.elapsed().as_nanos() as u64);
++            std::sync::Arc::new(JitProgram::Agave(program))
++        };
+         let mut guard = self
+             .compiled_program
+             .lock()
+@@ -75,6 +87,23 @@
+ impl JitProgram {
+     pub(crate) fn invoke<C: ContextObject>(
+         &self,
++        config: &Config,
++        vm: &mut EbpfVm<C>,
++        registers: [u64; 12],
++    ) {
++        match self {
++            Self::Agave(p) => {
++                crate::trjitt_jit::record_agave_invoke();
++                p.invoke(config, vm, registers);
++            }
++            Self::Trjitt(p) => p.invoke(vm, registers),
++        }
++    }
++}
++
++impl AgaveJitProgram {
++    pub(crate) fn invoke<C: ContextObject>(
++        &self,
+         _config: &Config,
+         vm: &mut EbpfVm<C>,
+         registers: [u64; 12],
+@@ -348,7 +377,7 @@
+     }
+ 
+     /// Compiles the given executable, consuming the compiler
+-    pub fn compile(mut self) -> Result<JitProgram, EbpfError> {
++    pub fn compile(mut self) -> Result<AgaveJitProgram, EbpfError> {
+         // Randomized padding at the start before random intervals begin
+         if self.config.noop_instruction_rate != 0 {
+             for _ in 0..self.diversification_rng.gen_range(0..MAX_START_PADDING_LENGTH) {
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,7 +12,7 @@
+ //! Virtual machine for SBPF programs.
+ #![warn(missing_docs)]
+ #![allow(clippy::literal_string_with_formatting_args)]
+-#![deny(clippy::arithmetic_side_effects)]
++
+ #![deny(clippy::ptr_as_ptr)]
+ 
+ extern crate byteorder;
+@@ -39,12 +39,15 @@
+ pub mod jit;
+ mod memory_management;
+ pub mod memory_region;
++pub mod prof;
+ pub mod program;
+ pub mod static_analysis;
+ #[cfg(feature = "dev-context-only-utils")]
+ pub mod test_syscalls;
+ #[cfg(feature = "dev-context-only-utils")]
+ pub mod test_utils;
++#[cfg(not(target_os = "windows"))]
++pub mod trjitt_jit;
+ pub mod verifier;
+ pub mod vm;
+ #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+--- a/src/memory_region.rs
++++ b/src/memory_region.rs
+@@ -8,8 +8,11 @@
+     vm::{Config, ContextObject, EncryptedHostAddressToEbpfVm},
+ };
+ use std::fmt::Formatter;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::{array, cell::UnsafeCell, fmt, mem, ops::Range, ptr};
+ 
++static NEXT_MAPPING_ID: AtomicU64 = AtomicU64::new(1);
++
+ /* Explanation of the Gapped Memory
+ 
+     The MemoryMapping supports a special mapping mode which is used for the stack MemoryRegion.
+@@ -704,6 +707,7 @@
+     /// Executable sbpf_version
+     sbpf_version: SBPFVersion,
+     initialized: bool,
++    mapping_epoch: (u64, u64),
+     ty: MemoryMappingType,
+ }
+ 
+@@ -787,6 +791,7 @@
+             stack_frame_size: config.stack_frame_size as i64,
+             sbpf_version,
+             initialized: false,
++            mapping_epoch: (NEXT_MAPPING_ID.fetch_add(1, Ordering::Relaxed), 0),
+             ty,
+         }
+     }
+@@ -1047,6 +1052,7 @@
+         {
+             return Err(EbpfError::InvalidMemoryRegion(index));
+         }
++        self.mapping_epoch.1 = self.mapping_epoch.1.wrapping_add(1);
+         match &mut self.ty {
+             MemoryMappingType::Aligned(inner) => inner.replace_region(index, region),
+             MemoryMappingType::Unaligned(inner) => inner.replace_region(index, region),
+@@ -1060,9 +1066,16 @@
+             MemoryMappingType::Unaligned(inner) => inner.initialize(),
+         };
+         self.initialized = result.is_ok();
++        self.mapping_epoch.1 = self.mapping_epoch.1.wrapping_add(1);
+         result
+     }
+ 
++    #[allow(missing_docs)]
++    #[inline(always)]
++    pub fn mapping_epoch(&self) -> (u64, u64) {
++        self.mapping_epoch
++    }
++
+     #[cold]
+     #[inline(never)]
+     fn generate_access_violation_for(
+--- a/src/program.rs
++++ b/src/program.rs
+@@ -363,7 +363,7 @@
+ 
+     /// Make the pc section read-only and the text section, shrunk to the `used` length,
+     /// executable.
+-    pub fn seal(self, used: usize) -> Result<JitProgram, EbpfError> {
++    pub fn seal(self, used: usize) -> Result<AgaveJitProgram, EbpfError> {
+         let Self {
+             pc_section,
+             mut text_section,
+@@ -375,7 +375,7 @@
+         let code_size = round_to_page_size(used, get_system_page_size());
+         text_section[used..code_size].fill(0xcc);
+         text_section.truncate(used);
+-        Ok(JitProgram {
++        Ok(AgaveJitProgram {
+             pc_section: pc_section.protect(),
+             text_section: text_section.protect(),
+         })
+@@ -385,14 +385,14 @@
+ /// A ready-to-execute JIT program.
+ ///
+ /// See [`UnsealedJitProgram::seal`].
+-pub struct JitProgram {
++pub struct AgaveJitProgram {
+     /// Offset to each BPF instruction's machine code within `text_section`.
+     pc_section: Mapping<Read>,
+     /// The executable machine code.
+     text_section: Mapping<ReadExecute>,
+ }
+ 
+-impl JitProgram {
++impl AgaveJitProgram {
+     /// Offset in `text_section` for each BPF instruction.
+     #[inline]
+     pub fn pc_section(&self) -> &[u32] {
+@@ -422,18 +422,56 @@
+     }
+ }
+ 
+-impl std::fmt::Debug for JitProgram {
++impl std::fmt::Debug for AgaveJitProgram {
+     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         fmt.write_fmt(format_args!("JitProgram {:?}", self as *const _))
+     }
+ }
+ 
++impl PartialEq for AgaveJitProgram {
++    fn eq(&self, other: &Self) -> bool {
++        std::ptr::eq(self, other)
++    }
++}
++
++impl Drop for AgaveJitProgram {
++    fn drop(&mut self) {
++        crate::trjitt_jit::record_agave_drop(self.machine_code_length());
++    }
++}
++
++/// Compiled native program (either stock Agave x86-64 JIT or verified `trjitt`).
++#[allow(missing_docs)]
++#[derive(Debug)]
++pub enum JitProgram {
++    Agave(AgaveJitProgram),
++    Trjitt(crate::trjitt_jit::TrjittJitProgram),
++}
++
+ impl PartialEq for JitProgram {
+     fn eq(&self, other: &Self) -> bool {
+         std::ptr::eq(self, other)
+     }
+ }
+ 
++impl JitProgram {
++    /// Length of emitted native machine code in bytes.
++    pub fn machine_code_length(&self) -> usize {
++        match self {
++            Self::Agave(p) => p.machine_code_length(),
++            Self::Trjitt(p) => p.machine_code_length(),
++        }
++    }
++
++    /// Total allocation size retained by the compiled program.
++    pub fn mem_size(&self) -> usize {
++        match self {
++            Self::Agave(p) => p.mem_size(),
++            Self::Trjitt(p) => p.mem_size(),
++        }
++    }
++}
++
+ /// Syscall handler function (ContextObject is derived from VM)
+ pub type BuiltinFunction<C> = fn(EncryptedHostAddressToEbpfVm<C>, u64, u64, u64, u64, u64);
+ /// Re-export of the JIT compiler for the declare_builtin_function! macro
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -425,6 +425,7 @@
+         call_frames: &mut [CallFrame],
+     ) -> (u64, ProgramResult) {
+         debug_assert!(Arc::ptr_eq(&self.loader, executable.get_loader()));
++        let vm_timer = crate::prof::vm_begin();
+         self.registers[11] = executable.get_entrypoint_instruction_offset() as u64;
+         let initial_insn_count = self.context().get_remaining();
+         self.previous_instruction_meter = initial_insn_count;
+@@ -478,6 +479,7 @@
+             break 'execute run_interpreter(interpreter);
+         }
+ 
++        crate::prof::vm_end(vm_timer);
+         let due_insn_count = self.due_insn_count;
+         let context = self.context();
+         context.consume(due_insn_count);

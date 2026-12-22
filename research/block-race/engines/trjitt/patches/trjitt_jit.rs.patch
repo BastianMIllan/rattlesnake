@@ -1,0 +1,297 @@
+--- a/scripts/validator-bench/trjitt_023.rs
++++ b/scripts/validator-bench/trjitt_023.rs
+@@ -1,4 +1,17 @@
+-//! Drop-in `trjitt` JIT backend for `solana-sbpf 0.23.0` (`solana-program-runtime 4.3.2` / `LiteSVM 0.18.3`).
++//! Drop-in `trjitt` JIT backend for `solana-sbpf 0.27.0` (`solana-program-runtime 4.5.1`).
++//!
++//! PORT of the authors' `scripts/validator-bench/trjitt_023.rs` (solana-sbpf 0.23.0). Differences:
++//! 1. meter convention of builtins: 0.27.0 consumes `due_insn_count` (CUs used since
++//!    `previous_instruction_meter`) in `with_vm`, 0.23.0 wanted the REMAINING meter there;
++//! 2. `lazy` and `compact` also through the host interface (flags 1<<3 and 1<<4 of today's
++//!    `include/trjitt_host.h`; the 0.23.0 adapter returned `JitNotCompiled`);
++//! 3. `TRJITT_ABI=elf` (default, as the authors: their loader, `trjitt_host_exec_program`) or `host`
++//!    (Agave's relocated text and registries, direct entry pointer, no checks per call);
++//! 4. a program trjitt does not compile falls back to Agave's JIT (counted, reported), `TRJITT_SKIP`
++//!    names programs that are sent there on purpose;
++//! 5. compilation on a thread with a large stack; counters only when RS_COUNT=1 (no atomics per call);
++//! 6. the syscall trampoline copies the registers in 8-byte moves (the vectorized copy stalled on
++//!    store forwarding, 1 % of the time without signature checks).
+ //!
+ //! Controlled by environment variables at runtime:
+ //! - `SBPF_JIT_BACKEND=agave` (default when unset): stock `solana-sbpf 0.23.0` x86-64 JIT (`src/jit.rs`).
+@@ -28,6 +41,129 @@
+ 
+ pub const UNKNOWN_PC: u64 = u64::MAX;
+ 
++// Slots of `prof::C` (printed as "count" when RS_COUNT=1).
++pub const CNT_TRJITT_RUNS: usize = 0;
++pub const CNT_AGAVE_RUNS: usize = 1;
++pub const CNT_TRJITT_INSNS: usize = 2;
++pub const CNT_AGAVE_INSNS: usize = 3;
++pub const CNT_SYSCALLS: usize = 4;
++pub const CNT_STORE_FAULTS: usize = 5;
++pub const CNT_LOAD_FAULTS: usize = 6;
++pub const CNT_REFRESH: usize = 7;
++pub const CNT_CANONICAL: usize = 8;
++pub const CNT_REGIONS: usize = 9;
++pub const CNT_EXIT: usize = 16; // + exit code 0..7
++
++/// `TRJITT_ABI`: `elf` (default, the authors' choice) or `host`.
++pub fn host_abi_by_env() -> bool {
++    static HOST: OnceLock<bool> = OnceLock::new();
++    *HOST.get_or_init(|| match std::env::var("TRJITT_ABI").as_deref() {
++        Err(_) | Ok("elf") => false,
++        Ok("host") => true,
++        Ok(x) => panic!("TRJITT_ABI={}: elf or host", x),
++    })
++}
++
++/// Programs sent to Agave's JIT on purpose: `TRJITT_SKIP=key+key` (`prof::key` of the text, hex).
++fn skipped_by_env(key: u64) -> bool {
++    static SKIP: OnceLock<Vec<u64>> = OnceLock::new();
++    SKIP.get_or_init(|| {
++        std::env::var("TRJITT_SKIP").map_or(Vec::new(), |s| {
++            s.split('+')
++                .filter(|x| !x.is_empty())
++                .map(|x| u64::from_str_radix(x, 16).expect("TRJITT_SKIP: hex keys"))
++                .collect()
++        })
++    })
++    .contains(&key)
++}
++
++fn report_by_env() -> bool {
++    static REPORT: OnceLock<bool> = OnceLock::new();
++    *REPORT.get_or_init(|| std::env::var_os("TRJITT_REPORT").is_some())
++}
++
++/// Compiles with trjitt. `None`: not covered, the caller uses Agave's JIT (counted and reported).
++pub(crate) fn compile_or_detour<C: ContextObject>(
++    executable: &Executable<C>,
++) -> Option<TrjittJitProgram> {
++    let text = executable.get_text_bytes().1;
++    let key = crate::prof::key(text);
++    let skipped = skipped_by_env(key);
++    let t0 = Instant::now();
++    let res = if skipped {
++        Err(EbpfError::JitNotCompiled)
++    } else {
++        // Lean recurses deeply on large programs. The caller may be a thread with 2 MB of stack.
++        std::thread::scope(|scope| {
++            std::thread::Builder::new()
++                .stack_size(1 << 30)
++                .spawn_scoped(scope, || {
++                    SendResult(TrjittJitProgram::compile(executable))
++                })
++                .expect("compile thread")
++                .join()
++                .expect("trjitt compile panicked")
++                .0
++        })
++    };
++    if report_by_env() || res.is_err() {
++        let config = executable.get_config();
++        eprintln!(
++            "SHAPE trjitt {} key {:016x} {:?} text {} ms {:.1} code {} gaps {} aligned {}{}",
++            if res.is_ok() { "ok" } else { "DETOUR" },
++            key,
++            executable.get_sbpf_version(),
++            text.len(),
++            t0.elapsed().as_secs_f64() * 1e3,
++            res.as_ref().map_or(0, |p| p.machine_code_length()),
++            config.enable_stack_frame_gaps,
++            config.aligned_memory_mapping,
++            if skipped { " (TRJITT_SKIP)" } else { "" },
++        );
++    }
++    res.ok()
++}
++
++struct SendResult(Result<TrjittJitProgram, EbpfError>);
++unsafe impl Send for SendResult {}
++
++/// Executable anonymous memory of this process in KB: (resident, on huge pages). Called after the clock.
++fn code_pages() -> (u64, u64) {
++    let text = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
++    let (mut rss, mut huge, mut code) = (0, 0, false);
++    for l in text.lines() {
++        let mut w = l.split_whitespace();
++        let (a, b) = (w.next().unwrap_or(""), w.next().unwrap_or(""));
++        if b.len() == 4 && a.contains('-') {
++            let file = l.split_whitespace().nth(5).unwrap_or("");
++            code = b.contains('x') && (file.is_empty() || file.starts_with("/dev/zero"));
++        } else if code && a == "Rss:" {
++            rss += b.parse::<u64>().unwrap_or(0);
++        } else if code && a == "AnonHugePages:" {
++            huge += b.parse::<u64>().unwrap_or(0);
++        }
++    }
++    (rss, huge)
++}
++
++/// [trjitt code bytes, Agave code bytes, trjitt programs, Agave programs, sum of trjitt compile ms,
++///  resident executable anonymous memory in KB, the part of it on huge pages in KB]
++pub fn code_sizes() -> [u64; 7] {
++    let s = runtime_stats();
++    let agave = AGAVE_ACTIVE_BYTES.load(Ordering::Relaxed);
++    let (rss, huge) = code_pages();
++    [
++        if selected_by_env() { s.active_code_bytes } else { 0 },
++        agave,
++        s.trjitt_compiles,
++        s.agave_compiles,
++        s.total_compile_ns / 1_000_000,
++        rss,
++        huge,
++    ]
++}
++
+ const EXIT_OK: u32 = 0;
+ const EXIT_OOC: u32 = 1;
+ const EXIT_DIV: u32 = 2;
+@@ -53,6 +189,8 @@
+ const HOST_FLAG_EXEC_SEMANTICS: u32 = 1 << 0;
+ const HOST_FLAG_QUICK: u32 = 1 << 1;
+ const HOST_FLAG_TIERED: u32 = 1 << 2;
++const HOST_FLAG_LAZY: u32 = 1 << 3;
++const HOST_FLAG_COMPACT: u32 = 1 << 4;
+ 
+ /// Native compilation policy matching `LEAN_SVM_MODE_*` from `include/lean_svm_jit.h`.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+@@ -80,7 +218,9 @@
+ 
+     fn host_flags(self) -> u32 {
+         match self {
+-            Self::Full | Self::OnTheFly | Self::Compact => 0,
++            Self::Full => 0,
++            Self::OnTheFly => HOST_FLAG_LAZY,
++            Self::Compact => HOST_FLAG_COMPACT,
+             Self::Quick => HOST_FLAG_QUICK,
+             Self::Tiered => HOST_FLAG_TIERED,
+         }
+@@ -128,7 +268,7 @@
+ 
+ #[allow(dead_code)]
+ pub(crate) fn record_agave_invoke() {
+-    AGAVE_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
++    crate::prof::count(CNT_AGAVE_RUNS, 1);
+ }
+ 
+ pub fn reset_runtime_stats() {
+@@ -766,6 +906,7 @@
+         if version == self.mapping_version {
+             return Some(true);
+         }
++        crate::prof::count(CNT_REFRESH, 1);
+         ctx.user_data = std::ptr::null_mut();
+         let ro = (ctx.rodata_ptr, ctx.rodata_len, ctx.rodata_vaddr);
+         if fill_regions(
+@@ -789,6 +930,15 @@
+     }
+ }
+ 
++/// Eight-byte moves on purpose: the native code has just spilled the registers one by one, and a vector
++/// load over two of these stores cannot be forwarded (it waits until they have left the store buffer).
++#[inline(always)]
++fn copy_regs(dst: &mut [u64; 12], src: &[u64; 11]) {
++    for i in 0..11 {
++        unsafe { std::ptr::write_volatile(&mut dst[i], std::ptr::read_volatile(&src[i])) };
++    }
++}
++
+ unsafe extern "C" fn syscall_trampoline<C: ContextObject, const N: usize>(
+     ctx_ptr: *mut TrjittNativeCtx,
+ ) -> i64 {
+@@ -803,6 +953,8 @@
+             AccessType::Load
+         };
+         let used_cus = (vm.previous_instruction_meter as i64 - ctx.cu).max(0) as u64;
++        crate::prof::count(if access_type == AccessType::Store { CNT_STORE_FAULTS } else { CNT_LOAD_FAULTS }, 1);
++        crate::prof::count(CNT_TRJITT_INSNS, used_cus);
+         vm.context().consume(used_cus);
+         vm.due_insn_count = 0;
+         let res = vm.memory().map_with_access_violation_handler(
+@@ -840,11 +992,13 @@
+         return EXIT_SYSCALL_ABORT as i64;
+     };
+     let function: BuiltinFunction<C> = function;
+-    // IMPORTANT (`solana-sbpf 0.23.0` convention in `BuiltinFunctionDefinition::vm`):
+-    // `used_cus = vm.previous_instruction_meter - vm.due_insn_count`, so `due_insn_count`
+-    // MUST hold the remaining instruction meter (`ctx.cu`) on entry to `invoke_function`.
+-    vm.due_insn_count = ctx.cu.max(0) as u64;
+-    vm.registers[0..11].copy_from_slice(&ctx.regs);
++    // IMPORTANT (`solana-sbpf 0.27.0` convention in `EncryptedHostAddressToEbpfVm::with_vm`):
++    // `due_insn_count` holds the CUs used since `previous_instruction_meter` and is consumed there.
++    // (`0.23.0` wanted the remaining meter here.)
++    vm.due_insn_count = (vm.previous_instruction_meter as i64 - ctx.cu).max(0) as u64;
++    crate::prof::count(CNT_SYSCALLS, 1);
++    crate::prof::count(CNT_TRJITT_INSNS, vm.due_insn_count);
++    copy_regs(&mut vm.registers, &ctx.regs);
+     vm.invoke_function(function);
+     vm.due_insn_count = 0;
+     ctx.cu = vm.previous_instruction_meter as i64;
+@@ -869,7 +1023,8 @@
+ fn use_elf_abi<C: ContextObject>(executable: &Executable<C>) -> bool {
+     let config = executable.get_config();
+     let gaps = executable.get_sbpf_version().stack_frame_gaps() && config.enable_stack_frame_gaps;
+-    config.max_call_depth == 64
++    !host_abi_by_env()
++        && config.max_call_depth == 64
+         && config.stack_frame_size == 4096
+         && !gaps
+         && lib().compile_mode.is_some()
+@@ -891,8 +1046,6 @@
+             let mode = TrjittCompileMode::from_env()?;
+             if let Some(elf_bytes) = raw_elf.as_deref().filter(|_| use_elf_abi(executable)) {
+                 Self::compile_elf_bytes(executable, elf_bytes, mode)
+-            } else if matches!(mode, TrjittCompileMode::OnTheFly | TrjittCompileMode::Compact) {
+-                Err(EbpfError::JitNotCompiled)
+             } else {
+                 Self::compile_host(executable, Some(mode))
+             }
+@@ -917,6 +1070,7 @@
+         let mut prog: *mut LeanSvmCompiledProgram = std::ptr::null_mut();
+         let status = unsafe { compile(elf.as_ptr(), elf.len() as u64, mode as u32, &mut prog) };
+         if status != 0 || prog.is_null() {
++            eprintln!("SHAPE trjitt elf compile status {}", status);
+             return Err(EbpfError::JitNotCompiled);
+         }
+         let code_len = unsafe { lib.elf_code_len.map_or(0, |f| f(prog) as usize) };
+@@ -987,6 +1141,7 @@
+             )
+         };
+         if status != 0 || prog.is_null() {
++            eprintln!("SHAPE trjitt host compile status {}", status);
+             return Err(match status {
+                 -7..=-2 => EbpfError::UnsupportedInstruction,
+                 _ => EbpfError::JitNotCompiled,
+@@ -1027,7 +1182,8 @@
+     }
+ 
+     pub(crate) fn invoke<C: ContextObject>(&self, vm: &mut EbpfVm<C>, registers: [u64; 12]) {
+-        TRJITT_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
++        crate::prof::count(CNT_TRJITT_RUNS, 1);
++        crate::prof::count(CNT_REGIONS, vm.memory().get_regions().len() as u64);
+         if vm.memory().get_regions().len() <= 5 {
+             self.invoke_sized::<C, 5>(vm, registers)
+         } else {
+@@ -1098,6 +1254,7 @@
+         let mapping = state.vm.memory();
+         let canonical =
+             N == 5 && fill_canonical(ctx, mapping.get_regions(), lower_rodata, state.native);
++        crate::prof::count(CNT_CANONICAL, canonical as u64);
+         if !canonical
+             && fill_regions(
+                 ctx,
+@@ -1135,8 +1292,10 @@
+ 
+         vm.registers[0..11].copy_from_slice(&ctx.regs);
+         vm.registers[11] = ctx.halt_pc;
+-        // On return to `EbpfVm::execute_program`, `0.23.0` consumes `vm.due_insn_count` directly.
++        // On return to `EbpfVm::execute_program`, `0.27.0` consumes `vm.due_insn_count` directly.
+         vm.due_insn_count = (vm.previous_instruction_meter as i64 - ctx.cu).max(0) as u64;
++        crate::prof::count(CNT_TRJITT_INSNS, vm.due_insn_count);
++        crate::prof::count(CNT_EXIT + (ctx.exit_code as usize & 7), 1);
+         vm.program_result = match ctx.exit_code {
+             EXIT_OK => ProgramResult::Ok(ctx.regs[0]),
+             EXIT_OOC => ProgramResult::Err(EbpfError::ExceededMaxInstructions),

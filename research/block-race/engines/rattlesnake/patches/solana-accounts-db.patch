@@ -1,0 +1,159 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -95,6 +95,9 @@
+ bench = false
+ harness = false
+ 
++[dependencies.rsflat]
++path = "../rsflat"
++
+ [dependencies.agave-fs]
+ version = "=4.5.1"
+ features = ["agave-unstable-api"]
+--- a/src/account_locks.rs
++++ b/src/account_locks.rs
+@@ -186,6 +186,9 @@
+     // use a HashSet to check for duplicates.
+     // For smaller sets a brute-force O(n^2) check seems to be faster.
+     const USE_ACCOUNT_LOCK_SET_SIZE: usize = 32;
++    if rsflat::on(rsflat::KEYS) && rsflat::all_different(account_keys.iter().map(|key| key.as_array())) {
++        return false;
++    }
+     if account_keys.len() >= USE_ACCOUNT_LOCK_SET_SIZE {
+         HAS_DUPLICATES_SET.with_borrow_mut(|set| {
+             let has_duplicates = account_keys.iter().any(|key| !set.insert(*key));
+--- a/src/accounts_cache.rs
++++ b/src/accounts_cache.rs
+@@ -139,6 +139,39 @@
+         (item, is_new_key)
+     }
+ 
++    /// prototype "flat": `insert` that reuses the memory of the old version if nobody reads it
++    fn flat_insert(&self, pubkey: &Pubkey, account: AccountSharedData) -> bool {
++        let new_elem_size = elem_size(&account) as u64;
++        let data_len = account.data().len() as u64;
++        let (is_new_key, old_elem_size) = match self.cache.entry(*pubkey) {
++            Entry::Occupied(mut entry) => {
++                let old = elem_size(&entry.get().account) as u64;
++                if let Some(item) = Arc::get_mut(entry.get_mut()) {
++                    item.account = account;
++                } else {
++                    entry.insert(Arc::new(CachedAccount { account, pubkey: *pubkey }));
++                }
++                (false, old)
++            }
++            Entry::Vacant(entry) => {
++                entry.insert(Arc::new(CachedAccount { account, pubkey: *pubkey }));
++                (true, 0)
++            }
++        };
++        if is_new_key {
++            self.unique_account_writes_size
++                .fetch_add(data_len, Ordering::Relaxed);
++            self.accounts_count.fetch_add(1, Ordering::Release);
++            self.total_accounts_count.fetch_add(1, Ordering::Relaxed);
++        } else {
++            self.same_account_writes.fetch_add(1, Ordering::Relaxed);
++            self.same_account_writes_size
++                .fetch_add(data_len, Ordering::Relaxed);
++        }
++        self.update_footprint(old_elem_size, new_elem_size);
++        is_new_key
++    }
++
+     fn update_footprint(&self, old: u64, new: u64) {
+         if new != old {
+             // wrapping sub + wrapping fetch_add handles both increase and decrease
+@@ -351,6 +384,18 @@
+     }
+ 
+     /// Returns `pubkey`'s account from `bank_id`'s cache, and the slot it was stored at
++    /// prototype "flat": the cache of a bank, as in `store`
++    pub fn flat_bank(&self, slot: Slot, bank_id: BankId) -> Arc<SlotCache> {
++        self.bank_cache(bank_id)
++            .unwrap_or_else(|| self.cache.entry(bank_id).or_insert_with(|| self.new_inner(slot)).clone())
++    }
++    /// prototype "flat": `store` into the cache of a bank that the caller has looked up
++    pub fn flat_store(&self, slot_cache: &SlotCache, bank_id: BankId, pubkey: &Pubkey, account: AccountSharedData) {
++        if slot_cache.flat_insert(pubkey, account) {
++            self.index.insert(pubkey, bank_id);
++        }
++    }
++
+     pub fn load(&self, bank_id: BankId, pubkey: &Pubkey) -> Option<(Arc<CachedAccount>, Slot)> {
+         let slot_cache = self.bank_cache(bank_id)?;
+         let account = slot_cache.get_cloned(pubkey)?;
+--- a/src/accounts_db.rs
++++ b/src/accounts_db.rs
+@@ -1107,6 +1107,7 @@
+     where
+         C: for<'a> Contains<'a, Slot>,
+     {
++        rsflat::all_banks();
+         let mut reclaims = ReclaimsSlotList::new();
+         let mut dead_keys = Vec::new();
+ 
+@@ -2804,6 +2805,7 @@
+         for bank_id in bank_ids {
+             let mut remove_cache_elapsed = Measure::start("remove_cache_elapsed");
+             if let Some(slot_cache) = self.accounts_cache.bank_cache(bank_id) {
++                let _flat = rsflat::StoreGuard::new(bank_id.into());
+                 num_cached_slots_removed += 1;
+                 total_removed_cached_bytes += slot_cache.total_bytes();
+                 remove_cache_elapsed.stop();
+@@ -3975,6 +3977,8 @@
+         if accounts.is_empty() {
+             return;
+         }
++        // prototype "flat": tell the slot table of this bank that its accounts change
++        let _flat = rsflat::StoreGuard::new(bank_id.into());
+ 
+         // Store the accounts in the write cache
+         let write_accounts_time = Measure::start("write_accounts");
+@@ -4021,6 +4025,46 @@
+         self.report_store_timings();
+     }
+ 
++    /// prototype "flat": `store_accounts_unfrozen` for the accounts of one transaction, without a
++    /// secondary index. No key occurs twice. The third value says whether the bank sees the account with a
++    /// balance before this store, which is what `is_ancestor_zero_lamport` finds out.
++    pub fn flat_store<'a>(
++        &self,
++        slot: Slot,
++        bank_id: BankId,
++        accounts: impl Iterator<Item = (&'a Pubkey, &'a AccountSharedData, bool)>,
++    ) {
++        let _flat = rsflat::StoreGuard::new(bank_id.into());
++        let bank_cache = self.accounts_cache.flat_bank(slot, bank_id);
++        let (mut initial, mut stored, mut skipped, mut bytes) = (0, 0, 0, 0);
++        for (pubkey, account, visible) in accounts {
++            initial += 1;
++            let account = if account.lamports() != 0 {
++                account.clone()
++            } else if visible {
++                AccountSharedData::default()
++            } else {
++                skipped += 1;
++                continue;
++            };
++            stored += 1;
++            bytes += account.data().len() as u64;
++            self.accounts_cache.flat_store(&bank_cache, bank_id, pubkey, account);
++        }
++        let stats = &self.store_accounts_unfrozen_stats;
++        let before = stats.num_initial_accounts_to_store.fetch_add(initial, Ordering::Relaxed);
++        stats.num_accounts_stored.fetch_add(stored, Ordering::Relaxed);
++        stats.account_data_bytes_stored.fetch_add(bytes, Ordering::Relaxed);
++        if skipped != 0 {
++            stats.num_ephemeral_accounts_skipped.fetch_add(skipped, Ordering::Relaxed);
++        }
++        // both reports ask the clock whether a second has passed: now and then is enough
++        if before >> 8 != (before + initial) >> 8 {
++            stats.report();
++            self.report_store_timings();
++        }
++    }
++
+     /// Store `accounts` into `storage`.
+     ///
+     /// This fn is to only be called by ancient squash.

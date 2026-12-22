@@ -13,6 +13,10 @@ proof again. The specification is then tested against Agave, Solana's validator 
 millions of runs with no difference. On every program we benchmark, the proved interpreter is
 also faster than Agave's own interpreter.
 
+**New, and experimental:** [Fang](#fang), a compiler for sBPF programs and faster code around them.
+In a replay of 128 mainnet blocks on one core it was 4.4 times as fast as Agave, its compiler alone
+1.7 times. It is tested, not proved yet.
+
 ## The theorem
 
 From [`vm/src/lib.rt`](vm/src/lib.rt):
@@ -93,6 +97,45 @@ Every speedup is in the proved code, and each one kept the theorem.
 [`bench/README.md`](bench/README.md) has the method, the loops and what changed in each round.
 The JIT compiles programs to native code, which no interpreter is meant to match.
 
+## Fang
+
+Fang is a separate engine and the next step of this project: a compiler from sBPF to x86-64
+machine code, and new code for the work around the programs, which is calls between them, loading
+accounts, system calls and signature checks. It is written in Rust, as changes to Agave 4.5.1 and
+solana-sbpf 0.27.0, and uses no code of the proved interpreter. **Fang is a prototype. It is
+tested, and the theorem above covers no part of it yet.**
+
+On 22 December 2026 we replayed 128 consecutive mainnet blocks, 28,868 transactions, with Fang,
+with Agave and with three other engines, on one core of an AMD Ryzen 9 7950X3D under WSL2. All
+engines in the chart ran inside the same replay program, built from Agave 4.5.1. The rules, the
+code and the settings were fixed before we replayed these blocks for the first time.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/block-race-dark.svg">
+  <img src=".github/block-race-light.svg" width="860" alt="Seconds for the transactions of 128 mainnet blocks on one core. Agave 4.5.1: 6.66. solana-sbpf 0.32.0: 5.59. lean-svm-jit: 5.37. trjitt: 4.77. Fang, compiler only: 3.91. Fang: 1.51.">
+</picture>
+
+Fang was 4.38 times as fast as Agave (median of 10 rounds, 95 % interval 3.90 to 4.54), its
+compiler alone 1.69 times. Every result we compared matched the chain: status, fee, compute units,
+logs, balances and the bank hash of every block. What the numbers mean:
+
+- The clock covers signature checks, loading, execution and commit. The accounts were in memory
+  and all programs were compiled before. It is not a whole validator.
+- With Agave's own memory allocator in both, Fang was 3.7 times as fast. With Agave's own
+  signature checks in both, it was 2.8 times. Without our account table, which cannot run in a
+  validator yet, it was 3.5 times. With all three at once, it was 2.2 times.
+- Fang used two small files with facts about programs, learned from 16 older blocks. Without them
+  it was 4.1 times as fast.
+- Much of the gain comes from the work around the compiler. Agave could adopt most of that, but
+  not the account table as it is.
+- [Emberdancer](https://github.com/emberian/emberdancer), a replay engine in C built on Firedancer,
+  replayed the same blocks in its own harness, in a separate series. It was 3.2 times as fast as
+  Agave, and Fang was 1.3 times as fast as Emberdancer. Its fastest mode needs functions that are
+  not in the public trjitt yet, so we could not measure it.
+
+[`research/block-race`](research/block-race) has the rules, the code, every raw result, what the
+race does not show, and the steps to repeat it.
+
 ## What is trusted
 
 - **The specification.** It is checked against Agave by the tests above, not by proof.
@@ -114,6 +157,7 @@ The JIT compiles programs to native code, which no interpreter is meant to match
 | [`agave/`](agave) | `agave-run`, a harness that runs the same cases on Agave 4.3.2's interpreter and JIT |
 | [`difftest/`](difftest) | The case generators, the differential tests and the bug hunt |
 | [`bench/`](bench) | The benchmarks |
+| [`research/block-race/`](research/block-race) | Fang, the experimental engine, and its race on real blocks. Not proved |
 
 ## Building
 
@@ -156,9 +200,10 @@ You need x86-64 Linux with AVX2, [Bazelisk](https://bazel.build/install/bazelisk
 
 ## Status
 
-rattlesnake is a research project. It builds on Rattle, which is itself a research preview. It
-is not affiliated with Anthropic, Anza or the Solana Foundation, it has not been audited, and it
-is not meant to run in production.
+rattlesnake is a research project. It builds on Rattle, which is itself a research preview. The
+proofs cover the interpreter and the verifier in `vm/`. Fang is a prototype without a proof. The
+project is not affiliated with Anthropic, Anza or the Solana Foundation, it has not been audited, and
+it is not meant to run in production.
 
 ## License
 

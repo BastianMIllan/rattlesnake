@@ -1,0 +1,386 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -49,6 +49,9 @@
+ name = "solana_syscalls"
+ path = "src/lib.rs"
+ 
++[dependencies.k256]
++version = "0.14.0"
++
+ [dependencies.libsecp256k1]
+ version = "0.7.2"
+ features = [
+--- a/src/cpi.rs
++++ b/src/cpi.rs
+@@ -32,6 +32,7 @@
+ }
+ 
+ impl SyscallInvokeSigned for SyscallInvokeSignedRust {
++    const LAYOUT: u8 = 1;
+     fn translate_instruction(
+         addr: u64,
+         invoke_context: &InvokeContext,
+@@ -72,6 +73,7 @@
+ }
+ 
+ impl SyscallInvokeSigned for SyscallInvokeSignedC {
++    const LAYOUT: u8 = 2;
+     fn translate_instruction(
+         addr: u64,
+         invoke_context: &InvokeContext,
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -58,6 +58,9 @@
+ mod logging;
+ mod mem_ops;
+ mod sysvar;
++pub mod sysc_pda;
++pub mod sysc_secp;
++use solana_program_runtime::solana_sbpf::sysc;
+ 
+ /// Error definitions
+ // Note: `#[repr(u64)]` is used for `Self::discriminant`, but the actual
+@@ -831,8 +834,20 @@
+             check_aligned,
+         )?;
+ 
+-        let Ok(new_address) = Pubkey::create_program_address(&seeds, program_id) else {
+-            return Ok(1);
++        let memo = if sysc::on(sysc::PDAMEMO) { sysc_pda::key(sysc_pda::CREATE, &seeds, program_id) } else { None };
++        let hit = memo.as_ref().and_then(sysc_pda::lookup);
++        if let (Some((f, a)), true) = (hit, sysc::on(sysc::VERIFY)) { sysc_pda::verify_create(&seeds, program_id, f, &a); }
++        let new_address = match hit {
++            Some((1, a)) => Pubkey::from(a),
++            Some(_) => return Ok(1),
++            None => {
++                let Ok(new_address) = solana_program_runtime::rsfast::create_program_address(&seeds, program_id) else {
++                    if let Some(k) = &memo { sysc_pda::insert(k, 0, &[0; 32]); }
++                    return Ok(1);
++                };
++                if let Some(k) = &memo { sysc_pda::insert(k, 1, &new_address.to_bytes()); }
++                new_address
++            }
+         };
+         translate_mut!(
+             invoke_context,
+@@ -856,6 +871,7 @@
+         address_addr: u64,
+         bump_seed_addr: u64,
+     ) -> Result<u64, Error> {
++        solana_program_runtime::rsfast::mark();
+         let cost = invoke_context
+             .get_execution_cost()
+             .create_program_address_units;
+@@ -871,7 +887,66 @@
+             check_aligned,
+         )?;
+ 
++        let memo = if sysc::on(sysc::PDAMEMO) && seeds.len() < MAX_SEEDS { sysc_pda::key(sysc_pda::FIND, &seeds, program_id) } else { None };
++        if let Some((bump, addr)) = memo.as_ref().and_then(sysc_pda::lookup) {
++            if sysc::on(sysc::VERIFY) { sysc_pda::verify_find(&seeds, program_id, bump, &addr); }
++            // the charges of the stock loop for the bumps that failed, in the same order
++            for _ in bump.saturating_add(sysc::on(sysc::BRK_PDA) as u8)..u8::MAX {
++                invoke_context.transaction_context.compute_meter.consume_checked(cost)?;
++            }
++            if bump == 0 {
++                return Ok(1);
++            }
++            translate_mut!(
++                invoke_context,
++                check_aligned,
++                let bump_seed_ref: (&mut MaybeUninit<u8>) = map(bump_seed_addr)?;
++                let address: (&mut [MaybeUninit<u8>]) = map(address_addr, std::mem::size_of::<Pubkey>() as u64)?;
++            );
++            bump_seed_ref.write(bump);
++            address.write_copy_of_slice(&addr);
++            return Ok(0);
++        }
+         let mut bump_seed = [u8::MAX];
++        {
++            use solana_program_runtime::rsfast;
++            // with 16 seeds the bump would be a seventeenth, which the stock loop rejects 255 times
++            if rsfast::on(rsfast::PDA_HASH) && seeds.len() < MAX_SEEDS && rsfast::sha_ni() {
++                rsfast::seg(20);
++                let mut pre = rsfast::Preimage::new();
++                for s in seeds.iter() {
++                    pre.push(s);
++                }
++                pre.finish(true, program_id);
++                rsfast::seg(21);
++                for _ in 0..u8::MAX {
++                    let digest = pre.digest_bump(bump_seed[0]);
++                    rsfast::seg(22);
++                    let on_curve = rsfast::is_curve_point(&digest);
++                    rsfast::seg(23);
++                    rsfast::count(27, 1);
++                    if !on_curve {
++                        if let Some(k) = &memo { sysc_pda::insert(k, bump_seed[0], &digest); }
++                        translate_mut!(
++                            invoke_context,
++                            check_aligned,
++                            let bump_seed_ref: (&mut MaybeUninit<u8>) = map(bump_seed_addr)?;
++                            let address: (&mut [MaybeUninit<u8>]) = map(address_addr, std::mem::size_of::<Pubkey>() as u64)?;
++                        );
++                        bump_seed_ref.write(bump_seed[0]);
++                        address.write_copy_of_slice(&digest);
++                        return Ok(0);
++                    }
++                    bump_seed[0] = bump_seed[0].saturating_sub(1);
++                    invoke_context
++                        .transaction_context
++                        .compute_meter
++                        .consume_checked(cost)?;
++                }
++                if let Some(k) = &memo { sysc_pda::insert(k, 0, &[0; 32]); }
++                return Ok(1);
++            }
++        }
+         for _ in 0..u8::MAX {
+             {
+                 let mut seeds_with_bump = seeds.to_vec();
+@@ -953,10 +1028,25 @@
+         let Ok(signature) = libsecp256k1::Signature::parse_standard_slice(signature) else {
+             return Ok(Secp256k1RecoverError::InvalidSignature.into());
+         };
+-        let public_key = match libsecp256k1::recover(&message, &signature, &recovery_id) {
+-            Ok(key) => key.serialize(),
+-            Err(_) => {
++        let public_key = if sysc::on(sysc::SECP) {
++            let (h, id, sg) = (message.serialize(), recovery_id.serialize(), signature.serialize());
++            let got = sysc_secp::recover(&h, id, &sg);
++            if sysc::on(sysc::VERIFY) {
++                assert_eq!(Some(got), sysc_secp::stock(&h, id, &sg), "RSX_SYSC VERIFY secp256k1");
++                sysc::count(153, 1);
++            }
++            let Some(k) = got else {
+                 return Ok(Secp256k1RecoverError::InvalidSignature.into());
++            };
++            let mut p = [4u8; 65];
++            p[1..].copy_from_slice(&k);
++            p
++        } else {
++            match libsecp256k1::recover(&message, &signature, &recovery_id) {
++                Ok(key) => key.serialize(),
++                Err(_) => {
++                    return Ok(Secp256k1RecoverError::InvalidSignature.into());
++                }
+             }
+         };
+ 
+@@ -1015,7 +1105,12 @@
+                     check_aligned,
+                 )?;
+ 
+-                if edwards::validate_edwards(point) {
++                let valid = if solana_program_runtime::rsfast::on(solana_program_runtime::rsfast::PDA_JACOBI) {
++                    solana_program_runtime::rsfast::is_curve_point(&point.0)
++                } else {
++                    edwards::validate_edwards(point)
++                };
++                if valid {
+                     Ok(0)
+                 } else {
+                     Ok(1)
+--- a/src/mem_ops.rs
++++ b/src/mem_ops.rs
+@@ -1,4 +1,153 @@
+ use {super::*, crate::translate_mut};
++// ---- prototype: memory syscalls with one address translation per operand (RS_SYS bit 8) ----
++use {
++    solana_program_runtime::rsfast,
++    std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_storeu_si128},
++};
++
++/// same charge and same error as mem_op_consume
++#[inline(always)]
++fn charge_fast(ic: &InvokeContext, n: u64) -> Result<(), Error> {
++    let cost = ic.cost_fast();
++    let base = cost.mem_op_base_cost;
++    // n < unit * base implies n / unit < base, so the maximum is base
++    let amount = match cost.cpi_bytes_per_unit.checked_mul(base) {
++        Some(limit) if n < limit => base,
++        _ => base.max(n.checked_div(cost.cpi_bytes_per_unit).unwrap_or(u64::MAX)),
++    };
++    if ic.transaction_context.compute_meter.consume_fast(amount) {
++        Ok(())
++    } else {
++        Err(InstructionError::ComputationalBudgetExceeded.into())
++    }
++}
++/// first translation of a store operand: may call the access violation handler
++#[inline(always)]
++fn dst_fast(ic: &mut InvokeContext, addr: u64, n: u64) -> Result<*mut u8, Error> {
++    let r = ic.memory_contexts.mapping_fast()?.map_with_access_violation_handler(AccessType::Store, addr, n);
++    match r {
++        solana_sbpf::error::StableResult::Ok(b) => Ok(b.ptr() as *mut u8),
++        solana_sbpf::error::StableResult::Err(e) => Err(e.into()),
++    }
++}
++#[inline(always)]
++fn src_fast(ic: &mut InvokeContext, addr: u64, n: u64) -> Result<*const u8, Error> {
++    let r = ic.memory_contexts.mapping_fast()?.map(AccessType::Load, addr, n);
++    match r {
++        solana_sbpf::error::StableResult::Ok(b) => Ok(b.ptr().cast()),
++        solana_sbpf::error::StableResult::Err(e) => Err(e.into()),
++    }
++}
++/// memmove; every load of a small copy happens before the first store, so overlap is allowed
++#[inline(always)]
++unsafe fn move_fast(d: *mut u8, s: *const u8, n: usize) {
++    unsafe {
++        let l = |p: *const u8| _mm_loadu_si128(p.cast::<__m128i>());
++        let st = |p: *mut u8, v| _mm_storeu_si128(p.cast::<__m128i>(), v);
++        if n >= 16 {
++            if n <= 32 {
++                let (a, b) = (l(s), l(s.add(n - 16)));
++                st(d, a);
++                st(d.add(n - 16), b);
++            } else if n <= 64 {
++                let (a, b, e, f) = (l(s), l(s.add(16)), l(s.add(n - 32)), l(s.add(n - 16)));
++                st(d, a);
++                st(d.add(16), b);
++                st(d.add(n - 32), e);
++                st(d.add(n - 16), f);
++            } else {
++                std::ptr::copy(s, d, n);
++            }
++        } else if n >= 8 {
++            let (a, b) = (s.cast::<u64>().read_unaligned(), s.add(n - 8).cast::<u64>().read_unaligned());
++            d.cast::<u64>().write_unaligned(a);
++            d.add(n - 8).cast::<u64>().write_unaligned(b);
++        } else if n >= 4 {
++            let (a, b) = (s.cast::<u32>().read_unaligned(), s.add(n - 4).cast::<u32>().read_unaligned());
++            d.cast::<u32>().write_unaligned(a);
++            d.add(n - 4).cast::<u32>().write_unaligned(b);
++        } else if n > 0 {
++            let (a, b, c) = (*s, *s.add(n / 2), *s.add(n - 1));
++            *d = a;
++            *d.add(n / 2) = b;
++            *d.add(n - 1) = c;
++        }
++    }
++}
++/// The stock order is: touch dst (handler), translate dst again, translate src. The second
++/// translation of dst returns what the first one returned, because nothing runs in between.
++/// Alignment of a byte is always satisfied, so the loader version does not matter.
++#[inline(always)]
++fn memmove_fast(ic: &mut InvokeContext, dst: u64, src: u64, n: u64) -> Result<u64, Error> {
++    if n != 0 {
++        let d = dst_fast(ic, dst, n)?;
++        let s = src_fast(ic, src, n)?;
++        unsafe { move_fast(d, s, n as usize) };
++    }
++    Ok(0)
++}
++/// difference of the first differing bytes, or 0
++#[inline(always)]
++unsafe fn compare_fast(a: *const u8, b: *const u8, n: usize) -> i32 {
++    unsafe {
++        let ne = |i: usize| -> u32 {
++            let x = _mm_loadu_si128(a.add(i).cast::<__m128i>());
++            let y = _mm_loadu_si128(b.add(i).cast::<__m128i>());
++            _mm_movemask_epi8(_mm_cmpeq_epi8(x, y)) as u32 ^ 0xffff
++        };
++        let at = |i: usize| i32::from(*a.add(i)) - i32::from(*b.add(i));
++        let mut i = 0;
++        while i + 16 <= n {
++            let m = ne(i);
++            if m != 0 {
++                return at(i + m.trailing_zeros() as usize);
++            }
++            i += 16;
++        }
++        if i < n {
++            if n >= 16 {
++                // the overlapping bytes are already known to be equal
++                let m = ne(n - 16);
++                if m != 0 {
++                    return at(n - 16 + m.trailing_zeros() as usize);
++                }
++            } else {
++                while i < n {
++                    if *a.add(i) != *b.add(i) {
++                        return at(i);
++                    }
++                    i += 1;
++                }
++            }
++        }
++        0
++    }
++}
++#[inline(always)]
++fn memcmp_fast(ic: &mut InvokeContext, a: u64, b: u64, n: u64, out: u64) -> Result<u64, Error> {
++    let r = if n != 0 {
++        let x = src_fast(ic, a, n)?;
++        let y = src_fast(ic, b, n)?;
++        unsafe { compare_fast(x, y, n as usize) }
++    } else {
++        0
++    };
++    let p = dst_fast(ic, out, 4)?.cast::<i32>();
++    // the stock code asks for the loader version first; it only matters for an unaligned pointer
++    if !p.is_aligned() && ic.get_check_aligned() {
++        return Err(solana_program_runtime::memory::MemoryTranslationError::UnalignedPointer.into());
++    }
++    unsafe { p.write_unaligned(r) };
++    Ok(0)
++}
++#[inline(always)]
++fn memset_fast(ic: &mut InvokeContext, dst: u64, c: u8, n: u64) -> Result<u64, Error> {
++    if n != 0 {
++        let d = dst_fast(ic, dst, n)?;
++        unsafe { std::ptr::write_bytes(d, c, n as usize) };
++    }
++    Ok(0)
++}
+ 
+ fn mem_op_consume(invoke_context: &mut InvokeContext, n: u64) -> Result<(), Error> {
+     let compute_cost = invoke_context.get_execution_cost();
+@@ -36,6 +185,13 @@
+         _arg4: u64,
+         _arg5: u64,
+     ) -> Result<u64, Error> {
++        if rsfast::on(rsfast::MEMOPS) && n <= isize::MAX as u64 {
++            charge_fast(invoke_context, n)?;
++            if !is_nonoverlapping(src_addr, n, dst_addr, n) {
++                return Err(SyscallError::CopyOverlapping.into());
++            }
++            return memmove_fast(invoke_context, dst_addr, src_addr, n);
++        }
+         mem_op_consume(invoke_context, n)?;
+ 
+         if !is_nonoverlapping(src_addr, n, dst_addr, n) {
+@@ -59,6 +215,10 @@
+         _arg4: u64,
+         _arg5: u64,
+     ) -> Result<u64, Error> {
++        if rsfast::on(rsfast::MEMOPS) && n <= isize::MAX as u64 {
++            charge_fast(invoke_context, n)?;
++            return memmove_fast(invoke_context, dst_addr, src_addr, n);
++        }
+         mem_op_consume(invoke_context, n)?;
+         memmove(invoke_context, dst_addr, src_addr, n)
+     }
+@@ -76,6 +236,10 @@
+         cmp_result_addr: u64,
+         _arg5: u64,
+     ) -> Result<u64, Error> {
++        if rsfast::on(rsfast::MEMOPS) && n <= isize::MAX as u64 {
++            charge_fast(invoke_context, n)?;
++            return memcmp_fast(invoke_context, s1_addr, s2_addr, n, cmp_result_addr);
++        }
+         mem_op_consume(invoke_context, n)?;
+         let check_aligned = invoke_context.get_check_aligned();
+         let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
+@@ -114,6 +278,10 @@
+         _arg4: u64,
+         _arg5: u64,
+     ) -> Result<u64, Error> {
++        if rsfast::on(rsfast::MEMOPS) && n <= isize::MAX as u64 {
++            charge_fast(invoke_context, n)?;
++            return memset_fast(invoke_context, dst_addr, c as u8, n);
++        }
+         mem_op_consume(invoke_context, n)?;
+ 
+         let check_aligned = invoke_context.get_check_aligned();

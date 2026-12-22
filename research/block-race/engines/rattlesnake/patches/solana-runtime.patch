@@ -1,0 +1,596 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -98,6 +98,9 @@
+ path = "benches/status_cache.rs"
+ harness = false
+ 
++[dependencies.rsflat]
++path = "../rsflat"
++
+ [dependencies.agave-bls-cert-verify]
+ version = "=4.5.1"
+ features = ["agave-unstable-api"]
+--- a/src/bank.rs
++++ b/src/bank.rs
+@@ -255,6 +255,7 @@
+ mod check_transactions;
+ pub mod entry_bytes_budget;
+ mod fee_distribution;
++mod flat;
+ mod metrics;
+ pub(crate) mod partitioned_epoch_rewards;
+ mod recent_blockhashes_account;
+@@ -698,6 +699,7 @@
+             transaction_log_collector: _,
+             feature_set: _,
+             reserved_account_keys: _,
++            flat_reserved: _,
+             drop_callback: _,
+             freeze_started: _,
+             vote_only_bank: _,
+@@ -960,6 +962,8 @@
+ 
+     /// Set of reserved account keys that cannot be write locked
+     reserved_account_keys: Arc<ReservedAccountKeys>,
++    /// prototype "flat": the active keys of the first part, in a set with a faster hasher
++    flat_reserved: Arc<(Arc<ReservedAccountKeys>, flat::FastKeys)>,
+ 
+     /// callback function only to be called when dropping and should only be called once
+     pub drop_callback: RwLock<OptionalDropCallback>,
+@@ -1270,6 +1274,7 @@
+             transaction_log_collector: Arc::<RwLock<TransactionLogCollector>>::default(),
+             feature_set: Arc::<FeatureSet>::default(),
+             reserved_account_keys: Arc::<ReservedAccountKeys>::default(),
++            flat_reserved: Arc::default(),
+             drop_callback: RwLock::new(OptionalDropCallback(None)),
+             freeze_started: AtomicBool::default(),
+             vote_only_bank: false,
+@@ -1530,6 +1535,7 @@
+             transaction_log_collector: Arc::new(RwLock::new(TransactionLogCollector::default())),
+             feature_set: Arc::clone(&feature_set),
+             reserved_account_keys: parent.reserved_account_keys.clone(),
++            flat_reserved: parent.flat_reserved.clone(),
+             drop_callback: RwLock::new(OptionalDropCallback(
+                 parent
+                     .drop_callback
+@@ -1570,6 +1576,14 @@
+             );
+             new.ancestors = Ancestors::from(ancestors);
+         });
++        if rsflat::on(rsflat::INHERIT) {
++            // before the first store of the new bank
++            parent.transaction_processor.flat_pass_on(
++                &new.transaction_processor,
++                parent.bank_id().into(),
++                new.bank_id().into(),
++            );
++        }
+ 
+         let prepare_timings = new.prepare_for_block_execution(
+             parent.epoch(),
+@@ -2293,6 +2307,7 @@
+             transaction_log_collector: Arc::<RwLock<TransactionLogCollector>>::default(),
+             feature_set: Arc::<FeatureSet>::default(),
+             reserved_account_keys: Arc::<ReservedAccountKeys>::default(),
++            flat_reserved: Arc::default(),
+             drop_callback: RwLock::new(OptionalDropCallback(None)),
+             freeze_started: AtomicBool::new(fields.hash != Hash::default()),
+             vote_only_bank: false,
+@@ -4303,6 +4318,7 @@
+         processing_config: TransactionProcessingConfig,
+     ) -> LoadAndExecuteTransactionsOutput {
+         let sanitized_txs = batch.sanitized_transactions();
++        let mut _t = rsflat::tnow();
+ 
+         let (check_results, check_us) = measure_us!(self.check_transactions_before_execution(
+             sanitized_txs,
+@@ -4311,6 +4327,7 @@
+             error_counters,
+         ));
+         timings.saturating_add_in_place(ExecuteTimingType::CheckUs, check_us);
++        rsflat::lap(14, &mut _t);
+ 
+         let (blockhash, blockhash_lamports_per_signature) =
+             self.last_blockhash_and_lamports_per_signature();
+@@ -4338,6 +4355,7 @@
+             rent: self.rent_collector.rent.clone(),
+         };
+ 
++        rsflat::lap(15, &mut _t);
+         let sanitized_output = self
+             .transaction_processor
+             .load_and_execute_sanitized_transactions(
+@@ -4348,6 +4366,7 @@
+                 &processing_config,
+             );
+ 
++        rsflat::lap(16, &mut _t);
+         // Accumulate the errors returned by the batch processor.
+         error_counters.accumulate(&sanitized_output.error_metrics);
+ 
+@@ -4402,6 +4421,7 @@
+             }
+         }
+ 
++        rsflat::lap(17, &mut _t);
+         LoadAndExecuteTransactionsOutput {
+             processing_results: sanitized_output.processing_results,
+             processed_counts,
+@@ -4610,6 +4630,7 @@
+              freezing!"
+         );
+ 
++        let mut _t = rsflat::tnow();
+         let ProcessedTransactionCounts {
+             processed_transactions_count,
+             processed_non_vote_transactions_count,
+@@ -4655,22 +4676,23 @@
+                 &maybe_transaction_refs,
+                 &processing_results,
+             );
++            rsflat::lap(28, &mut _t);
++            rsflat::count(1, accounts_to_store.len() as u64);
+ 
+             let to_store = (self.slot(), accounts_to_store.as_slice());
+             self.update_bank_hash_stats(&to_store);
++            rsflat::lap(29, &mut _t);
+             self.enqueue_on_chain_accounts_lt_hash_updates(&to_store);
+-            self.rc.accounts.store_accounts(
+-                to_store,
+-                self.bank_id(),
+-                transactions.as_deref(),
+-                &self.ancestors,
+-            );
++            rsflat::lap(30, &mut _t);
++            self.flat_store(to_store, transactions.as_deref());
++            rsflat::lap(31, &mut _t);
+         });
+ 
+         // Cached vote and stake accounts are synchronized with accounts-db
+         // after each transaction.
+         let ((), update_stakes_cache_us) =
+             measure_us!(self.update_stakes_cache(sanitized_txs, &processing_results));
++        rsflat::lap(32, &mut _t);
+ 
+         let accounts_data_len_delta = processing_results
+             .iter()
+@@ -4699,8 +4721,11 @@
+             ExecuteTimingType::UpdateTransactionStatuses,
+             update_transaction_statuses_us,
+         );
++        rsflat::lap(33, &mut _t);
+ 
+-        Self::create_commit_results(processing_results)
++        let r = Self::create_commit_results(processing_results);
++        rsflat::lap(34, &mut _t);
++        r
+     }
+ 
+     /// Convert execution results to commit results without changing bank state.
+@@ -4849,7 +4874,16 @@
+         log_messages_bytes_limit: Option<usize>,
+         pre_commit_callback: Option<impl FnOnce(&[TransactionProcessingResult]) -> Result<()>>,
+     ) -> Result<(Vec<TransactionCommitResult>, Option<BalanceCollector>)> {
++        let mut _t = rsflat::tnow();
+         let execution_guard = self.try_enter_transaction_execution();
++        if rsflat::on(rsflat::TABLE)
++            && pre_commit_callback.is_none()
++            && execution_guard.is_some()
++            && let Some(results) = self.flat_batch(batch, recording_config, timings, log_messages_bytes_limit)
++        {
++            rsflat::lap(13, &mut _t);
++            return Ok((results, None));
++        }
+         let LoadAndExecuteTransactionsOutput {
+             processing_results,
+             processed_counts,
+@@ -4875,6 +4909,7 @@
+         } else {
+             Self::cancelled_load_and_execute_tx_batch(batch)
+         };
++        rsflat::lap(11, &mut _t);
+ 
+         if let Some(pre_commit_callback) = pre_commit_callback {
+             let () = pre_commit_callback(&processing_results)?;
+@@ -4890,6 +4925,7 @@
+         } else {
+             Self::create_commit_results(processing_results)
+         };
++        rsflat::lap(12, &mut _t);
+         drop(execution_guard);
+         Ok((commit_results, balance_collector))
+     }
+@@ -5068,9 +5104,7 @@
+             &accounts,
+             thread_pool_for_loading_accounts,
+         );
+-        self.rc
+-            .accounts
+-            .store_accounts(accounts, self.bank_id(), None, &self.ancestors);
++        self.flat_store(accounts, None);
+     }
+ 
+     pub fn force_flush_accounts_cache(&self) {
+@@ -5224,6 +5258,7 @@
+             reserved_keys.update_active_set(&self.feature_set);
+             Arc::new(reserved_keys)
+         };
++        self.flat_reserved = flat::fast_keys(&self.reserved_account_keys);
+ 
+         // Many fields are not serialized in snapshot or any configs. Rebuild
+         // them from the feature set so the initial bank state is consistent.
+@@ -5735,6 +5770,7 @@
+ 
+         // WARNING: Any pending features added here most likely must also be checked in
+         //          `Bank::resanitize_transaction_minimally`.
++        let mut _t = rsflat::tnow();
+         let mut sanitized_tx = {
+             let size = tx.data().len();
+             if size > max_transaction_size {
+@@ -5744,27 +5780,42 @@
+             let sanitized_tx = tx
+                 .sanitize()
+                 .map_err(|_| TransactionError::SanitizeFailure)?;
++            rsflat::lap(5, &mut _t);
+ 
+             if verification_mode == TransactionVerificationMode::FullVerification
+                 && !verify_transaction_view_signatures(&sanitized_tx)
+             {
+                 return Err(TransactionError::SignatureFailure);
+             }
++            rsflat::lap(6, &mut _t);
+ 
++            solana_program_runtime::solana_sbpf::step::phase(2);
+             let sanitized_tx = RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
+                 sanitized_tx,
+                 MessageHash::Compute,
+                 None,
+             )?;
++            rsflat::lap(7, &mut _t);
+ 
+             let (loaded_addresses, _) = self.load_addresses_for_view(&sanitized_tx)?;
++            rsflat::lap(8, &mut _t);
+ 
+-            RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
+-                sanitized_tx,
+-                loaded_addresses,
+-                self.get_reserved_account_keys(),
+-            )
++            // the pair holds the Arc, so an equal address is an unchanged set
++            if rsflat::on(rsflat::KEYS) && Arc::ptr_eq(&self.flat_reserved.0, &self.reserved_account_keys) {
++                RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
++                    sanitized_tx,
++                    loaded_addresses,
++                    &self.flat_reserved.1,
++                )
++            } else {
++                RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
++                    sanitized_tx,
++                    loaded_addresses,
++                    self.get_reserved_account_keys(),
++                )
++            }
+         }?;
++        rsflat::lap(9, &mut _t);
+ 
+         if !self.feature_set.snapshot().loaderv3_programdata_size_floor {
+             sanitized_tx.load_implicit_read_locks();
+@@ -6354,6 +6405,7 @@
+             reserved_keys.update_active_set(&self.feature_set);
+             Arc::new(reserved_keys)
+         };
++        self.flat_reserved = flat::fast_keys(&self.reserved_account_keys);
+ 
+         // SIMD-0437 feature gates: all assume rent exemption threshold has been deprecated
+         // (SIMD-0194), so rent.lamports_per_byte can be set directly. These gates are
+--- a/src/bank/accounts_lt_hash.rs
++++ b/src/bank/accounts_lt_hash.rs
+@@ -69,6 +69,7 @@
+             return;
+         }
+ 
++        self.accounts_lt_hash_async_progress.flat_flush_all(true);
+         // Record the batch's written accounts in the tracker, collecting those
+         // the bank hasn't written before.
+         let mut writes: BitVec = BitVec::repeat(false, accounts.len());
+@@ -112,6 +113,37 @@
+             .enqueue_for_dedup(writes.count_ones(), updates);
+     }
+ 
++    /// prototype "flat": `enqueue_on_chain_accounts_lt_hash_updates` for the accounts that `x` is about to
++    /// store. The records know which accounts a transaction of this bank has written before, and the
++    /// previous version of the others. First writes go to a list instead of the set; no key is in both.
++    pub(super) fn flat_enqueue(&self, t: &mut solana_svm::flat::Table, x: &solana_svm::flat::Tx) {
++        let epoch = t.epoch;
++        let progress = &self.accounts_lt_hash_async_progress;
++        let mut list = progress.flat.lock().unwrap();
++        if list.version != t.version {
++            // these records do not know the accounts in the list
++            progress.flat_flush(&mut list);
++            list.version = t.version;
++        }
++        for (i, _) in &x.store {
++            let rec = &mut t.recs[x.idx[*i as usize] as usize];
++            if rec.written != epoch {
++                rec.written = epoch;
++                // the stock path may have written it
++                if list.flushed && progress.written_accounts.lock().unwrap().contains(&rec.key) {
++                    continue;
++                }
++                list.keys.push(rec.key);
++                if rec.present() {
++                    list.previous.push(AccountsLtHashUpdate::new(rec.key, Some(rec.account()), None));
++                }
++            }
++        }
++        if list.previous.len() >= 64 {
++            progress.flat_send(&mut list);
++        }
++    }
++
+     /// Enqueues the accounts lt hash updates for `accounts` to the accounts hasher threads.
+     ///
+     /// This fn is meant to be called by off-chain events, meaning we know/control `accounts`.
+@@ -158,6 +190,7 @@
+             }
+         }
+ 
++        self.accounts_lt_hash_async_progress.flat_flush_all(false);
+         // The count equals the sum of the updates spawned (one per account) below.
+         self.accounts_lt_hash_async_progress
+             .add_deduped_count(accounts.len());
+@@ -280,10 +313,15 @@
+     fn send_written_accounts_current_versions(&self) -> usize {
+         let async_progress = &self.accounts_lt_hash_async_progress;
+         let written_accounts = mem::take(&mut *async_progress.written_accounts.lock().unwrap());
+-        let num_written_accounts = written_accounts.len();
++        let listed = {
++            let mut list = async_progress.flat.lock().unwrap();
++            async_progress.flat_send(&mut list);
++            mem::take(&mut list.keys)
++        };
++        let num_written_accounts = written_accounts.len() + listed.len();
+         if num_written_accounts > 0 {
+             let accounts_cache = &self.rc.accounts.accounts_db.accounts_cache;
+-            let updates = written_accounts.iter().map(|address| {
++            let updates = written_accounts.iter().chain(listed.iter()).map(|address| {
+                 // An account the bank closed has no version to mix in.
+                 let curr_account = accounts_cache
+                     .load(self.bank_id(), address)
+@@ -338,6 +376,8 @@
+     // The accounts the bank wrote on-chain, whose previous versions we've
+     // enqueued and whose current versions we'll hash at freeze time.
+     written_accounts: Mutex<ahash::HashSet<Pubkey>>,
++    /// prototype "flat": more of them, written through the slot table
++    flat: Mutex<FlatWrites>,
+     /// Flag to indicate if the bank has reached the end of the slot.
+     /// When true, this causes the manager to send account updates to
+     /// the thread pool for processing as quickly as possible.
+@@ -345,6 +385,18 @@
+     is_at_end_of_slot: AtomicBool,
+ }
+ 
++/// prototype "flat": first writes of this bank that went through the slot table
++#[derive(Default)]
++struct FlatWrites {
++    /// version of the table whose records know these accounts
++    version: u64,
++    /// the set may hold accounts as well
++    flushed: bool,
++    keys: Vec<Pubkey>,
++    /// previous versions that the manager does not have yet
++    previous: Vec<AccountsLtHashUpdate>,
++}
++
+ impl AccountsLtHashAsyncProgress {
+     /// Creates a new AccountsLtHashAsyncProgress instance that is suitable for a new Bank.
+     pub fn new() -> Self {
+@@ -353,10 +405,44 @@
+             num_updates_pending: AtomicUsize::new(0),
+             num_updates_total: AtomicU64::new(0),
+             written_accounts: Mutex::new(ahash::HashSet::default()),
++            flat: Mutex::default(),
+             is_at_end_of_slot: AtomicBool::new(false),
+         }
+     }
+ 
++    /// prototype "flat": give the previous versions that have been collected to the manager
++    fn flat_send(self: &Arc<Self>, list: &mut FlatWrites) {
++        if list.previous.is_empty() {
++            return;
++        }
++        let updates = mem::replace(&mut list.previous, Vec::with_capacity(80));
++        self.num_updates_pending.fetch_add(updates.len(), Ordering::Relaxed);
++        let manager = accounts_lt_hash_manager();
++        manager.flat.push((Arc::clone(self), updates));
++        if manager.num_banks_waiting.load(Ordering::Relaxed) > 0 {
++            manager.unparker.unpark();
++        }
++    }
++    /// prototype "flat": move the listed accounts to the set, for code that only knows the set
++    fn flat_flush(self: &Arc<Self>, list: &mut FlatWrites) {
++        self.flat_send(list);
++        if !list.keys.is_empty() {
++            list.flushed = true;
++            let mut written_accounts = self.written_accounts.lock().unwrap();
++            for key in list.keys.drain(..) {
++                assert!(written_accounts.insert(key), "listed twice: {key}");
++            }
++        }
++    }
++    /// `adds`: the caller is going to put more accounts into the set
++    fn flat_flush_all(self: &Arc<Self>, adds: bool) {
++        if rsflat::on(rsflat::TABLE) {
++            let mut list = self.flat.lock().unwrap();
++            self.flat_flush(&mut list);
++            list.flushed |= adds;
++        }
++    }
++
+     /// Queues `updates` for asynchronous hashing.
+     ///
+     /// Returns without waiting for the hashing. The manager dedups updates across
+@@ -572,6 +658,8 @@
+ struct AccountsLtHashManager {
+     /// the queue of account updates
+     queue: Arc<SegQueue<QueuedAccountsLtHashUpdate>>,
++    /// prototype "flat": lists of updates, every account at most once per bank
++    flat: Arc<SegQueue<(Arc<AccountsLtHashAsyncProgress>, Vec<AccountsLtHashUpdate>)>>,
+     /// thread unparker, used to wake up early and break out of the dedup loop
+     unparker: Unparker,
+     /// A count used to signal when banks are waiting on updates.
+@@ -588,6 +676,7 @@
+ 
+     fn new() -> Self {
+         let queue = Arc::new(SegQueue::<QueuedAccountsLtHashUpdate>::new());
++        let flat = Arc::new(SegQueue::<(Arc<AccountsLtHashAsyncProgress>, Vec<AccountsLtHashUpdate>)>::new());
+         let num_banks_waiting = Arc::new(AtomicUsize::new(0));
+         let parker = Parker::new();
+         let unparker = parker.unparker().clone();
+@@ -595,6 +684,7 @@
+             .name("solAcctsHashMgr".into())
+             .spawn({
+                 let queue = Arc::clone(&queue);
++                let flat = Arc::clone(&flat);
+                 let num_banks_waiting = Arc::clone(&num_banks_waiting);
+                 move || {
+                     let thread_pool = accounts_hasher_thread_pool();
+@@ -617,6 +707,15 @@
+                                 banks_updates.insert(queued_update);
+                             }
+ 
++                            while let Some((async_progress, updates)) = flat.pop() {
++                                for inner in updates {
++                                    banks_updates.insert(QueuedAccountsLtHashUpdate {
++                                        async_progress: Arc::clone(&async_progress),
++                                        inner,
++                                    });
++                                }
++                            }
++
+                             // If there are banks actively waiting (i.e. freezing), and updates
+                             // to process, then break immediately and spawn the updates we have.
+                             //
+@@ -652,6 +751,7 @@
+             .expect("new accounts hasher manager thread");
+         Self {
+             queue,
++            flat,
+             unparker,
+             num_banks_waiting,
+         }
+--- a/src/status_cache.rs
++++ b/src/status_cache.rs
+@@ -28,7 +28,58 @@
+ // The type of the key used in the cache.
+ pub(crate) type KeySlice = [u8; CACHED_KEY_SIZE];
+ 
+-type KeyMap<T> = HashMap<KeySlice, ForkStatus<T>>;
++type KeyMap<T> = HashMap<KeySlice, ForkStatus<T>, SliceState>;
++
++/// prototype "flat": hasher of the key slices: the standard one or, with bit STATUS, the one that
++/// accounts-db uses for account keys. Both start from random keys.
++#[derive(Clone, Debug)]
++pub enum SliceState {
++    Std(std::collections::hash_map::RandomState),
++    Fast(ahash::RandomState),
++}
++impl Default for SliceState {
++    fn default() -> Self {
++        if rsflat::on(rsflat::STATUS) { Self::Fast(Default::default()) } else { Self::Std(Default::default()) }
++    }
++}
++pub enum SliceHasher {
++    Std(std::collections::hash_map::DefaultHasher),
++    Fast(ahash::AHasher),
++}
++impl std::hash::BuildHasher for SliceState {
++    type Hasher = SliceHasher;
++    #[inline]
++    fn build_hasher(&self) -> SliceHasher {
++        match self {
++            Self::Std(s) => SliceHasher::Std(s.build_hasher()),
++            Self::Fast(s) => SliceHasher::Fast(s.build_hasher()),
++        }
++    }
++}
++impl std::hash::Hasher for SliceHasher {
++    #[inline]
++    fn finish(&self) -> u64 {
++        match self {
++            Self::Std(h) => h.finish(),
++            Self::Fast(h) => h.finish(),
++        }
++    }
++    #[inline]
++    fn write(&mut self, bytes: &[u8]) {
++        match self {
++            Self::Std(h) => h.write(bytes),
++            Self::Fast(h) => h.write(bytes),
++        }
++    }
++    #[inline]
++    fn write_usize(&mut self, n: usize) {
++        match self {
++            Self::Std(h) => h.write_usize(n),
++            // the length of a slice that always has the same length
++            Self::Fast(_) => {}
++        }
++    }
++}
+ 
+ // Map of Hash and status
+ pub type Status<T> =
+@@ -218,7 +269,7 @@
+         let (max_slot, key_index, hash_map) = self
+             .cache
+             .entry(*transaction_blockhash)
+-            .or_insert_with(|| (slot, 0, HashMap::new()));
++            .or_insert_with(|| (slot, 0, KeyMap::default()));
+ 
+         // Update the max slot observed to contain txs using this blockhash.
+         *max_slot = std::cmp::max(slot, *max_slot);
+@@ -236,6 +287,25 @@
+         self.add_to_slot_delta(transaction_blockhash, slot, key_index, key_slice, res);
+     }
+ 
++    /// prototype "flat": the same as one `insert` per key, in this order
++    pub fn flat_insert<const N: usize>(&mut self, transaction_blockhash: &Hash, keys: [Option<&[u8]>; N], slot: Slot, res: T) {
++        let Some(first) = keys.iter().flatten().next() else { return };
++        let (max_slot, key_index, hash_map) =
++            self.cache.entry(*transaction_blockhash).or_insert_with(|| (slot, 0, KeyMap::default()));
++        *max_slot = std::cmp::max(slot, *max_slot);
++        let index_for = |key: &[u8]| (*key_index).min(key.len().saturating_sub(CACHED_KEY_SIZE + 1));
++        let mut fork_entry = self.slot_deltas.entry(slot).or_default().lock().unwrap();
++        let (_key_index, deltas) =
++            fork_entry.entry(*transaction_blockhash).or_insert((index_for(first), vec![]));
++        for key in keys.iter().flatten() {
++            let key_index = index_for(key);
++            let mut key_slice = [0u8; CACHED_KEY_SIZE];
++            key_slice.copy_from_slice(&key[key_index..key_index + CACHED_KEY_SIZE]);
++            hash_map.entry(key_slice).or_default().push((slot, res.clone()));
++            deltas.push((key_slice, res.clone()));
++        }
++    }
++
+     pub fn purge_roots(&mut self) {
+         let max_root_entries = self.max_root_entries();
+         if self.roots.len() > max_root_entries {
+@@ -257,7 +327,7 @@
+     #[cfg(feature = "dev-context-only-utils")]
+     pub fn clear(&mut self) {
+         for v in self.cache.values_mut() {
+-            v.2 = HashMap::new();
++            v.2 = KeyMap::default();
+         }
+ 
+         self.slot_deltas
+@@ -317,7 +387,7 @@
+         let hash_map =
+             self.cache
+                 .entry(*transaction_blockhash)
+-                .or_insert((slot, key_index, HashMap::new()));
++                .or_insert((slot, key_index, KeyMap::default()));
+         hash_map.0 = std::cmp::max(slot, hash_map.0);
+ 
+         let forks = hash_map.2.entry(key_slice).or_default();

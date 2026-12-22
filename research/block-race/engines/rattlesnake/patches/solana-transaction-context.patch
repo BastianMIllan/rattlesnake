@@ -1,0 +1,554 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -51,6 +51,9 @@
+ name = "solana_transaction_context"
+ path = "src/lib.rs"
+ 
++[dependencies.rsflat]
++path = "../rsflat"
++
+ [dependencies.solana-account]
+ version = "5.1.1"
+ 
+--- a/src/instruction.rs
++++ b/src/instruction.rs
+@@ -145,6 +145,13 @@
+             .index_in_transaction as IndexOfAccount)
+     }
+ 
++    /// prototype: get_index_of_account_in_instruction, None = MissingAccount
++    #[inline(always)]
++    pub fn index_fast(&self, index_in_transaction: IndexOfAccount) -> Option<IndexOfAccount> {
++        let i = *self.dedup_map.get(index_in_transaction as usize)?;
++        ((i as usize) < self.instruction_accounts.len()).then_some(i as IndexOfAccount)
++    }
++
+     /// Get the index of account in instruction from the index in transaction
+     pub fn get_index_of_account_in_instruction(
+         &self,
+--- a/src/transaction.rs
++++ b/src/transaction.rs
+@@ -6,7 +6,7 @@
+         DropOnBailOut, IndexOfAccount, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION,
+         MAX_ACCOUNT_DATA_LEN, MAX_ACCOUNTS_PER_INSTRUCTION, MAX_ACCOUNTS_PER_TRANSACTION,
+         instruction::{InstructionContext, InstructionFrame},
+-        transaction_accounts::{KeyedAccountSharedData, TransactionAccounts},
++        transaction_accounts::{AccountArrays, KeyedAccountSharedData, TransactionAccounts},
+         vm_addresses::{
+             GUEST_INSTRUCTION_ACCOUNT_BASE_ADDRESS, GUEST_INSTRUCTION_DATA_BASE_ADDRESS,
+             GUEST_REGION_SIZE, RETURN_DATA_SCRATCHPAD,
+@@ -24,10 +24,38 @@
+     solana_pubkey::Pubkey,
+ };
+ 
++#[path = "transaction_cross.rs"]
++mod cross;
++pub use cross::{Ix, Map, TransactionFrameCopy};
++impl TransactionContext<'_> {
++    /// `find_index_of_account(&instructions::id())`; the keys of a transaction never change
++    #[inline]
++    fn instructions_sysvar(&self) -> Option<IndexOfAccount> {
++        if !solana_sbpf::cross::on(solana_sbpf::cross::SYSVAR) {
++            return self.find_index_of_account(&instructions::id());
++        }
++        if self.sysvar_at.get() == u32::MAX {
++            self.sysvar_at.set(self.find_index_of_account(&instructions::id()).map_or(u32::MAX - 1, u32::from));
++        }
++        IndexOfAccount::try_from(self.sysvar_at.get()).ok()
++    }
++}
++
+ #[derive(Debug)]
+ pub struct ComputeMeter(Cell<u64>);
+ 
+ impl ComputeMeter {
++    /// RSX_CROSS: puts the meter back after a comparison
++    pub fn set_cross(&self, remaining: u64) {
++        self.0.set(remaining);
++    }
++    /// prototype: consume_checked without the boxed error; false = exceeded
++    #[inline(always)]
++    pub fn consume_fast(&self, amount: u64) -> bool {
++        let m = self.0.get();
++        self.0.set(m.saturating_sub(amount));
++        m >= amount
++    }
+     /// Consume compute units
+     pub fn consume_unchecked(&self, amount: u64) {
+         let compute_meter = self.0.get();
+@@ -113,6 +141,24 @@
+     }
+ }
+ 
++/// prototype "flat": the vectors of a finished transaction
++#[derive(Debug, Default)]
++#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
++pub struct ContextParts {
++    pub accounts: AccountArrays,
++    stack: Vec<usize>,
++    trace: Vec<InstructionFrame>,
++    instruction_accounts: Vec<Box<[InstructionAccount]>>,
++    deduplication_maps: Vec<Box<[u8]>>,
++    instruction_data: Vec<Cow<'static, [u8]>>,
++}
++#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
++fn emptied<T>(mut v: Vec<T>, capacity: usize) -> Vec<T> {
++    v.clear();
++    v.reserve(capacity);
++    v
++}
++
+ /// Loaded transaction shared between runtime and programs.
+ ///
+ /// This context is valid for the entire duration of a transaction being processed.
+@@ -139,11 +185,15 @@
+     /// Usage: dedup_map[index_in_transaction] = index_in_instruction
+     /// Each entry in `deduplication_maps` represents the deduplication map for each instruction.
+     deduplication_maps: Vec<Box<[u8]>>,
++    /// RSX_CROSS bit 1024: the same maps one after the other. All have the length `dedup_len`.
++    flat_dedup: Vec<u8>,
+     /// Each entry in `instruction_accounts` represents the array of accounts for each instruction.
+     instruction_accounts: Vec<Box<[InstructionAccount]>>,
+     /// Each entry in `instruction_data` represents the data for instruction at the corresponding
+     /// index.
+     instruction_data: Vec<Cow<'ix_data, [u8]>>,
++    /// prototype: index of the instructions sysvar, u32::MAX = not looked up yet, u32::MAX - 1 = not in this transaction
++    sysvar_at: Cell<u32>,
+ }
+ 
+ #[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
+@@ -204,7 +254,104 @@
+             rent,
+             instruction_accounts: Vec::with_capacity(instruction_trace_capacity),
+             deduplication_maps: Vec::with_capacity(instruction_trace_capacity),
++            flat_dedup: Vec::new(),
+             instruction_data: Vec::with_capacity(instruction_trace_capacity),
++            sysvar_at: Cell::new(u32::MAX),
++        }
++    }
++
++    /// prototype "flat": same as `new_with_feature_flags`, but in the vectors of an earlier transaction
++    pub fn from_parts(
++        parts: ContextParts,
++        rent: Rent,
++        instruction_stack_capacity: usize,
++        instruction_trace_capacity: usize,
++        number_of_top_level_instructions: usize,
++        compute_meter: ComputeMeter,
++    ) -> Self {
++        let ContextParts { accounts, stack, mut trace, instruction_accounts, deduplication_maps, instruction_data } = parts;
++        let scratchpad = GUEST_REGION_SIZE.saturating_mul(number_of_top_level_instructions as u64);
++        let transaction_frame = TransactionFrame {
++            return_data_pubkey: Pubkey::default(),
++            return_data_scratchpad: VmSlice::new(RETURN_DATA_SCRATCHPAD, 0),
++            cpi_data_scratchpad: VmSlice::new(GUEST_INSTRUCTION_DATA_BASE_ADDRESS.saturating_add(scratchpad), 0),
++            cpi_accounts_scratchpad: VmSlice::new(GUEST_INSTRUCTION_ACCOUNT_BASE_ADDRESS.saturating_add(scratchpad), 0),
++            current_executing_instruction: 0,
++            total_number_of_instructions_in_trace: number_of_top_level_instructions as u16,
++            number_of_cpis_in_trace: 0,
++            number_of_transaction_accounts: accounts.len() as u16,
++        };
++        trace.clear();
++        trace.reserve(instruction_trace_capacity.saturating_add(1));
++        trace.resize_with(number_of_top_level_instructions.saturating_add(1), InstructionFrame::default);
++        Self {
++            accounts: Rc::new(TransactionAccounts::from_arrays(accounts)),
++            instruction_stack_capacity,
++            instruction_trace_capacity,
++            instruction_stack: emptied(stack, instruction_stack_capacity),
++            instruction_trace: trace,
++            return_data_bytes: Vec::new(),
++            transaction_frame,
++            next_top_level_instruction_index: 0,
++            compute_meter,
++            lamports_delta: Cell::new(0),
++            rent,
++            instruction_accounts: emptied(instruction_accounts, instruction_trace_capacity),
++            deduplication_maps: emptied(deduplication_maps, instruction_trace_capacity),
++            flat_dedup: Vec::new(),
++            sysvar_at: Cell::new(u32::MAX),
++            instruction_data: emptied(instruction_data, instruction_trace_capacity)
++                .into_iter()
++                .map(|_: Cow<'static, [u8]>| Cow::Borrowed(&[][..]))
++                .collect(),
++        }
++    }
++
++    /// prototype "flat": the vectors for the next transaction, the return data and the resize delta
++    pub fn into_parts(self) -> (ContextParts, TransactionReturnData, i64) {
++        let (accounts, resize_delta) = Rc::try_unwrap(self.accounts)
++            .expect("transaction_context.accounts has unexpected outstanding refs")
++            .into_arrays();
++        let mut instruction_data = self.instruction_data;
++        instruction_data.clear();
++        (
++            ContextParts {
++                accounts,
++                stack: self.instruction_stack,
++                trace: self.instruction_trace,
++                instruction_accounts: self.instruction_accounts,
++                deduplication_maps: self.deduplication_maps,
++                // the vector is empty, only its memory changes hands
++                instruction_data: instruction_data.into_iter().map(|_| Cow::Borrowed(&[][..])).collect(),
++            },
++            TransactionReturnData {
++                program_id: self.transaction_frame.return_data_pubkey,
++                data: self.return_data_bytes,
++            },
++            resize_delta,
++        )
++    }
++
++    /// prototype "flat": `take_instruction_trace` for the calls below the top level only
++    pub fn drain_cpis(
++        &mut self,
++        top_level: usize,
++        mut each: impl FnMut(InstructionFrame, &[InstructionAccount], Cow<'ix_data, [u8]>),
++    ) {
++        // The last frame is a placeholder for the next instruction to be executed.
++        self.instruction_trace.pop();
++        if self.instruction_trace.len() > top_level
++            && self.instruction_accounts.len() > top_level
++            && self.instruction_data.len() > top_level
++        {
++            for ((frame, accounts), data) in self
++                .instruction_trace
++                .drain(top_level..)
++                .zip(self.instruction_accounts.drain(top_level..))
++                .zip(self.instruction_data.drain(top_level..))
++            {
++                each(frame, &accounts, data);
++            }
+         }
+     }
+ 
+@@ -278,6 +425,27 @@
+             .map(|index| index as IndexOfAccount)
+     }
+ 
++    /// prototype: same as find_index_of_account
++    #[inline(always)]
++    pub fn find_index_fast(&self, pubkey: &Pubkey) -> Option<IndexOfAccount> {
++        self.accounts.find_fast(pubkey)
++    }
++    /// prototype: executable flag of an account, None where try_borrow_mut fails
++    #[inline(always)]
++    pub fn executable_fast(&self, index: IndexOfAccount) -> Option<bool> {
++        self.accounts.executable_fast(index)
++    }
++    /// prototype: owner of the program that runs now, None where get_program_owner fails
++    #[inline(always)]
++    pub fn current_program_owner(&self) -> Option<&Pubkey> {
++        let i = *self.instruction_stack.last()?;
++        let p = self.instruction_trace.get(i)?.program_account_index_in_tx;
++        if p == u16::MAX {
++            return None;
++        }
++        self.accounts.owner_fast(p)
++    }
++
+     /// Gets the max length of the instruction trace
+     pub fn get_instruction_trace_capacity(&self) -> usize {
+         self.instruction_trace_capacity
+@@ -307,11 +475,7 @@
+             .get(index_in_trace)
+             .map(|item| item.as_ref())
+             .unwrap_or_default();
+-        let dedup_map = self
+-            .deduplication_maps
+-            .get(index_in_trace)
+-            .map(|item| item.as_ref())
+-            .unwrap_or_default();
++        let dedup_map = self.dedup_at(index_in_trace).unwrap_or_default();
+         let instruction_data = self
+             .instruction_data
+             .get(index_in_trace)
+@@ -397,6 +561,18 @@
+         instruction_data: Cow<'ix_data, [u8]>,
+         caller_index: Option<u16>,
+     ) -> Result<(), InstructionError> {
++        self.configure_cross(instruction_index, program_index, instruction_accounts, crate::transaction::Map::Own(deduplication_map), instruction_data, caller_index)
++    }
++    #[inline(always)]
++    pub fn configure_cross(
++        &mut self,
++        instruction_index: usize,
++        program_index: IndexOfAccount,
++        instruction_accounts: Vec<InstructionAccount>,
++        deduplication_map: crate::transaction::Map<'_>,
++        instruction_data: Cow<'ix_data, [u8]>,
++        caller_index: Option<u16>,
++    ) -> Result<(), InstructionError> {
+         // The deduplication map reserves u8::MAX for an absent account, and
+         // the SBF parameter ABI reserves it as the non-duplicate marker.
+         if instruction_accounts.len() > MAX_ACCOUNTS_PER_INSTRUCTION {
+@@ -425,8 +601,7 @@
+             instruction_accounts.len(),
+             instruction_data.len() as u64,
+         );
+-        self.deduplication_maps
+-            .push(deduplication_map.into_boxed_slice());
++        self.push_dedup(deduplication_map);
+         self.instruction_accounts
+             .push(instruction_accounts.into_boxed_slice());
+         self.instruction_data.push(instruction_data);
+@@ -604,7 +779,7 @@
+         }
+         self.transaction_frame.current_executing_instruction = index_in_trace as u16;
+         self.instruction_stack.push(index_in_trace);
+-        if let Some(index_in_transaction) = self.find_index_of_account(&instructions::id()) {
++        if let Some(index_in_transaction) = self.instructions_sysvar() {
+             let mut mut_account_ref = self.accounts.try_borrow_mut(index_in_transaction)?;
+             if mut_account_ref.owner() != &solana_sdk_ids::sysvar::id() {
+                 return Err(InstructionError::InvalidAccountOwner);
+@@ -782,8 +957,15 @@
+ 
+                 // Potentially unshare / make the account shared data unique (CoW logic).
+                 if virtual_address_space_adjustments && account_data_direct_mapping {
++                    if solana_sbpf::cross::on(solana_sbpf::cross::COUNT) && account.is_shared() {
++                        solana_sbpf::cross::copied(account.data().len());
++                    }
+                     unsafe {
+                         // SAFETY: refer to the comment above.
++                        solana_sbpf::prof::first_write(account.data().len());
++                        if solana_sbpf::prof::COUNT && account.data().len() >= 32768 {
++                            solana_sbpf::prof::big_write(&accounts.account_key(index_in_transaction).unwrap().to_bytes(), account.data().len(), account.is_shared());
++                        }
+                         region.redirect(account.raw_mut_data_slice());
+                     }
+                 }
+--- a/src/transaction_accounts.rs
++++ b/src/transaction_accounts.rs
+@@ -18,6 +18,9 @@
+     },
+ };
+ 
++#[path = "accounts_cross.rs"]
++mod cross;
++
+ /// This struct is shared with programs. Do not alter its fields.
+ #[repr(C)]
+ #[derive(Debug, PartialEq)]
+@@ -262,10 +265,11 @@
+ #[derive(Debug)]
+ #[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
+ pub struct TransactionAccounts {
+-    shared_account_fields: Box<[UnsafeCell<AccountSharedFields>]>,
+-    private_account_fields: Box<[UnsafeCell<AccountPrivateFields>]>,
+-    borrow_counters: Box<[BorrowCounter]>,
+-    touched_flags: Box<[Cell<bool>]>,
++    // prototype "flat": Vec instead of Box<[_]>, so that a finished transaction can give them back
++    shared_account_fields: Vec<UnsafeCell<AccountSharedFields>>,
++    private_account_fields: Vec<UnsafeCell<AccountPrivateFields>>,
++    borrow_counters: Vec<BorrowCounter>,
++    touched_flags: Vec<Cell<bool>>,
+     resize_delta: Cell<i64>,
+     _drop_on_bail_out: DropOnBailOut,
+ }
+@@ -276,8 +280,8 @@
+         accounts: Vec<KeyedAccountSharedData>,
+         drop_on_bail_out: DropOnBailOut,
+     ) -> TransactionAccounts {
+-        let touched_flags = vec![Cell::new(false); accounts.len()].into_boxed_slice();
+-        let borrow_counters = vec![BorrowCounter::default(); accounts.len()].into_boxed_slice();
++        let touched_flags = vec![Cell::new(false); accounts.len()];
++        let borrow_counters = vec![BorrowCounter::default(); accounts.len()];
+         let (shared_accounts, private_fields) = accounts
+             .into_iter()
+             .enumerate()
+@@ -306,8 +310,8 @@
+             )>();
+ 
+         TransactionAccounts {
+-            shared_account_fields: shared_accounts.into_boxed_slice(),
+-            private_account_fields: private_fields.into_boxed_slice(),
++            shared_account_fields: shared_accounts,
++            private_account_fields: private_fields,
+             borrow_counters,
+             touched_flags,
+             resize_delta: Cell::new(0),
+@@ -486,7 +490,35 @@
+ 
+     pub(crate) fn take(mut self) -> DeconstructedTransactionAccounts {
+         let shared_data = self.deconstruct_into_keyed_account_shared_data();
+-        (shared_data, self.touched_flags, self.resize_delta)
++        (shared_data, self.touched_flags.into_boxed_slice(), self.resize_delta)
++    }
++
++    /// prototype "flat": transaction accounts in the arrays of an earlier transaction
++    pub(crate) fn from_arrays(mut arrays: AccountArrays) -> Self {
++        let n = arrays.shared.len();
++        arrays.borrow.clear();
++        arrays.borrow.resize(n, BorrowCounter::default());
++        arrays.touched.clear();
++        arrays.touched.resize(n, Cell::new(false));
++        TransactionAccounts {
++            shared_account_fields: arrays.shared,
++            private_account_fields: arrays.private,
++            borrow_counters: arrays.borrow,
++            touched_flags: arrays.touched,
++            resize_delta: Cell::new(0),
++            _drop_on_bail_out: DropOnBailOut::Disabled,
++        }
++    }
++    pub(crate) fn into_arrays(self) -> (AccountArrays, i64) {
++        (
++            AccountArrays {
++                shared: self.shared_account_fields,
++                private: self.private_account_fields,
++                borrow: self.borrow_counters,
++                touched: self.touched_flags,
++            },
++            self.resize_delta.get(),
++        )
+     }
+ 
+     pub fn resize_delta(&self) -> i64 {
+@@ -502,6 +534,37 @@
+         }
+     }
+ 
++    #[inline(always)]
++    pub(crate) fn owner_fast(&self, index: IndexOfAccount) -> Option<&Pubkey> {
++        let c = self.borrow_counters.get(index as usize)?;
++        if c.counter.get() < 0 {
++            return None;
++        }
++        // SAFETY: no mutable borrow is live, and the caller drops the reference before it borrows.
++        unsafe { self.shared_account_fields.get(index as usize).map(|a| &(*a.get()).owner) }
++    }
++    #[inline(always)]
++    pub(crate) fn executable_fast(&self, index: IndexOfAccount) -> Option<bool> {
++        if self.borrow_counters.get(index as usize)?.counter.get() != 0 {
++            return None;
++        }
++        // SAFETY: nobody borrows the account, and the flag is copied out.
++        unsafe { self.private_account_fields.get(index as usize).map(|a| (*a.get()).executable) }
++    }
++    #[inline(always)]
++    pub(crate) fn find_fast(&self, key: &Pubkey) -> Option<IndexOfAccount> {
++        let w = |k: &Pubkey| -> [u64; 4] { unsafe { std::ptr::from_ref(k).cast::<[u64; 4]>().read_unaligned() } };
++        let k = w(key);
++        for (i, a) in self.shared_account_fields.iter().enumerate() {
++            // SAFETY: account keys never change.
++            let x = w(unsafe { &(*a.get()).key });
++            if x[0] == k[0] && x[1] == k[1] && x[2] == k[2] && x[3] == k[3] {
++                return Some(i as IndexOfAccount);
++            }
++        }
++        None
++    }
++
+     pub(crate) fn account_keys_iter(&self) -> impl Iterator<Item = &Pubkey> {
+         // SAFETY: We never modify account keys, so returning an immutable reference to them is safe.
+         unsafe {
+@@ -512,6 +575,109 @@
+     }
+ }
+ 
++/// prototype "flat": the accounts of one transaction, filled before and read after the execution
++#[derive(Default, Debug)]
++#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
++pub struct AccountArrays {
++    shared: Vec<UnsafeCell<AccountSharedFields>>,
++    private: Vec<UnsafeCell<AccountPrivateFields>>,
++    borrow: Vec<BorrowCounter>,
++    touched: Vec<Cell<bool>>,
++}
++#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
++impl AccountArrays {
++    pub fn clear(&mut self) {
++        self.shared.clear();
++        self.private.clear();
++    }
++    pub fn reserve(&mut self, n: usize) {
++        self.shared.reserve(n);
++        self.private.reserve(n);
++    }
++    /// same fields as in `TransactionAccounts::new_with_feature_flags`
++    #[inline(always)]
++    pub fn push(
++        &mut self,
++        key: &Pubkey,
++        owner: &Pubkey,
++        lamports: u64,
++        rent_epoch: u64,
++        executable: bool,
++        payload: Arc<Vec<u8>>,
++    ) {
++        let (n, m) = (self.shared.len(), self.private.len());
++        if n == self.shared.capacity() {
++            self.shared.reserve(1);
++        }
++        if m == self.private.capacity() {
++            self.private.reserve(1);
++        }
++        // SAFETY: there is room for one more in both, and every field is written before the length changes. An `UnsafeCell` has
++        // the layout of its content. (`push` builds the value on the stack in small pieces and copies it in large ones: a stall.)
++        unsafe {
++            let s: *mut AccountSharedFields = self.shared.as_mut_ptr().add(n).cast();
++            (&raw mut (*s).key).write(*key);
++            (&raw mut (*s).owner).write(*owner);
++            (&raw mut (*s).lamports).write(lamports);
++            (&raw mut (*s).payload).write(VmSlice::new(
++                GUEST_ACCOUNT_PAYLOAD_BASE_ADDRESS.saturating_add(GUEST_REGION_SIZE.saturating_mul(n as u64)),
++                payload.len() as u64,
++            ));
++            self.shared.set_len(n + 1);
++            let p: *mut AccountPrivateFields = self.private.as_mut_ptr().add(m).cast();
++            (&raw mut (*p).rent_epoch).write(rent_epoch);
++            (&raw mut (*p).executable).write(executable);
++            (&raw mut (*p).payload).write(payload);
++            self.private.set_len(m + 1);
++        }
++    }
++    pub fn len(&self) -> usize {
++        self.shared.len()
++    }
++    pub fn is_empty(&self) -> bool {
++        self.shared.is_empty()
++    }
++    pub fn lamports_sum(&self) -> u128 {
++        // SAFETY (here and below): nobody else has these arrays.
++        self.shared.iter().map(|a| u128::from(unsafe { (*a.get()).lamports })).sum()
++    }
++    #[inline(always)]
++    pub fn touched(&self, i: usize) -> bool {
++        self.touched[i].get()
++    }
++    pub fn touched_count(&self) -> usize {
++        self.touched.iter().filter(|t| t.get()).count()
++    }
++    #[inline(always)]
++    pub fn key(&self, i: usize) -> &Pubkey {
++        unsafe { &(*self.shared[i].get()).key }
++    }
++    #[inline(always)]
++    pub fn owner(&self, i: usize) -> &Pubkey {
++        unsafe { &(*self.shared[i].get()).owner }
++    }
++    #[inline(always)]
++    pub fn lamports(&self, i: usize) -> u64 {
++        unsafe { (*self.shared[i].get()).lamports }
++    }
++    #[inline(always)]
++    pub fn data_len(&self, i: usize) -> usize {
++        unsafe { (*self.private[i].get()).payload.len() }
++    }
++    /// same as in `deconstruct_into_keyed_account_shared_data`
++    #[inline(always)]
++    pub fn account(&self, i: usize) -> AccountSharedData {
++        let (s, p) = unsafe { (&*self.shared[i].get(), &*self.private[i].get()) };
++        AccountSharedData::create_from_existing_shared_data(
++            s.lamports,
++            Arc::clone(&p.payload),
++            s.owner,
++            p.executable,
++            p.rent_epoch,
++        )
++    }
++}
++
+ #[derive(Default, Debug, Clone)]
+ #[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
+ struct BorrowCounter {

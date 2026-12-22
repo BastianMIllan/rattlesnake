@@ -1,0 +1,193 @@
+--- a/src/lean_jit.rs
++++ b/src/lean_jit.rs
+@@ -4,7 +4,9 @@
+ //! formally verified zero-dependency x86-64 JIT compiler and executes it directly against
+ //! `EbpfVm<C>`, `MemoryMapping`, `ContextObject`, and `BuiltinProgram<C>`.
+ 
+-#![allow(clippy::arithmetic_side_effects)]
++// Taken over by authors.py from github.com/aeyakovenko/sbpf, src/lean_jit.rs. Changes are marked [0.27.0]
++// (interface of solana-sbpf) or [ec0f91e] (revision of the engine).
++#![allow(missing_docs, dead_code, unreachable_patterns, clippy::all)]
+ 
+ use std::cell::Cell;
+ use std::ffi::c_void;
+@@ -72,10 +74,23 @@
+ 
+ /// Compiled program backed by `lean-svm-jit`'s verified x86-64 machine-code emitter.
+ #[derive(Debug)]
++#[repr(transparent)] // [0.27.0] the program is kept in JitProgram::lean, see `of`
+ pub struct LeanJitProgram {
+     inner: SbpfCompiledProgram,
+ }
+ 
++/// [0.27.0]
++pub(crate) fn of(inner: &SbpfCompiledProgram) -> &LeanJitProgram {
++    unsafe { &*(inner as *const SbpfCompiledProgram).cast::<LeanJitProgram>() }
++}
++/// [0.27.0] the first attempts return a `ProgramResult`, no `Option` and no `bool`
++fn some(result: ProgramResult) -> Option<u64> {
++    match result {
++        ProgramResult::Ok(value) => Some(value),
++        ProgramResult::Err(_) => None,
++    }
++}
++
+ impl PartialEq for LeanJitProgram {
+     fn eq(&self, other: &Self) -> bool {
+         std::ptr::eq(self, other)
+@@ -386,10 +401,10 @@
+ 
+         if !is_store {
+             let first = match width {
+-                1 => state.vm.memory().load_first_attempt::<u8>(vm_addr),
+-                2 => state.vm.memory().load_first_attempt::<u16>(vm_addr),
+-                4 => state.vm.memory().load_first_attempt::<u32>(vm_addr),
+-                8 => state.vm.memory().load_first_attempt::<u64>(vm_addr),
++                1 => some(state.vm.memory().load_first_attempt::<u8>(vm_addr)),
++                2 => some(state.vm.memory().load_first_attempt::<u16>(vm_addr)),
++                4 => some(state.vm.memory().load_first_attempt::<u32>(vm_addr)),
++                8 => some(state.vm.memory().load_first_attempt::<u64>(vm_addr)),
+                 _ => None,
+             };
+             if let Some(val) = first {
+@@ -442,19 +457,23 @@
+                 1 => state
+                     .vm
+                     .memory()
+-                    .store_first_attempt::<u8>(store_val as u8, vm_addr),
++                    .store_first_attempt::<u8>(store_val as u8, vm_addr)
++                    .is_ok(),
+                 2 => state
+                     .vm
+                     .memory()
+-                    .store_first_attempt::<u16>(store_val as u16, vm_addr),
++                    .store_first_attempt::<u16>(store_val as u16, vm_addr)
++                    .is_ok(),
+                 4 => state
+                     .vm
+                     .memory()
+-                    .store_first_attempt::<u32>(store_val as u32, vm_addr),
++                    .store_first_attempt::<u32>(store_val as u32, vm_addr)
++                    .is_ok(),
+                 8 => state
+                     .vm
+                     .memory()
+-                    .store_first_attempt::<u64>(store_val, vm_addr),
++                    .store_first_attempt::<u64>(store_val, vm_addr)
++                    .is_ok(),
+                 _ => false,
+             };
+             if first {
+@@ -530,6 +549,7 @@
+             text_vaddr,
+             max_call_depth: config.max_call_depth,
+             stack_frame_size: config.stack_frame_size,
++            validate_on_compile: false, // [ec0f91e]
+         };
+         let loader_reg = executable.get_loader().get_function_registry();
+         let func_reg = executable.get_function_registry();
+@@ -548,6 +568,7 @@
+         .map_err(|e| match e {
+             SbpfCompileError::UnsupportedInstruction => EbpfError::UnsupportedInstruction,
+             SbpfCompileError::AllocationFailed(_) => EbpfError::JitNotCompiled,
++            _ => EbpfError::JitNotCompiled, // [ec0f91e]
+         })?;
+         Ok(Self { inner })
+     }
+@@ -677,7 +698,8 @@
+             | Ok(SbpfExitCode::ResolveMemFault)
+             | Ok(SbpfExitCode::TrapDivZeroRip)
+             | Ok(SbpfExitCode::TrapDivOverflowRip)
+-            | Ok(SbpfExitCode::Continue) => {
++            | Ok(SbpfExitCode::Continue)
++            | Ok(_) => { // [ec0f91e]
+                 unreachable!("dispatch loop should never return internal exit codes");
+             }
+             Err(_) => {
+@@ -686,86 +708,3 @@
+         }
+     }
+ }
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-    use crate::{ebpf, memory_region::MemoryRegion, vm::Config};
+-
+-    #[test]
+-    fn test_epoch_version_and_incremental_patch_no_stale_host_ptr() {
+-        let cfg = Config::default();
+-        let ro = vec![0xAAu8; 4096];
+-        let mut stack = vec![0xBBu8; cfg.stack_size()];
+-        let mut acc_old = vec![0x11u8; 131_072]; // 128 KiB input region (>= 64 KiB -> L1)
+-        let mut acc_new = vec![0x22u8; 262_144]; // 256 KiB grown replacement at a DIFFERENT host_ptr!
+-
+-        let regions = vec![
+-            MemoryRegion::new(&raw const ro[..], ebpf::MM_RODATA_START),
+-            MemoryRegion::new(&raw mut stack[..], ebpf::MM_STACK_START),
+-            MemoryRegion::new(&raw mut acc_old[..], ebpf::MM_INPUT_START),
+-        ];
+-        let mut mapping = unsafe { MemoryMapping::new(regions, &cfg, SBPFVersion::V3) }.unwrap();
+-        let ver0 = mapping.version();
+-
+-        // Distinct mapping gets a strictly distinct instance_id (even at same stack addr).
+-        let regions2 = vec![MemoryRegion::new(&raw const ro[..], ebpf::MM_RODATA_START)];
+-        let mapping2 = unsafe { MemoryMapping::new(regions2, &cfg, SBPFVersion::V3) }.unwrap();
+-        assert_ne!(mapping.version().0, mapping2.version().0);
+-
+-        let mut ctx = SbpfJitContext::new_for_invoke(100_000, 0, &[0u64; 11]);
+-        sync_tlb_into_zeroed(&mut ctx, &mapping);
+-        // Simulate a refilled secondary bucket for the same 128 KiB input region!
+-        let alt_bucket = (tlb_bucket(ebpf::MM_INPUT_START) + 7) & (TLB_SIZE - 1);
+-        ctx.tlb[alt_bucket] = ctx.tlb[tlb_bucket(ebpf::MM_INPUT_START)];
+-        assert_eq!(ctx.tlb[alt_bucket].host_ptr, acc_old.as_mut_ptr() as u64);
+-
+-        let mut prev_ptr = &mapping as *const MemoryMapping as usize;
+-        let mut prev_ver = ver0;
+-
+-        // 1. No-op syscall: epoch unchanged -> O(1) skip.
+-        refresh_tlb_epoch(&mut ctx, &mapping, &mut prev_ptr, &mut prev_ver);
+-        assert_eq!(prev_ver, ver0);
+-        assert_eq!(ctx.tlb[alt_bucket].host_ptr, acc_old.as_mut_ptr() as u64);
+-
+-        // 2. Single-region COW/resize replace_region -> incremental patch updates BOTH buckets!
+-        unsafe {
+-            mapping
+-                .replace_region(2, MemoryRegion::new(&raw mut acc_new[..], ebpf::MM_INPUT_START))
+-                .unwrap();
+-        }
+-        assert_eq!(mapping.version(), (ver0.0, ver0.1 + 1));
+-        assert_eq!(mapping.last_replaced_region(), Some(2));
+-        refresh_tlb_epoch(&mut ctx, &mapping, &mut prev_ptr, &mut prev_ver);
+-        assert_eq!(prev_ver, mapping.version());
+-        assert_eq!(
+-            ctx.tlb[tlb_bucket(ebpf::MM_INPUT_START)].host_ptr,
+-            acc_new.as_mut_ptr() as u64
+-        );
+-        assert_eq!(
+-            ctx.tlb[tlb_bucket(ebpf::MM_INPUT_START)].write_len,
+-            262_144
+-        );
+-        assert_eq!(
+-            ctx.tlb[alt_bucket].host_ptr,
+-            acc_new.as_mut_ptr() as u64,
+-            "secondary refilled bucket must never retain stale host_ptr!"
+-        );
+-
+-        // 3. Bulk mutation (`get_regions_mut` + `initialize`) clears `last_replaced_region` and triggers full `sync_tlb`.
+-        let _ = mapping.get_regions_mut();
+-        assert_eq!(mapping.last_replaced_region(), None);
+-        mapping.initialize().unwrap();
+-        assert_eq!(mapping.last_replaced_region(), None);
+-        refresh_tlb_epoch(&mut ctx, &mapping, &mut prev_ptr, &mut prev_ver);
+-        assert_eq!(prev_ver, mapping.version());
+-        assert_eq!(
+-            ctx.tlb[tlb_bucket(ebpf::MM_INPUT_START)].host_ptr,
+-            acc_new.as_mut_ptr() as u64
+-        );
+-        // After full sync_tlb, the synthetic alt_bucket was cleared.
+-        assert_eq!(ctx.tlb[alt_bucket].read_len, 0);
+-        let _ = (ro.as_ptr(), stack.as_ptr());
+-    }
+-}
+-

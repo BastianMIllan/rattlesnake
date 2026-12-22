@@ -1,0 +1,213 @@
+diff --git a/src/flamenco/runtime/fd_exec_conveyor.c b/src/flamenco/runtime/fd_exec_conveyor.c
+index f05ef27..1bc197e 100644
+--- a/src/flamenco/runtime/fd_exec_conveyor.c
++++ b/src/flamenco/runtime/fd_exec_conveyor.c
+@@ -71,6 +71,8 @@ static int g_verify_fastpath_cfg = -1;
+ static int g_env_token_fastpath  = 0;
+ static int g_env_strict_vm_cpi   = 0;
+ static int g_env_verify_fastpath = 0;
++static int g_env_memo_by_kind    = 0;
++ulong      fd_exec_conveyor_prog_hash_cnt = 0UL; /* how often a whole program image was hashed */
+ 
+ static fd_exec_conveyor_stats_t g_conveyor_stats;
+ 
+@@ -134,6 +136,7 @@ conveyor_init_once( void ) {
+   g_env_strict_vm_cpi   = conveyor_env_bool( "EMBERDANCER_STRICT_VM_CPI",         0 );
+   g_env_verify_fastpath = conveyor_env_bool( "EMBERDANCER_VERIFY_TOKEN_FASTPATH", 0 );
+   g_env_token_fastpath  = conveyor_env_bool( "EMBERDANCER_TOKEN_FASTPATH",        g_env_verify_fastpath );
++  g_env_memo_by_kind    = conveyor_env_bool( "EMBERDANCER_TOKEN_MEMO_BY_KIND",    0 );
+ }
+ 
+ static inline void
+@@ -287,6 +290,8 @@ conveyor_verify_canonical_prog( fd_exec_instr_ctx_t const *     instr_ctx,
+   memcpy( &c1, rodata + (ulong)rec->rodata_sz - 8UL, 8UL );
+ 
+   ulong mh = ((ulong)(uintptr_t)rec >> 6) ^ rec->data_gaddr ^ (ulong)rec->pair.xid;
++  /* Measurement: with the switch, one half of the table for each of the two programs, so that they can not evict each other */
++  if( FD_UNLIKELY( g_env_memo_by_kind ) ) mh = (mh & 7UL) | ( expected_kind == FD_TOKEN_KIND_TOKEN2022 ? 8UL : 0UL );
+   fd_conveyor_prog_memo_t * m = &t_prog_memo[ (uint)mh & FD_CONVEYOR_PROG_MEMO_MASK ];
+   if( FD_LIKELY( m->rec          == rec             &&
+                  m->xid          == rec->pair.xid   &&
+@@ -301,6 +306,7 @@ conveyor_verify_canonical_prog( fd_exec_instr_ctx_t const *     instr_ctx,
+   }
+ 
+   uchar sha[ 32 ];
++  __atomic_fetch_add( &fd_exec_conveyor_prog_hash_cnt, 1UL, __ATOMIC_RELAXED );
+   fd_sha256_hash( rodata, (ulong)rec->rodata_sz, sha );
+   int kind = FD_TOKEN_KIND_REJECTED;
+   if( expected_kind == FD_TOKEN_KIND_SPL &&
+diff --git a/src/flamenco/runtime/fd_exec_wave.c b/src/flamenco/runtime/fd_exec_wave.c
+index 5d62ebb..39cacfb 100644
+--- a/src/flamenco/runtime/fd_exec_wave.c
++++ b/src/flamenco/runtime/fd_exec_wave.c
+@@ -188,6 +188,7 @@ struct fd_wave_stage_ticks {
+   long  load_acct; /* of which: resolving and acquiring the accounts    */
+   long  exec;    /* fd_execute_txn, VM included                         */
+   long  commit;  /* pre-state capture + fd_runtime_commit_txn           */
++  long  capture; /* of which: pre-state capture (raw_ticks)             */
+   long  sched;   /* scheduler lock: successor release, next-task pop    */
+   long  idle;    /* asleep waiting for a runnable transaction           */
+   long  prewarm; /* loading programs ahead of their first use           */
+@@ -1289,7 +1290,9 @@ wave_worker_run_dag_exec( fd_wave_worker_t * w ) {
+       } else {
+         if( oob ) {
+           ulong seq = __atomic_fetch_add( &pool->prestate_seq, 1UL, __ATOMIC_RELAXED );
++          long t_cap = fd_tickcount();
+           wave_capture_txn_prestates_tab( tab, seq, out );
++          tk->capture += fd_tickcount() - t_cap;
+         }
+         if( FD_UNLIKELY( res != 0 && !out->err.is_noop ) ) {
+           /* Non-payer writable locks a failed transaction held for nothing */
+@@ -2243,6 +2246,7 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+     return 1;
+   }
+ 
++  long raw_t0 = fd_tickcount();
+   /* 1. Block signature verification */
+   if( sig_enabled ) {
+     double t_sig0   = wave_now_ms();
+@@ -2261,12 +2265,14 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+     }
+   }
+ 
++  long raw_t1 = fd_tickcount();
+   /* 2. Account read/write conflict DAG */
+   double t_dag0    = wave_now_ms();
+   ulong  sbpf_cnt  = 0UL;
+   fd_exec_par_dag_view_t dag[1];
+   int dag_ok = wave_build_conflict_dag( pool, bank, txn_ptrs, txn_cnt, dag, &sbpf_cnt );
+   pool->last_stats.dag_ms         = wave_now_ms() - t_dag0;
++  long raw_t2 = fd_tickcount();
+   if( FD_UNLIKELY( !dag_ok ) ) FD_LOG_ERR(( "fd_exec_wave: out of memory building the conflict DAG of slot %lu (%lu transactions)", bank->f.slot, txn_cnt ));
+   pool->last_stats.wave_cnt       = dag->level_cnt;
+   pool->last_stats.max_wave_width = dag->level_width;
+@@ -2385,6 +2391,7 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+     tk.load_acct  += wt->load_acct;
+     tk.exec       += wt->exec;
+     tk.commit     += wt->commit;
++    tk.capture    += wt->capture;
+     tk.sched      += wt->sched;
+     tk.idle       += wt->idle;
+     tk.prewarm     += wt->prewarm;
+@@ -2478,6 +2485,7 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+   pool->last_stats.gpu_txns_executed        = pool->gpu_txns_done;
+   pool->last_stats.failed_arb_demoted_locks = tk.failed_arb + engine_arb;
+ 
++  long raw_t3 = fd_tickcount();
+   /* 6. Telescoping slot-end LtHash fold */
+   if( pool->oob_lthash_active ) {
+     bank->lthash_mode = saved_lthash_mode;
+@@ -2492,6 +2500,16 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+     pool->oob_lthash_active = 0;
+   }
+ 
++  /* Raw time stamps for a comparison with another engine: nothing of this is on a clock of theirs except the prints */
++  char const * raw_env = getenv( "EMBERDANCER_RAW_TICKS" );
++  if( FD_UNLIKELY( raw_env ) ) {
++    fprintf( stderr, "raw_ticks slot %lu sig %ld dag %ld phase %ld load %ld load_acct %ld exec %ld commit %ld capture %ld sched %ld idle %ld vm %lu vm_setup %lu vm_commit %lu "
++                     "cpi_setup %lu cpi_commit %lu pc_pull %lu pc_load %lu lt %ld\n",
++             bank->f.slot, raw_t1 - raw_t0, raw_t2 - raw_t1, tsc_dt, tk.load, tk.load_acct, tk.exec, tk.commit, tk.capture, tk.sched, tk.idle, dm.vm_exec, dm.vm_setup, dm.vm_commit,
++             dm.cpi_setup, dm.cpi_commit, tk.pc_pull, tk.pc_load, fd_tickcount() - raw_t3 );
++    if( raw_env[ 0 ] == '2' && !used_engine ) for( ulong i = 0UL; i < txn_cnt; i++ ) fprintf( stderr, "raw_tx %lu %lu\n", i, pool->tx_ticks[ i ] );
++  }
++
+   /* One line per transaction, to find where two runs part ways */
+   if( FD_UNLIKELY( wave_env_ulong( "EMBERDANCER_TXN_TRACE", 0UL, 0UL, 1UL ) ) ) {
+     for( ulong i = 0UL; i < txn_cnt; i++ ) {
+diff --git a/src/flamenco/runtime/tests/fd_block_harness.c b/src/flamenco/runtime/tests/fd_block_harness.c
+index e019327..658f1ea 100644
+--- a/src/flamenco/runtime/tests/fd_block_harness.c
++++ b/src/flamenco/runtime/tests/fd_block_harness.c
+@@ -8,6 +8,8 @@
+ #include "../fd_exec_opt_vault.h"
+ #include "../fd_exec_credit.h"
+ #include "../../vm/syscall/fd_vm_syscall.h"
++#include "../../vm/fd_vm_trjitt.h"
++extern ulong fd_exec_conveyor_prog_hash_cnt; /* fd_exec_conveyor.c */
+ #include "../fd_zk_sidecar.h"
+ #include "../fd_runtime_helpers.h"
+ #include "../fd_system_ids.h"
+@@ -260,6 +262,13 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
+   if( solcap_footer != NULL ) {
+     solcap_read_marker( solcap_footer );
+   }
++  /* Replays the same span once more in one process: drops the accounts of the last pass and forgets the chain.  Program cache, native code and
++     derived addresses stay warm. */
++  if( solcap_footer != NULL && solcap_chain.slot && test_ctx->bank.parent_slot != solcap_chain.slot && getenv( "EMBERDANCER_CHAIN_RESTART" ) != NULL ) {
++    fd_accdb_purge( accdb, solcap_chain.fork );
++    memset( &solcap_chain, 0, sizeof(solcap_chain) );
++    if( getenv( "EMBERDANCER_CHAIN_RESTART" )[ 0 ] == '2' ) fd_vm_pda_cache_reset();
++  }
+   if( chain_mode ) {
+     solcap_before_slot( (fd_exec_test_block_bank_t *)(ulong)&test_ctx->bank );
+   }
+@@ -560,6 +569,7 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
+       if( !( gpu_lthash && gpu_lthash[0]=='0' ) ) fd_exec_gpu_lthash_slot_begin( runner->bank );
+     }
+     fd_zk_sidecar_slot_begin( runner->bank );
++    long raw_b0 = fd_tickcount();
+ 
+     fd_rewards_recalculate_partitioned_rewards( runner->bank, runner->accdb, runner->runtime_stack, capture_ctx );
+ 
+@@ -594,6 +604,7 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
+       fclose( w );
+     }
+ 
++    long raw_b1 = fd_tickcount();
+     int has_err = 0;
+     fd_exec_wave_stats_t wstats;
+     memset( &wstats, 0, sizeof(wstats) );
+@@ -660,6 +671,7 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
+     /* At this point we want to set the poh.  This is what will get
+        updated in the blockhash queue. */
+     runner->bank->f.poh = *poh;
++    long raw_b2 = fd_tickcount();
+     /* Finalize the block */
+     long t_fin0 = bench_metrics ? fd_log_wallclock() : 0L;
+     if( solcap_mode ) {
+@@ -669,6 +681,13 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
+       fd_runtime_block_execute_finalize( runner->bank, runner->accdb, capture_ctx, NULL, (ushort)0, NULL );
+     }
+     fd_zk_sidecar_slot_finalize( runner->bank, runner->accdb, txn_ptrs, txn_cnt );
++    if( FD_UNLIKELY( getenv( "EMBERDANCER_RAW_TICKS" ) ) ) {
++      long raw_b3 = fd_tickcount();
++      fd_vm_trjitt_stats_t vs[1];
++      fd_vm_trjitt_get_stats( vs );
++      fprintf( stderr, "raw_block slot %lu prepare %ld block %ld finalize %ld native %lu interp %lu proghash %lu\n", runner->bank->f.slot, raw_b1 - raw_b0, raw_b2 - raw_b1, raw_b3 - raw_b2,
++               vs->native_calls, vs->tier0_interp_calls, fd_exec_conveyor_prog_hash_cnt );
++    }
+     if( bench_metrics && used_wave ) {
+       double fin_ms = (double)(fd_log_wallclock() - t_fin0) / 1e6;
+       if( fd_exec_gpu_is_enabled() && !wstats.lthash_used_gpu ) {
+diff --git a/src/flamenco/vm/syscall/fd_vm_syscall.h b/src/flamenco/vm/syscall/fd_vm_syscall.h
+index 8f7a694..025a329 100644
+--- a/src/flamenco/vm/syscall/fd_vm_syscall.h
++++ b/src/flamenco/vm/syscall/fd_vm_syscall.h
+@@ -809,6 +809,10 @@ FD_VM_SYSCALL_DECL( sol_try_find_program_address );
+ void
+ fd_vm_pda_cache_set_enabled( int enabled );
+ 
++/* Forgets what the shared table and the calling thread's own table hold (for measurements) */
++void
++fd_vm_pda_cache_reset( void );
++
+ void
+ fd_vm_pda_cache_stats( ulong * out_hit_cnt,
+                        ulong * out_miss_cnt,
+diff --git a/src/flamenco/vm/syscall/fd_vm_syscall_pda.c b/src/flamenco/vm/syscall/fd_vm_syscall_pda.c
+index e9ff498..6da2e6c 100644
+--- a/src/flamenco/vm/syscall/fd_vm_syscall_pda.c
++++ b/src/flamenco/vm/syscall/fd_vm_syscall_pda.c
+@@ -137,6 +137,12 @@ fd_vm_pda_cache_set_enabled( int enabled ) {
+   FD_VOLATILE( g_pda_cache_enabled ) = enabled ? 1 : 0;
+ }
+ 
++void
++fd_vm_pda_cache_reset( void ) {
++  memset( t_pda_cache, 0, sizeof(t_pda_cache) );
++  memset( g_pda_shared->tag, 0, sizeof(g_pda_shared->tag) );
++}
++
+ void
+ fd_vm_pda_cache_stats( ulong * out_hit_cnt,
+                        ulong * out_miss_cnt,

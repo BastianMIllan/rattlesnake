@@ -1,0 +1,195 @@
+--- a/Trjitt/Backend/LoopSuperblock.lean
++++ b/Trjitt/Backend/LoopSuperblock.lean
+@@ -124,7 +124,7 @@
+   | zero => cases ok
+   | succ n ih =>
+     rw [scan] at ok
+-    dsimp only at ok
++    try dsimp only at ok
+     split at ok <;> try contradiction
+     rename_i h
+     have keep := h.2.1
+--- a/Trjitt/Ir/DirectEntries.lean
++++ b/Trjitt/Ir/DirectEntries.lean
+@@ -701,6 +701,18 @@
+            split at hok <;> first | contradiction | cases hok
+          · rfl)
+       | (cases ver <;>
++         first
++         | rfl
++         | (symm; exact (hEqSlot _).symm)
++         | exact matchEndianImm_eq _ chk decOp hEqSlot _ _ _ _ _)
++      | (generalize ver.staticSyscalls = ss
++         generalize (deRawSrc rawW == 1) = s1
++         generalize (deRawSrc rawW == 0) = s0
++         generalize ((pc : Int) + 1 + (Int32.ofUInt32 (deRawImm rawW)).toInt < 0 ||
++                     (pc : Int) + 1 + (Int32.ofUInt32 (deRawImm rawW)).toInt ≥ ↑(text.size / 8)) = b
++         cases ss <;> cases perm <;> cases s1 <;> cases s0 <;> cases b <;>
++         first | rfl | (symm; exact (hEqSlot _).symm))
++      | (cases ver <;>
+          simp only [Version.moveMemClasses, Version.enablePqr, Version.enableJmp32,
+                     Version.disableNeg, Version.disableLddw, Version.disableLe,
+                     Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure,
+@@ -755,12 +767,32 @@
+     else
+       scanFast p n (pc + 1) bs
+ 
++private theorem scan_succ (p : PackedIrProg) (n pc : Nat) (bs : BitSet) :
++    scan p (n+1) pc bs =
++      if agrees p pc then
++        let next := match p.getSlot pc with
++          | .callImm dst => ((bs.set pc).set dst.toNat).set (pc+1)
++          | .callReg _ | .callSyscall _ => (bs.set pc).set (pc+1)
++          | .exit => bs.set (pc+1)
++          | .lddw _ imm =>
++            let tv := p.cfg.textVaddr
++            if imm ≥ tv && ((imm - tv) &&& 7) == 0 then
++              let tgt := ((imm - tv) / 8).toNat
++              markCandidate p bs tgt
++            else bs
++          | .ja off | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off
++          | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off =>
++            if off.toInt ≤ 0 then bs.set (jumpTargetPc pc off) else bs
++          | _ => bs
++        scan p n (pc+1) next
++      else none := rfl
++
+ @[csimp] private theorem scan_eq_fast : @scan = @scanFast := by
+   funext p n pc bs
+   induction n generalizing pc bs with
+   | zero => rfl
+   | succ n ih =>
+-    unfold scan scanFast agrees decoded
++    rw [scan_succ]; unfold scanFast agrees decoded
+     have hslot : p.getSlot pc =
+         if 16 * pc + 16 ≤ p.slots.size then
+           IrOpView.decodeSlot (FastByteSlab.baReadU64LE p.slots (16 * pc))
+@@ -772,9 +804,11 @@
+       by_cases h : 16 * pc + 16 ≤ p.slots.size
+       · simp only [h, ↓reduceIte]
+       · simp only [h, ↓reduceIte]; rfl
+-    rw [hslot]
+     by_cases hsz : 16 * pc + 16 ≤ p.slots.size
+-    · simp only [hsz, ↓reduceIte]
++    · rw [if_pos hsz] at hslot
++      rw [hslot]
++      dsimp only
++      rw [if_pos hsz]
+       generalize FastByteSlab.baReadU64LE p.slots (16 * pc) = lo
+       generalize FastByteSlab.baReadU64LE p.slots (16 * pc + 8) = hi
+       by_cases h0 : IrOpView.byte0 lo = 0
+@@ -785,12 +819,12 @@
+         have hneEmp : (IrOpView.decodeSlot lo hi == .empty) = false := by
+           unfold IrOpView.decodeSlot
+           split <;> first | exact absurd ‹_› h0 | rfl
+-        simp only [hb0, hneEmp, Bool.false_eq_true, ↓reduceIte]
++        rw [hb0, hneEmp, if_neg Bool.false_ne_true, if_neg Bool.false_ne_true]
+         rw [agreesRawFast_eq]
+         by_cases hag : (match decodeAtWithMode p.version p.rawText pc p.version.staticSyscalls with
+             | .ok i => decide (IrOpView.decodeSlot lo hi = IrOpView.ofInsn i)
+             | .error _ => false) = true
+-        · simp only [hag, ↓reduceIte]
++        · rw [if_pos hag, if_pos hag]
+           rw [ih]
+           congr 1
+           generalize hop : IrOpView.decodeSlot lo hi = op
+@@ -800,8 +834,11 @@
+           · change bs = _
+             symm
+             split <;> first | rfl | contradiction
+-        · simp only [hag, Bool.false_eq_true, ↓reduceIte]
+-    · simp only [hsz, ↓reduceIte]
++        · rw [if_neg hag, if_neg hag]
++    · rw [if_neg hsz] at hslot
++      rw [hslot]
++      dsimp only
++      rw [if_neg hsz]
+       exact ih (pc + 1) bs
+ 
+ end FastScan
+@@ -816,7 +853,7 @@
+   | zero => intros; omega
+   | succ n ih =>
+     intro pc bs h i hlo hhi
+-    rw [scan] at h
++    rw [scan_succ] at h
+     split at h
+     · rename_i ok
+       by_cases he : pc = i
+--- a/Trjitt/Ir/FastFrontend.lean
++++ b/Trjitt/Ir/FastFrontend.lean
+@@ -326,14 +326,14 @@
+   funext n slots perm i bs
+   unfold verifyRawMarkLeadersStepExact markControl
+   by_cases h : 16 * i + 16 ≤ slots.size
+-  · simp only [h, ↓reduceIte]
++  · dsimp only; rw [if_pos h, if_pos h]
+     generalize hop : IrOpView.decodeSlot (readU64LE slots (16 * i)) (readU64LE slots (16 * i + 8)) = op
+     unfold IrOpView.decodeSlot at hop
+     generalize IrOpView.byte0 (readU64LE slots (16 * i)) = tag at hop ⊢
+     split at hop <;> subst op <;> first | rfl | (subst tag; rfl) | skip
+     dsimp only
+     split <;> first | rfl | contradiction
+-  · simp only [h, ↓reduceIte]
++  · dsimp only; rw [if_neg h, if_neg h]
+ 
+ #trjitt_verify_axioms markControl_eq
+ 
+--- a/Trjitt/Ir/FusedPipeline.lean
++++ b/Trjitt/Ir/FusedPipeline.lean
+@@ -4817,6 +4817,17 @@
+     | _ => false
+   else false
+ 
++private theorem forwardStep_reset (p : PackedIrProg) (s : ForwardState) (op : IrOpView)
++    (h1 : fastCopyRewriteOp p s.1 op = op) (h2 : fastOriginRewriteOp p s.2.1 op = op)
++    (h3 : fastSpillRewriteOp p s.2.2.1 op = op) (h4 : fastRedStoreRewriteOp p s.2.2.2 op = op)
++    (t1 : fastCopyTransferOp p s.1 op = 0) (t2 : fastOriginTransferOp p s.2.1 op = emptyFastOrigin)
++    (t3 : fastSpillTransferOp p s.2.2.1 op = emptyFastSlot)
++    (t4 : fastRedStoreTransferOp p s.2.2.2 op = emptyFastSlot) :
++    forwardStep p s op = (op, (0, emptyFastOrigin, emptyFastSlot, emptyFastSlot)) := by
++  unfold forwardStep
++  dsimp only
++  rw [h1, h2, h3, h4, t1, t2, t3, t4]
++
+ private theorem resetsForward_spec (p : PackedIrProg) (pc : Nat) (s : ForwardState)
+     (h : resetsForward p pc = true) :
+     cfgOpIsTerminator (p.getSlot pc) = true ∧
+@@ -4825,13 +4836,25 @@
+   dsimp only at h
+   split at h
+   · rename_i hb
+-    simp only [PackedIrProg.getSlot, PackedIrProg.getSlotRaw, hb, ↓reduceIte, IrOpView.decodeSlot]
+-    generalize IrOpView.byte0 (readU64LE p.slots (16 * pc)) = tag at h ⊢
+-    split at h <;> try contradiction
+-    all_goals
+-      simp [cfgOpIsTerminator, IrOpView.isBlockTerminator, forwardStep, fastCopyRewriteOp,
+-        fastOriginRewriteOp, fastSpillRewriteOp, fastRedStoreRewriteOp, fastCopyTransferOp,
+-        fastOriginTransferOp, fastSpillTransferOp, fastRedStoreTransferOp]
++    have hg : p.getSlot pc = IrOpView.decodeSlot (readU64LE p.slots (16 * pc))
++        (readU64LE p.slots (16 * pc + 8)) := by
++      unfold PackedIrProg.getSlot PackedIrProg.getSlotRaw
++      dsimp only
++      rw [ite_eq_left hb]
++    have hop : (∃ i, p.getSlot pc = .callImm i) ∨ (∃ i, p.getSlot pc = .callSyscall i) ∨
++        (∃ r, p.getSlot pc = .callReg r) ∨ p.getSlot pc = .exit := by
++      rw [hg]
++      unfold IrOpView.decodeSlot
++      split at h
++      · rename_i ht; rw [ht]; exact Or.inl ⟨_, rfl⟩
++      · rename_i ht; rw [ht]; exact Or.inr (Or.inl ⟨_, rfl⟩)
++      · rename_i ht; rw [ht]; exact Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))
++      · rename_i ht; rw [ht]; exact Or.inr (Or.inr (Or.inr rfl))
++      · contradiction
++    rcases hop with ⟨i, hi⟩ | ⟨i, hi⟩ | ⟨r, hi⟩ | hi <;> rw [hi] <;>
++      exact ⟨rfl, forwardStep_reset p s _ (by unfold fastCopyRewriteOp; split <;> rfl)
++        (by unfold fastOriginRewriteOp; split <;> rfl) (by unfold fastSpillRewriteOp; split <;> rfl)
++        (by unfold fastRedStoreRewriteOp; split <;> rfl) rfl rfl rfl rfl⟩
+   · contradiction
+ 
+ private theorem noChange {spec : HeaderRpoSpec} {p : PackedIrProg} {cfg : CfgSummary}
+--- a/lean-toolchain
++++ b/lean-toolchain
+@@ -1 +1 @@
+-leanprover/lean4:v4.37.0-rc2
++leanprover/lean4:v4.36.0

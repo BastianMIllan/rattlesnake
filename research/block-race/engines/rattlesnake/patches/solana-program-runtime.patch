@@ -1,0 +1,1389 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -56,6 +56,9 @@
+ crate-type = ["lib"]
+ path = "src/lib.rs"
+ 
++[dependencies.rsflat]
++path = "../rsflat"
++
+ [dependencies.base64]
+ version = "0.23.1"
+ 
+--- a/src/cpi.rs
++++ b/src/cpi.rs
+@@ -185,6 +185,7 @@
+ const MAX_CPI_ACCOUNT_INFOS: usize = 255;
+ 
+ /// Check that an account info pointer field points to the expected address
++#[inline]
+ fn check_account_info_pointer(
+     invoke_context: &InvokeContext,
+     vm_addr: u64,
+@@ -192,6 +193,7 @@
+     field: &str,
+ ) -> Result<(), Error> {
+     if vm_addr != expected_vm_addr {
++        crate::rsfast::cold();
+         ic_msg!(
+             invoke_context,
+             "Invalid account info pointer `{}': {:#x} != {:#x}",
+@@ -629,6 +631,8 @@
+ 
+ /// Implemented by language specific data structure translators
+ pub trait SyscallInvokeSigned {
++    /// RSX_CROSS: 1 = Rust layout, 2 = C layout, 0 = always the stock code
++    const LAYOUT: u8 = 0;
+     fn translate_instruction(
+         addr: u64,
+         invoke_context: &InvokeContext,
+@@ -767,7 +771,7 @@
+                         translate_vm_slice(untranslated_seed, memory_mapping, check_aligned)
+                     })
+                     .collect::<Result<Vec<_>, Error>>()?;
+-                Pubkey::create_program_address(&seeds_bytes, program_id)
++                crate::rsfast::create_program_address(&seeds_bytes, program_id)
+                     .map_err(|err| Box::new(CpiError::BadSeeds(err)) as Error)
+             })
+             .collect::<Result<Vec<_>, Error>>()?)
+@@ -978,6 +982,9 @@
+     )
+ }
+ 
++#[path = "cross_cpi.rs"]
++mod cross_cpi;
++
+ /// Call process instruction, common to both Rust and C
+ pub fn cpi_common<S: SyscallInvokeSigned>(
+     invoke_context: &mut InvokeContext,
+@@ -991,6 +998,19 @@
+     //
+     // Translate the inputs to the syscall and synchronize the caller's account
+     // changes so the callee can see them.
++    if let Some(result) = cross_cpi::lean::<S>(
++        invoke_context,
++        [
++            instruction_addr,
++            account_infos_addr,
++            account_infos_len,
++            signers_seeds_addr,
++            signers_seeds_len,
++        ],
++    ) {
++        return result;
++    }
++    crate::rsfast::mark();
+     let amount = invoke_context.get_execution_cost().invoke_units;
+     invoke_context.consume_checked(amount)?;
+     let virtual_address_space_adjustments = invoke_context
+@@ -1000,6 +1020,7 @@
+     let check_aligned = invoke_context.get_check_aligned();
+ 
+     let instruction = S::translate_instruction(instruction_addr, invoke_context)?;
++    crate::rsfast::seg(8);
+     let instruction_context = invoke_context
+         .transaction_context
+         .get_current_instruction_context()?;
+@@ -1010,12 +1031,18 @@
+         signers_seeds_len,
+         invoke_context,
+     )?;
++    crate::rsfast::seg(9);
+     check_authorized_program(&instruction.program_id, &instruction.data, invoke_context)?;
++    crate::rsfast::seg(10);
+     invoke_context.build_instruction_frame(instruction)?;
++    crate::rsfast::seg(11);
+     invoke_context.verify_instruction_accounts(&signers)?;
++    crate::rsfast::seg(12);
+ 
+     let mut accounts =
+         S::translate_accounts(account_infos_addr, account_infos_len, invoke_context)?;
++    crate::rsfast::seg(13);
++    crate::rsfast::count(24, accounts.len() as u64);
+ 
+     // before initiating CPI, the caller may have modified the
+     // account (caller_account). We need to update the corresponding
+@@ -1039,6 +1066,7 @@
+             translated_account.update_caller_account_info || update_caller;
+     }
+ 
++    crate::rsfast::seg(14);
+     // Process the callee instruction
+     let mut compute_units_consumed = 0;
+     invoke_context
+@@ -1048,6 +1076,7 @@
+     let transaction_context = &invoke_context.transaction_context;
+     let instruction_context = transaction_context.get_current_instruction_context()?;
+ 
++    crate::rsfast::mark();
+     // CPI exit.
+     //
+     // Synchronize the callee's account changes so the caller can see them.
+@@ -1066,6 +1095,7 @@
+         }
+     }
+ 
++    crate::rsfast::seg(15);
+     if virtual_address_space_adjustments {
+         let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
+         for translated_account in accounts.iter() {
+@@ -1089,6 +1119,7 @@
+         }
+     }
+ 
++    crate::rsfast::seg(16);
+     Ok(SUCCESS)
+ }
+ 
+@@ -1145,6 +1176,8 @@
+             check_aligned,
+         )?);
+     }
++    crate::rsfast::seg(25);
++    crate::rsfast::count(26, account_infos_len);
+     Ok(cb(account_infos, account_info_keys))
+ }
+ 
+@@ -1182,6 +1215,74 @@
+         .unwrap()
+         .accounts_metadata;
+ 
++    if crate::rsfast::on(crate::rsfast::CPI) {
++        let unit = invoke_context.cost_fast().cpi_bytes_per_unit;
++        for (i, instruction_account) in next_instruction_accounts.iter().enumerate() {
++            let index_in_transaction = instruction_account.index_in_transaction;
++            let first = next_instruction_context
++                .index_fast(index_in_transaction)
++                .ok_or(InstructionError::MissingAccount)?;
++            if first as usize != i {
++                continue; // Skip duplicate account
++            }
++            let index_in_caller = instruction_context
++                .index_fast(index_in_transaction)
++                .ok_or(InstructionError::MissingAccount)?;
++            if transaction_context.executable_fast(index_in_transaction) != Some(false) {
++                // an executable account, or the error of the failed borrow
++                let callee_account =
++                    instruction_context.try_borrow_instruction_account(index_in_caller)?;
++                let amount = (callee_account.get_data().len() as u64)
++                    .checked_div(unit)
++                    .unwrap_or(u64::MAX);
++                invoke_context.consume_checked(amount)?;
++                continue;
++            }
++            let account_key =
++                transaction_context.get_key_of_account_at_index(index_in_transaction)?;
++            let Some(k) = crate::rsfast::position(account_info_keys, account_key) else {
++                ic_msg!(
++                    invoke_context,
++                    "Instruction references an unknown account {}",
++                    account_key
++                );
++                return Err(Box::new(InstructionError::MissingAccount));
++            };
++            let Some(serialized_metadata) = accounts_metadata.get(index_in_caller as usize) else {
++                ic_msg!(
++                    invoke_context,
++                    "Internal error: index mismatch for account {}",
++                    account_key
++                );
++                return Err(Box::new(InstructionError::MissingAccount));
++            };
++            let Some(account_info) = account_infos.get(k) else {
++                return Err(Box::new(CpiError::InvalidLength));
++            };
++            let caller_account = do_translate(
++                invoke_context,
++                memory_mapping,
++                check_aligned,
++                account_infos_addr.saturating_add(k.saturating_mul(mem::size_of::<T>()) as u64),
++                account_info,
++                serialized_metadata,
++            )?;
++            let amount = (*caller_account.ref_to_len_in_vm)
++                .checked_div(unit)
++                .unwrap_or(u64::MAX);
++            if !transaction_context.compute_meter.consume_fast(amount) {
++                return Err(Box::new(InstructionError::ComputationalBudgetExceeded));
++            }
++            accounts.push(TranslatedAccount {
++                index_in_caller,
++                caller_account,
++                update_caller_account_region: true,
++                update_caller_account_info: instruction_account.is_writable(),
++            });
++        }
++        return Ok(accounts);
++    }
++
+     for (instruction_account_index, instruction_account) in
+         next_instruction_accounts.iter().enumerate()
+     {
+@@ -1207,7 +1308,11 @@
+                 .unwrap_or(u64::MAX);
+             invoke_context.consume_checked(amount)?;
+         } else if let Some(caller_account_index) =
+-            account_info_keys.iter().position(|key| *key == account_key)
++            if crate::rsfast::on(crate::rsfast::CPI) {
++                crate::rsfast::position(account_info_keys, account_key)
++            } else {
++                account_info_keys.iter().position(|key| *key == account_key)
++            }
+         {
+             let serialized_metadata =
+                 accounts_metadata
+@@ -1374,8 +1479,12 @@
+             // `modify_memory_region_of_account` and `create_memory_region_of_account` create memory
+             // regions pointing to valid buffers by the virtue of the region being produced out of
+             // an intermediate slice, which itself must be wholly valid.
++            if solana_sbpf::cross::on(solana_sbpf::cross::REGION) {
++            unsafe { memory_mapping.replace_if_new(region_index, new_region) }?;
++        } else {
+             memory_mapping.replace_region(region_index, new_region)?;
+         }
++        }
+     }
+ 
+     Ok(())
+--- a/src/invoke_context.rs
++++ b/src/invoke_context.rs
+@@ -112,6 +112,15 @@
+     }
+ 
+     fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping> {
++        if solana_sbpf::setup::on(solana_sbpf::setup::NO_DUMMY) && self.memory_contexts.is_placeholder() {
++            // a builtin is about to run, it has no guest memory
++            std::thread_local! {
++                static EMPTY: ptr::NonNull<MemoryMapping> = ptr::NonNull::from_mut(Box::leak(Box::new(unsafe {
++                    MemoryMapping::new(Vec::new(), &Config::default(), SBPFVersion::Reserved).unwrap()
++                })));
++            }
++            return EMPTY.with(|p| *p);
++        }
+         let memory = self
+             .memory_contexts
+             .memory_mapping_mut()
+@@ -209,6 +218,10 @@
+     pub total_nested_exec_time: Duration,
+     pub timings: ExecuteDetailsTimings,
+     pub memory_contexts: MemoryContexts,
++    /// prototype: violation handler of this transaction
++    handler: Option<solana_sbpf::memory_region::SharedHandler>,
++    /// prototype: programs and keys of this transaction
++    pub(crate) cross: crate::cross::Memo,
+     /// Pairs of index in TX instruction trace and VM register trace
+     register_traces: Vec<(usize, Vec<[u64; 12]>)>,
+     /// Debug port to use for this executing transaction.
+@@ -235,12 +248,21 @@
+             total_nested_exec_time: Duration::ZERO,
+             timings: ExecuteDetailsTimings::default(),
+             memory_contexts: MemoryContexts::new(),
++            handler: None,
++            cross: Default::default(),
+             register_traces: Vec::new(),
+             #[cfg(feature = "sbpf-debugger")]
+             debug_port: None,
+         }
+     }
+ 
++    /// prototype: the handler only depends on the accounts of the transaction and on features, which are
++    /// fixed for the life of the invoke context, so all calls can use the same one
++    pub(crate) fn shared_handler(&mut self, adjust: bool, direct: bool) -> solana_sbpf::memory_region::SharedHandler {
++        let tc = &self.transaction_context;
++        self.handler.get_or_insert_with(|| tc.access_violation_handler(adjust, direct).into()).clone()
++    }
++
+     /// Push a stack frame onto the invocation stack
+     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+     fn push(&mut self) -> Result<(), InstructionError> {
+@@ -310,7 +332,7 @@
+         // num-traits is incorrect, but it's the existing behavior.
+         let signers = signer_seeds
+             .iter()
+-            .map(|seeds| Pubkey::create_program_address(seeds, &caller_program_id))
++            .map(|seeds| crate::rsfast::create_program_address(seeds, &caller_program_id))
+             .collect::<Result<Vec<Pubkey>, solana_pubkey::PubkeyError>>()
+             .map_err(|e| e as u64)?;
+         self.build_instruction_frame(instruction)?;
+@@ -407,14 +429,18 @@
+         let mut instruction_accounts: Vec<InstructionAccount> =
+             Vec::with_capacity(instruction.accounts.len());
+ 
++        let fast = crate::rsfast::on(crate::rsfast::CPI);
++        let mut duplicates = !fast;
+         // This code block is necessary to restrict the scope of the immutable borrow of
+         // transaction context (the `instruction_context` variable). At the end of this
+         // function, we must borrow it again as mutable.
+         let program_account_index = {
+             for account_meta in instruction.accounts.iter() {
+-                let index_in_transaction = self
+-                    .transaction_context
+-                    .find_index_of_account(&account_meta.pubkey)
++                let index_in_transaction = if fast {
++                        self.transaction_context.find_index_fast(&account_meta.pubkey)
++                    } else {
++                        self.transaction_context.find_index_of_account(&account_meta.pubkey)
++                    }
+                     .ok_or_else(|| {
+                         ic_msg!(
+                             self,
+@@ -430,6 +456,7 @@
+                     .unwrap();
+ 
+                 if (*index_in_callee as usize) < instruction_accounts.len() {
++                    duplicates = true;
+                     let cloned_account = {
+                         let instruction_account = instruction_accounts
+                             .get_mut(*index_in_callee as usize)
+@@ -453,16 +480,21 @@
+                 }
+             }
+ 
+-            TransactionContext::replicate_account_flags(
+-                &mut instruction_accounts,
+-                &transaction_callee_map,
+-            );
++            // without a duplicate every account is its own reference, and the call changes nothing
++            if duplicates {
++                TransactionContext::replicate_account_flags(
++                    &mut instruction_accounts,
++                    &transaction_callee_map,
++                );
++            }
+ 
+             // Find executables / program accounts
+             let callee_program_id = &instruction.program_id;
+-            let program_account_index_in_transaction = self
+-                .transaction_context
+-                .find_index_of_account(callee_program_id);
++            let program_account_index_in_transaction = if fast {
++                self.transaction_context.find_index_fast(callee_program_id)
++            } else {
++                self.transaction_context.find_index_of_account(callee_program_id)
++            };
+ 
+             // Validate executables / program accounts
+             // Check if the account exists in the transaction
+@@ -501,7 +533,10 @@
+         execute_timings: &mut ExecuteTimings,
+         accumulated_consumed_units: &mut u64,
+     ) -> Result<(), (u8, InstructionError)> {
++        crate::rsfast::tx_start();
++        let mut _t = rsflat::tnow();
+         self.prepare_top_level_instructions(message)?;
++        rsflat::lap(70, &mut _t);
+ 
+         for (top_level_instruction_index, (program_id, instruction)) in
+             message.program_instructions_iter().enumerate()
+@@ -509,6 +544,7 @@
+             let mut compute_units_consumed = 0;
+             let (result, process_instruction_us) = measure_us!({
+                 if self.is_precompile(program_id) {
++                    rsflat::count(6, 1);
+                     self.process_precompile(
+                         program_id,
+                         instruction.data,
+@@ -519,6 +555,7 @@
+                 }
+             });
+ 
++            rsflat::lap(if self.is_precompile(program_id) { 71 } else { 79 }, &mut _t);
+             *accumulated_consumed_units =
+                 accumulated_consumed_units.saturating_add(compute_units_consumed);
+             // The per_program_timings are only used for metrics reporting at the trace
+@@ -541,6 +578,7 @@
+                 .total_us += process_instruction_us;
+ 
+             result.map_err(|err| (top_level_instruction_index as u8, err))?;
++            rsflat::lap(78, &mut _t);
+         }
+ 
+         Ok(())
+@@ -601,12 +639,30 @@
+         compute_units_consumed: &mut u64,
+         timings: &mut ExecuteTimings,
+     ) -> Result<(), InstructionError> {
++        if let Some(result) = crate::cross::enter(self, compute_units_consumed, Some(timings)) {
++            return result;
++        }
++        self.process_instruction_stock(compute_units_consumed, timings)
++    }
++    pub(crate) fn process_instruction_stock(
++        &mut self,
++        compute_units_consumed: &mut u64,
++        timings: &mut ExecuteTimings,
++    ) -> Result<(), InstructionError> {
+         *compute_units_consumed = 0;
++        crate::rsfast::mark();
++        let mut _t = rsflat::tnow();
+         self.push()?;
+-        self.process_executable_chain(compute_units_consumed, timings)
+-            // MUST pop if and only if `push` succeeded, independent of `result`.
+-            // Thus, the `.and()` instead of an `.and_then()`.
+-            .and(self.pop())
++        crate::rsfast::seg(17);
++        let top = self.get_stack_height() == 1;
++        rsflat::lap_if(top, 72, &mut _t);
++        let result = self.process_executable_chain(compute_units_consumed, timings);
++        _t = rsflat::tnow();
++        // MUST pop if and only if `push` succeeded, independent of `result`.
++        // Thus, the `.and()` instead of an `.and_then()`.
++        let result = result.and(self.pop());
++        rsflat::lap_if(top, 77, &mut _t);
++        result
+     }
+ 
+     /// Processes a precompile instruction
+@@ -632,6 +688,8 @@
+         compute_units_consumed: &mut u64,
+         timings: &mut ExecuteTimings,
+     ) -> Result<(), InstructionError> {
++        let mut _t = rsflat::tnow();
++        let top = self.get_stack_height() == 1;
+         let instruction_context = self.transaction_context.get_current_instruction_context()?;
+         let process_executable_chain_time = Measure::start("process_executable_chain_time");
+ 
+@@ -672,7 +730,7 @@
+         stable_log::program_invoke(&logger, &program_id, self.get_stack_height());
+         let pre_remaining_units = self.get_remaining();
+         // For now, only built-ins are invoked from here, so the VM and its Config are irrelevant.
+-        self.memory_contexts
++        if !solana_sbpf::setup::on(solana_sbpf::setup::NO_DUMMY) { self.memory_contexts
+             .set_memory_context_abi_v1(MemoryContext::new(
+                 BpfAllocator::new(0),
+                 Vec::new(),
+@@ -682,7 +740,7 @@
+                     MemoryMapping::new(Vec::new(), &Config::default(), SBPFVersion::Reserved)
+                         .unwrap()
+                 },
+-            ))?;
++            ))?; }
+         let mut vm = EbpfVm::new(
+             Arc::clone(
+                 &**self
+@@ -695,7 +753,11 @@
+             unsafe { std::mem::transmute::<&mut InvokeContext, &mut InvokeContext>(self) },
+             0,
+         );
++        crate::rsfast::seg(18);
++        rsflat::lap_if(top, 73, &mut _t);
+         vm.invoke_function(function);
++        rsflat::lap_if(top, if builtin_id == program_id { 74 } else { 75 }, &mut _t);
++        crate::rsfast::mark();
+         let result = match vm.program_result {
+             ProgramResult::Ok(_) => {
+                 stable_log::program_success(&logger, &program_id);
+@@ -728,6 +790,8 @@
+             .execute_accessories
+             .process_instructions
+             .process_executable_chain_us += process_executable_chain_time.end_as_us();
++        crate::rsfast::seg(19);
++        rsflat::lap_if(top, 76, &mut _t);
+         result
+     }
+ 
+@@ -805,8 +869,25 @@
+             .is_precompile(pubkey)
+     }
+ 
++    /// prototype: inline get_execution_cost
++    #[inline(always)]
++    pub fn cost_fast(&self) -> &SVMTransactionExecutionCost {
++        &self.execution_cost
++    }
++    /// prototype: inline get_check_aligned
++    #[inline(always)]
++    pub fn check_aligned_fast(&self) -> bool {
++        self.transaction_context
++            .current_program_owner()
++            .map(|o| *o != bpf_loader_deprecated::id())
++            .unwrap_or(true)
++    }
++
+     // Should alignment be enforced during user pointer translation
+     pub fn get_check_aligned(&self) -> bool {
++        if crate::rsfast::on(crate::rsfast::MISC) {
++            return self.check_aligned_fast();
++        }
+         self.transaction_context
+             .get_current_instruction_context()
+             .and_then(|instruction_context| {
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4,6 +4,7 @@
+ 
+ pub use solana_sbpf;
+ pub mod cpi;
++pub mod cross;
+ pub mod deploy;
+ pub mod execution_budget;
+ pub mod invoke_context;
+@@ -14,6 +15,7 @@
+ pub mod memory_context;
+ pub mod program_cache_entry;
+ pub mod program_metrics;
++pub mod rsfast;
+ pub mod serialization;
+ pub mod stable_log;
+ pub mod sysvar_cache;
+--- a/src/loaded_programs.rs
++++ b/src/loaded_programs.rs
+@@ -283,24 +283,113 @@
+     entries: HashMap<Pubkey, Arc<ProgramCacheEntry>>,
+     /// Program entries modified during the transaction batch.
+     modified_entries: HashMap<Pubkey, Arc<ProgramCacheEntry>>,
++    /// prototype "flat": the builtins of the bank, then the programs of the transaction, searched
++    /// from the end; empty on the stock path
++    flat: Vec<(Pubkey, Arc<ProgramCacheEntry>)>,
++    flat_base: usize,
+     slot: Slot,
+     pub hit_max_limit: bool,
+     pub loaded_missing: bool,
+     pub merged_modified: bool,
++    /// prototype: a new number at every change that can happen while an invoke context holds the cache of the batch
++    /// (`ProgramCache::extract` also fills `entries`, but only before that)
++    version: u64,
++}
++fn next_version() -> u64 {
++    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+ }
+ 
+ impl ProgramCacheForTxBatch {
++    /// prototype: `find` gives the same answers as long as this number stays the same
++    #[inline(always)]
++    pub fn version_cross(&self) -> u64 {
++        self.version
++    }
+     pub fn new(slot: Slot) -> Self {
+         Self {
+             entries: HashMap::new(),
+             modified_entries: HashMap::new(),
++            flat: Vec::new(),
++            flat_base: 0,
+             slot,
+             hit_max_limit: false,
+             loaded_missing: false,
+             merged_modified: false,
++            version: 0,
+         }
+     }
+ 
++    /// prototype "flat": take over the entries of `from` (the builtins of a bank)
++    pub fn flat_start(&mut self, from: &ProgramCacheForTxBatch) {
++        *self = Self::new(from.slot);
++        self.flat = from.entries.iter().map(|(k, e)| (*k, e.clone())).collect();
++        self.flat_base = self.flat.len();
++    }
++    /// prototype "flat": forget the last transaction, keep the builtins
++    #[inline]
++    pub fn flat_reset(&mut self) {
++        self.flat.truncate(self.flat_base);
++        if !self.entries.is_empty() {
++            self.entries.clear();
++        }
++        if !self.modified_entries.is_empty() {
++            self.modified_entries.clear();
++        }
++        self.loaded_missing = false;
++        self.merged_modified = false;
++    }
++    /// prototype "flat": the same entries, whatever the slot
++    pub fn flat_same(&self, other: &Self) -> bool {
++        !self.hit_max_limit
++            && !other.hit_max_limit
++            && self.modified_entries.is_empty()
++            && other.modified_entries.is_empty()
++            && self.entries.len() == other.entries.len()
++            && self.entries.iter().all(|(k, e)| other.entries.get(k).is_some_and(|f| Arc::ptr_eq(e, f)))
++    }
++    /// prototype "flat": number of builtins
++    #[inline]
++    pub fn flat_builtins(&self) -> usize {
++        self.flat_base
++    }
++    #[inline]
++    pub fn flat_push(&mut self, key: &Pubkey, entry: Arc<ProgramCacheEntry>) {
++        self.flat.push((*key, entry));
++    }
++    /// prototype "flat": the entry that `extract` or `replenish` left for `key`
++    pub fn flat_take(&mut self, key: &Pubkey) -> Option<Arc<ProgramCacheEntry>> {
++        self.entries.remove(key)
++    }
++    #[inline]
++    pub fn flat_find(&self, key: &Pubkey) -> Option<&Arc<ProgramCacheEntry>> {
++        let w = |k: &Pubkey| -> [u64; 4] { unsafe { std::ptr::from_ref(k).cast::<[u64; 4]>().read_unaligned() } };
++        let k = w(key);
++        for (x, e) in self.flat.iter().rev() {
++            let x = w(x);
++            if x[0] == k[0] && x[1] == k[1] && x[2] == k[2] && x[3] == k[3] {
++                return Some(e);
++            }
++        }
++        None
++    }
++    /// same order as `find`: what this transaction changed, then what it started with
++    fn find_in_flat(&self, key: &Pubkey) -> Option<Arc<ProgramCacheEntry>> {
++        let entry = if self.modified_entries.is_empty() { None } else { self.modified_entries.get(key) };
++        let entry = entry
++            .or_else(|| self.flat_find(key))
++            .or_else(|| if self.entries.is_empty() { None } else { self.entries.get(key) })?;
++        Some(if entry.is_implicit_delay_visibility_tombstone(self.slot) {
++            Arc::new(ProgramCacheEntry::new_delay_visibility_tombstone(
++                entry.deployment_slot,
++                entry.account_owner,
++                Arc::clone(&entry.stats),
++            ))
++        } else {
++            entry.clone()
++        })
++    }
++
+     /// Refill the cache with a single entry. It's typically called during transaction loading, and
+     /// transaction processing (for program management instructions).
+     /// It replaces the existing entry (if any) with the provided entry. The return value contains
+@@ -311,22 +400,28 @@
+         key: Pubkey,
+         entry: Arc<ProgramCacheEntry>,
+     ) -> (bool, Arc<ProgramCacheEntry>) {
++        self.version = next_version();
+         (self.entries.insert(key, entry.clone()).is_some(), entry)
+     }
+ 
+     /// Store an entry in `modified_entries` for a program modified during the
+     /// transaction batch.
+     pub fn store_modified_entry(&mut self, key: Pubkey, entry: Arc<ProgramCacheEntry>) {
++        self.version = next_version();
+         self.modified_entries.insert(key, entry);
+     }
+ 
+     /// Drain the program cache's modified entries, returning the owned
+     /// collection.
+     pub fn drain_modified_entries(&mut self) -> HashMap<Pubkey, Arc<ProgramCacheEntry>> {
++        self.version = next_version();
+         std::mem::take(&mut self.modified_entries)
+     }
+ 
+     pub fn find(&self, key: &Pubkey) -> Option<Arc<ProgramCacheEntry>> {
++        if !self.flat.is_empty() {
++            return self.find_in_flat(key);
++        }
+         // First lookup the cache of the programs modified by the current
+         // transaction. If not found, lookup the cache of the cache of the
+         // programs that are loaded for the transaction batch.
+@@ -360,6 +455,7 @@
+     }
+ 
+     pub fn set_slot_for_tests(&mut self, slot: Slot) {
++        self.version = next_version();
+         self.slot = slot;
+     }
+ 
+@@ -373,6 +469,7 @@
+     /// Remove an entry from the `entries` list.
+     /// Note: DOES NOT remove modified entries!
+     pub fn remove_entry(&mut self, key: &Pubkey) {
++        self.version = next_version();
+         self.entries.remove(key);
+     }
+ 
+@@ -382,6 +479,17 @@
+ }
+ 
+ impl<FG: ForkGraph> ProgramCache<FG> {
++    /// prototype "flat": what `extract` records when it finds these entries
++    #[inline]
++    pub fn flat_found<'a>(&self, batch_slot: Slot, found: impl Iterator<Item = &'a Arc<ProgramCacheEntry>>) {
++        let mut hits = 0;
++        for entry in found {
++            entry.update_access_slot(batch_slot.min(self.latest_root_slot));
++            entry.stats.uses.fetch_add(1, Ordering::Relaxed);
++            hits += 1;
++        }
++        self.stats.hits.fetch_add(hits, Ordering::Relaxed);
++    }
+     pub fn new(root_slot: Slot) -> Self {
+         Self {
+             index: IndexImplementation::V1 {
+--- a/src/mem_pool.rs
++++ b/src/mem_pool.rs
+@@ -97,6 +97,12 @@
+     }
+ }
+ 
++fn check(m: &mut AlignedMemory<{ HOST_ALIGN }>, len: usize) {
++    if unsafe { solana_sbpf::prof::CHECK } {
++        assert!(m.as_slice_mut().iter().skip(len).all(|b| *b == 0), "dirty bytes above the mark");
++    }
++}
++
+ pub struct VmMemoryPool {
+     stack: Pool<AlignedMemory<{ HOST_ALIGN }>, MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268>,
+     heap: Pool<AlignedMemory<{ HOST_ALIGN }>, MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268>,
+@@ -133,8 +139,25 @@
+             .unwrap_or_else(|| AlignedMemory::zero_filled(size))
+     }
+ 
++    /// prototype: clear only what the guest could have written
++    pub fn put_cleared(&mut self, mut stack: AlignedMemory<{ HOST_ALIGN }>, s: (usize, usize), mut heap: AlignedMemory<{ HOST_ALIGN }>, h: (usize, usize), mapped_heap: usize) {
++        use solana_sbpf::setup;
++        let n = stack.len();
++        setup::count(4, 1);
++        setup::count(8 + (s.0 / 4096).min(20), 1);
++        setup::count(5, (s.0 + n.saturating_sub(s.1.max(s.0))) as u64);
++        setup::count(6, (h.0 + mapped_heap.saturating_sub(h.1.max(h.0))) as u64);
++        setup::count(7, mapped_heap as u64);
++        setup::clear(stack.as_slice_mut(), s.0, s.1, n);
++        setup::clear(heap.as_slice_mut(), h.0, h.1, mapped_heap);
++        self.stack.put(stack, 0);
++        self.heap.put(heap, 0);
++    }
++
+     pub fn put_stack(&mut self, stack: AlignedMemory<{ HOST_ALIGN }>) -> bool {
+-        let len = stack.len();
++        let len = solana_sbpf::prof::dirty(0, stack.len());
++        let mut stack = stack;
++        check(&mut stack, len);
+         self.stack.put(stack, len)
+     }
+ 
+@@ -152,6 +175,9 @@
+                 && heap_size <= MAX_HEAP_FRAME_BYTES as usize
+         );
+         debug_assert!(mapped_len <= heap_size);
++        let mapped_len = solana_sbpf::prof::dirty(1, mapped_len);
++        let mut heap = heap;
++        check(&mut heap, mapped_len);
+         self.heap.put(heap, mapped_len.min(heap_size))
+     }
+ 
+--- a/src/memory_context.rs
++++ b/src/memory_context.rs
+@@ -6,6 +6,28 @@
+ enum MemoryContextType {
+     ABIv1(MemoryContext),
+     Placeholder,
++    /// prototype: the context of the lean entry stays in its frame, which lives until `pop`
++    Lent(std::ptr::NonNull<MemoryContext>),
++}
++impl MemoryContextType {
++    #[inline(always)]
++    fn get(&self) -> Option<&MemoryContext> {
++        match self {
++            MemoryContextType::ABIv1(c) => Some(c),
++            // SAFETY: see push_lent
++            MemoryContextType::Lent(p) => Some(unsafe { p.as_ref() }),
++            MemoryContextType::Placeholder => None,
++        }
++    }
++    #[inline(always)]
++    fn get_mut(&mut self) -> Option<&mut MemoryContext> {
++        match self {
++            MemoryContextType::ABIv1(c) => Some(c),
++            // SAFETY: see push_lent
++            MemoryContextType::Lent(p) => Some(unsafe { p.as_mut() }),
++            MemoryContextType::Placeholder => None,
++        }
++    }
+ }
+ 
+ pub struct MemoryContexts {
+@@ -33,10 +55,7 @@
+ 
+     /// Get current instruction's [`MemoryContext`]
+     pub fn memory_context_abi_v1(&self) -> Result<&MemoryContext, InstructionError> {
+-        match self.contexts.last().ok_or(InstructionError::CallDepth)? {
+-            MemoryContextType::ABIv1(ctx) => Ok(ctx),
+-            MemoryContextType::Placeholder => Err(InstructionError::ProgramEnvironmentSetupFailure),
+-        }
++        self.contexts.last().ok_or(InstructionError::CallDepth)?.get().ok_or(InstructionError::ProgramEnvironmentSetupFailure)
+     }
+ 
+     /// Get current instruction's [`MemoryContext`] for mutable use.
+@@ -46,36 +65,26 @@
+             .last_mut()
+             .ok_or(InstructionError::CallDepth)?;
+ 
+-        match context {
+-            MemoryContextType::ABIv1(ctx) => Ok(ctx),
+-            MemoryContextType::Placeholder => Err(InstructionError::ProgramEnvironmentSetupFailure),
+-        }
++        context.get_mut().ok_or(InstructionError::ProgramEnvironmentSetupFailure)
+     }
+ 
+     pub fn memory_mapping(&self) -> Result<&MemoryMapping, InstructionError> {
+-        let mapping = match self.contexts.last().ok_or(InstructionError::CallDepth)? {
+-            MemoryContextType::ABIv1(ctx) => &ctx.memory_mapping,
+-            MemoryContextType::Placeholder => {
+-                return Err(InstructionError::ProgramEnvironmentSetupFailure);
+-            }
+-        };
++        Ok(&self.memory_context_abi_v1()?.memory_mapping)
++    }
+ 
+-        Ok(mapping)
++    /// prototype: inline memory_mapping_mut
++    #[inline(always)]
++    pub fn mapping_fast(&mut self) -> Result<&mut MemoryMapping, InstructionError> {
++        match self.contexts.last_mut() {
++            Some(MemoryContextType::Lent(p)) => Ok(unsafe { &mut p.as_mut().memory_mapping }),
++            Some(MemoryContextType::ABIv1(ctx)) => Ok(&mut ctx.memory_mapping),
++            Some(MemoryContextType::Placeholder) => Err(InstructionError::ProgramEnvironmentSetupFailure),
++            None => Err(InstructionError::CallDepth),
++        }
+     }
+ 
+     pub fn memory_mapping_mut(&mut self) -> Result<&mut MemoryMapping, InstructionError> {
+-        let mapping = match self
+-            .contexts
+-            .last_mut()
+-            .ok_or(InstructionError::CallDepth)?
+-        {
+-            MemoryContextType::ABIv1(ctx) => &mut ctx.memory_mapping,
+-            MemoryContextType::Placeholder => {
+-                return Err(InstructionError::ProgramEnvironmentSetupFailure);
+-            }
+-        };
+-
+-        Ok(mapping)
++        Ok(&mut self.memory_context_mut_abi_v1()?.memory_mapping)
+     }
+ 
+     #[cfg(feature = "dev-context-only-utils")]
+@@ -84,9 +93,24 @@
+             allocator: BpfAllocator::new(0),
+             accounts_metadata: vec![],
+             memory_mapping: Box::new(memory_mapping),
++            hosts: Vec::new(),
+         })];
+     }
+ 
++    pub(crate) fn is_placeholder(&self) -> bool {
++        matches!(self.contexts.last(), Some(MemoryContextType::Placeholder))
++    }
++
++    /// prototype: push_placeholder and set_memory_context_abi_v1 in one, without moving the context
++    ///
++    /// # Safety
++    ///
++    /// The context must stay where it is, and nobody else may use it, until the matching `pop`.
++    #[inline(always)]
++    pub(crate) unsafe fn push_lent(&mut self, context: std::ptr::NonNull<MemoryContext>) {
++        self.contexts.push(MemoryContextType::Lent(context));
++    }
++
+     pub fn push_placeholder(&mut self) {
+         // We are only pushing a placeholder to be configured later
+         self.contexts.push(MemoryContextType::Placeholder);
+@@ -102,7 +126,9 @@
+ pub struct MemoryContext {
+     pub allocator: BpfAllocator,
+     pub accounts_metadata: Vec<SerializedAccountMetadata>,
+-    memory_mapping: Box<MemoryMapping>,
++    pub(crate) memory_mapping: Box<MemoryMapping>,
++    /// prototype: per instruction account, only filled by the lean entry
++    pub(crate) hosts: Vec<crate::cross::Host>,
+ }
+ 
+ impl MemoryContext {
+@@ -116,6 +142,7 @@
+             allocator,
+             accounts_metadata,
+             memory_mapping: Box::new(memory_mapping),
++            hosts: Vec::new(),
+         }
+     }
+ }
+--- a/src/serialization.rs
++++ b/src/serialization.rs
+@@ -322,6 +322,109 @@
+     }
+ }
+ 
++/// prototype: `serialize_parameters` for loader-v2/v3 with virtual_address_space_adjustments and
++/// account_data_direct_mapping, in one pass. The region list starts with the reserved entries.
++pub fn serialize_direct(
++    instruction_context: &InstructionContext,
++    program_id: &Pubkey,
++    direct_account_pointers_in_program_input: bool,
++    heap_size: u32,
++    sorted: bool,
++) -> Result<SerializationResult, InstructionError> {
++    let n = instruction_context.get_number_of_instruction_accounts();
++    if n > MAX_ACCOUNTS_PER_INSTRUCTION as IndexOfAccount {
++        return Err(InstructionError::MaxAccountsExceeded);
++    }
++    let instruction_data = instruction_context.get_instruction_data();
++    const HEAD: usize = 88;
++    const ACCOUNT: usize = HEAD + BPF_ALIGN_OF_U128 + 8;
++    // upper bound: no duplicates
++    let capacity = 8 + n as usize * (ACCOUNT + 8) + 8 + instruction_data.len() + 32 + BPF_ALIGN_OF_U128;
++    let mut buffer = AlignedMemory::<HOST_ALIGN>::with_capacity(capacity);
++    let start = buffer.raw();
++    let mut regions = solana_sbpf::memory_region::spare_regions();
++    crate::vm::reserve_regions(&mut regions, heap_size, sorted);
++    let mut accounts_metadata: Vec<SerializedAccountMetadata> = Vec::with_capacity(n as usize);
++    let mut pos = 0usize; // bytes written
++    let mut region_start = 0usize;
++    let mut vaddr = MM_INPUT_START; // guest address of region_start
++    // SAFETY: every write below stays inside `capacity`, which counts the largest form of each part
++    unsafe {
++        let put = |at: usize, v: u64| start.add(at).cast::<u64>().write_unaligned(v.to_le());
++        let copy = |at: usize, s: &[u8]| std::ptr::copy_nonoverlapping(s.as_ptr(), start.add(at), s.len());
++        put(0, n as u64);
++        pos += 8;
++        for i in 0..n {
++            if let Some(first) = instruction_context.is_instruction_account_duplicate(i).unwrap() {
++                let m = accounts_metadata.get(first as usize).unwrap().clone();
++                accounts_metadata.push(m);
++                put(pos, first as u8 as u64);
++                pos += 8;
++                continue;
++            }
++            let mut account = instruction_context.try_borrow_instruction_account(i).unwrap();
++            let vm_addr = vaddr + (pos - region_start) as u64;
++            #[expect(deprecated)]
++            let executable = account.is_executable();
++            put(pos, NON_DUP_MARKER as u64 | (account.is_signer() as u64) << 8 | (account.is_writable() as u64) << 16 | (executable as u64) << 24);
++            copy(pos + 8, account.get_key().as_ref());
++            copy(pos + 40, account.get_owner().as_ref());
++            put(pos + 72, account.get_lamports());
++            let data_len = account.get_data().len();
++            put(pos + 80, data_len as u64);
++            pos += HEAD;
++            // region of the bytes before the account data
++            let len = pos - region_start;
++            regions.push(MemoryRegion::new(std::ptr::slice_from_raw_parts_mut(start.add(region_start), len), vaddr));
++            vaddr += len as u64;
++            let vm_data_addr = vaddr;
++            regions.push(create_memory_region_of_account(&mut account, vaddr)?);
++            vaddr += data_len.saturating_add(MAX_PERMITTED_DATA_INCREASE) as u64;
++            // see Serializer::write_account
++            put(pos, 0);
++            const { assert!(BPF_ALIGN_OF_U128 == 8) };
++            let align_offset = (data_len as *const u8).align_offset(BPF_ALIGN_OF_U128);
++            region_start = pos + (BPF_ALIGN_OF_U128 - align_offset);
++            pos += BPF_ALIGN_OF_U128;
++            put(pos, u64::MAX);
++            pos += 8;
++            accounts_metadata.push(SerializedAccountMetadata {
++                vm_addr,
++                original_data_len: data_len,
++                vm_key_addr: vm_addr + 8,
++                vm_owner_addr: vm_addr + 40,
++                vm_lamports_addr: vm_addr + 72,
++                vm_data_addr,
++            });
++        }
++        put(pos, instruction_data.len() as u64);
++        pos += 8;
++        let instruction_data_offset = (vaddr + (pos - region_start) as u64) as usize;
++        copy(pos, instruction_data);
++        pos += instruction_data.len();
++        let program_id_addr = (vaddr + (pos - region_start) as u64) as usize;
++        copy(pos, program_id.as_ref());
++        pos += 32;
++        let account_pointers_offset = if direct_account_pointers_in_program_input {
++            // the stock code aligns the size of the buffer, which is what has been written so far
++            let padding = (pos as *const u8).align_offset(BPF_ALIGN_OF_U128);
++            start.add(pos).write_bytes(0, padding);
++            pos += padding;
++            for entry in accounts_metadata.iter() {
++                put(pos, entry.vm_addr);
++                pos += 8;
++            }
++            Some(program_id_addr + size_of::<Pubkey>() + padding)
++        } else {
++            None
++        };
++        debug_assert!(pos <= capacity);
++        buffer.assume_len(pos);
++        regions.push(MemoryRegion::new(std::ptr::slice_from_raw_parts_mut(start.add(region_start), pos - region_start), vaddr));
++        Ok(SerializationResult { parameter_bytes: buffer, regions, accounts_metadata, instruction_data_offset, account_pointers_offset })
++    }
++}
++
+ pub fn deserialize_parameters(
+     instruction_context: &InstructionContext,
+     virtual_address_space_adjustments: bool,
+--- a/src/stable_log.rs
++++ b/src/stable_log.rs
+@@ -10,6 +10,66 @@
+     std::{cell::RefCell, rc::Rc},
+ };
+ 
++const KEYS: usize = 256;
++struct Base58 { key: Pubkey, len: u8, text: [u8; 44] }
++std::thread_local! {
++    static NAMES: RefCell<Vec<Base58>> = const { RefCell::new(Vec::new()) };
++}
++/// prototype: append the base58 text of a program id, remembered per thread
++fn push_id(s: &mut String, id: &Pubkey) {
++    NAMES.with_borrow_mut(|names| {
++        if names.is_empty() {
++            use std::fmt::Write;
++            let key = Pubkey::default();
++            let mut t = String::new();
++            let _ = write!(t, "{key}");
++            for _ in 0..KEYS {
++                let mut text = [0u8; 44];
++                text[..t.len()].copy_from_slice(t.as_bytes());
++                names.push(Base58 { key, len: t.len() as u8, text });
++            }
++        }
++        let b: &[u8] = id.as_ref();
++        let e = &mut names[(b[0] ^ b[31]) as usize % KEYS];
++        if e.key != *id {
++            let t = id.to_string();
++            e.key = *id;
++            e.len = t.len() as u8;
++            e.text[..t.len()].copy_from_slice(t.as_bytes());
++        }
++        s.push_str(std::str::from_utf8(&e.text[..e.len as usize]).unwrap());
++    })
++}
++/// prototype: append a decimal number
++pub(crate) fn number(s: &mut String, mut n: u64) {
++    let mut b = [0u8; 20];
++    let mut i = 20;
++    loop {
++        i -= 1;
++        b[i] = b'0' + (n % 10) as u8;
++        n /= 10;
++        if n == 0 { break; }
++    }
++    s.push_str(std::str::from_utf8(&b[i..]).unwrap());
++}
++/// prototype: same text and same order of effects as ic_logger_msg!, one allocation
++pub(crate) fn line(log_collector: &Option<Rc<RefCell<LogCollector>>>, head: &str, id: &Pubkey, tail: impl FnOnce(&mut String)) {
++    let debug = solana_svm_log_collector::log::log_enabled!(target: "solana_runtime::message_processor::stable_log", solana_svm_log_collector::log::Level::Debug);
++    if log_collector.is_none() && !debug { return; }
++    let mut s = String::with_capacity(112);
++    s.push_str(head);
++    push_id(&mut s, id);
++    tail(&mut s);
++    if debug {
++        solana_svm_log_collector::log::debug!(target: "solana_runtime::message_processor::stable_log", "{}", s);
++    }
++    if let Some(log_collector) = log_collector.as_ref() {
++        if let Ok(mut log_collector) = log_collector.try_borrow_mut() {
++            log_collector.log_owned(s);
++        }
++    }
++}
++
+ /// Log a program invoke.
+ ///
+ /// The general form is:
+@@ -22,6 +82,20 @@
+     program_id: &Pubkey,
+     invoke_depth: usize,
+ ) {
++    if solana_sbpf::setup::on(solana_sbpf::setup::LOGS) {
++        return line(log_collector, "Program ", program_id, |s| {
++            s.push_str(" invoke [");
++            number(s, invoke_depth as u64);
++            s.push(']');
++        });
++    }
++    if crate::rsfast::line_fast() {
++        return crate::rsfast::program_line(log_collector, program_id, |l| {
++            l.text(b" invoke [");
++            l.number(invoke_depth as u64);
++            l.text(b"]");
++        });
++    }
+     ic_logger_msg!(
+         log_collector,
+         "Program {} invoke [{}]",
+@@ -40,6 +114,9 @@
+ ///
+ /// That is, any program-generated output is guaranteed to be prefixed by "Program log: "
+ pub fn program_log(log_collector: &Option<Rc<RefCell<LogCollector>>>, message: &str) {
++    if crate::rsfast::log_fast() {
++        return crate::rsfast::log_parts(log_collector, &[b"Program log: ", message.as_bytes()]);
++    }
+     ic_logger_msg!(log_collector, "Program log: {}", message);
+ }
+ 
+@@ -91,9 +168,29 @@
+ /// "Program <address> success"
+ /// ```
+ pub fn program_success(log_collector: &Option<Rc<RefCell<LogCollector>>>, program_id: &Pubkey) {
++    if solana_sbpf::setup::on(solana_sbpf::setup::LOGS) {
++        return line(log_collector, "Program ", program_id, |s| s.push_str(" success"));
++    }
++    if crate::rsfast::line_fast() {
++        return crate::rsfast::program_line(log_collector, program_id, |l| l.text(b" success"));
++    }
+     ic_logger_msg!(log_collector, "Program {} success", program_id);
+ }
+ 
++/// prototype: "Program <address> consumed <units> of <budget> compute units"
++pub(crate) fn program_consumed(log_collector: &Option<Rc<RefCell<LogCollector>>>, program_id: &Pubkey, units: u64, budget: u64) {
++    if crate::rsfast::line_fast() {
++        return crate::rsfast::program_line(log_collector, program_id, |l| {
++            l.text(b" consumed ");
++            l.number(units);
++            l.text(b" of ");
++            l.number(budget);
++            l.text(b" compute units");
++        });
++    }
++    ic_logger_msg!(log_collector, "Program {} consumed {} of {} compute units", program_id, units, budget);
++}
++
+ /// Log program execution failure
+ ///
+ /// The general form is:
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -20,6 +20,7 @@
+         error::{EbpfError, ProgramResult},
+         memory_region::{AccessType, MemoryMapping, MemoryRegion},
+         vm::{ContextObject, EbpfVm, ExecutionMode},
++        setup,
+     },
+     solana_sdk_ids::bpf_loader_deprecated,
+     solana_svm_log_collector::ic_logger_msg,
+@@ -71,6 +72,17 @@
+     ))
+ }
+ 
++/// prototype: entries that `configure_program_regions` fills in
++pub(crate) fn reserve_regions(regions: &mut Vec<MemoryRegion>, heap_size: u32, sorted: bool) {
++    regions.push(MemoryRegion::new_empty(MM_RODATA_START));
++    regions.push(MemoryRegion::new_empty(MM_STACK_START));
++    regions.push(MemoryRegion::new_empty(MM_HEAP_START));
++    if setup::lazy_heap(heap_size as u64) && sorted {
++        // upper end of the heap, grows downwards
++        regions.push(MemoryRegion::new_empty(MM_HEAP_START.saturating_add(heap_size as u64)));
++    }
++}
++
+ /// # Safety
+ ///
+ /// The `executable`, `stack` and `heap` arguments must remain allocated for at least the lifetime
+@@ -83,6 +95,21 @@
+     heap: *mut [u8],
+ ) -> Result<(), Box<dyn std::error::Error>> {
+     let mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
++    let sorted = mapping.is_unaligned();
++    let (stack_len, heap_len) = (stack.len() as u64, heap.len() as u64);
++    let lazy_stack = setup::on(setup::LAZY_STACK) && sorted
++        && !executable.get_sbpf_version().manual_stack_frame_bump()
++        && !(executable.get_sbpf_version().stack_frame_gaps() && executable.get_config().enable_stack_frame_gaps);
++    let lazy_heap = setup::lazy_heap(heap_len) && sorted;
++    let [stack0, heap0, heap1] = setup::hint(executable as *const _ as usize, stack_len, heap_len);
++    let heap1 = heap_len.saturating_sub(heap1);
++    if lazy_stack { mapping.set_lazy(0, 1, stack.cast(), MM_STACK_START, stack_len, stack0, stack_len, false); }
++    if lazy_heap { mapping.set_lazy(1, 2, heap.cast(), MM_HEAP_START, heap_len, heap0, heap1, true); }
++    let (stack, heap, heap_end) = (
++        if lazy_stack { std::ptr::slice_from_raw_parts_mut(stack.cast::<u8>(), stack0 as usize) } else { stack },
++        if lazy_heap { std::ptr::slice_from_raw_parts_mut(heap.cast::<u8>(), heap0 as usize) } else { heap },
++        std::ptr::slice_from_raw_parts_mut(heap.cast::<u8>().wrapping_add(heap1 as usize), heap_len.saturating_sub(heap1) as usize),
++    );
+     let regions = mapping.get_regions_mut();
+     let [ro_area, stack_area, heap_area, ..] = regions else {
+         panic!("the regions vector must have at least three entries")
+@@ -100,6 +127,7 @@
+         },
+     );
+     *heap_area = MemoryRegion::new(heap, MM_HEAP_START);
++    if lazy_heap { regions[3] = MemoryRegion::new(heap_end, MM_HEAP_START.saturating_add(heap1)); }
+     mapping
+         .initialize()
+         .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
+@@ -149,6 +177,33 @@
+     account_data_direct_mapping: bool,
+ ) -> Result<(), Box<dyn std::error::Error>> {
+     let heap_size = invoke_context.get_compute_budget().heap_size;
++    let sorted = executable.get_sbpf_version() < solana_sbpf::program::SBPFVersion::V4
++        && !executable.get_config().aligned_memory_mapping;
++    if setup::on(setup::POOL | setup::SERIAL) || setup::lazy_heap(heap_size as u64) {
++        // `additional_initialized_regions` may already start with the reserved entries
++        let regions = if additional_initialized_regions.first().is_some_and(|r| r.vm_addr_range().start == MM_RODATA_START && r.is_empty()) {
++            additional_initialized_regions
++        } else {
++            let mut regions = solana_sbpf::memory_region::spare_regions();
++            reserve_regions(&mut regions, heap_size, sorted);
++            regions.extend(additional_initialized_regions);
++            regions
++        };
++        let memory_mapping = unsafe {
++            // SAFETY: as below
++            if setup::on(setup::POOL) {
++                let handler = invoke_context.shared_handler(virtual_address_space_adjustments, account_data_direct_mapping);
++                MemoryMapping::new_uninitialized_shared(regions, executable.get_config(), executable.get_sbpf_version(), handler)
++            } else {
++                MemoryMapping::new_uninitialized(regions, executable.get_config(), executable.get_sbpf_version(),
++                    invoke_context.transaction_context.access_violation_handler(virtual_address_space_adjustments, account_data_direct_mapping))
++            }
++        };
++        return invoke_context
++            .memory_contexts
++            .set_memory_context_abi_v1(MemoryContext::new(BpfAllocator::new(heap_size as u64), accounts_metadata, memory_mapping))
++            .map_err(|err| Box::new(err) as Box<dyn std::error::Error>);
++    }
+     let regions = [
+         MemoryRegion::new_empty(MM_RODATA_START),
+         MemoryRegion::new_empty(MM_STACK_START),
+@@ -195,6 +250,8 @@
+             &'a Executable<InvokeContext<'b, 'b>>,
+         >(executable)
+     };
++    let mut _t = rsflat::tnow();
++    let top = invoke_context.get_stack_height() == 1;
+     let log_collector = invoke_context.get_log_collector();
+     let transaction_context = &invoke_context.transaction_context;
+     let instruction_context = transaction_context.get_current_instruction_context()?;
+@@ -212,6 +269,9 @@
+         .get_feature_set()
+         .pass_input_metadata_in_vm_r3_r5;
+ 
++    let sorted = executable.get_sbpf_version() < solana_sbpf::program::SBPFVersion::V4
++        && !executable.get_config().aligned_memory_mapping;
++    let heap_size = invoke_context.get_compute_budget().heap_size;
+     let mut serialize_time = Measure::start("serialize");
+     let SerializationResult {
+         parameter_bytes,
+@@ -219,20 +279,23 @@
+         accounts_metadata,
+         instruction_data_offset,
+         account_pointers_offset,
+-    } = serialization::serialize_parameters(
++    } = if setup::on(setup::SERIAL) && virtual_address_space_adjustments && account_data_direct_mapping && !is_loader_deprecated {
++        serialization::serialize_direct(&instruction_context, &program_id, direct_account_pointers_in_program_input, heap_size, sorted)
++    } else { serialization::serialize_parameters(
+         &instruction_context,
+         virtual_address_space_adjustments,
+         account_data_direct_mapping,
+         direct_account_pointers_in_program_input,
+-    )?;
++    ) }?;
+     serialize_time.stop();
++    rsflat::lap_if(top, 80, &mut _t);
+ 
+     let instruction_data_len = instruction_context.get_instruction_data().len();
+     let number_of_instruction_accounts = instruction_context.get_number_of_instruction_accounts();
+ 
+     // save the account addresses so in case we hit an AccessViolation error we
+     // can map to a more specific error
+-    let account_region_addrs = accounts_metadata
++    let region_addrs = |accounts_metadata: &[SerializedAccountMetadata]| accounts_metadata
+         .iter()
+         .map(|m| {
+             let vm_end = m
+@@ -246,6 +309,8 @@
+             m.vm_data_addr..vm_end
+         })
+         .collect::<Vec<_>>();
++    // the metadata never changes after this point, so the ranges can be computed when an error needs them
++    let mut account_region_addrs = if setup::on(setup::POOL) { Vec::new() } else { region_addrs(&accounts_metadata) };
+ 
+     #[cfg(feature = "sbpf-debugger")]
+     let (debug_port, debug_metadata) = if invoke_context.debug_port.is_some() {
+@@ -342,21 +407,42 @@
+             vm.registers[5] = number_of_instruction_accounts as u64;
+         }
+ 
+-        let mut call_frames =
+-            MEMORY_POOL.with_borrow_mut(|memory_pool| memory_pool.get_call_frames());
++        // the frames are only read by the interpreter
++        let no_frames = setup::on(setup::NO_FRAMES) && matches!(execution_mode, ExecutionMode::PreferJit) && executable.get_compiled_program().is_some();
++        let mut call_frames = (!no_frames).then(|| MEMORY_POOL.with_borrow_mut(|memory_pool| memory_pool.get_call_frames()));
++        rsflat::lap_if(top, 81, &mut _t);
+         let (compute_units_consumed, result) =
+-            vm.execute_program(executable, &mut execution_mode, &mut call_frames);
++            vm.execute_program(executable, &mut execution_mode, call_frames.as_deref_mut().unwrap_or(&mut []));
++        rsflat::lap_if(top, 82, &mut _t);
++        let max_fp = vm.max_fp.max(vm.fast.area[5][0]);
++        let lazy = if setup::on(setup::LAZY_STACK | setup::LAZY_HEAP | setup::BIG_HEAP) {
++            let mapping = vm.context().memory_contexts.memory_mapping()?;
++            let l = (mapping.lazy_dirty(0), mapping.lazy_dirty(1));
++            let h = l.1.unwrap_or((0, mapped_heap_len));
++            setup::learn(executable as *const _ as usize, [l.0.map_or(0, |s| s.0 as u64), h.0 as u64, mapped_heap_len.saturating_sub(h.1) as u64]);
++            Some(l)
++        } else { None };
+         let register_trace = std::mem::take(&mut vm.register_trace);
+         MEMORY_POOL.with_borrow_mut(|memory_pool| {
++            if let Some((s, h)) = lazy {
++                let n = stack.len();
++                let (low, high) = s.unwrap_or((n, n));
++                // with direct accesses to the current frame every frame that was entered counts
++                let frames = (max_fp.max(MM_STACK_START.saturating_add(4096)).saturating_sub(MM_STACK_START) as usize).min(n);
++                let mark = solana_sbpf::prof::dirty(1, mapped_heap_len);
++                memory_pool.put_cleared(stack, (low.max(frames), high), heap, h.unwrap_or((mark, mapped_heap_len)), mapped_heap_len);
++            } else {
+             memory_pool.put_stack(stack);
+             memory_pool.put_heap(heap, mapped_heap_len);
+-            memory_pool.put_call_frames(call_frames);
++            }
++            if let Some(call_frames) = call_frames { memory_pool.put_call_frames(call_frames); }
+             debug_assert!(memory_pool.stack_len() <= MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268);
+             debug_assert!(memory_pool.heap_len() <= MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268);
+         });
+         drop(vm);
+         invoke_context.insert_register_trace(register_trace);
+ 
++        rsflat::lap_if(top, 83, &mut _t);
+         // This section is a little convoluted due to the nested and sibling (CPI) invocations.
+         let total_execute_ns = execute_time.end_as_ns();
+         let nested_execution_time_delta = invoke_context
+@@ -375,6 +461,21 @@
+             ExecutionMode::PreferJit => { /* not actually executed? */ }
+         }
+ 
++        if crate::rsfast::line_fast() {
++            let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
++            crate::rsfast::log_program(&log_collector, &program_id, &[
++                b" consumed ", crate::rsfast::dec(compute_units_consumed, &mut a),
++                b" of ", crate::rsfast::dec(compute_meter_prev, &mut b), b" compute units"]);
++        } else {
++        if setup::on(setup::LOGS) {
++            stable_log::line(&log_collector, "Program ", &program_id, |s| {
++                s.push_str(" consumed ");
++                stable_log::number(s, compute_units_consumed);
++                s.push_str(" of ");
++                stable_log::number(s, compute_meter_prev);
++                s.push_str(" compute units");
++            });
++        } else {
+         ic_logger_msg!(
+             log_collector,
+             "Program {} consumed {} of {} compute units",
+@@ -382,6 +483,8 @@
+             compute_units_consumed,
+             compute_meter_prev
+         );
++        }
++        }
+         let (_returned_from_program_id, return_data) =
+             invoke_context.transaction_context.get_return_data();
+         if !return_data.is_empty() {
+@@ -424,6 +527,9 @@
+                     if let EbpfError::AccessViolation(access_type, vm_addr, len, _section_name) =
+                         error
+                     {
++                        if setup::on(setup::POOL) {
++                            account_region_addrs = region_addrs(&invoke_context.memory_contexts.memory_context_abi_v1()?.accounts_metadata);
++                        }
+                         // If virtual_address_space_adjustments is enabled and a program tries to write to a readonly
+                         // region we'll get a memory access violation. Map it to a more specific
+                         // error so it's easier for developers to see what happened.
+@@ -505,6 +611,7 @@
+         )
+     }
+ 
++    rsflat::lap_if(top, 84, &mut _t);
+     let mut deserialize_time = Measure::start("deserialize");
+     let execute_or_deserialize_result = execution_result.and_then(|_| {
+         deserialize_parameters(
+@@ -521,6 +628,7 @@
+     invoke_context.timings.serialize_us += serialize_time.as_us();
+     invoke_context.timings.create_vm_us += create_vm_time.as_us();
+     invoke_context.timings.deserialize_us += deserialize_time.as_us();
++    rsflat::lap_if(top, 85, &mut _t);
+ 
+     execute_or_deserialize_result
+ }

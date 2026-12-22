@@ -1,0 +1,2297 @@
+--- a/src/aligned_memory.rs
++++ b/src/aligned_memory.rs
+@@ -89,6 +89,14 @@
+         self.mem.is_empty()
+     }
+ 
++    /// prototype: raw start of the buffer
++    pub fn raw(&mut self) -> *mut u8 { self.mem.as_mut_ptr() }
++    /// prototype: declare `len` bytes written
++    ///
++    /// # Safety
++    /// `len` bytes must have been initialized and be within the capacity.
++    pub unsafe fn assume_len(&mut self, len: usize) { debug_assert!(len <= self.mem.capacity()); self.mem.set_len(len); }
++
+     /// Get the current write index
+     pub fn write_index(&self) -> usize {
+         self.mem.len()
+--- a/src/elf.rs
++++ b/src/elf.rs
+@@ -306,6 +306,13 @@
+     pub(crate) compiled_program: std::sync::Mutex<Option<Arc<JitProgram>>>,
+ }
+ 
++impl<C: ContextObject> Executable<C> {
++    /// address of the compiled program, null if there is none
++    pub fn compiled_ptr(&self) -> *const JitProgram {
++        self.compiled_program.lock().unwrap().as_ref().map_or(std::ptr::null(), Arc::as_ptr)
++    }
++}
++
+ impl<C: PartialEq + ContextObject> PartialEq for Executable<C> {
+     fn eq(&self, other: &Self) -> bool {
+         self.elf_bytes == other.elf_bytes
+@@ -368,6 +375,7 @@
+     }
+ 
+     /// Get a memory region that can be used to access the merged readonly section
++    #[inline(always)]
+     pub fn get_ro_region(&self) -> MemoryRegion {
+         get_ro_region(&self.ro_section, self.elf_bytes.as_slice())
+     }
+@@ -1323,6 +1331,7 @@
+ }
+ 
+ /// Creates a [MemoryRegion] for the given [Section]
++#[inline(always)]
+ pub fn get_ro_region(ro_section: &Section, elf: &[u8]) -> MemoryRegion {
+     let (offset, ro_data) = match ro_section {
+         Section::Owned(offset, data) => (*offset, data.as_slice()),
+--- a/src/jit.rs
++++ b/src/jit.rs
+@@ -40,14 +40,22 @@
+ };
+ 
+ /// The maximum machine code length in bytes of a program with no guest instructions
+-pub const MAX_EMPTY_PROGRAM_MACHINE_CODE_LENGTH: usize = 4096;
++pub const MAX_EMPTY_PROGRAM_MACHINE_CODE_LENGTH: usize = 8192;
+ /// The maximum machine code length in bytes of a single guest instruction
+-pub const MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION: usize = 110;
++pub const MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION: usize = 260;
+ /// The maximum machine code length in bytes of an instruction meter checkpoint
+ pub const MACHINE_CODE_PER_INSTRUCTION_METER_CHECKPOINT: usize = 24;
+ /// The maximum machine code length of the randomized padding
+ pub const MAX_START_PADDING_LENGTH: usize = 256;
+ 
++#[allow(missing_docs)]
++pub mod shape;
++pub mod g2;
++/// see g2::fetch_program
++pub fn fetch_program(p: &JitProgram, code: bool) { g2::fetch_program(p, code) }
++/// see g2::fetch_instruction
++pub fn fetch_instruction(p: &JitProgram, kind: u32) { g2::fetch_instruction(p, kind) }
++
+ impl<C: ContextObject> Executable<C> {
+     /// JIT compile the executable
+     ///
+@@ -61,8 +69,11 @@
+     /// and is only guaranteed to start returning the newly compiled `JitProgram` after this
+     /// function returns.
+     pub fn jit_compile(&self) -> Result<(), crate::error::EbpfError> {
++        let t0 = crate::prof::cpu_ns();
+         let jit = JitCompiler::<C>::new(self)?;
+         let compiled = std::sync::Arc::new(jit.compile()?);
++        crate::prof::cs(4, 1);
++        crate::prof::cs(5, crate::prof::cpu_ns() - t0);
+         let mut guard = self
+             .compiled_program
+             .lock()
+@@ -80,12 +91,33 @@
+         registers: [u64; 12],
+     ) {
+         unsafe {
+-            let instruction_meter =
+-                (vm.previous_instruction_meter as i64).wrapping_add(registers[11] as i64);
+-            let entrypoint = &self.text_section()
+-                [self.pc_section()[registers[11] as usize] as usize & (i32::MAX as u32 as usize)]
+-                as *const u8;
++            let instruction_meter = (vm.previous_instruction_meter as i64)
++                .wrapping_add(if self.fast { 0 } else { registers[11] as i64 });
++            let entrypoint = if self.fast { self.base.add(self.entry) } else { self.base.add(self.pc_section()[registers[11] as usize] as usize & (i32::MAX as u32 as usize)) };
+             let host_stack_pointer = &raw mut vm.host_stack_pointer;
++            let mut regs13 = [0u64; 13];
++            regs13[..12].copy_from_slice(&registers);
++            if crate::prof::opt(crate::prof::STACKFAST | crate::prof::TLB | crate::prof::BLOCKM) {
++                vm.tlb_gen = vm.memory().generation;
++                if let Some((_, r)) = vm.memory().find_region(ebpf::MM_STACK_START) {
++                    regs13[12] = (r.host_buffer().ptr().cast::<u8>() as u64).wrapping_sub(ebpf::MM_STACK_START);
++                    vm.stack_delta = regs13[12];
++                }
++            }
++                if crate::prof::opt(crate::prof::TRACE) {
++                crate::prof::TR.push(1 << 62 | self.text_section().as_ptr() as u64);
++            }
++            if self.fast {
++                vm.fast.area[5][0] = ebpf::MM_STACK_START + 4096;
++                vm.fast.area[5][1] = ebpf::MM_STACK_START + 64 * 4096;
++                vm.fast.area[6][0] = vm.stack_delta;
++                if crate::prof::opt(crate::prof::PREF) {
++                    let end = self.hot.1.min(self.hot.0 + crate::prof::PREFMAX);
++                    let mut o = self.hot.0 & !63;
++                    while o < end { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T1 }>(self.base.add(o).cast()); o += 64; }
++                }
++            }
++            let registers = regs13;
+             let vm = vm.encrypted_host_address();
+             macro_rules! stmt_expr_attribute_asm {
+                 ($($prologue:literal,)+ cfg(not(feature = $feature:literal)), $guarded:tt, $($epilogue:tt)+) => {
+@@ -95,6 +127,7 @@
+                     std::arch::asm!($($prologue,)+ $guarded, $($epilogue)+);
+                 }
+             }
++            let prev = if crate::prof::PROF { crate::prof::enter(2) } else { 0 };
+             stmt_expr_attribute_asm!(
+                 // RBP and RBX must be saved and restored manually in the current version of rustc and llvm.
+                 "push rbx",
+@@ -103,7 +136,7 @@
+                 "add QWORD PTR [{host_stack_pointer}], -8",
+                 // RBP is zeroed out in order not to compromise the runtime environment (RDI) encryption.
+                 cfg(not(feature = "jit-enable-host-stack-frames")),
+-                "xor rbp, rbp",
++                "mov rbp, [r11 + 0x60]",
+                 "mov [rsp-8], rax",
+                 "mov rax, [r11 + 0x00]",
+                 "mov rsi, [r11 + 0x08]",
+@@ -129,6 +162,7 @@
+                 lateout("r9") _, lateout("r12") _, lateout("r13") _, lateout("r14") _, lateout("r15") _,
+                 // lateout("rbp") _, lateout("rbx") _,
+             );
++            if crate::prof::PROF { crate::prof::switch(prev); }
+         }
+     }
+ }
+@@ -154,7 +188,9 @@
+ const ANCHOR_LOAD_FIRST_ATTEMPT_SUCCESS: usize = 15;
+ const ANCHOR_STORE_FIRST_ATTEMPT_SUCCESS: usize = 16;
+ const ANCHOR_TRANSLATE_MEMORY_ADDRESS: usize = 23;
+-const ANCHOR_COUNT: usize = 35; // Update me when adding or removing anchors
++const ANCHOR_TLB: usize = 35;
++const ANCHOR_AREA: usize = 47;
++const ANCHOR_COUNT: usize = 55; // Update me when adding or removing anchors
+ 
+ /// Mapping of guest to host registers
+ pub const REGISTER_MAP: [X86Register; 11] = [
+@@ -217,6 +253,23 @@
+     pub value: Value,
+ }
+ 
++#[derive(Clone, Copy, Debug)]
++struct Block { start: usize, last: usize, n: u32, check: bool, fall: Option<usize>, taken: Option<usize>, jcc: bool }
++
++enum Stub {
++    /// fast code generator: area check failed
++    FastMiss { at: usize, back: usize, load: bool, size: u64, dst: Option<X86Register>, src: Option<X86Register>, imm: i64, mpc: i64, area: usize },
++    /// fast code generator: new deepest frame
++    Frame { at: usize, back: usize },
++
++    /// out of line region cache miss
++    Miss { at: usize, back: usize, retry: usize, load: bool, size: u64, reg: Option<X86Register>, imm: i64, pc: usize, slot: usize },
++    /// taken side of a conditional branch
++    Taken { at: usize, delta: i64, target_pc: usize },
++    /// call depth exceeded
++    Depth { at: usize, pc: usize },
++}
++
+ #[derive(Debug)]
+ struct Jump {
+     location: *const u8,
+@@ -290,6 +343,26 @@
+     immediate_value_key: i64,
+     diversification_rng: SmallRng,
+     stopwatch_is_active: bool,
++    stubs: Vec<Stub>,
++    fast: bool,
++    blocks: Vec<Block>,
++    after: Vec<u32>,
++    /// index of an instruction in its block; second halves of lddw are marked in `half`
++    mid: Vec<u32>,
++    half: Vec<bool>,
++    exact: bool,
++    pgo: Option<crate::prof::Cover>,
++    cover: Option<&'static crate::prof::Cover>,
++    next_pc: usize,
++    old_pcs: Vec<u32>,
++    old_end: usize,
++    hot: (usize, usize),
++    abs_fix: usize,
++    last_ins_end: usize,
++    stack_direct: bool,
++    sh: Option<Box<shape::Sh>>,
++    short: Vec<(usize, usize)>,
++    entry: usize,
+ }
+ 
+ #[rustfmt::skip]
+@@ -320,6 +393,9 @@
+         if let Some(q) = pc.checked_div(config.instruction_meter_checkpoint_distance) {
+             code_length_estimate += q * MACHINE_CODE_PER_INSTRUCTION_METER_CHECKPOINT;
+         }
++        if crate::prof::shape(crate::prof::S_GEN) { code_length_estimate += 65536; }
++        // the pool of code pages has no block above 256 MiB
++        code_length_estimate = code_length_estimate.min(((256usize << 20) - 2 * 4096).saturating_sub(4 * pc));
+         // Relative jump destinations limit the maximum output size
+         debug_assert!(code_length_estimate < (i32::MAX as usize));
+ 
+@@ -338,56 +414,67 @@
+             config,
+             pc: 0,
+             last_instruction_meter_validation_pc: 0,
+-            next_noop_insertion: if config.noop_instruction_rate == 0 { u32::MAX } else { diversification_rng.gen_range(0..config.noop_instruction_rate * 2) },
++            next_noop_insertion: if config.noop_instruction_rate == 0 || crate::prof::opt(crate::prof::NONOOP) { u32::MAX } else { diversification_rng.gen_range(0..config.noop_instruction_rate * 2) },
+             noop_range: Uniform::new_inclusive(0, config.noop_instruction_rate * 2),
+             runtime_environment_key,
+             immediate_value_key,
+             diversification_rng,
+             stopwatch_is_active: false,
++            stubs: vec![],
++            last_ins_end: 0,
++            fast: false,
++            blocks: vec![],
++            after: vec![],
++            mid: vec![],
++            half: vec![],
++            exact: crate::prof::opt(crate::prof::EXACT),
++            pgo: None,
++            cover: None,
++            next_pc: 0,
++            old_pcs: vec![],
++            old_end: 0,
++            hot: (0, 0),
++            abs_fix: 0,
++            short: vec![],
++            sh: None,
++            entry: 0,
++            stack_direct: crate::prof::opt(crate::prof::STACKFAST) && !executable.get_sbpf_version().manual_stack_frame_bump()
++                && !(executable.get_sbpf_version().stack_frame_gaps() && config.enable_stack_frame_gaps) && config.stack_frame_size == 4096,
+         })
+     }
+ 
+-    /// Compiles the given executable, consuming the compiler
+-    pub fn compile(mut self) -> Result<JitProgram, EbpfError> {
+-        // Randomized padding at the start before random intervals begin
+-        if self.config.noop_instruction_rate != 0 {
+-            for _ in 0..self.diversification_rng.gen_range(0..MAX_START_PADDING_LENGTH) {
+-                // X86Instruction::noop().emit(self)?;
+-                self.emit::<u8>(0x90);
+-            }
+-        }
+-
+-        self.emit_subroutines();
+-
+-        while self.pc * ebpf::INSN_SIZE < self.program.len() {
++    fn step(&mut self) -> Result<(), EbpfError> {
+             if self.offset_in_text_section + MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION * 2 >= self.result.text_section().len() {
+                 return Err(EbpfError::ExhaustedTextSegment(self.pc));
+             }
+             let mut insn = ebpf::get_insn_unchecked(self.program, self.pc);
+-            self.result.pc_section_mut()[self.pc] = self.offset_in_text_section as u32;
++            if self.sh.is_none() && (!self.fast || self.result.pc_section()[self.pc] == 0) { self.result.pc_section_mut()[self.pc] = self.offset_in_text_section as u32; }
+ 
+             // Regular instruction meter checkpoints to prevent long linear runs from exceeding their budget
+-            if self.last_instruction_meter_validation_pc + self.config.instruction_meter_checkpoint_distance <= self.pc {
++            if !self.fast && self.last_instruction_meter_validation_pc + self.config.instruction_meter_checkpoint_distance <= self.pc {
+                 self.emit_validate_instruction_count(Some(self.pc));
+             }
+ 
+             #[cfg(feature = "tracer")]
+             {
+-                self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64));
++                self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.mpc()));
+                 self.emit_ins(X86Instruction::call_immediate(self.relative_to_anchor(ANCHOR_TRACE, 5)));
+                 self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, 0));
+             }
+ 
+-            let dst = REGISTER_MAP[insn.dst as usize];
+-            let src = REGISTER_MAP[insn.src as usize];
++            let mut dst = REGISTER_MAP[insn.dst as usize];
++            let mut src = REGISTER_MAP[insn.src as usize];
++            if self.sh.is_some() { self.shape_regs(&insn, &mut src, &mut dst); }
+             let target_pc = (self.pc as isize + insn.off as isize + 1) as usize;
+ 
+             match insn.opc {
+                 ebpf::LD_DW_IMM if !self.executable.get_sbpf_version().disable_lddw() => {
+                     self.emit_validate_and_profile_instruction_count(self.pc + 2);
+                     self.pc += 1;
+-                    let unsupported_offset = unsafe { self.anchors[ANCHOR_CALL_UNSUPPORTED_INSTRUCTION].offset_from(self.result.text_section().as_ptr()) as u32 };
+-                    self.result.pc_section_mut()[self.pc] = unsupported_offset;
++                    if self.sh.is_none() {
++                        let unsupported_offset = unsafe { self.anchors[ANCHOR_CALL_UNSUPPORTED_INSTRUCTION].offset_from(self.result.text_section().as_ptr()) as u32 };
++                        self.result.pc_section_mut()[self.pc] = unsupported_offset;
++                    }
+                     ebpf::augment_lddw_unchecked(self.program, &mut insn);
+                     if self.should_sanitize_constant(insn.imm) {
+                         self.emit_sanitized_load_immediate(dst, insn.imm);
+@@ -398,44 +485,44 @@
+ 
+                 // BPF_LDX class
+                 ebpf::LD_B_REG  if !self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 1, None);
++                    if !self.emit_mem_fast(insn.src, insn.off as i64, 1, Some(dst), &None) { self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 1, None); }
+                 },
+                 ebpf::LD_H_REG  if !self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 2, None);
++                    if !self.emit_mem_fast(insn.src, insn.off as i64, 2, Some(dst), &None) { self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 2, None); }
+                 },
+                 ebpf::LD_W_REG  if !self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 4, None);
++                    if !self.emit_mem_fast(insn.src, insn.off as i64, 4, Some(dst), &None) { self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 4, None); }
+                 },
+                 ebpf::LD_DW_REG if !self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 8, None);
++                    if !self.emit_mem_fast(insn.src, insn.off as i64, 8, Some(dst), &None) { self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 8, None); }
+                 },
+ 
+                 // BPF_ST class
+                 ebpf::ST_B_IMM  if !self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 1, Some(Value::Constant64(insn.imm, true)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 1, None, &Some(Value::Constant64(insn.imm, true))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 1, Some(Value::Constant64(insn.imm, true))); }
+                 },
+                 ebpf::ST_H_IMM  if !self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 2, Some(Value::Constant64(insn.imm, true)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 2, None, &Some(Value::Constant64(insn.imm, true))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 2, Some(Value::Constant64(insn.imm, true))); }
+                 },
+                 ebpf::ST_W_IMM  if !self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 4, Some(Value::Constant64(insn.imm, true)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 4, None, &Some(Value::Constant64(insn.imm, true))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 4, Some(Value::Constant64(insn.imm, true))); }
+                 },
+                 ebpf::ST_DW_IMM if !self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 8, Some(Value::Constant64(insn.imm, true)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 8, None, &Some(Value::Constant64(insn.imm, true))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 8, Some(Value::Constant64(insn.imm, true))); }
+                 },
+ 
+                 // BPF_STX class
+                 ebpf::ST_B_REG  if !self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 1, Some(Value::Register(src)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 1, None, &Some(Value::Register(src))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 1, Some(Value::Register(src))); }
+                 },
+                 ebpf::ST_H_REG  if !self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 2, Some(Value::Register(src)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 2, None, &Some(Value::Register(src))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 2, Some(Value::Register(src))); }
+                 },
+                 ebpf::ST_W_REG  if !self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 4, Some(Value::Register(src)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 4, None, &Some(Value::Register(src))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 4, Some(Value::Register(src))); }
+                 },
+                 ebpf::ST_DW_REG if !self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 8, Some(Value::Register(src)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 8, None, &Some(Value::Register(src))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 8, Some(Value::Register(src))); }
+                 },
+ 
+                 // BPF_ALU32_LOAD class
+@@ -490,7 +577,7 @@
+                         dst, dst, Some(insn.imm),
+                     ),
+                 ebpf::LD_1B_REG  if self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 1, None);
++                    if !self.emit_mem_fast(insn.src, insn.off as i64, 1, Some(dst), &None) { self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 1, None); }
+                 },
+                 ebpf::MUL32_REG if !self.executable.get_sbpf_version().enable_pqr() => {
+                     self.emit_ins(X86Instruction::alu_escaped(OperandSize::S32, 1, 0xaf, dst, src, None));
+@@ -507,7 +594,7 @@
+                         src, dst, None,
+                     ),
+                 ebpf::LD_2B_REG  if self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 2, None);
++                    if !self.emit_mem_fast(insn.src, insn.off as i64, 2, Some(dst), &None) { self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 2, None); }
+                 },
+                 ebpf::OR32_IMM   => self.emit_sanitized_alu(OperandSize::S32, 0x09, 1, dst, insn.imm),
+                 ebpf::OR32_REG   => self.emit_ins(X86Instruction::alu(OperandSize::S32, 0x09, src, dst, None)),
+@@ -519,10 +606,10 @@
+                 ebpf::RSH32_REG  => self.emit_shift(OperandSize::S32, 5, src, dst, None),
+                 ebpf::NEG32      if !self.executable.get_sbpf_version().disable_neg() => self.emit_ins(X86Instruction::alu_immediate(OperandSize::S32, 0xf7, 3, dst, 0, None)),
+                 ebpf::LD_4B_REG  if self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 4, None);
++                    if !self.emit_mem_fast(insn.src, insn.off as i64, 4, Some(dst), &None) { self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 4, None); }
+                 },
+                 ebpf::LD_8B_REG  if self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 8, None);
++                    if !self.emit_mem_fast(insn.src, insn.off as i64, 8, Some(dst), &None) { self.emit_address_translation(Some(dst), Value::RegisterPlusConstant64(src, insn.off as i64, true), 8, None); }
+                 },
+                 ebpf::XOR32_IMM  => self.emit_sanitized_alu(OperandSize::S32, 0x31, 6, dst, insn.imm),
+                 ebpf::XOR32_REG  => self.emit_ins(X86Instruction::alu(OperandSize::S32, 0x31, src, dst, None)),
+@@ -601,10 +688,10 @@
+                         dst, dst, Some(insn.imm),
+                     ),
+                 ebpf::ST_1B_IMM  if self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 1, Some(Value::Constant64(insn.imm, true)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 1, None, &Some(Value::Constant64(insn.imm, true))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 1, Some(Value::Constant64(insn.imm, true))); }
+                 },
+                 ebpf::ST_2B_IMM  if self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 2, Some(Value::Constant64(insn.imm, true)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 2, None, &Some(Value::Constant64(insn.imm, true))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 2, Some(Value::Constant64(insn.imm, true))); }
+                 },
+                 ebpf::MUL64_REG if !self.executable.get_sbpf_version().enable_pqr() => {
+                     self.emit_ins(X86Instruction::alu_escaped(OperandSize::S64, 1, 0xaf, dst, src, None));
+@@ -618,10 +705,10 @@
+                         src, dst, None,
+                     ),
+                 ebpf::ST_1B_REG  if self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 1, Some(Value::Register(src)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 1, None, &Some(Value::Register(src))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 1, Some(Value::Register(src))); }
+                 },
+                 ebpf::ST_2B_REG  if self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 2, Some(Value::Register(src)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 2, None, &Some(Value::Register(src))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 2, Some(Value::Register(src))); }
+                 },
+                 ebpf::OR64_IMM   => self.emit_sanitized_alu(OperandSize::S64, 0x09, 1, dst, insn.imm),
+                 ebpf::OR64_REG   => self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x09, src, dst, None)),
+@@ -632,17 +719,17 @@
+                 ebpf::RSH64_IMM  => self.emit_shift(OperandSize::S64, 5, REGISTER_SCRATCH, dst, Some(insn.imm)),
+                 ebpf::RSH64_REG  => self.emit_shift(OperandSize::S64, 5, src, dst, None),
+                 ebpf::ST_4B_IMM  if self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 4, Some(Value::Constant64(insn.imm, true)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 4, None, &Some(Value::Constant64(insn.imm, true))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 4, Some(Value::Constant64(insn.imm, true))); }
+                 },
+                 ebpf::NEG64      if !self.executable.get_sbpf_version().disable_neg() => self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0xf7, 3, dst, 0, None)),
+                 ebpf::ST_4B_REG  if self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 4, Some(Value::Register(src)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 4, None, &Some(Value::Register(src))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 4, Some(Value::Register(src))); }
+                 },
+                 ebpf::ST_8B_IMM  if self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 8, Some(Value::Constant64(insn.imm, true)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 8, None, &Some(Value::Constant64(insn.imm, true))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 8, Some(Value::Constant64(insn.imm, true))); }
+                 },
+                 ebpf::ST_8B_REG  if self.executable.get_sbpf_version().move_memory_instruction_classes() => {
+-                    self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 8, Some(Value::Register(src)));
++                    if !self.emit_mem_fast(insn.dst, insn.off as i64, 8, None, &Some(Value::Register(src))) { self.emit_address_translation(None, Value::RegisterPlusConstant64(dst, insn.off as i64, true), 8, Some(Value::Register(src))); }
+                 },
+                 ebpf::XOR64_IMM  => self.emit_sanitized_alu(OperandSize::S64, 0x31, 6, dst, insn.imm),
+                 ebpf::XOR64_REG  => self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x31, src, dst, None)),
+@@ -717,8 +804,10 @@
+                 // BPF_JMP64 class
+                 ebpf::JA         => {
+                     self.emit_validate_and_profile_instruction_count(target_pc);
++                    if self.fast { if self.next_pc != target_pc { self.fast_jump(None, target_pc, self.pc); } } else {
+                     let jump_offset = self.relative_to_target_pc(target_pc, 5);
+                     self.emit_ins(X86Instruction::jump_immediate(jump_offset));
++                    }
+                 },
+                 ebpf::JEQ64_IMM    => self.emit_conditional_branch_imm(OperandSize::S64, 0x84, false, insn.imm, dst, target_pc),
+                 ebpf::JEQ64_REG    => self.emit_conditional_branch_reg(OperandSize::S64, 0x84, false, src, dst, target_pc),
+@@ -747,7 +836,7 @@
+                     // External syscall
+                     if !self.executable.get_sbpf_version().static_syscalls() || insn.src == 0 {
+                         if let Some((_, (_, callback))) = self.executable.get_loader().get_function_registry().lookup_by_key(insn.imm as u32) {
+-                            callback(&mut self);
++                            callback(self);
+                             resolved = true;
+                         }
+                     }
+@@ -766,7 +855,7 @@
+                         resolved = true;
+                     }
+                     if !resolved {
+-                        self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64));
++                        self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.mpc()));
+                         self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_CALL_UNSUPPORTED_INSTRUCTION, 5)));
+                     }
+                 },
+@@ -781,9 +870,10 @@
+                     self.emit_internal_call(Value::Register(target_pc));
+                 },
+                 ebpf::EXIT      => {
++                    if self.fast { self.emit_ins(X86Instruction::return_near()); self.pc += 1; return Ok(()); }
+                     self.emit_validate_and_profile_instruction_count(0);
+ 
+-                    self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64));
++                    self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.mpc()));
+ 
+                     let call_depth_access = X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::CallDepth));
+                     // If env.call_depth == 0, we've reached the exit instruction of the entry point
+@@ -802,24 +892,370 @@
+             }
+ 
+             self.pc += 1;
++        Ok(())
++    }
++
++    fn mpc(&self) -> i64 {
++        if self.fast && self.exact {
++            // the charge of the block is emitted before its control instruction
++            if self.pc >= self.mid.len() { 0 } else if self.is_control(self.pc) { -1 } else { self.mid[self.pc] as i64 }
++        } else if self.fast { -(self.after[self.pc] as i64) - 1 } else { self.pc as i64 }
++    }
++
++    fn is_control(&self, pc: usize) -> bool { ebpf::get_insn_unchecked(self.program, pc).opc & 7 == 5 }
++
++    fn emit_block_charge(&mut self, b: &Block) {
++        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, REGISTER_INSTRUCTION_METER, b.n as i64, None));
++        if b.check { self.emit_ins(X86Instruction::conditional_jump_immediate(0x88, self.relative_to_anchor(ANCHOR_THROW_EXCEEDED_MAX_INSTRUCTIONS, 6))); }
++    }
++
++    fn find_blocks(&mut self) {
++        let v = self.executable.get_sbpf_version();
++        let n = self.program.len() / 8;
++        let mut lead = vec![false; n + 1];
++        lead[0] = true;
++        for (_, (_, t)) in self.executable.get_function_registry().iter() { if t < n { lead[t] = true; } }
++        lead[self.executable.get_entrypoint_instruction_offset()] = true;
++        let v3 = v.enable_jmp32();
++        let is_jmp = |o: u8| (o & 7 == 5) && o != 0x85 && o != 0x8d && o != 0x95 && o != 0x9d || v3 && o & 7 == 6;
++        let ends = |o: u8| o & 7 == 5 || v3 && o & 7 == 6;
++        let mut pc = 0;
++        while pc < n {
++            let i = ebpf::get_insn_unchecked(self.program, pc);
++            let l = if i.opc == ebpf::LD_DW_IMM { 2 } else { 1 };
++            if is_jmp(i.opc) { lead[(pc as isize + i.off as isize + 1) as usize] = true; }
++            if ends(i.opc) { lead[pc + 1] = true; }
++            if v.static_syscalls() && i.opc == ebpf::CALL_IMM && i.src == 1 { let c = pc as i64 + i.imm + 1; if c >= 0 && (c as usize) < n { lead[c as usize] = true; } }
++            pc += l;
++        }
++        let _ = v;
++        self.after = vec![0; n + 1];
++        self.mid = vec![0; n];
++        self.half = vec![false; n];
++        let mut pc = 0;
++        let mut pcs: Vec<usize> = vec![];
++        let mut start = 0;
++        while pc < n {
++            let i = ebpf::get_insn_unchecked(self.program, pc);
++            let l = if i.opc == ebpf::LD_DW_IMM { 2 } else { 1 };
++            pcs.push(pc);
++            if l == 2 && pc + 1 < n { self.half[pc + 1] = true; }
++            let next = pc + l;
++            if next >= n || lead[next] {
++                let t = (pc as isize + i.off as isize + 1) as usize;
++                let (mut fall, mut taken, mut jcc, mut check) = (Some(next), None, false, false);
++                if i.opc == ebpf::JA { fall = None; taken = Some(t); check = t <= pc; }
++                else if is_jmp(i.opc) { taken = Some(t); jcc = true; check = t <= pc; }
++                else if i.opc == ebpf::EXIT { fall = None; check = true; }
++                else if ends(i.opc) { check = true; }
++                let m = pcs.len();
++                for (k, q) in pcs.iter().enumerate() { self.after[*q] = (m - 1 - k) as u32; self.mid[*q] = k as u32; }
++                self.blocks.push(Block { start, last: pc, n: m as u32, check: check || m > 1000, fall: fall.filter(|x| *x < n), taken, jcc });
++                pcs.clear();
++                start = next;
++            }
++            pc = next;
+         }
++    }
+ 
++    fn fast_driver(&mut self) -> Result<(), EbpfError> {
++        // order of the blocks
++        let nb = self.blocks.len();
++        let mut idx = std::collections::HashMap::new();
++        for (i, b) in self.blocks.iter().enumerate() { idx.insert(b.start, i); }
++        let mut order: Vec<usize> = Vec::with_capacity(nb);
++        let mut cut = [0usize; 2];
++        let layout = self.pgo.is_some() && !crate::prof::opt(crate::prof::NOLAYOUT);
++        if layout {
++            let p = self.pgo.as_ref().unwrap();
++            let runs = p.cnt[idx[&self.executable.get_entrypoint_instruction_offset()]].max(1);
++            let class = |i: usize| if p.cnt[i] * 2 >= runs { 0 } else if p.cnt[i] > 0 { 1 } else { 2 };
++            let mut done = vec![false; nb];
++            for c in 0..3 {
++                for s in 0..nb {
++                    let mut i = s;
++                    while !done[i] && class(i) == c {
++                        done[i] = true;
++                        order.push(i);
++                        let b = self.blocks[i];
++                        let f = b.fall.map(|x| (p.fall[i], idx[&x]));
++                        let t = b.taken.map(|x| (p.cnt[i] - p.fall[i].min(p.cnt[i]), idx[&x]));
++                        let mut cand: Vec<(u64, usize)> = if b.jcc { vec![f, t].into_iter().flatten().collect() } else { vec![f, t].into_iter().flatten().map(|x| (1, x.1)).collect() };
++                        cand.sort_by(|a, b| b.0.cmp(&a.0));
++                        match cand.into_iter().find(|x| !done[x.1] && class(x.1) == c) { Some(x) => i = x.1, None => break }
++                    }
++                }
++                if c < 2 { cut[c] = order.len(); }
++            }
++        } else {
++            order = (0..nb).collect();
++        }
++        let hot0 = self.offset_in_text_section;
++        for k in 0..nb {
++            if layout && k == cut[0] { self.hot = (hot0, self.offset_in_text_section); }
++            if layout && k == cut[1] { if unsafe { crate::prof::PREFALL } { self.hot = (hot0, self.offset_in_text_section); } unsafe { if self.old_end != 0 || !crate::prof::opt(crate::prof::SHORTJ) { crate::prof::SIZES[1] += (self.offset_in_text_section - hot0) as u64; crate::prof::SIZES[2] += (self.hot.1 - self.hot.0) as u64; } } }
++            let i = order[k];
++            let b = self.blocks[i];
++            self.next_pc = if k + 1 < nb { self.blocks[order[k + 1]].start } else { usize::MAX };
++            self.pc = b.start;
++            let at = self.offset_in_text_section as u32;
++            self.result.pc_section_mut()[b.start] = at;
++            if let Some(c) = self.cover {
++                self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, &c.cnt[i] as *const u64 as i64));
++                self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_SCRATCH, 1, Some(X86IndirectAccess::Offset(0))));
++            }
++            if self.exact {
++                let control = self.is_control(b.last);
++                while self.pc < b.last { self.step()?; }
++                if control {
++                    // a callx may enter at the control instruction itself: it has to run into the charge, too
++                    if b.last != b.start { let at = self.offset_in_text_section as u32; self.result.pc_section_mut()[b.last] = at; }
++                    self.emit_block_charge(&b);
++                }
++                self.step()?;
++                if !control { self.emit_block_charge(&b); }
++                let last = ebpf::get_insn_unchecked(self.program, b.last).opc;
++                if self.pc >= self.mid.len() && last != ebpf::JA && last != ebpf::EXIT {
++                    // runs off the end of the program; blocks may be laid out in any order
++                    self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, 0));
++                    self.emit_set_exception_kind(EbpfError::ExecutionOverrun);
++                    self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_THROW_EXCEPTION, 5)));
++                }
++            } else {
++                self.emit_block_charge(&b);
++                while self.pc <= b.last { self.step()?; }
++            }
++            if let Some(f) = b.fall {
++                if let (Some(c), true) = (self.cover, b.jcc) {
++                    self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, &c.fall[i] as *const u64 as i64));
++                    self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_SCRATCH, 1, Some(X86IndirectAccess::Offset(0))));
++                }
++                if self.next_pc != f && !(b.jcc && b.taken == Some(self.next_pc) && self.cover.is_none()) { self.fast_jump(None, f, b.last); }
++            }
++        }
++        Ok(())
++    }
++
++    fn fast_jump(&mut self, op: Option<u8>, target: usize, from: usize) {
++        if self.old_end != 0 {
++            let (a, b) = (self.old_pcs[target] as i64, self.old_pcs[from] as i64);
++            if (a - b).abs() < 60 {
++                self.emit::<u8>(match op { Some(o) => 0x70 | (o & 15), None => 0xeb });
++                self.emit::<u8>(0);
++                self.short.push((self.offset_in_text_section, target));
++                return;
++            }
++        }
++        match op {
++            Some(o) => { let r = self.relative_to_target_pc(target, 6); self.emit_ins(X86Instruction::conditional_jump_immediate(o, r)); }
++            None => { let r = self.relative_to_target_pc(target, 5); self.emit_ins(X86Instruction::jump_immediate(r)); }
++        }
++    }
++
++    fn fast_branch(&mut self, op: u8, target: usize) {
++        if self.cover.is_none() && target == self.next_pc && self.pc + 1 != target && self.pc + 1 < self.program.len() / 8 {
++            self.fast_jump(Some(op ^ 1), self.pc + 1, self.pc);
++        } else {
++            self.fast_jump(Some(op), target, self.pc);
++        }
++    }
++
++    fn fast_field(&self, area: usize, f: usize) -> X86IndirectAccess {
++        X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::Fast) + (area * 80 + f * 8) as i32)
++    }
++
++    fn fast_mem(&mut self, base: u8, off: i64, len: u64, dst: Option<X86Register>, value: &Option<Value>) {
++        let size = match len { 1 => OperandSize::S8, 2 => OperandSize::S16, 4 => OperandSize::S32, _ => OperandSize::S64 };
++        let k = len.trailing_zeros() as usize;
++        let (src, imm) = match value { Some(Value::Register(r)) => (Some(*r), 0), Some(Value::Constant64(c, _)) => (None, *c), _ => (None, 0) };
++        let b = REGISTER_MAP[base as usize];
++        let load = dst.is_some();
++        let lea = X86Instruction::lea(OperandSize::S64, b, REGISTER_SCRATCH, Some(if b as u8 & 7 == 4 { X86IndirectAccess::OffsetIndexShift(off as i32, RSP, 0) } else { X86IndirectAccess::Offset(off as i32) }));
++        if let Some(c) = self.cover {
++            self.emit_ins(lea);
++            self.emit_ins(X86Instruction::push(RAX, None));
++            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0xc1, 5, REGISTER_SCRATCH, 32, None));
++            self.emit_ins(X86Instruction::load_immediate(RAX, &c.area[self.pc] as *const u8 as i64));
++            self.emit_ins(X86Instruction::store(OperandSize::S8, REGISTER_SCRATCH, RAX, X86IndirectAccess::Offset(0)));
++            self.emit_ins(X86Instruction::pop(RAX));
++        }
++        let access = |jit: &mut Self, reg: X86Register, ind: X86IndirectAccess| match (dst, src) {
++            (Some(d), _) => jit.emit_ins(X86Instruction::load(size, reg, d, ind)),
++            (_, Some(r)) => jit.emit_ins(X86Instruction::store(size, r, reg, ind)),
++            _ => jit.emit_ins(X86Instruction::store_immediate(size, reg, ind, imm)),
++        };
++        let dynamic = self.pgo.is_none() && !crate::prof::opt(crate::prof::COVER);
++        if base == 10 && off >= -4096 && off + len as i64 <= 0 {
++            if dynamic {
++                self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_SCRATCH, self.fast_field(6, 0)));
++                access(self, REGISTER_SCRATCH, X86IndirectAccess::OffsetIndexShift(off as i32, REGISTER_MAP[10], 0));
++                return;
++            }
++            access(self, RBP, X86IndirectAccess::OffsetIndexShift(off as i32, REGISTER_MAP[10], 0));
++            return;
++        }
++        let area = self.pgo.as_ref().map_or(0, |p| p.area[self.pc] as usize);
++        let area = if (1..5).contains(&area) { area } else { 4 };
++        if off == 0 { self.emit_ins(X86Instruction::mov(OperandSize::S64, b, REGISTER_SCRATCH)); } else { self.emit_ins(lea); }
++        if dynamic {
++            let f = |s: &Self, k: usize| X86IndirectAccess::OffsetIndexShift(s.slot_in_vm(RuntimeEnvironmentSlot::Fast) + 8 * k as i32, RBP, 0);
++            self.emit_ins(X86Instruction::mov(OperandSize::S64, REGISTER_SCRATCH, RBP));
++            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0xc1, 5, RBP, 32, None));
++            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S32, 0x81, 4, RBP, 7, None));
++            for b in [0x6bu8, 0xed, 80] { self.emit::<u8>(b); }
++            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(f(self, 0))));
++            self.emit_ins(X86Instruction::cmp_load(REGISTER_SCRATCH, REGISTER_PTR_TO_VM, f(self, 2 + k + if load { 0 } else { 4 })));
++            self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, 0));
++            let at = self.last_ins_end;
++            self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_SCRATCH, f(self, 1)));
++            access(self, REGISTER_SCRATCH, X86IndirectAccess::OffsetIndexShift(off as i32, b, 0));
++            let mpc = self.mpc();
++            self.stubs.push(Stub::FastMiss { at, back: self.offset_in_text_section, load, size: len, dst, src, imm, mpc, area: 9 });
++            return;
++        }
++        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(self.fast_field(area, 0))));
++        self.emit_ins(X86Instruction::cmp_load(REGISTER_SCRATCH, REGISTER_PTR_TO_VM, self.fast_field(area, 2 + k + if load { 0 } else { 4 })));
++        self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, 0));
++        let at = self.last_ins_end;
++        self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_SCRATCH, self.fast_field(area, 1)));
++        access(self, REGISTER_SCRATCH, X86IndirectAccess::OffsetIndexShift(off as i32, b, 0));
++        let mpc = self.mpc();
++        self.stubs.push(Stub::FastMiss { at, back: self.offset_in_text_section, load, size: len, dst, src, imm, mpc, area });
++    }
++
++    fn emit_area_subroutines(&mut self) {
++        self.entry = self.offset_in_text_section;
++        let t = self.executable.get_entrypoint_instruction_offset();
++        self.emit_ins(X86Instruction::push(REGISTER_SCRATCH, None));
++        if self.exact { self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, 0)); }
++        let r = self.relative_to_target_pc(t, 5);
++        self.emit_ins(X86Instruction::call_immediate(r));
++        self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_EXIT, 5)));
++        // in: r11 guest address; out: carry clear and r11 host address, or carry set and r11 unchanged
++        for i in 0..8usize {
++            self.set_anchor(ANCHOR_AREA + i);
++            let f = |s: &Self, k: i32| X86IndirectAccess::OffsetIndexShift(s.slot_in_vm(RuntimeEnvironmentSlot::Fast) + 8 * k, RBP, 0);
++            self.emit_ins(X86Instruction::push(RBP, None));
++            self.emit_ins(X86Instruction::mov(OperandSize::S64, REGISTER_SCRATCH, RBP));
++            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0xc1, 5, RBP, 32, None));
++            self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S64, RBP, 4, None));
++            self.emit_ins(X86Instruction::conditional_jump_immediate(0x87, 0));
++            let far = self.last_ins_end;
++            for b in [0x6bu8, 0xed, 80] { self.emit::<u8>(b); } // imul ebp, ebp, 80
++            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(f(self, 0))));
++            self.emit_ins(X86Instruction::cmp_load(REGISTER_SCRATCH, REGISTER_PTR_TO_VM, f(self, 2 + i as i32)));
++            self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, 0));
++            let miss = self.last_ins_end;
++            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(f(self, 0))));
++            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(f(self, 1))));
++            self.emit_ins(X86Instruction::pop(RBP));
++            self.emit::<u8>(0xf8);
++            self.emit_ins(X86Instruction::return_near());
++            self.patch_rel(miss);
++            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(f(self, 0))));
++            self.patch_rel(far);
++            self.emit_ins(X86Instruction::pop(RBP));
++            self.emit::<u8>(0xf9);
++            self.emit_ins(X86Instruction::return_near());
++        }
++    }
++
++    /// Compiles the given executable, consuming the compiler
++    pub fn compile(mut self) -> Result<JitProgram, EbpfError> {
++        let v = self.executable.get_sbpf_version();
++        let wide = self.stack_direct && crate::prof::opt(crate::prof::BLOCKM) && (v == crate::program::SBPFVersion::V0 || v == crate::program::SBPFVersion::V3 && crate::prof::shape(crate::prof::S_V3));
++        if wide && self.config.max_call_depth >= 1 && crate::prof::shape(crate::prof::S_G2) { return self.g2_compile(); }
++        if wide && self.config.max_call_depth >= 1 && crate::prof::shape(crate::prof::S_GEN) { return self.shape_compile(); }
++        if wide && self.config.max_call_depth == 64 {
++            self.fast = true;
++            self.find_blocks();
++            let key = crate::prof::key(self.program);
++            if crate::prof::opt(crate::prof::COVER) {
++                let c: &'static crate::prof::Cover = Box::leak(Box::new(crate::prof::Cover { starts: self.blocks.iter().map(|b| b.start as u32).collect(), cnt: vec![0; self.blocks.len()], fall: vec![0; self.blocks.len()], area: vec![0; self.program.len() / 8] }));
++                crate::prof::COV.lock().unwrap().push((key, c));
++                self.cover = Some(c);
++            }
++            self.pgo = crate::prof::PGO.lock().unwrap().get(&key).cloned();
++        }
++        // Randomized padding at the start before random intervals begin
++        if self.config.noop_instruction_rate != 0 && !crate::prof::opt(crate::prof::NONOOP) {
++            for _ in 0..self.diversification_rng.gen_range(0..MAX_START_PADDING_LENGTH) {
++                // X86Instruction::noop().emit(self)?;
++                self.emit::<u8>(0x90);
++            }
++        }
++
++        let begin = self.offset_in_text_section;
++        self.emit_subroutines();
++        if crate::prof::opt(crate::prof::TLB) { self.emit_tlb_subroutines(); }
++        if self.fast { self.emit_area_subroutines(); }
++        let mut first = self.offset_in_text_section;
++        if self.fast && crate::prof::opt(crate::prof::SHORTJ) && self.cover.is_none() {
++            // first pass only to learn the distances
++            self.fast_driver()?;
++            self.old_pcs = self.result.pc_section().to_vec();
++            self.old_end = self.offset_in_text_section;
++            self.result.pc_section_mut().fill(0);
++            self.offset_in_text_section = begin;
++            self.stubs.clear();
++            self.short.clear();
++            self.text_section_jumps.clear();
++            self.emit_subroutines();
++            if crate::prof::opt(crate::prof::TLB) { self.emit_tlb_subroutines(); }
++            self.emit_area_subroutines();
++            first = self.offset_in_text_section;
++        }
++
++        if self.fast { self.fast_driver()?; } else { while self.pc * ebpf::INSN_SIZE < self.program.len() { self.step()?; } }
++        self.pc = self.program.len() / ebpf::INSN_SIZE;
++        let tail = self.offset_in_text_section;
+         // Bumper in case there was no final exit
+         if self.offset_in_text_section + MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION * 2 >= self.result.text_section().len() {
+             return Err(EbpfError::ExhaustedTextSegment(self.pc));
+         }
++        if self.fast { self.after.push(0); self.after[self.pc] = 0; }
+         self.emit_validate_and_profile_instruction_count(self.pc + 1);
+-        self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64)); // Save pc
++        self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.mpc())); // Save pc
+         self.emit_set_exception_kind(EbpfError::ExecutionOverrun);
+         self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_THROW_EXCEPTION, 5)));
+ 
++        unsafe { crate::prof::SIZES[0] += (self.offset_in_text_section - first) as u64; crate::prof::SIZES[4] += self.program.len() as u64 / 8; }
++        self.emit_stubs();
++        unsafe { crate::prof::SIZES[3] += self.offset_in_text_section as u64; }
+         self.resolve_jumps();
+-        self.result.seal(self.offset_in_text_section)
++        for (at, target) in std::mem::take(&mut self.short) {
++            let d = (self.result.pc_section()[target] & 0x7fffffff) as i64 - at as i64;
++            assert!((-128..128).contains(&d), "short jump");
++            self.result.text_section_mut()[at - 1] = d as i8 as u8;
++        }
++        if unsafe { crate::prof::PROF } {
++            let base = self.result.text_section().as_ptr() as usize;
++            crate::prof::MAPS.lock().unwrap().push(crate::prof::Map {
++                base, len: self.offset_in_text_section, first, tail,
++                anchors: self.anchors.iter().map(|a| if a.is_null() { 0 } else { *a as usize - base }).collect(),
++                pcs: self.result.pc_section().to_vec(),
++                ops: self.program.chunks_exact(8).map(|c| std::convert::TryInto::try_into(c).unwrap()).collect(),
++            });
++        }
++        let (hot, fast, fix, entry) = (self.hot, self.fast, self.abs_fix, self.entry);
++        let mid = std::mem::take(&mut self.mid); // the heap buffer stays where it is
++        let mut p = self.result.seal(self.offset_in_text_section)?;
++        p.hot = hot;
++        p.fast = fast;
++        p.entry = entry;
++        p.mid = mid;
++        if crate::prof::opt(crate::prof::HUGE) {
++            let b = crate::prof::arena(p.text_section());
++            unsafe { ptr::write_unaligned(b.add(fix - 8).cast::<u64>(), b as u64); }
++            for m in crate::prof::MAPS.lock().unwrap().iter_mut() { if m.base == p.base as usize { m.base = b as usize; } }
++            p.base = b;
++        }
++        Ok(p)
+     }
+ 
+     /// Some user provided constants can skip sanitization, returns `false` for those
+     pub fn should_sanitize_constant(&self, value: i64) -> bool {
+-        if !self.config.sanitize_user_provided_values {
++        if !self.config.sanitize_user_provided_values || crate::prof::opt(crate::prof::NOBLIND) {
+             return false;
+         }
+ 
+@@ -868,6 +1304,7 @@
+     #[inline(always)]
+     pub fn emit_ins(&mut self, instruction: X86Instruction) {
+         instruction.emit(self);
++        self.last_ins_end = self.offset_in_text_section;
+         if self.next_noop_insertion == 0 {
+             self.next_noop_insertion = self.noop_range.sample(&mut self.diversification_rng);
+             // X86Instruction::noop().emit(self)?;
+@@ -935,7 +1372,19 @@
+ 
+     /// Emits a instruction meter check (without any updates thereof)
+     pub fn emit_validate_instruction_count(&mut self, pc: Option<usize>) {
+-        // Update `MACHINE_CODE_PER_INSTRUCTION_METER_CHECKPOINT` if you change the code generation here
++        if self.fast {
++            if pc.is_none() {
++                self.emit_ins(X86Instruction::cmp(OperandSize::S64, REGISTER_SCRATCH, REGISTER_INSTRUCTION_METER, None));
++                self.emit_ins(X86Instruction::conditional_jump_immediate(0x8e, self.relative_to_anchor(ANCHOR_THROW_EXCEEDED_MAX_INSTRUCTIONS, 6)));
++            }
++            return;
++        }
++        if let (Some(pc), true) = (pc, crate::prof::opt(crate::prof::METER)) {
++            self.last_instruction_meter_validation_pc = pc;
++            self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S64, REGISTER_INSTRUCTION_METER, pc as i64, None));
++            self.emit_ins(X86Instruction::conditional_jump_immediate(0x86, self.relative_to_anchor(ANCHOR_THROW_EXCEEDED_MAX_INSTRUCTIONS, 6)));
++            return;
++        }
+         if let Some(pc) = pc {
+             self.last_instruction_meter_validation_pc = pc;
+             self.emit_sanitized_load_immediate(REGISTER_SCRATCH, pc as i64);
+@@ -947,11 +1396,13 @@
+ 
+     /// Charges the instruction meter (without any check thereof)
+     pub fn emit_profile_instruction_count(&mut self, target_pc: usize) {
++        if self.fast { return; }
+         self.emit_sanitized_alu(OperandSize::S64, 0x01, 0, REGISTER_INSTRUCTION_METER, target_pc as i64 - self.pc as i64 - 1); // instruction_meter += target_pc - (self.pc + 1);
+     }
+ 
+     /// Refunds the instruction meter (without any check thereof)
+     pub fn emit_undo_profile_instruction_count(&mut self, target_pc: usize) {
++        if self.fast { return; }
+         self.emit_sanitized_alu(OperandSize::S64, 0x01, 0, REGISTER_INSTRUCTION_METER, self.pc as i64 + 1 - target_pc as i64); // instruction_meter += (self.pc + 1) - target_pc;
+     }
+ 
+@@ -961,6 +1412,206 @@
+         self.emit_profile_instruction_count(target_pc);
+     }
+ 
++    fn branch_meter(&mut self, target_pc: usize) -> bool {
++        if self.fast { return true; }
++        if crate::prof::opt(crate::prof::METER) && target_pc > self.pc {
++            self.emit_validate_instruction_count(Some(self.pc));
++            return true;
++        }
++        self.emit_validate_and_profile_instruction_count(target_pc);
++        false
++    }
++
++    fn tlb_field(&self, slot: usize, field: usize) -> X86IndirectAccess {
++        X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::Tlb) + (slot * std::mem::size_of::<crate::vm::TlbSlot>() + field * 8) as i32)
++    }
++
++    /// inline translation; false = use the stock path
++    fn emit_mem_fast(&mut self, base: u8, off: i64, len: u64, dst: Option<X86Register>, value: &Option<Value>) -> bool {
++        let size = match len { 1 => OperandSize::S8, 2 => OperandSize::S16, 4 => OperandSize::S32, _ => OperandSize::S64 };
++        if self.sh.is_some() { self.shape_mem(base, off, len, dst, value); return true; }
++        if self.fast { self.fast_mem(base, off, len, dst, value); return true; }
++        let k = len.trailing_zeros() as usize;
++        let access = |jit: &mut Self, reg: X86Register, ind: X86IndirectAccess| {
++            match (dst, value) {
++                (Some(dst), _) => jit.emit_ins(X86Instruction::load(size, reg, dst, ind)),
++                (None, Some(Value::Register(src))) => jit.emit_ins(X86Instruction::store(size, *src, reg, ind)),
++                (None, Some(Value::Constant64(c, _))) => jit.emit_ins(X86Instruction::store_immediate(size, reg, ind, *c)),
++                _ => unreachable!(),
++            }
++        };
++        if self.stack_direct && base == 10 && off >= -4096 && off + len as i64 <= 0 {
++            if crate::prof::opt(crate::prof::KIND) {
++                self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_SCRATCH, X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::StackDelta))));
++                access(self, REGISTER_SCRATCH, X86IndirectAccess::OffsetIndexShift(off as i32, REGISTER_MAP[10], 0));
++                return true;
++            }
++            access(self, RBP, X86IndirectAccess::OffsetIndexShift(off as i32, REGISTER_MAP[10], 0));
++            return true;
++        }
++        if !crate::prof::opt(crate::prof::TLB) { return false; }
++        let load = dst.is_some();
++        let slot = if crate::prof::opt(crate::prof::TLBPC) { (self.pc & 15) + if load { 0 } else { 16 } } else { base as usize + if load { 0 } else { 11 } };
++        let retry = self.offset_in_text_section;
++        self.emit_ins(X86Instruction::lea(OperandSize::S64, REGISTER_MAP[base as usize], REGISTER_SCRATCH, Some(if REGISTER_MAP[base as usize] as u8 & 7 == 4 { X86IndirectAccess::OffsetIndexShift(off as i32, RSP, 0) } else { X86IndirectAccess::Offset(off as i32) })));
++        if crate::prof::opt(crate::prof::KIND) {
++            let field = |f: i32| X86IndirectAccess::OffsetIndexShift(self.slot_in_vm(RuntimeEnvironmentSlot::Tlb2) + if load { 0 } else { 512 } + 8 * f, RBP, 0);
++            let (f_lo, f_host, f_lim) = (field(0), field(1), field(2 + k as i32));
++            self.emit_ins(X86Instruction::mov(OperandSize::S64, REGISTER_SCRATCH, RBP));
++            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0xc1, 5, RBP, 26, None));
++            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S32, 0x81, 4, RBP, 0x1c0, None));
++            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(f_lo)));
++            self.emit_ins(X86Instruction::cmp_load(REGISTER_SCRATCH, REGISTER_PTR_TO_VM, f_lim));
++            self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, 0));
++            let at = self.last_ins_end;
++            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(f_host)));
++            access(self, REGISTER_SCRATCH, X86IndirectAccess::Offset(0));
++            let (reg, imm) = match (dst, value) { (Some(d), _) => (Some(d), 0), (_, Some(Value::Register(r))) => (Some(*r), 0), (_, Some(Value::Constant64(c, _))) => (None, *c), _ => unreachable!() };
++            self.stubs.push(Stub::Miss { at, back: self.offset_in_text_section, retry, load, size: len, reg, imm, pc: self.pc, slot: 31 });
++            return true;
++        }
++        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(self.tlb_field(slot, 0))));
++        self.emit_ins(X86Instruction::cmp_load(REGISTER_SCRATCH, REGISTER_PTR_TO_VM, self.tlb_field(slot, 2 + k)));
++        self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, 0));
++        let at = self.last_ins_end;
++        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(self.tlb_field(slot, 1))));
++        access(self, REGISTER_SCRATCH, X86IndirectAccess::Offset(0));
++        let (reg, imm) = match (dst, value) {
++            (Some(d), _) => (Some(d), 0),
++            (_, Some(Value::Register(r))) => (Some(*r), 0),
++            (_, Some(Value::Constant64(c, _))) => (None, *c),
++            _ => unreachable!(),
++        };
++        self.stubs.push(Stub::Miss { at, back: self.offset_in_text_section, retry, load, size: len, reg, imm, pc: self.pc, slot });
++        true
++    }
++
++    fn emit_max_fp(&mut self) {
++        if !crate::prof::opt(crate::prof::LAZYZERO) && !crate::setup::on(crate::setup::LAZY_STACK) { return; }
++        let f = X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::MaxFp));
++        self.emit_ins(X86Instruction::cmp_load(REGISTER_MAP[FRAME_PTR_REG], REGISTER_PTR_TO_VM, f));
++        self.emit_ins(X86Instruction::conditional_jump_immediate(0x86, 0));
++        let at = self.last_ins_end;
++        self.emit_ins(X86Instruction::store(OperandSize::S64, REGISTER_MAP[FRAME_PTR_REG], REGISTER_PTR_TO_VM, f));
++        self.patch_rel(at);
++    }
++
++    fn patch_rel(&mut self, at: usize) {
++        let rel = (self.offset_in_text_section as i64 - at as i64) as i32;
++        self.result.text_section_mut()[at - 4..at].copy_from_slice(&rel.to_le_bytes());
++    }
++
++    fn emit_stubs(&mut self) {
++        for stub in std::mem::take(&mut self.stubs) {
++            match stub {
++                Stub::Frame { at, back } => {
++                    self.patch_rel(at);
++                    self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, -1));
++                    self.emit_ins(X86Instruction::cmp_load(REGISTER_MAP[FRAME_PTR_REG], REGISTER_PTR_TO_VM, self.fast_field(5, 1)));
++                    self.emit_ins(X86Instruction::conditional_jump_immediate(0x87, self.relative_to_anchor(ANCHOR_CALL_DEPTH_EXCEEDED, 6)));
++                    self.emit_ins(X86Instruction::store(OperandSize::S64, REGISTER_MAP[FRAME_PTR_REG], REGISTER_PTR_TO_VM, self.fast_field(5, 0)));
++                    let rel = back as i64 - (self.offset_in_text_section as i64 + 5);
++                    self.emit_ins(X86Instruction::jump_immediate(rel as i32));
++                }
++                Stub::FastMiss { at, back, load, size, dst, src, imm, mpc, area } => {
++                    self.patch_rel(at);
++                    let k = size.trailing_zeros() as usize;
++                    let ind = if area == 9 { X86IndirectAccess::OffsetIndexShift(self.slot_in_vm(RuntimeEnvironmentSlot::Fast), RBP, 0) } else { self.fast_field(area, 0) };
++                    self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(ind)));
++                    if area != 9 {
++                    self.emit_ins(X86Instruction::call_immediate(self.relative_to_anchor(ANCHOR_AREA + k + if load { 0 } else { 4 }, 5)));
++                    self.emit_ins(X86Instruction::conditional_jump_immediate(0x82, 0));
++                    let slow = self.last_ins_end;
++                    let sz = match size { 1 => OperandSize::S8, 2 => OperandSize::S16, 4 => OperandSize::S32, _ => OperandSize::S64 };
++                    match (dst, src) {
++                        (Some(d), _) => self.emit_ins(X86Instruction::load(sz, REGISTER_SCRATCH, d, X86IndirectAccess::Offset(0))),
++                        (_, Some(r)) => self.emit_ins(X86Instruction::store(sz, r, REGISTER_SCRATCH, X86IndirectAccess::Offset(0))),
++                        _ => self.emit_ins(X86Instruction::store_immediate(sz, REGISTER_SCRATCH, X86IndirectAccess::Offset(0), imm)),
++                    }
++                    let rel = back as i64 - (self.offset_in_text_section as i64 + 5);
++                    self.emit_ins(X86Instruction::jump_immediate(rel as i32));
++                    self.patch_rel(slow);
++                    }
++                    if !load {
++                        let v = X86IndirectAccess::OffsetIndexShift(-24, RSP, 0);
++                        match src {
++                            Some(r) => self.emit_ins(X86Instruction::store(OperandSize::S64, r, RSP, v)),
++                            None => self.emit_ins(X86Instruction::store_immediate(OperandSize::S64, RSP, v, imm)),
++                        }
++                    }
++                    self.emit_ins(X86Instruction::store_immediate(OperandSize::S64, RSP, X86IndirectAccess::OffsetIndexShift(-16, RSP, 0), mpc));
++                    self.emit_ins(X86Instruction::store_immediate(OperandSize::S64, RSP, X86IndirectAccess::OffsetIndexShift(-32, RSP, 0), 31));
++                    self.emit_ins(X86Instruction::call_immediate(self.relative_to_anchor(ANCHOR_TLB + k + if load { 0 } else { 4 }, 5)));
++                    if load { self.emit_ins(X86Instruction::mov(OperandSize::S64, REGISTER_SCRATCH, dst.unwrap())); }
++                    let rel = back as i64 - (self.offset_in_text_section as i64 + 5);
++                    self.emit_ins(X86Instruction::jump_immediate(rel as i32));
++                }
++                Stub::Miss { at, back, retry, load, size, reg, imm, pc, slot } => {
++                    self.patch_rel(at);
++                    let l2 = self.slot_in_vm(RuntimeEnvironmentSlot::Tlb2) + if load { 0 } else { 512 };
++                    if crate::prof::opt(crate::prof::KIND) {
++                        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(X86IndirectAccess::OffsetIndexShift(l2, RBP, 0))));
++                    } else {
++                        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(self.tlb_field(slot, 0))));
++                    }
++                    if crate::prof::opt(crate::prof::L2) && !crate::prof::opt(crate::prof::KIND) {
++                        let save = X86IndirectAccess::OffsetIndexShift(-8, RSP, 0);
++                        self.emit_ins(X86Instruction::store(OperandSize::S64, RBP, RSP, save));
++                        self.emit_ins(X86Instruction::mov(OperandSize::S64, REGISTER_SCRATCH, RBP));
++                        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0xc1, 5, RBP, 26, None));
++                        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S32, 0x81, 4, RBP, 0x1c0, None));
++                        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(X86IndirectAccess::OffsetIndexShift(l2, RBP, 0))));
++                        self.emit_ins(X86Instruction::cmp_load(REGISTER_SCRATCH, REGISTER_PTR_TO_VM, X86IndirectAccess::OffsetIndexShift(l2 + 16 + 8 * size.trailing_zeros() as i32, RBP, 0)));
++                        self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, 0));
++                        let slow = self.last_ins_end;
++                        // copy the 48 byte slot: movups xmm0-2,[rdi+rbp+l2+..]; movups [rdi+tlb..],xmm0-2
++                        let l1 = match self.tlb_field(slot, 0) { X86IndirectAccess::Offset(o) => o, _ => unreachable!() };
++                        for i in 0..3u8 {
++                            for b in [0x0f, 0x10, 0x84 | i << 3, 0x2f] { self.emit::<u8>(b); }
++                            self.emit::<i32>(l2 + 16 * i as i32);
++                        }
++                        for i in 0..3u8 {
++                            for b in [0x0f, 0x11, 0x87 | i << 3] { self.emit::<u8>(b); }
++                            self.emit::<i32>(l1 + 16 * i as i32);
++                        }
++                        self.emit_ins(X86Instruction::load(OperandSize::S64, RSP, RBP, save));
++                        let rel = retry as i64 - (self.offset_in_text_section as i64 + 5);
++                        self.emit_ins(X86Instruction::jump_immediate(rel as i32));
++                        self.patch_rel(slow);
++                        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(X86IndirectAccess::OffsetIndexShift(l2, RBP, 0))));
++                        self.emit_ins(X86Instruction::load(OperandSize::S64, RSP, RBP, save));
++                    }
++                    if !load {
++                        let v = X86IndirectAccess::OffsetIndexShift(-24, RSP, 0);
++                        match reg {
++                            Some(r) => self.emit_ins(X86Instruction::store(OperandSize::S64, r, RSP, v)),
++                            None => self.emit_ins(X86Instruction::store_immediate(OperandSize::S64, RSP, v, imm)),
++                        }
++                    }
++                    self.emit_ins(X86Instruction::store_immediate(OperandSize::S64, RSP, X86IndirectAccess::OffsetIndexShift(-16, RSP, 0), pc as i64));
++                    self.emit_ins(X86Instruction::store_immediate(OperandSize::S64, RSP, X86IndirectAccess::OffsetIndexShift(-32, RSP, 0),
++                        if crate::prof::opt(crate::prof::TRACE) { pc as i64 | (slot as i64 % 11) << 20 | (!load as i64) << 24 | (size.trailing_zeros() as i64) << 25 } else { slot as i64 }));
++                    let anchor = ANCHOR_TLB + if load { 0 } else { 4 } + size.trailing_zeros() as usize;
++                    self.emit_ins(X86Instruction::call_immediate(self.relative_to_anchor(anchor, 5)));
++                    if load { self.emit_ins(X86Instruction::mov(OperandSize::S64, REGISTER_SCRATCH, reg.unwrap())); }
++                    let rel = back as i64 - (self.offset_in_text_section as i64 + 5);
++                    self.emit_ins(X86Instruction::jump_immediate(rel as i32));
++                }
++                Stub::Taken { at, delta, target_pc } => {
++                    self.patch_rel(at);
++                    if delta != 0 { self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_INSTRUCTION_METER, delta, None)); }
++                    let off = self.relative_to_target_pc(target_pc, 5);
++                    self.emit_ins(X86Instruction::jump_immediate(off));
++                }
++                Stub::Depth { at, pc } => {
++                    self.patch_rel(at);
++                    self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, pc as i64));
++                    self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_CALL_DEPTH_EXCEEDED, 5)));
++                }
++            }
++        }
++    }
++
+     /// Hands over the instruction meter to the VM
+     ///
+     /// with self-pc in REGISTER_SCRATCH.
+@@ -1132,8 +1783,50 @@
+ 
+     /// Calls an internal function within the same program
+     pub fn emit_internal_call(&mut self, dst: Value) {
++        if let (Value::Constant64(target_pc, _), true) = (&dst, self.fast) {
++            let target_pc = *target_pc as usize;
++            for reg in REGISTER_MAP.iter().skip(FIRST_SCRATCH_REG).take(SCRATCH_REGS) { self.emit_ins(X86Instruction::push(*reg, None)); }
++            self.emit_ins(X86Instruction::push(REGISTER_MAP[FRAME_PTR_REG], None));
++            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_MAP[FRAME_PTR_REG], 4096, None));
++            self.emit_ins(X86Instruction::cmp_load(REGISTER_MAP[FRAME_PTR_REG], REGISTER_PTR_TO_VM, self.fast_field(5, 0)));
++            self.emit_ins(X86Instruction::conditional_jump_immediate(0x87, 0));
++            let at = self.last_ins_end;
++            self.stubs.push(Stub::Frame { at, back: self.offset_in_text_section });
++            if self.exact && self.half.get(target_pc) == Some(&true) { self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, 0)); }
++            let jump_offset = self.relative_to_target_pc(target_pc, 5);
++            self.emit_ins(X86Instruction::call_immediate(jump_offset));
++            self.emit_ins(X86Instruction::pop(REGISTER_MAP[FRAME_PTR_REG]));
++            for reg in REGISTER_MAP.iter().skip(FIRST_SCRATCH_REG).take(SCRATCH_REGS).rev() { self.emit_ins(X86Instruction::pop(*reg)); }
++            return;
++        }
++        if let (Value::Constant64(target_pc, _), true) = (&dst, crate::prof::opt(crate::prof::CALLS)) {
++            let target_pc = *target_pc as usize;
++            let depth = X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::CallDepth));
++            self.emit_validate_instruction_count(Some(self.pc));
++            self.last_instruction_meter_validation_pc = self.pc;
++            self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S32, REGISTER_PTR_TO_VM, self.config.max_call_depth as i64 - 1, Some(depth)));
++            self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, 0));
++            let at = self.last_ins_end;
++            self.stubs.push(Stub::Depth { at, pc: self.pc });
++            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_PTR_TO_VM, 1, Some(depth)));
++            for reg in REGISTER_MAP.iter().skip(FIRST_SCRATCH_REG).take(SCRATCH_REGS) { self.emit_ins(X86Instruction::push(*reg, None)); }
++            self.emit_ins(X86Instruction::push(REGISTER_MAP[FRAME_PTR_REG], None));
++            if !self.executable.get_sbpf_version().manual_stack_frame_bump() {
++                let n = if self.executable.get_sbpf_version().stack_frame_gaps() && self.config.enable_stack_frame_gaps { 2 } else { 1 };
++                self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_MAP[FRAME_PTR_REG], self.config.stack_frame_size as i64 * n, None));
++            }
++            self.emit_max_fp();
++            self.emit_profile_instruction_count(target_pc);
++            self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, target_pc as i64));
++            let jump_offset = self.relative_to_target_pc(target_pc, 5);
++            self.emit_ins(X86Instruction::call_immediate(jump_offset));
++            self.emit_undo_profile_instruction_count(0);
++            self.emit_ins(X86Instruction::pop(REGISTER_MAP[FRAME_PTR_REG]));
++            for reg in REGISTER_MAP.iter().skip(FIRST_SCRATCH_REG).take(SCRATCH_REGS).rev() { self.emit_ins(X86Instruction::pop(*reg)); }
++            return;
++        }
+         // Store PC in case the bounds check fails
+-        self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64));
++        self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.mpc()));
+         self.last_instruction_meter_validation_pc = self.pc;
+         self.emit_ins(X86Instruction::call_immediate(self.relative_to_anchor(ANCHOR_INTERNAL_FUNCTION_CALL_PROLOGUE, 5)));
+ 
+@@ -1176,7 +1869,7 @@
+     pub fn emit_external_call(&mut self, function: BuiltinFunction<C>) {
+         self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, function as usize as i64));
+         self.emit_ins(X86Instruction::push(REGISTER_SCRATCH, None));
+-        self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64)); // Save pc
++        self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.mpc())); // Save pc
+         self.emit_ins(X86Instruction::call_immediate(self.relative_to_anchor(ANCHOR_EXTERNAL_FUNCTION_CALL, 5)));
+         self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, 8, None)); // RSP += 8;
+     }
+@@ -1231,12 +1924,19 @@
+ 
+     /// Helper for conditional branch instructions without an immediate value
+     pub fn emit_conditional_branch_reg(&mut self, size: OperandSize, op: u8, bitwise: bool, first_operand: X86Register, second_operand: X86Register, target_pc: usize) {
+-        self.emit_validate_and_profile_instruction_count(target_pc);
++        let fwd = self.branch_meter(target_pc);
+         if bitwise { // Logical
+             self.emit_ins(X86Instruction::test(size, first_operand, second_operand, None));
+         } else { // Arithmetic
+             self.emit_ins(X86Instruction::cmp(size, first_operand, second_operand, None));
+         }
++        if self.fast { self.fast_branch(op, target_pc); return; }
++        if fwd {
++            self.emit_ins(X86Instruction::conditional_jump_immediate(op, 0));
++            let at = self.last_ins_end;
++            self.stubs.push(Stub::Taken { at, delta: target_pc as i64 - self.pc as i64 - 1, target_pc });
++            return;
++        }
+         let jump_offset = self.relative_to_target_pc(target_pc, 6);
+         self.emit_ins(X86Instruction::conditional_jump_immediate(op, jump_offset));
+         self.emit_undo_profile_instruction_count(target_pc);
+@@ -1244,7 +1944,7 @@
+ 
+     /// Helper for conditional branch instructions with an immediate value
+     pub fn emit_conditional_branch_imm(&mut self, size: OperandSize, op: u8, bitwise: bool, immediate: i64, second_operand: X86Register, target_pc: usize) {
+-        self.emit_validate_and_profile_instruction_count(target_pc);
++        let fwd = self.branch_meter(target_pc);
+         if self.should_sanitize_constant(immediate) {
+             self.emit_sanitized_load_immediate(REGISTER_SCRATCH, immediate);
+             if bitwise { // Logical
+@@ -1257,6 +1957,13 @@
+         } else { // Arithmetic
+             self.emit_ins(X86Instruction::cmp_immediate(size, second_operand, immediate, None));
+         }
++        if self.fast { self.fast_branch(op, target_pc); return; }
++        if fwd {
++            self.emit_ins(X86Instruction::conditional_jump_immediate(op, 0));
++            let at = self.last_ins_end;
++            self.stubs.push(Stub::Taken { at, delta: target_pc as i64 - self.pc as i64 - 1, target_pc });
++            return;
++        }
+         let jump_offset = self.relative_to_target_pc(target_pc, 6);
+         self.emit_ins(X86Instruction::conditional_jump_immediate(op, jump_offset));
+         self.emit_undo_profile_instruction_count(target_pc);
+@@ -1268,6 +1975,7 @@
+             self.emit_ins(X86Instruction::alu_immediate(size, 0xc1, opcode_extension, destination, immediate, None));
+             return;
+         }
++        if self.sh.is_some() { self.shape_shift(size, opcode_extension, source, destination); return; }
+         if let OperandSize::S32 = size {
+             self.emit_ins(X86Instruction::mov(OperandSize::S32, destination, destination)); // Truncate to 32 bit
+         }
+@@ -1305,10 +2013,12 @@
+         // dst-in  RAX  RAX   RAX   RAX  RAX  RAX  RAX
+         // dst-out RAX  RDX   RDX   RAX  RAX  RDX  RDX
+ 
+-        if division {
++        if division && self.sh.is_some() {
++            self.shape_div_check(size, src, imm);
++        } else if division {
+             // Prevent division by zero
+             if imm.is_none() {
+-                self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64)); // Save pc
++                self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.mpc())); // Save pc
+                 self.emit_ins(X86Instruction::test(size, src, src, None)); // src == 0
+                 self.emit_ins(X86Instruction::conditional_jump_immediate(0x84, self.relative_to_anchor(ANCHOR_DIV_BY_ZERO, 6)));
+             }
+@@ -1331,7 +2041,7 @@
+                 }
+ 
+                 // MIN / -1, raise EbpfError::DivideOverflow
+-                self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64));
++                self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.mpc()));
+                 self.emit_ins(X86Instruction::conditional_jump_immediate(0x84, self.relative_to_anchor(ANCHOR_DIV_OVERFLOW, 6)));
+             }
+         }
+@@ -1503,7 +2213,7 @@
+ 
+         // Routine for external functions
+         self.set_anchor(ANCHOR_EXTERNAL_FUNCTION_CALL);
+-        self.emit_validate_instruction_count(None);
++        if !self.fast { self.emit_validate_instruction_count(None); }
+         self.emit_instruction_meter_to_vm(Value::Register(REGISTER_SCRATCH));
+         self.emit_rust_call(Value::RegisterIndirect(RSP, 0x50, false), &[
+             Argument { index: 5, value: Value::Register(ARGUMENT_REGISTERS[5]) },
+@@ -1523,7 +2233,7 @@
+ 
+         // Routine for prologue of emit_internal_call()
+         self.set_anchor(ANCHOR_INTERNAL_FUNCTION_CALL_PROLOGUE);
+-        self.emit_validate_instruction_count(None);
++        if !self.fast { self.emit_validate_instruction_count(None); }
+         let reserved_space = 8 * SCRATCH_REGS as i32;
+         self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, RSP, reserved_space as i64, None)); // alloca
+         // We want to save all scratch registers into our caller's stack, which currently contains
+@@ -1539,9 +2249,13 @@
+         }
+         // Increase env.call_depth
+         let call_depth_access = X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::CallDepth));
++        if self.fast {
++            self.emit_ins(X86Instruction::cmp_load(REGISTER_MAP[FRAME_PTR_REG], REGISTER_PTR_TO_VM, self.fast_field(5, 1)));
++        } else {
+         self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_PTR_TO_VM, 1, Some(call_depth_access))); // env.call_depth += 1;
+         // If env.call_depth == self.config.max_call_depth, throw CallDepthExceeded
+         self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S32, REGISTER_PTR_TO_VM, self.config.max_call_depth as i64, Some(call_depth_access)));
++        }
+         self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, self.relative_to_anchor(ANCHOR_CALL_DEPTH_EXCEEDED, 6)));
+         // Setup the frame pointer for the new frame. What we do depends on whether we're using dynamic or fixed frames.
+         if !self.executable.get_sbpf_version().manual_stack_frame_bump() {
+@@ -1555,6 +2269,7 @@
+             let stack_frame_size = self.config.stack_frame_size as i64 * num_frames;
+             self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_MAP[FRAME_PTR_REG], stack_frame_size, None)); // REGISTER_MAP[FRAME_PTR_REG] += stack_frame_size;
+         }
++        self.emit_max_fp();
+         self.emit_ins(X86Instruction::return_near());
+ 
+         // Routine for emit_internal_call(Value::Register())
+@@ -1588,10 +2303,17 @@
+         // A version of `self.emit_profile_instruction_count(None);` which reads self.pc from the stack
+         self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, REGISTER_INSTRUCTION_METER, RSP, Some(X86IndirectAccess::OffsetIndexShift(-8, RSP, 0)))); // instruction_meter -= guest_current_pc;
+         self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, REGISTER_INSTRUCTION_METER, 1, None)); // instruction_meter -= 1;
+-        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, REGISTER_SCRATCH, REGISTER_INSTRUCTION_METER, None)); // instruction_meter += guest_target_pc;
++        if !self.fast { self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, REGISTER_SCRATCH, REGISTER_INSTRUCTION_METER, None)); }
+         // Offset host_target_address by self.result.text_section
+         self.emit_ins(X86Instruction::store(OperandSize::S64, REGISTER_MAP[0], RSP, X86IndirectAccess::OffsetIndexShift(-16, RSP, 0)));
++        if self.fast && self.exact {
++            // the block will charge all its instructions: give back those before the target
++            self.emit_ins(X86Instruction::load_immediate(REGISTER_MAP[0], self.mid.as_ptr() as i64));
++            self.emit_ins(X86Instruction::load(OperandSize::S32, REGISTER_MAP[0], REGISTER_SCRATCH, X86IndirectAccess::OffsetIndexShift(0, REGISTER_SCRATCH, 2)));
++            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, REGISTER_SCRATCH, REGISTER_INSTRUCTION_METER, None));
++        }
+         self.emit_ins(X86Instruction::load_immediate(REGISTER_MAP[0], self.result.text_section().as_ptr() as i64)); // RAX = self.result.text_section;
++        self.abs_fix = self.last_ins_end;
+         self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, REGISTER_MAP[0], RSP, Some(X86IndirectAccess::OffsetIndexShift(-16, RSP, 0)))); // host_target_address += self.result.text_section;
+         // Restore the clobbered REGISTER_MAP[0]
+         self.emit_ins(X86Instruction::pop(REGISTER_MAP[0]));
+@@ -1699,6 +2421,70 @@
+             self.emit_ins(X86Instruction::return_near());
+         }
+     }
++
++    fn emit_tlb_subroutines(&mut self) {
++        for (store, len) in [(false, 1i32), (false, 2), (false, 4), (false, 8), (true, 1), (true, 2), (true, 4), (true, 8)] {
++            self.set_anchor(ANCHOR_TLB + if store { 4 } else { 0 } + len.trailing_zeros() as usize);
++            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x3B, REGISTER_INSTRUCTION_METER, RSP, Some(X86IndirectAccess::OffsetIndexShift(-8, RSP, 0))));
++            self.emit_ins(X86Instruction::conditional_jump_immediate(if self.fast { 0x8e } else { 0x86 }, self.relative_to_anchor(ANCHOR_THROW_EXCEEDED_MAX_INSTRUCTIONS, 6)));
++            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, RSP, 24, None));
++            let res = Value::RegisterPlusConstant32(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::ProgramResult), false);
++            let mapping = || Value::RegisterIndirect(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping), false);
++            let (first, second) = match (store, len) {
++                (false, 1) => (MemoryMapping::tlb_load::<u8> as *const u8 as i64, MemoryMapping::load_second_attempt::<u8, C> as *const u8 as i64),
++                (false, 2) => (MemoryMapping::tlb_load::<u16> as *const u8 as i64, MemoryMapping::load_second_attempt::<u16, C> as *const u8 as i64),
++                (false, 4) => (MemoryMapping::tlb_load::<u32> as *const u8 as i64, MemoryMapping::load_second_attempt::<u32, C> as *const u8 as i64),
++                (false, _) => (MemoryMapping::tlb_load::<u64> as *const u8 as i64, MemoryMapping::load_second_attempt::<u64, C> as *const u8 as i64),
++                (true, 1) => (MemoryMapping::tlb_store::<u8> as *const u8 as i64, MemoryMapping::store_second_attempt::<u8, C> as *const u8 as i64),
++                (true, 2) => (MemoryMapping::tlb_store::<u16> as *const u8 as i64, MemoryMapping::store_second_attempt::<u16, C> as *const u8 as i64),
++                (true, 4) => (MemoryMapping::tlb_store::<u32> as *const u8 as i64, MemoryMapping::store_second_attempt::<u32, C> as *const u8 as i64),
++                (true, _) => (MemoryMapping::tlb_store::<u64> as *const u8 as i64, MemoryMapping::store_second_attempt::<u64, C> as *const u8 as i64),
++            };
++            let (m1, m2) = (mapping(), mapping());
++            if !store {
++                self.emit_rust_call(Value::Constant64(first, false), &[
++                    Argument { index: 2, value: Value::Register(REGISTER_SCRATCH) },
++                    Argument { index: 3, value: Value::RegisterIndirect(RSP, 72, false) },
++                    Argument { index: 1, value: m1 },
++                    Argument { index: 0, value: res },
++                ], None);
++                self.emit_check_result_is_ok();
++                self.emit_ins(X86Instruction::conditional_jump_immediate(0x84, self.relative_to_anchor(ANCHOR_LOAD_FIRST_ATTEMPT_SUCCESS, 6)));
++                self.emit_instruction_meter_to_vm(Value::RegisterIndirect(RSP, 16, false));
++                self.emit_rust_call(Value::Constant64(second, false), &[
++                    Argument { index: 2, value: Value::Register(REGISTER_PTR_TO_VM) },
++                    Argument { index: 1, value: Value::Register(REGISTER_SCRATCH) },
++                    Argument { index: 0, value: m2 },
++                ], None);
++            } else {
++                self.emit_rust_call(Value::Constant64(first, false), &[
++                    Argument { index: 3, value: Value::Register(REGISTER_SCRATCH) },
++                    Argument { index: 4, value: Value::RegisterIndirect(RSP, 72, false) },
++                    Argument { index: 2, value: Value::RegisterIndirect(RSP, 80, false) },
++                    Argument { index: 1, value: m1 },
++                    Argument { index: 0, value: res },
++                ], None);
++                self.emit_check_result_is_ok();
++                self.emit_ins(X86Instruction::conditional_jump_immediate(0x84, self.relative_to_anchor(ANCHOR_STORE_FIRST_ATTEMPT_SUCCESS, 6)));
++                self.emit_instruction_meter_to_vm(Value::RegisterIndirect(RSP, 16, false));
++                self.emit_rust_call(Value::Constant64(second, false), &[
++                    Argument { index: 3, value: Value::Register(REGISTER_PTR_TO_VM) },
++                    Argument { index: 2, value: Value::Register(REGISTER_SCRATCH) },
++                    Argument { index: 1, value: Value::RegisterIndirect(RSP, 80, false) },
++                    Argument { index: 0, value: m2 },
++                ], None);
++            }
++            self.emit_instruction_meter_from_vm(Value::RegisterIndirect(RSP, 16, false));
++            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, 16, None));
++            self.emit_ins(X86Instruction::pop(REGISTER_SCRATCH));
++            self.emit_check_result_is_ok();
++            self.emit_ins(X86Instruction::conditional_jump_immediate(0x85, self.relative_to_anchor(ANCHOR_THROW_EXCEPTION_UNCHECKED, 6)));
++            if !store {
++                self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_SCRATCH, X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::ProgramResult) + std::mem::size_of::<u64>() as i32)));
++            }
++            self.emit_ins(X86Instruction::return_near());
++        }
++    }
+ 
+     fn set_anchor(&mut self, anchor: usize) {
+         self.anchors[anchor] = unsafe { self.result.text_section().as_ptr().add(self.offset_in_text_section) };
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,7 +12,7 @@
+ //! Virtual machine for SBPF programs.
+ #![warn(missing_docs)]
+ #![allow(clippy::literal_string_with_formatting_args)]
+-#![deny(clippy::arithmetic_side_effects)]
++#![allow(static_mut_refs)]
+ #![deny(clippy::ptr_as_ptr)]
+ 
+ extern crate byteorder;
+@@ -23,9 +23,14 @@
+ extern crate rand;
+ extern crate thiserror;
+ 
++pub mod prof;
++pub mod step;
++pub mod setup;
++pub mod sysc;
+ pub mod aligned_memory;
+ mod asm_parser;
+ pub mod assembler;
++pub mod cross;
+ #[cfg(feature = "debugger")]
+ pub mod debugger;
+ pub mod disassembler;
+--- a/src/memory_region.rs
++++ b/src/memory_region.rs
+@@ -261,6 +261,7 @@
+     /// Create a VM memory region with host `address` pointing to a `len` bytes of data.
+     ///
+     /// This region will be made available in the guest at `vm_addr`.
++    #[inline(always)]
+     fn new_internal(host: HostBuffer, vm_addr: u64, vm_gap_size: u64) -> Self {
+         let mut vm_gap_shift = (std::mem::size_of::<u64>() as u8)
+             .saturating_mul(8)
+@@ -456,14 +457,17 @@
+     }
+ }
+ 
++/// prototype: look at the two regions after the last one before searching
++pub static NEAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
+ /// Memory mapping based on eytzinger search.
+ pub struct UnalignedMemoryMapping {
+     /// Common parts
+-    regions: Box<[MemoryRegion]>,
++    regions: Vec<MemoryRegion>,
+     /// Regions vm_addr fields in Eytzinger order
+-    region_addresses: Box<[u64]>,
++    region_addresses: Vec<u64>,
+     /// Converts the Eytzinger order back to the original order
+-    region_index_lookup: Box<[usize]>,
++    region_index_lookup: Vec<usize>,
+     /// Cache of the last `MappingCache::SIZE` vm_addr => region_index lookups
+     cache: UnsafeCell<MappingCache>,
+ }
+@@ -477,6 +481,135 @@
+     }
+ }
+ 
++std::thread_local! {
++    /// prototype: vectors of finished mappings, empty but with their capacity
++    static SPARE: std::cell::RefCell<(Vec<Vec<MemoryRegion>>, Vec<(Vec<u64>, Vec<usize>)>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
++}
++/// prototype: an empty vector for memory regions, with the capacity of an earlier mapping
++pub fn spare_regions() -> Vec<MemoryRegion> {
++    SPARE.with_borrow_mut(|s| s.0.pop()).unwrap_or_else(|| Vec::with_capacity(64))
++}
++impl Drop for UnalignedMemoryMapping {
++    fn drop(&mut self) {
++        if crate::setup::on(crate::setup::POOL) {
++            let _ = SPARE.try_with(|s| {
++                let s = &mut *s.borrow_mut();
++                if s.0.len() < 16 {
++                    let (mut r, mut a, mut i) = (mem::take(&mut self.regions), mem::take(&mut self.region_addresses), mem::take(&mut self.region_index_lookup));
++                    r.clear(); a.clear(); i.clear();
++                    s.0.push(r); s.1.push((a, i));
++                }
++            });
++        }
++    }
++}
++
++/// prototype: a guest buffer of which only the ends are in the region list until the rest is used.
++/// Bytes outside `[0, low)` and `[high, full)` are zero and were never written.
++#[derive(Debug)]
++pub struct Lazy {
++    host: *mut u8,
++    base: u64,
++    full: u64,
++    index: usize,
++    two_ended: bool,
++    low: std::cell::Cell<u64>,
++    high: std::cell::Cell<u64>,
++}
++impl Default for Lazy {
++    fn default() -> Self {
++        Lazy { host: ptr::null_mut(), base: 0, full: 0, index: 0, two_ended: false, low: 0.into(), high: 0.into() }
++    }
++}
++impl Lazy {
++    /// offset and end of an access that lies completely inside the buffer
++    #[inline]
++    fn range(&self, vm_addr: u64, len: u64) -> Option<(u64, u64)> {
++        let off = vm_addr.checked_sub(self.base)?;
++        let end = off.checked_add(len)?;
++        (!self.host.is_null() && end <= self.full).then_some((off, end))
++    }
++    fn buffer(&self, off: u64, len: u64) -> HostBuffer {
++        HostBuffer::Mutable(ptr::slice_from_raw_parts_mut(self.host.wrapping_add(off as usize), len as usize))
++    }
++    /// grow the low end? otherwise the high end
++    fn low_end(&self, off: u64, end: u64) -> bool {
++        !self.two_ended || off.saturating_sub(self.low.get()) <= self.high.get().saturating_sub(end)
++    }
++}
++impl MemoryMapping {
++    /// prototype: true if the mapping searches a sorted region list
++    pub fn is_unaligned(&self) -> bool { matches!(self.ty, MemoryMappingType::Unaligned(_)) }
++    /// prototype: declare buffer `which` (0 stack, 1 heap) as partly mapped. Region `index` holds its first `low` bytes;
++    /// with `two_ended` region `index + 1` is empty and starts at the end of the buffer.
++    pub fn set_lazy(&mut self, which: usize, index: usize, host: *mut u8, base: u64, full: u64, low: u64, high: u64, two_ended: bool) {
++        self.lazy[which] = Lazy { host, base, full, index, two_ended, low: low.into(), high: high.into() };
++    }
++    /// prototype: `(low, high)` of a partly mapped buffer, None if it was mapped completely
++    pub fn lazy_dirty(&self, which: usize) -> Option<(usize, usize)> {
++        let l = &self.lazy[which];
++        (!l.host.is_null()).then(|| (l.low.get() as usize, l.high.get() as usize))
++    }
++    fn lazy_of(&self, vm_addr: u64) -> Option<usize> {
++        // MM_STACK_START and MM_HEAP_START are the 4 GB areas 2 and 3
++        let which = (vm_addr >> 32).wrapping_sub(ebpf::MM_STACK_START >> 32) as usize;
++        (which < 2).then_some(which)
++    }
++    /// the address belongs to a buffer that stock code would have mapped completely
++    fn in_lazy(&self, vm_addr: u64) -> bool {
++        self.lazy_of(vm_addr).is_some_and(|w| self.lazy[w].range(vm_addr, 1).is_some())
++    }
++    /// access outside the mapped part, region list stays as it is; stores are recorded
++    #[cold]
++    #[inline(never)]
++    fn lazy_map(&self, access_type: AccessType, vm_addr: u64, len: u64) -> Option<HostBuffer> {
++        let l = &self.lazy[self.lazy_of(vm_addr)?];
++        let (off, end) = l.range(vm_addr, len)?;
++        crate::setup::count(0, 1);
++        if access_type == AccessType::Store && unsafe { crate::setup::BREAK } & 1 == 0 {
++            if l.low_end(off, end) { l.low.set(l.low.get().max(end)); } else { l.high.set(l.high.get().min(off)); }
++        }
++        Some(l.buffer(off, len))
++    }
++    /// access outside the mapped part, maps more of the buffer
++    fn lazy_grow(&mut self, vm_addr: u64, len: u64) -> Option<HostBuffer> {
++        let which = self.lazy_of(vm_addr)?;
++        let (off, end) = self.lazy[which].range(vm_addr, len)?;
++        crate::setup::count(1 + which, 1);
++        self.generation += 1;
++        self.noted.set(usize::MAX);
++        let l = &self.lazy[which];
++        let (mut low, mut high) = (l.low.get(), l.high.get());
++        if l.low_end(off, end) {
++            low = end.max(low.saturating_mul(unsafe { crate::setup::GROW })).next_multiple_of(4096).max(low);
++        } else {
++            high = off.min(high.saturating_sub(l.full.saturating_sub(high))) & !4095;
++        }
++        if low >= high { (low, high) = (l.full, l.full); }
++        l.low.set(low);
++        l.high.set(high);
++        let (index, base, two) = (l.index, l.base, l.two_ended);
++        let (lo_buf, hi_buf, buf) = (l.buffer(0, low), l.buffer(high, l.full.saturating_sub(high)), l.buffer(off, len));
++        let MemoryMappingType::Unaligned(m) = &mut self.ty else { return Some(buf) };
++        m.regions[index].host = lo_buf;
++        if two {
++            let hi = index.saturating_add(1);
++            let start = base.saturating_add(high);
++            if m.regions[hi].vm_addr != start {
++                m.regions[hi].vm_addr = start;
++                let at = m.region_index_lookup.iter().position(|i| *i == hi).unwrap();
++                m.region_addresses[at] = start;
++            }
++            m.regions[hi].host = hi_buf;
++        }
++        // cached ranges follow their regions
++        for (range, i) in m.cache.get_mut().entries.iter_mut() {
++            if !range.is_empty() && (*i == index || (two && *i == index.saturating_add(1))) { *range = m.regions[*i].vm_addr_range(); }
++        }
++        Some(buf)
++    }
++}
++
+ impl UnalignedMemoryMapping {
+     fn construct_eytzinger_order(&mut self, mut in_index: usize, out_index: usize) -> usize {
+         if out_index >= self.regions.len() {
+@@ -499,10 +632,16 @@
+     /// Refer to [`MemoryMapping::new_uninitialized`].
+     pub unsafe fn new_uninitialized(regions: Vec<MemoryRegion>) -> Self {
+         let number_of_regions = regions.len();
++        if crate::setup::on(crate::setup::POOL) {
++            let (mut region_addresses, mut region_index_lookup) = SPARE.with_borrow_mut(|s| s.1.pop()).unwrap_or_default();
++            region_addresses.resize(number_of_regions, 0);
++            region_index_lookup.resize(number_of_regions, 0);
++            return Self { regions, region_addresses, region_index_lookup, cache: UnsafeCell::new(MappingCache::new()) };
++        }
+         Self {
+-            regions: regions.into_boxed_slice(),
+-            region_addresses: vec![0; number_of_regions].into_boxed_slice(),
+-            region_index_lookup: vec![0; number_of_regions].into_boxed_slice(),
++            regions: regions.into_boxed_slice().into_vec(),
++            region_addresses: vec![0; number_of_regions],
++            region_index_lookup: vec![0; number_of_regions],
+             cache: UnsafeCell::new(MappingCache::new()),
+         }
+     }
+@@ -549,6 +688,18 @@
+             // in the miss branch.
+             Some((index, unsafe { self.regions.get_unchecked(index) }))
+         } else {
++            if NEAR.load(std::sync::atomic::Ordering::Relaxed) {
++                let last = cache.entries[cache.head & (MappingCache::SIZE - 1)].1;
++                for index in last + 1..last + 3 {
++                    if index + 1 < self.regions.len()
++                        && self.regions[index].vm_addr <= vm_addr
++                        && vm_addr < self.regions[index + 1].vm_addr
++                    {
++                        cache.insert(self.regions[index].vm_addr_range(), index);
++                        return Some((index, &self.regions[index]));
++                    }
++                }
++            }
+             let mut index = 1;
+             while index <= self.region_addresses.len() {
+                 // Safety:
+@@ -695,17 +846,40 @@
+     }
+ }
+ 
++/// prototype: the handler type without the box, to share one between the calls of a transaction
++pub type SharedHandler = std::rc::Rc<dyn Fn(&mut MemoryRegion, u64, AccessType, u64, u64)>;
++enum Handler {
++    Own(AccessViolationHandler),
++    Shared(SharedHandler),
++}
+ /// Common parts of [UnalignedMemoryMapping] and [AlignedMemoryMapping]
+ pub struct MemoryMapping {
+     /// Access violation handler
+-    access_violation_handler: AccessViolationHandler,
++    access_violation_handler: Handler,
++    /// prototype: partly mapped stack and heap
++    lazy: [Lazy; 2],
+     max_call_depth: i64,
+     stack_frame_size: i64,
+     /// Executable sbpf_version
+     sbpf_version: SBPFVersion,
+     initialized: bool,
+     ty: MemoryMappingType,
++    /// prototype: bumped whenever a region changes
++    pub generation: u64,
++    /// prototype: bytes of stack and heap that may be non-zero
++    pub hw: [std::cell::Cell<u64>; 2],
++    /// prototype: with `windows`, the heap from here on may be non-zero, and `hw[1]` stands for its start only
++    pub hwt: std::cell::Cell<u64>,
++    pub windows: bool,
++    /// prototype: last region index in the input area
++    pub last: std::cell::Cell<usize>,
++    /// prototype (RSX_SYSC): regions replaced since the native code last built its rows; more than NOTES = unknown
++    pub notes: [std::cell::Cell<u16>; NOTES],
++    /// prototype (RSX_SYSC): how many of them
++    pub noted: std::cell::Cell<usize>,
+ }
++/// prototype (RSX_SYSC): replaced regions that are remembered one by one
++pub const NOTES: usize = 16;
+ 
+ impl fmt::Debug for MemoryMapping {
+     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+@@ -782,15 +956,35 @@
+         };
+ 
+         Self {
+-            access_violation_handler: Box::new(access_violation_handler),
++            access_violation_handler: Handler::Own(Box::new(access_violation_handler)),
++            lazy: Default::default(),
+             max_call_depth: config.max_call_depth as i64,
+             stack_frame_size: config.stack_frame_size as i64,
+             sbpf_version,
+             initialized: false,
+             ty,
++            generation: 1,
++            hw: [std::cell::Cell::new(0), std::cell::Cell::new(0)],
++            hwt: std::cell::Cell::new(u64::MAX),
++            windows: false,
++            last: std::cell::Cell::new(2),
++            notes: Default::default(),
++            noted: std::cell::Cell::new(usize::MAX),
+         }
+     }
+ 
++    /// prototype: like new_uninitialized with a handler that several mappings use
++    ///
++    /// # Safety
++    ///
++    /// Refer to [`MemoryMapping::new_uninitialized`].
++    pub unsafe fn new_uninitialized_shared(regions: Vec<MemoryRegion>, config: &Config, sbpf_version: SBPFVersion, handler: SharedHandler) -> Self {
++        // boxing a function item does not allocate
++        let mut m = Self::new_uninitialized(regions, config, sbpf_version, Box::new(default_access_violation_handler));
++        m.access_violation_handler = Handler::Shared(handler);
++        m
++    }
++
+     /// Creates a new memory mapping for tests and benches.
+     ///
+     /// `access_violation_handler` defaults to a function which always returns an error.
+@@ -819,6 +1013,23 @@
+         vm_addr: u64,
+         len: u64,
+     ) -> StableResult<HostBuffer, EbpfError> {
++        match self.map_strict(access_type, vm_addr, len) {
++            StableResult::Ok(b) => StableResult::Ok(b),
++            StableResult::Err(e) => match self.lazy_map(access_type, vm_addr, len) {
++                Some(b) => StableResult::Ok(b),
++                None => StableResult::Err(e),
++            },
++        }
++    }
++
++    /// Map virtual memory to host memory, mapped regions only.
++    #[inline(always)]
++    fn map_strict(
++        &self,
++        access_type: AccessType,
++        vm_addr: u64,
++        len: u64,
++    ) -> StableResult<HostBuffer, EbpfError> {
+         debug_assert!(self.initialized);
+         let region = self.find_region(vm_addr).map(|(_index, region)| region);
+         match region {
+@@ -826,6 +1037,7 @@
+                 if region.host_buffer().is_mutable() || access_type != AccessType::Store =>
+             {
+                 if let Some(host_buffer) = region.vm_to_host_buffer(vm_addr, len) {
++                    if access_type == AccessType::Store { self.touch(vm_addr, len); }
+                     return StableResult::Ok(host_buffer);
+                 }
+             }
+@@ -851,6 +1063,7 @@
+                 if region.host_buffer().is_mutable() || access_type != AccessType::Store =>
+             {
+                 if let Some(host_buffer) = region.vm_to_host_buffer(vm_addr, len) {
++                    if access_type == AccessType::Store { self.touch(vm_addr, len); }
+                     return StableResult::Ok(host_buffer);
+                 }
+             }
+@@ -874,6 +1087,9 @@
+         vm_addr: u64,
+         len: u64,
+     ) -> StableResult<HostBuffer, EbpfError> {
++        if let Some(host_buffer) = self.lazy_grow(vm_addr, len) {
++            return StableResult::Ok(host_buffer);
++        }
+         let regions = self.get_regions();
+         let Some((region_index, region)) = self.find_region(vm_addr) else {
+             debug_assert!(self.find_region(vm_addr).is_none());
+@@ -889,7 +1105,12 @@
+             .get(region_index.saturating_add(1))
+             .map_or(u64::MAX, |next_region| next_region.vm_addr)
+             .saturating_sub(region.vm_addr);
+-        (self.access_violation_handler)(&mut region, max_len, access_type, vm_addr, len);
++        let t0 = crate::sysc::tsc();
++        match &self.access_violation_handler {
++            Handler::Own(h) => h(&mut region, max_len, access_type, vm_addr, len),
++            Handler::Shared(h) => h(&mut region, max_len, access_type, vm_addr, len),
++        }
++        crate::sysc::handled(&region, t0);
+         if region.host_buffer().is_mutable() || access_type != AccessType::Store {
+             if let Some(host_buffer) = region.vm_to_host_buffer(vm_addr, len) {
+                 if let Err(err) = unsafe { self.replace_region(region_index, region) } {
+@@ -909,7 +1130,7 @@
+         let len = mem::size_of::<T>() as u64;
+         debug_assert!(len <= mem::size_of::<u64>() as u64);
+         debug_assert!(self.initialized);
+-        match self.map(AccessType::Load, vm_addr, len) {
++        match self.map_strict(AccessType::Load, vm_addr, len) {
+             StableResult::Err(e) => ProgramResult::Err(e),
+             StableResult::Ok(buf) => unsafe {
+                 ProgramResult::Ok(ptr::read_unaligned::<T>(buf.ptr().cast()).into())
+@@ -923,7 +1144,7 @@
+         let len = mem::size_of::<T>() as u64;
+         debug_assert!(len <= mem::size_of::<u64>() as u64);
+         debug_assert!(self.initialized);
+-        match self.map(AccessType::Store, vm_addr, len) {
++        match self.map_strict(AccessType::Store, vm_addr, len) {
+             StableResult::Err(e) => ProgramResult::Err(e),
+             StableResult::Ok(buf) => unsafe {
+                 ptr::write_unaligned::<T>(buf.ptr_mut().cast(), value);
+@@ -946,6 +1167,7 @@
+                 let len = mem::size_of::<T>() as u64;
+                 debug_assert!(len <= mem::size_of::<u64>() as u64);
+                 debug_assert!(self.initialized);
++                let prev = if crate::prof::PROF { crate::prof::enter(3) } else { 0 };
+                 vm.program_result = match self.invoke_access_violation_handler_then_map(
+                     AccessType::Load,
+                     vm_addr,
+@@ -956,6 +1178,7 @@
+                         ProgramResult::Ok(ptr::read_unaligned::<T>(buf.ptr().cast()).into())
+                     }
+                 };
++                if crate::prof::PROF { crate::prof::switch(prev); }
+             })
+         }
+     }
+@@ -975,6 +1198,7 @@
+                 let len = mem::size_of::<T>() as u64;
+                 debug_assert!(len <= mem::size_of::<u64>() as u64);
+                 debug_assert!(self.initialized);
++                let prev = if crate::prof::PROF { crate::prof::enter(3) } else { 0 };
+                 vm.program_result = match self.invoke_access_violation_handler_then_map(
+                     AccessType::Store,
+                     vm_addr,
+@@ -986,6 +1210,7 @@
+                         StableResult::Ok(0)
+                     }
+                 };
++                if crate::prof::PROF { crate::prof::switch(prev); }
+             })
+         }
+     }
+@@ -1015,6 +1240,8 @@
+     /// uninitializes the mapping. The memory mappings must be initialized
+     /// again with [`Self::initialize`] before further use.
+     pub fn get_regions_mut(&mut self) -> &mut [MemoryRegion] {
++        self.generation += 1;
++        self.noted.set(usize::MAX);
+         self.initialized = false;
+ 
+         let regions = match &mut self.ty {
+@@ -1036,6 +1263,10 @@
+         index: usize,
+         region: MemoryRegion,
+     ) -> Result<(), EbpfError> {
++        if crate::sysc::opts() & (crate::sysc::ROWSINC | crate::sysc::SAMEREG) != 0 {
++            return self.replace_region_noted(index, region);
++        }
++        self.generation += 1;
+         debug_assert!(self.initialized);
+         let regions = self.get_regions();
+         let next_region_start = regions
+@@ -1047,12 +1278,73 @@
+         {
+             return Err(EbpfError::InvalidMemoryRegion(index));
+         }
++        crate::sysc::replaced(&regions[index], &region);
+         match &mut self.ty {
+             MemoryMappingType::Aligned(inner) => inner.replace_region(index, region),
+             MemoryMappingType::Unaligned(inner) => inner.replace_region(index, region),
+         }
+     }
+ 
++    /// prototype (RSX_SYSC): replace_region that remembers which region changed (bit 1). With bit 2 an identical region in
++    /// an unaligned mapping changes nothing, and the lookup cache is kept: it maps address ranges to the index that the
++    /// search would return, and no other region moves
++    fn replace_region_noted(&mut self, index: usize, region: MemoryRegion) -> Result<(), EbpfError> {
++        use crate::sysc;
++        debug_assert!(self.initialized);
++        let regions = self.get_regions();
++        let next_region_start = regions.get(index.saturating_add(1)).map_or(u64::MAX, |next_region| next_region.vm_addr);
++        if index >= regions.len() || regions[index].vm_addr != region.vm_addr || region.vm_addr_range().end > next_region_start {
++            self.generation += 1;
++            self.noted.set(usize::MAX);
++            return Err(EbpfError::InvalidMemoryRegion(index));
++        }
++        sysc::replaced(&regions[index], &region);
++        let same = sysc::on(sysc::SAMEREG) && matches!(self.ty, MemoryMappingType::Unaligned(_));
++        if same && (regions[index] == region || sysc::on(sysc::BRK_SAME) && regions[index].len() == region.len()) { return Ok(()); }
++        self.generation += 1;
++        let n = self.noted.get();
++        if n < NOTES { self.notes[n].set(index as u16); }
++        self.noted.set(n.saturating_add(1));
++        match &mut self.ty {
++            MemoryMappingType::Aligned(inner) => unsafe { inner.replace_region(index, region) },
++            MemoryMappingType::Unaligned(inner) if same => {
++                let range = region.vm_addr_range();
++                for (r, i) in inner.cache.get_mut().entries.iter_mut() { if *i == index && !r.is_empty() { *r = range.clone(); } }
++                inner.regions[index] = region;
++                Ok(())
++            }
++            MemoryMappingType::Unaligned(inner) => unsafe { inner.replace_region(index, region) },
++        }
++    }
++    /// prototype (RSX_SYSC): what map_strict does for a store that it allows (host address, and the same side effect)
++    #[inline(always)]
++    pub fn store_at(&self, vm_addr: u64, len: u64) -> Option<*mut u8> {
++        let p = self.probe(vm_addr, len, true)?;
++        self.touch(vm_addr, len);
++        Some(p as *mut u8)
++    }
++    /// prototype (RSX_SYSC): map_strict refuses this store, stock calls the access violation handler, and lazy_grow does
++    /// nothing (outside the stack and heap areas): a region of the input area with a payload that is not writable. No side effects
++    #[inline(always)]
++    pub fn first_write_due(&self, vm_addr: u64) -> bool {
++        vm_addr >> 32 == ebpf::MM_INPUT_START >> 32 && self.lazy_of(vm_addr).is_none()
++            && self.find_region(vm_addr).is_some_and(|(_, r)| r.access_violation_handler_payload.is_some() && !r.host_buffer().is_mutable())
++    }
++    /// prototype (RSX_SYSC): the part of store_second_attempt inside with_vm: handler, then the store of the low `len` bytes
++    #[inline(always)]
++    pub fn store_handled(&mut self, value: u64, vm_addr: u64, len: u64) -> ProgramResult {
++        let prev = if unsafe { crate::prof::PROF } { crate::prof::enter(3) } else { 0 };
++        let r = match self.invoke_access_violation_handler_then_map(AccessType::Store, vm_addr, len) {
++            StableResult::Err(e) => ProgramResult::Err(e),
++            StableResult::Ok(buf) => {
++                unsafe { ptr::copy_nonoverlapping((&value as *const u64).cast::<u8>(), buf.ptr_mut().cast::<u8>(), len as usize); }
++                StableResult::Ok(0)
++            }
++        };
++        if unsafe { crate::prof::PROF } { crate::prof::switch(prev); }
++        r
++    }
++
+     /// Initialize the MemoryMapping
+     pub fn initialize(&mut self) -> Result<(), EbpfError> {
+         let result = match &mut self.ty {
+@@ -1082,7 +1374,7 @@
+             EbpfError::StackAccessViolation(access_type, vm_addr, len, stack_frame)
+         } else {
+             let region_name = match vm_addr & (!ebpf::MM_BYTECODE_START.saturating_sub(1)) {
+-                _ if region.map(|r| r.vm_addr_range().contains(&vm_addr)) != Some(true) => {
++                _ if region.map(|r| r.vm_addr_range().contains(&vm_addr)) != Some(true) && !self.in_lazy(vm_addr) => {
+                     "unallocated"
+                 }
+                 ebpf::MM_BYTECODE_START => "program",
+@@ -1095,6 +1387,116 @@
+         }
+     }
+ }
++
++#[path = "cross_map.rs"]
++mod cross_map;
++use crate::vm::TlbSlot;
++impl MemoryMapping {
++    /// prototype: host address stock would use for one access, without side effects
++    pub fn probe(&self, vm_addr: u64, len: u64, store: bool) -> Option<u64> {
++        let (_, r) = self.find_region(vm_addr)?;
++        if store && !r.host_buffer().is_mutable() { return None; }
++        r.vm_to_host_buffer(vm_addr, len).map(|b| b.ptr().cast::<u8>() as u64)
++    }
++    #[inline(always)]
++    fn touch(&self, vm_addr: u64, len: u64) {
++        let area = (vm_addr >> 32).wrapping_sub(2);
++        if area == 1 && self.windows {
++            let off = vm_addr as u32 as u64;
++            let (a, b, end) = (self.hw[1].get(), self.hwt.get(), off + len);
++            if end <= a || off >= b { return; }
++            if end - a <= b - off { self.hw[1].set((end + 63) & !63); } else { self.hwt.set(off & !63); }
++            return;
++        }
++        if area < 2 {
++            let h = &self.hw[area as usize];
++            let end = (vm_addr as u32 as u64 + len + 4095) & !4095;
++            if end > h.get() { h.set(end); }
++        }
++    }
++    #[inline(always)]
++    fn find_fill(&self, store: bool, vm_addr: u64, len: u64, slot: *mut TlbSlot, res: *mut ProgramResult) -> Option<*mut u8> {
++        let region = 'found: {
++            if crate::prof::opt(crate::prof::NEIGH) {
++                let r = self.get_regions();
++                let l = self.last.get();
++                for i in [l + 1, l] {
++                    if i + 1 < r.len() && vm_addr >= r[i].vm_addr && vm_addr < r[i + 1].vm_addr { self.last.set(i); break 'found &r[i]; }
++                }
++            }
++            let (i, region) = self.find_region(vm_addr)?;
++            if i >= 3 { self.last.set(i); }
++            region
++        };
++        if store && !region.host_buffer().is_mutable() { return None; }
++        let buf = region.vm_to_host_buffer(vm_addr, len)?;
++        if region.vm_gap_shift == 63 {
++            let mut n = region.len() as u64;
++            let area = vm_addr >> 32;
++            if store && crate::prof::opt(crate::prof::LAZYZERO) && (area == 3 || area == 2 && !crate::setup::on(crate::setup::LAZY_STACK)) {
++                self.touch(vm_addr, len);
++                n = n.min(self.hw[area as usize - 2].get());
++            }
++            unsafe {
++                use crate::vm::RuntimeEnvironmentSlot as R;
++                let l2 = res.cast::<u8>().offset(R::Tlb2 as isize - R::ProgramResult as isize).cast::<[u64; 8]>().add((area & 7) as usize + if store { 8 } else { 0 });
++                *l2 = [region.vm_addr, region.host_buffer().ptr().cast::<u8>() as u64, n, n.saturating_sub(1), n.saturating_sub(3), n.saturating_sub(7), 0, 0];
++                if area < 5 {
++                    let f = &mut *res.cast::<u8>().offset(R::Fast as isize - R::ProgramResult as isize).cast::<crate::vm::FastTable>();
++                    let full = region.len() as u64;
++                    let mut w = if region.host_buffer().is_mutable() { full } else { 0 };
++                    if crate::prof::opt(crate::prof::LAZYZERO) && (area == 3 || area == 2 && !crate::setup::on(crate::setup::LAZY_STACK)) { w = w.min(self.hw[area as usize - 2].get()); }
++                    let l = |n: u64, k: u64| n.saturating_sub(k - 1);
++                    f.area[area as usize] = [region.vm_addr, (region.host_buffer().ptr().cast::<u8>() as u64).wrapping_sub(region.vm_addr),
++                        l(full, 1), l(full, 2), l(full, 4), l(full, 8), l(w, 1), l(w, 2), l(w, 4), l(w, 8)];
++                }
++                *slot = TlbSlot { lo: region.vm_addr, host: region.host_buffer().ptr().cast::<u8>() as u64,
++                    lim: [n, n.saturating_sub(1), n.saturating_sub(3), n.saturating_sub(7)] };
++            }
++        } else if store {
++            // a stack with gaps between the frames: never cached, so every store comes through here; the guest offset is at least the host offset
++            self.touch(vm_addr, len);
++        }
++        Some(buf.ptr() as *mut u8)
++    }
++    #[inline(always)]
++    fn slot_of(res: *mut ProgramResult, slot: usize) -> *mut TlbSlot {
++        use crate::vm::RuntimeEnvironmentSlot as R;
++        unsafe { res.cast::<u8>().offset(R::Tlb as isize - R::ProgramResult as isize).cast::<TlbSlot>().add(slot) }
++    }
++    /// prototype load miss: same result as load_first_attempt, also fills the slot
++    pub unsafe extern "C" fn tlb_load<T: Pod + Into<u64>>(res: *mut ProgramResult, m: *mut MemoryMapping, vm_addr: u64, slot: usize) {
++        let m = &*m;
++        if crate::prof::opt(crate::prof::TRACE) {
++            let i = m.find_region(vm_addr).map_or(0xffff, |r| r.0) as u64;
++            crate::prof::TR.push(slot as u64 | i << 32 | (vm_addr >> 32).min(7) << 48 | 1 << 63);
++            *res = match m.map(AccessType::Load, vm_addr, mem::size_of::<T>() as u64) { StableResult::Ok(b) => ProgramResult::Ok(ptr::read_unaligned::<T>(b.ptr().cast()).into()), StableResult::Err(e) => ProgramResult::Err(e) };
++            return;
++        }
++        crate::prof::count(4 + slot, 1);
++        crate::prof::count(40 + (vm_addr >> 32).min(7) as usize, 1);
++        *res = match m.find_fill(false, vm_addr, mem::size_of::<T>() as u64, Self::slot_of(res, slot), res) {
++            Some(p) => ProgramResult::Ok(ptr::read_unaligned::<T>(p.cast()).into()),
++            None => ProgramResult::Err(EbpfError::ExecutionOverrun),
++        }
++    }
++    /// prototype store miss
++    pub unsafe extern "C" fn tlb_store<T: Pod>(res: *mut ProgramResult, m: *mut MemoryMapping, value: u64, vm_addr: u64, slot: usize) {
++        let m = &*m;
++        if crate::prof::opt(crate::prof::TRACE) {
++            let i = m.find_region(vm_addr).map_or(0xffff, |r| r.0) as u64;
++            crate::prof::TR.push(slot as u64 | i << 32 | (vm_addr >> 32).min(7) << 48 | 1 << 63);
++            *res = match m.map(AccessType::Store, vm_addr, mem::size_of::<T>() as u64) { StableResult::Ok(b) => { ptr::copy_nonoverlapping((&value as *const u64).cast::<u8>(), b.ptr_mut().cast::<u8>(), mem::size_of::<T>()); ProgramResult::Ok(0) }, StableResult::Err(e) => ProgramResult::Err(e) };
++            return;
++        }
++        crate::prof::count(4 + slot, 1);
++        crate::prof::count(48 + (vm_addr >> 32).min(7) as usize, 1);
++        *res = match m.find_fill(true, vm_addr, mem::size_of::<T>() as u64, Self::slot_of(res, slot), res) {
++            Some(p) => { ptr::copy_nonoverlapping((&value as *const u64).cast::<u8>(), p, mem::size_of::<T>()); ProgramResult::Ok(0) },
++            None => ProgramResult::Err(EbpfError::ExecutionOverrun),
++        }
++    }
++}
+ 
+ /// Fast, small linear cache used to speed up unaligned memory mapping.
+ #[derive(Debug)]
+--- a/src/program.rs
++++ b/src/program.rs
+@@ -375,9 +375,18 @@
+         let code_size = round_to_page_size(used, get_system_page_size());
+         text_section[used..code_size].fill(0xcc);
+         text_section.truncate(used);
++        let text_section: Mapping<ReadExecute> = text_section.protect();
+         Ok(JitProgram {
+             pc_section: pc_section.protect(),
+-            text_section: text_section.protect(),
++            base: { let t: &[u8] = &text_section; t.as_ptr() },
++            code: None,
++            hot: (0, 0),
++            fast: false,
++            entry: 0,
++            shape: None,
++            g2: None,
++            mid: vec![],
++            text_section,
+         })
+     }
+ }
+@@ -390,7 +399,25 @@
+     pc_section: Mapping<Read>,
+     /// The executable machine code.
+     text_section: Mapping<ReadExecute>,
++    /// prototype: where the code really runs
++    pub base: *const u8,
++    /// prototype: its place in the arena
++    pub code: Option<crate::prof::Code>,
++    /// prototype: hot part
++    pub hot: (usize, usize),
++    /// prototype: block metering
++    pub fast: bool,
++    /// prototype: entry trampoline
++    pub entry: usize,
++    /// prototype: tables of the provable shape
++    pub shape: Option<Box<crate::jit::shape::Tables>>,
++    /// prototype: tables of generator 2
++    pub g2: Option<Box<crate::jit::g2::Tables>>,
++    /// prototype: index of an instruction in its block, read by callx
++    pub mid: Vec<u32>,
+ }
++unsafe impl Send for JitProgram {}
++unsafe impl Sync for JitProgram {}
+ 
+ impl JitProgram {
+     /// Offset in `text_section` for each BPF instruction.
+@@ -567,6 +594,10 @@
+ 
+     /// The VM wrapper.
+     fn vm(mut vm: EncryptedHostAddressToEbpfVm<C>, a: u64, b: u64, c: u64, d: u64, e: u64) {
++        let prev = if unsafe { crate::prof::PROF } { crate::prof::enter(crate::prof::id(std::any::type_name::<Self>())) } else { 0 };
++        struct Back(usize);
++        impl Drop for Back { #[inline(always)] fn drop(&mut self) { if unsafe { crate::prof::PROF } { crate::prof::switch(self.0); } } }
++        let _back = Back(prev);
+         unsafe {
+             // SAFETY: Sound under the stacked lifetimes model – we've only one `VmAddress`.
+             vm.with_vm(|vm| {
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -34,6 +34,7 @@
+ 
+ /// Returns (and if not done before generates) the encryption key for the VM pointer
+ pub fn get_runtime_environment_key() -> i32 {
++    if crate::prof::opt(crate::prof::COMPACT) { return RuntimeEnvironmentSlot::Fast as i32 + 288; }
+     cfg_select! {
+         feature = "jit" => {
+             cfg_select! {
+@@ -237,6 +238,7 @@
+ 
+ /// A call frame used for function calls inside the Interpreter
+ #[derive(Clone, Default)]
++#[repr(C)]
+ pub struct CallFrame {
+     /// The caller saved registers
+     pub caller_saved_registers: [u64; ebpf::SCRATCH_REGS],
+@@ -271,8 +273,31 @@
+     MemoryMapping = offset_of!(EbpfVm<DummyContextObject>, memory_mapping) as isize,
+     /// [EbpfVm::register_trace]
+     RegisterTrace = offset_of!(EbpfVm<DummyContextObject>, register_trace) as isize,
+-}
+-
++    /// prototype
++    Tlb = offset_of!(EbpfVm<DummyContextObject>, tlb) as isize,
++    /// prototype
++    Tlb2 = offset_of!(EbpfVm<DummyContextObject>, tlb2) as isize,
++    /// prototype
++    StackDelta = offset_of!(EbpfVm<DummyContextObject>, stack_delta) as isize,
++    /// prototype
++    Fast = offset_of!(EbpfVm<DummyContextObject>, fast) as isize,
++    /// prototype
++    MaxFp = offset_of!(EbpfVm<DummyContextObject>, max_fp) as isize,
++}
++
++#[path = "cross_vm.rs"]
++mod cross_vm;
++/// slots
++pub const NSLOT: usize = 32;
++/// lo, host - lo, load limits for 1/2/4/8 bytes, store limits
++#[repr(C)]
++#[allow(missing_docs)]
++pub struct FastTable { pub area: [[u64; 10]; 8] }
++/// one cached region
++#[repr(C)]
++#[derive(Clone, Copy)]
++#[allow(missing_docs)]
++pub struct TlbSlot { pub lo: u64, pub host: u64, pub lim: [u64; 4] }
+ /// A virtual machine to run eBPF programs.
+ ///
+ /// # Examples
+@@ -359,6 +384,22 @@
+     pub loader: Arc<BuiltinProgram<C>>,
+     /// Collector for the instruction trace
+     pub register_trace: Vec<RegisterTraceEntry>,
++    /// prototype: region cache
++    pub tlb_gen: u64,
++    /// prototype: region cache
++    pub tlb: [TlbSlot; NSLOT],
++    /// prototype: one slot per 4 GB area, loads then stores
++    pub tlb2: [[u64; 8]; 16],
++    /// prototype: host address of the stack minus its guest address
++    pub stack_delta: u64,
++    /// prototype: highest frame pointer seen
++    pub max_fp: u64,
++    /// prototype: first byte of the instruction data, 256 = no data, u32::MAX = not known
++    pub kind: u32,
++    /// prototype: native memory calls below so many bytes, for a charge of 10 units; 0 = none
++    pub memlim: u64,
++    /// prototype: compact area table of the fast code generator
++    pub fast: FastTable,
+     /// TCP port for the debugger interface
+     #[cfg(feature = "debugger")]
+     pub debug_port: Option<u16>,
+@@ -405,6 +446,14 @@
+             #[cfg(feature = "debugger")]
+             debug_metadata: None,
+             register_trace: Vec::default(),
++            tlb_gen: 0,
++            tlb: if crate::prof::shape(crate::prof::S_GEN) { unsafe { #[allow(clippy::uninit_assumed_init, invalid_value)] std::mem::MaybeUninit::uninit().assume_init() } } else { [TlbSlot { lo: 0, host: 0, lim: [0; 4] }; NSLOT] },
++            tlb2: if crate::prof::shape(crate::prof::S_GEN) { unsafe { #[allow(clippy::uninit_assumed_init, invalid_value)] std::mem::MaybeUninit::uninit().assume_init() } } else { [[0; 8]; 16] },
++            stack_delta: 0,
++            max_fp: 0,
++            kind: u32::MAX,
++            memlim: 0,
++            fast: FastTable { area: [[0; 10]; 8] },
+         }
+     }
+ 
+@@ -425,6 +474,7 @@
+         call_frames: &mut [CallFrame],
+     ) -> (u64, ProgramResult) {
+         debug_assert!(Arc::ptr_eq(&self.loader, executable.get_loader()));
++        let vm_timer = crate::prof::vm_begin();
+         self.registers[11] = executable.get_entrypoint_instruction_offset() as u64;
+         let initial_insn_count = self.context().get_remaining();
+         self.previous_instruction_meter = initial_insn_count;
+@@ -439,11 +489,14 @@
+                 ExecutionMode::PreferJit => {
+                     if let Some(compiled_program) = executable.get_compiled_program() {
+                         *mode = ExecutionMode::Jit;
++                        if compiled_program.g2.is_some() { if crate::jit::g2::run(&compiled_program, self, executable) { break 'execute; } } else {
++                        if compiled_program.shape.is_some() { break 'execute crate::jit::shape::run(&compiled_program, self, executable, call_frames); } if crate::prof::shape(crate::prof::S_GEN) { self.tlb = [TlbSlot { lo: 0, host: 0, lim: [0; 4] }; NSLOT]; self.tlb2 = [[0; 8]; 16]; }
+                         break 'execute compiled_program.invoke(
+                             executable.get_config(),
+                             self,
+                             self.registers,
+                         );
++                        }
+                     }
+                 }
+                 #[cfg(not(all(
+@@ -459,11 +512,14 @@
+                         return (0, ProgramResult::Err(EbpfError::JitNotCompiled));
+                     };
+                     *mode = ExecutionMode::Jit;
++                    if compiled_program.g2.is_some() { if crate::jit::g2::run(&compiled_program, self, executable) { break 'execute; } } else {
++                    if compiled_program.shape.is_some() { break 'execute crate::jit::shape::run(&compiled_program, self, executable, call_frames); } if crate::prof::shape(crate::prof::S_GEN) { self.tlb = [TlbSlot { lo: 0, host: 0, lim: [0; 4] }; NSLOT]; self.tlb2 = [[0; 8]; 16]; }
+                     break 'execute compiled_program.invoke(
+                         executable.get_config(),
+                         self,
+                         self.registers,
+                     );
++                    }
+                 }
+                 #[cfg(not(all(
+                     feature = "jit",
+@@ -474,11 +530,26 @@
+             }
+ 
+             *mode = ExecutionMode::Interpreted;
++            let mut own_frames = Vec::new();
++            let call_frames = if call_frames.is_empty() {
++                own_frames.resize(executable.get_config().max_call_depth, CallFrame::default());
++                &mut own_frames[..]
++            } else {
++                call_frames
++            };
+             let interpreter = Interpreter::new(self, executable, self.registers, call_frames);
+             break 'execute run_interpreter(interpreter);
+         }
+ 
++        if crate::prof::opt(crate::prof::LAZYZERO) {
++            let fp = self.max_fp.max(self.fast.area[5][0]).max(ebpf::MM_STACK_START + 4096) - ebpf::MM_STACK_START;
++            let m = self.memory();
++            crate::prof::HW.set([fp.max(m.hw[0].get()), m.hw[1].get()]);
++            crate::prof::HWT.set(m.hwt.get());
++        }
++        crate::prof::vm_end(vm_timer);
+         let due_insn_count = self.due_insn_count;
++        crate::prof::count(0, due_insn_count);
+         let context = self.context();
+         context.consume(due_insn_count);
+         let instruction_count = initial_insn_count.saturating_sub(context.get_remaining());
+@@ -487,6 +558,18 @@
+         (instruction_count, result)
+     }
+ 
++    /// prototype: drop cached regions if the mapping changed
++    #[inline(always)]
++    pub fn tlb_check(&mut self) {
++        if self.tlb_gen == u64::MAX { return; }
++        let g = self.memory().generation;
++        if g != self.tlb_gen {
++            self.tlb_gen = g;
++            for s in self.tlb.iter_mut() { s.lim = [0; 4]; }
++            for s in self.tlb2.iter_mut() { *s = [0; 8]; }
++            for s in self.fast.area.iter_mut() { for x in s[2..].iter_mut() { *x = 0; } }
++        }
++    }
+     /// Invokes a built-in function
+     pub fn invoke_function(&mut self, function: BuiltinFunction<C>) {
+         function(
+@@ -568,8 +651,10 @@
+                 .unwrap()
+         };
+         let due_insn_count = vm.due_insn_count;
++        crate::prof::count(0, due_insn_count);
+         vm.context().consume(due_insn_count);
+         let result = cb(vm);
++        vm.tlb_check();
+         vm.previous_instruction_meter = vm.context().get_remaining();
+         result
+     }
+--- a/src/x86.rs
++++ b/src/x86.rs
+@@ -151,6 +151,12 @@
+     /// Emits this instruction into the text section
+     #[inline(always)]
+     pub fn emit<C: ContextObject>(&self, jit: &mut JitCompiler<C>) {
++        if self.opcode == 0x81 && matches!(self.immediate_size, OperandSize::S32) && self.immediate as i32 as i64 == self.immediate as i32 as i8 as i64
++            && self.opcode_escape_sequence == 0 && crate::prof::opt(crate::prof::COMPACT) {
++            let mut short = X86Instruction { opcode: 0x83, immediate_size: OperandSize::S8, ..Self::DEFAULT };
++            (short.size, short.first_operand, short.second_operand, short.immediate, short.indirect) = (self.size, self.first_operand, self.second_operand, self.immediate, self.indirect);
++            return short.emit(jit);
++        }
+         debug_assert!(!matches!(self.size, OperandSize::S0));
+         let mut rex = X86Rex {
+             w: matches!(self.size, OperandSize::S64),
+@@ -504,6 +510,11 @@
+         }
+     }
+ 
++    /// cmp register, qword [base + offset]
++    pub const fn cmp_load(reg: X86Register, base: X86Register, indirect: X86IndirectAccess) -> Self {
++        Self { size: OperandSize::S64, opcode: 0x3b, first_operand: reg as u8, second_operand: base as u8, indirect: Some(indirect), ..Self::DEFAULT }
++    }
++
+     /// Compare immediate and destination
+     pub const fn cmp_immediate(
+         size: OperandSize,

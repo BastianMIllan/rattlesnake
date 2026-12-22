@@ -1,0 +1,206 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -99,6 +99,9 @@
+ name = "mock_bank"
+ path = "tests/mock_bank.rs"
+ 
++[dependencies.rsflat]
++path = "../rsflat"
++
+ [dependencies.agave-feature-set]
+ version = "=4.5.1"
+ features = ["agave-unstable-api"]
+--- a/src/account_loader.rs
++++ b/src/account_loader.rs
+@@ -50,7 +50,7 @@
+ 
+ // Per SIMD-0186, resolved address lookup tables are assigned a base size of 8248
+ // bytes: 8192 bytes for the maximum table size plus 56 bytes for metadata.
+-const ADDRESS_LOOKUP_TABLE_BASE_SIZE: usize = 8248;
++pub(crate) const ADDRESS_LOOKUP_TABLE_BASE_SIZE: usize = 8248;
+ 
+ // Result of pre-SVM (runtime) transaction checks.
+ pub type TransactionCheckResult = Result<CheckedTransactionDetails>;
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3,6 +3,7 @@
+ 
+ pub mod account_loader;
+ pub mod account_overrides;
++pub mod flat;
+ #[cfg(any(feature = "conformance", feature = "dev-context-only-utils"))]
+ pub mod conformance;
+ pub mod nonce_info;
+--- a/src/transaction_processor.rs
++++ b/src/transaction_processor.rs
+@@ -236,9 +236,14 @@
+     ///   of a builtin that may have been recently enabled or migrated to Core
+     ///   BPF.
+     /// - Avoids re-acquiring the lock and re-running extract() on every batch.
+-    builtin_program_cache: RwLock<ProgramCacheForTxBatch>,
++    pub(crate) builtin_program_cache: RwLock<ProgramCacheForTxBatch>,
+ 
+-    execution_cost: SVMTransactionExecutionCost,
++    /// prototype "flat": the slot table of this bank
++    pub flat: std::sync::Mutex<Option<Box<crate::flat::Table>>>,
++    /// prototype "flat": a new number whenever `builtin_program_cache` changes
++    pub(crate) flat_builtins: std::sync::atomic::AtomicU64,
++
++    pub(crate) execution_cost: SVMTransactionExecutionCost,
+ }
+ 
+ impl<FG: ForkGraph> Debug for TransactionBatchProcessor<FG> {
+@@ -266,6 +271,8 @@
+             deployment_env_override: None,
+             builtin_program_ids: RwLock::new(HashSet::new()),
+             builtin_program_cache: RwLock::new(ProgramCacheForTxBatch::new(Slot::default())),
++            flat: std::sync::Mutex::default(),
++            flat_builtins: crate::flat::new_number(),
+             execution_cost: SVMTransactionExecutionCost::default(),
+         }
+     }
+@@ -397,6 +404,8 @@
+             deployment_env_override: None,
+             builtin_program_ids: RwLock::new(builtin_program_ids),
+             builtin_program_cache: RwLock::new(builtin_program_cache),
++            flat: std::sync::Mutex::default(),
++            flat_builtins: crate::flat::new_number(),
+             execution_cost: self.execution_cost,
+         }
+     }
+@@ -473,6 +482,7 @@
+             "Length of check_results does not match length of sanitized_txs"
+         );
+ 
++        let mut _t = rsflat::tnow();
+         // Initialize metrics.
+         let mut error_metrics = TransactionErrorMetrics::default();
+         let mut execute_timings = ExecuteTimings::default();
+@@ -517,6 +527,7 @@
+ 
+         let (mut load_us, mut execution_us): (u64, u64) = (0, 0);
+         let sysvar_cache = self.sysvar_cache();
++        rsflat::lap(18, &mut _t);
+ 
+         // Validate, execute, and collect results from each transaction in order.
+         // Transactions must be executed in order, because transactions
+@@ -539,6 +550,7 @@
+             });
+             execute_timings
+                 .saturating_add_in_place(ExecuteTimingType::ValidateFeesUs, validate_fees_us);
++            rsflat::lap(19, &mut _t);
+ 
+             let (load_result, single_load_us) = measure_us!(load_transaction(
+                 &mut account_loader,
+@@ -548,6 +560,7 @@
+                 &environment.rent,
+             ));
+             load_us = load_us.saturating_add(single_load_us);
++            rsflat::lap(20, &mut _t);
+ 
+             let ((), collect_balances_us) =
+                 measure_us!(balance_collector.collect_pre_balances(&mut account_loader, tx));
+@@ -594,6 +607,7 @@
+                         ExecuteTimingType::FilterExecutableUs,
+                         filter_executable_us,
+                     );
++                    rsflat::lap(21, &mut _t);
+ 
+                     let ((), program_cache_us) = measure_us!({
+                         self.replenish_program_cache(
+@@ -612,6 +626,7 @@
+                         ExecuteTimingType::ProgramCacheUs,
+                         program_cache_us,
+                     );
++                    rsflat::lap(22, &mut _t);
+ 
+                     if program_cache_for_tx_batch.hit_max_limit {
+                         return LoadAndExecuteSanitizedTransactionsOutput {
+@@ -637,6 +652,7 @@
+                         environment,
+                         config,
+                     );
++                    _t = rsflat::tnow();
+ 
+                     match (
+                         &executed_tx.execution_details.status,
+@@ -683,6 +699,7 @@
+                 }
+             });
+             execution_us = execution_us.saturating_add(single_execution_us);
++            rsflat::lap(26, &mut _t);
+ 
+             let ((), collect_balances_us) =
+                 measure_us!(balance_collector.collect_post_balances(&mut account_loader, tx));
+@@ -741,6 +758,7 @@
+         execute_timings.saturating_add_in_place(ExecuteTimingType::LoadUs, load_us);
+         execute_timings.saturating_add_in_place(ExecuteTimingType::ExecuteUs, execution_us);
+ 
++        rsflat::lap(27, &mut _t);
+         if let Some(ref balance_collector) = balance_collector {
+             debug_assert!(balance_collector.lengths_match_expected(sanitized_txs.len()));
+         }
+@@ -960,7 +978,7 @@
+     }
+ 
+     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+-    fn replenish_program_cache<CB: AccountLoadCallback>(
++    pub(crate) fn replenish_program_cache<CB: AccountLoadCallback>(
+         &self,
+         account_loader: &AccountLoader<CB>,
+         mut missing_programs: Vec<ProgramToLoad>,
+@@ -1100,7 +1118,7 @@
+     /// Execute a transaction using the provided loaded accounts and update
+     /// the executors cache if the transaction was successful.
+     #[allow(clippy::too_many_arguments)]
+-    fn execute_loaded_transaction<CB: InvokeContextCallback>(
++    pub(crate) fn execute_loaded_transaction<CB: InvokeContextCallback>(
+         &self,
+         callback: &CB,
+         tx: &impl SVMTransaction,
+@@ -1112,6 +1130,7 @@
+         environment: &TransactionProcessingEnvironment,
+         config: &TransactionProcessingConfig,
+     ) -> ExecutedTransaction {
++        let mut _t = rsflat::tnow();
+         let transaction_accounts = std::mem::take(&mut loaded_transaction.accounts);
+ 
+         // Ensure the length of accounts matches the expected length from tx.account_keys().
+@@ -1185,11 +1204,13 @@
+             self.execution_cost,
+         );
+ 
++        rsflat::lap(23, &mut _t);
+         let mut process_message_time = Measure::start("process_message_time");
+         let process_result = invoke_context
+             .process_message(tx, execute_timings, &mut executed_units)
+             .map_err(|(index, err)| TransactionError::InstructionError(index, err));
+         process_message_time.stop();
++        rsflat::lap(24, &mut _t);
+ 
+         drop(invoke_context);
+ 
+@@ -1293,6 +1314,7 @@
+             None
+         };
+ 
++        rsflat::lap(25, &mut _t);
+         ExecutedTransaction {
+             execution_details: TransactionExecutionDetails {
+                 status,
+@@ -1448,6 +1470,7 @@
+             .write()
+             .unwrap()
+             .replenish(program_id, entry);
++        crate::flat::renumber(&self.flat_builtins);
+     }
+ 
+     /// Remove a builtin-program from this fork.
+@@ -1460,6 +1483,7 @@
+             .write()
+             .unwrap()
+             .remove_entry(program_id);
++        crate::flat::renumber(&self.flat_builtins);
+         self.builtin_program_ids.write().unwrap().remove(program_id);
+     }
+ 

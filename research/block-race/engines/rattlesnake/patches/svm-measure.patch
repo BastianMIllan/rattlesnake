@@ -1,0 +1,53 @@
+--- a/src/measure.rs
++++ b/src/measure.rs
+@@ -1,8 +1,49 @@
+ use std::{
+     fmt,
+-    time::{Duration, Instant},
++    sync::atomic::{AtomicU64, Ordering::Relaxed},
++    time::Duration,
+ };
+ 
++/// prototype: nanoseconds per tick, 32.32 fixed point; 0 = use the operating system clock
++pub static SCALE: AtomicU64 = AtomicU64::new(0);
++#[inline(always)]
++fn ticks() -> u64 {
++    // SAFETY: rdtsc exists on every x86-64 processor
++    unsafe { std::arch::x86_64::_rdtsc() }
++}
++/// prototype: measure the tick rate against the operating system clock for 5 ms
++pub fn calibrate() {
++    let (t, i) = (ticks(), std::time::Instant::now());
++    while i.elapsed().as_micros() < 5000 {}
++    let (t, n) = (ticks().wrapping_sub(t), i.elapsed().as_nanos());
++    SCALE.store(((n << 32) / t as u128) as u64, Relaxed);
++}
++/// prototype: std::time::Instant or ticks
++#[derive(Debug, Clone, Copy)]
++pub enum Instant { Os(std::time::Instant), Ticks(u64) }
++impl Instant {
++    #[inline(always)]
++    pub fn now() -> Self {
++        if SCALE.load(Relaxed) != 0 { Self::Ticks(ticks()) } else { Self::Os(std::time::Instant::now()) }
++    }
++    /// prototype: nanoseconds from `earlier` to this one
++    #[inline(always)]
++    pub fn ns_since(&self, earlier: &Self) -> u64 {
++        match (self, earlier) {
++            (Self::Ticks(b), Self::Ticks(a)) => (b.saturating_sub(*a) as u128 * SCALE.load(Relaxed) as u128 >> 32) as u64,
++            (Self::Os(b), Self::Os(a)) => b.saturating_duration_since(*a).as_nanos() as u64,
++            _ => 0,
++        }
++    }
++    #[inline(always)]
++    pub fn elapsed(&self) -> Duration {
++        match self {
++            Self::Os(i) => i.elapsed(),
++            Self::Ticks(t) => Duration::from_nanos((ticks().saturating_sub(*t) as u128 * SCALE.load(Relaxed) as u128 >> 32) as u64),
++        }
++    }
++}
++
+ #[derive(Debug)]
+ pub struct Measure {
+     name: &'static str,

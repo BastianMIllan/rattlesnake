@@ -1,0 +1,165 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -813,6 +813,7 @@
+  "spl-generic-token",
+  "strum",
+  "tempfile",
++ "tikv-jemallocator",
+  "wincode",
+  "zstd",
+ ]
+@@ -2795,7 +2796,7 @@
+  "once_cell",
+  "socket2",
+  "tracing",
+- "windows-sys 0.59.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -3103,7 +3104,7 @@
+  "errno",
+  "libc",
+  "linux-raw-sys 0.12.1",
+- "windows-sys 0.59.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -6184,7 +6185,7 @@
+  "getrandom 0.4.3",
+  "once_cell",
+  "rustix 1.1.6",
+- "windows-sys 0.59.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -6243,6 +6244,22 @@
+ ]
+ 
+ [[package]]
++name = "tikv-jemalloc-sys"
++version = "0.6.0+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
++dependencies = [
++ "cc",
++ "libc",
++]
++
++[[package]]
++name = "tikv-jemallocator"
++version = "0.6.0"
++dependencies = [
++ "libc",
++ "tikv-jemalloc-sys",
++]
++
++[[package]]
+ name = "tinystr"
+ version = "0.7.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -60,8 +60,13 @@
+ solana-loader-v3-interface = { version = "=9.0.0", features=["serde","wincode"] }
+ solana-instruction-error = "=3.1.0"
+ 
++[dependencies.tikv-jemallocator]
++path = "../../src/tikv-jemallocator-0.6.0"
++optional = true
++
+ [features]
+ fastalloc = []
++jemalloc = ["dep:tikv-jemallocator"]
+ 
+ [profile.release]
+ debug = 0
+@@ -75,3 +80,4 @@
+ solana-sbpf = { path = "../patch/sbpf" }
+ 
+ solana-perf = { path = "../patch/perf" }
++tikv-jemalloc-sys = { path = "../../src/tikv-jemalloc-sys-0.6.0+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7" }
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -12,6 +12,7 @@
+ #[cfg(feature = "fastalloc")] mod fastalloc;
+ mod hugetext;
+ #[cfg(feature = "fastalloc")] #[global_allocator] static GA: fastalloc::Fast = fastalloc::Fast;
++#[cfg(feature = "jemalloc")] #[global_allocator] static GA: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+ #[cfg(save_observer)] mod stores;
+ mod pump;
+ mod affinity;
+@@ -184,14 +185,14 @@
+     out
+ }
+ /// what this thread has used so far: cycles in the outermost VM runs, cycles in signature checks, page faults, kernel time (ns), processor time (ns);
+-/// last: processor time (ns) of all other threads of the program (has to stay 0 inside the clock: everything runs on one processor)
+-fn clocks()->[i64;6]{
++/// processor time (ns) of all other threads of the program; with RS_WORK=1 instructions and cycles of this thread (hardware counters)
++fn clocks()->[i64;8]{
+     let (f,k)=thread_usage();
+     let sig:Value=serde_json::from_str(&sigt::report()).unwrap();
+-    [unsafe{solana_program_runtime::solana_sbpf::prof::VMCYC} as i64,sig["cycles"].as_i64().unwrap(),f,k,raw::cpu(3),raw::cpu(2)-raw::cpu(3)]
++    [unsafe{solana_program_runtime::solana_sbpf::prof::VMCYC} as i64,sig["cycles"].as_i64().unwrap(),f,k,raw::cpu(3),raw::cpu(2)-raw::cpu(3)].into_iter().chain(raw::work()).collect::<Vec<_>>().try_into().unwrap()
+ }
+ /// All transactions of a slot one after the other, nothing in between. Returns the time, per transaction: differs, error, time, and what clocks() counted
+-fn tight(bank:&Bank,items:&[(usize,&VersionedTransaction,&car::Receipt)],order:&[usize])->(u64,Vec<(bool,bool,u64)>,[i64;6]){
++fn tight(bank:&Bank,items:&[(usize,&VersionedTransaction,&car::Receipt)],order:&[usize])->(u64,Vec<(bool,bool,u64)>,[i64;8]){
+     use solana_program_runtime::solana_sbpf::prof;
+     let mut wires:Vec<Option<Vec<u8>>>=items.iter().map(|x|Some(wincode::serialize(x.1).expect("signed message encoding"))).collect();
+     let mut done=Vec::with_capacity(items.len());
+@@ -254,6 +255,16 @@
+     (t,out,used)
+ }
+ /// page faults without I/O and kernel time (ns) of this thread
++/// RS_RESERVE=MB for Agave's own allocator: this much memory is taken, touched and given back before the clock, as in a node that has been running for a while.
++/// jemalloc keeps it only with _RJEM_MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:-1,lg_extent_max_active_fit:63 . Pieces of 4 MB, because larger ones have an
++/// arena of their own. Without RS_RESERVE nothing is done.
++#[cfg(not(feature = "fastalloc"))]
++fn jemalloc_reserve()->usize{
++    let mb=std::env::var("RS_RESERVE").map_or(0,|v|v.parse::<usize>().unwrap());
++    let mut all:Vec<Vec<u8>>=(0..mb/4).map(|_|Vec::with_capacity(4<<20)).collect();
++    for v in &mut all {let p=v.as_mut_ptr();for i in (0..4usize<<20).step_by(4096) {unsafe{p.add(i).write_volatile(1);}}}
++    drop(all);mb
++}
+ fn thread_usage()->(i64,i64){
+     unsafe extern "C" {fn getrusage(who:i32,u:*mut [i64;18])->i32;}
+     let mut u=[0i64;18];
+@@ -486,7 +497,7 @@
+     let mut cached=warm.then(||warm::prefill(&working,&images));
+     let prefill_ns=prefill.elapsed().as_nanos();
+     #[cfg(feature = "fastalloc")] let reserve=fastalloc::reserve();
+-    #[cfg(not(feature = "fastalloc"))] let reserve=0usize;
++    #[cfg(not(feature = "fastalloc"))] let reserve=jemalloc_reserve();
+     // RS_GATE=FIFO: everything is loaded and compiled; say so and wait until the runner opens the gate. So several runs can load side by side and
+     // are then timed one after another, each alone. FIFO.done appears when the last block is finished.
+     if let Some(g)=std::env::var_os("RS_GATE") {fs::write(format!("{}.ready",g.to_str().unwrap()),b"").unwrap();fs::read(&g).unwrap();}
+@@ -578,7 +589,7 @@
+                 }
+                 n=rr.len();count+=n;
+                 eprintln!("TIGHT {slot} {n} {ns}");
+-                slots.push(json!({"slot":slot,"n":n,"failed":rr.iter().filter(|x|x.1).count(),"ns":ns,"vm":used[0],"sig":used[1],"faults":used[2],"kernel_ns":used[3],"cpu_ns":used[4],"others_ns":used[5],
++                slots.push(json!({"slot":slot,"n":n,"failed":rr.iter().filter(|x|x.1).count(),"ns":ns,"vm":used[0],"sig":used[1],"faults":used[2],"kernel_ns":used[3],"cpu_ns":used[4],"others_ns":used[5],"ins":used[6],"cyc":used[7],
+                     "units":waiting.iter().map(|x|x.2.units.unwrap_or(0)).sum::<u64>()}));
+             }
+             if last{
+--- a/src/raw.rs
++++ b/src/raw.rs
+@@ -12,6 +12,17 @@
+ }
+ /// processor time (ns) that the whole program (id 2) or this thread alone (id 3) has used
+ pub fn cpu(id:i32)->i64 {let mut t=[0;2];unsafe{clock_gettime(id,&mut t);}t[0]*1_000_000_000+t[1]}
++/// RS_WORK=1: instructions and cycles of this thread in user mode, from the hardware counters; else zeros. A measure of the work inside the clock that
++/// no clock and no neighbour can bend. Not for timed series: two more system calls per slot.
++pub fn work()->[i64;2] {
++    unsafe extern "C" {fn syscall(n:i64,...)->i64;fn read(fd:i32,p:*mut std::ffi::c_void,n:usize)->isize;}
++    static F:std::sync::OnceLock<Option<[i32;2]>>=std::sync::OnceLock::new();
++    let Some(f)=F.get_or_init(||std::env::var_os("RS_WORK").map(|_|[1u64,0].map(|event|{
++        let mut a=[0u64;16];a[0]=128<<32;a[1]=event;a[5]=1<<5|1<<6; // a hardware event, neither kernel nor hypervisor
++        let fd=unsafe{syscall(298,a.as_ptr(),0i64,-1i64,-1i64,0i64)};assert!(fd>=0,"perf_event_open");fd as i32
++    }))) else {return [0;2]};
++    f.map(|f|{let mut v=0u64;assert_eq!(unsafe{read(f,(&raw mut v).cast(),8)},8);v as i64})
++}
+ /// how many cycles of the time stamp counter a true nanosecond has, and how fast std::time::Instant ran meanwhile
+ pub struct Rate(u64,Raw,std::time::Instant);
+ impl Rate {
