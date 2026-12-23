@@ -57,8 +57,9 @@ Much of the 4.38 comes from outside the compiler. With jemalloc, the memory allo
 (two series). Without our account table, which cannot run in a validator yet, it is 3.46 [3.34, 3.55]. **With all three at once it is 2.17 [1.53, 2.40].** We measured these after the race on the same blocks
 ([more](#the-same-comparison-under-other-conditions)).
 
-- **Fang, compiler only** replaces the engine inside Agave and leaves the rest to Agave, with one exception: it also drops a buffer that only the interpreter needs. Without this exception it was 1.67 [1.66, 1.70] times as fast
-  as Agave (5 rounds after the race, [table](results/after-the-race/together.txt)). It is the row to compare with the other engines in this table.
+- **Fang, compiler only** replaces the engine inside Agave and leaves the rest to Agave, with two exceptions: it drops a buffer that only the interpreter needs, and behind a program it clears only the
+  part of stack and heap that was used, where Agave clears all of both. Without these exceptions it was 1.60 [1.54, 1.93] times as fast as Agave, and in the same series trjitt 1.29 [1.16, 1.50] (5
+  rounds after the race, [table](results/after-the-race/compiler-alone.txt)). It is the row to compare with the other engines in this table.
 - **Fang** also replaces the work around the programs: signature checks, loading of accounts, calls between programs, system calls. Most of that has nothing to do
   with a compiler, and Agave could adopt it.
 - **learned files**: two files (410 kB, packed) with facts about programs, made from 16 older blocks. They change the order and the shape of the machine code, never
@@ -87,6 +88,7 @@ two runs of one round, one of Fang and one of its compiler, and the lower ends c
 | the 64 blocks before them, used for development, before the freeze | 64, 10 | 4.14 [3.97, 4.46] | 1.66 [1.52, 1.69] |
 | all programs built with full link-time optimisation (after the race) | 128, 5 | 4.39 [4.19, 5.17] | 1.70 [1.63, 2.22] |
 | the same, and the program file of Agave (not the compiled sBPF programs) on 2 MB pages like ours (after the race) | 128, 5 | 4.44 [4.15, 4.80] | 1.72 [1.60, 2.06] |
+| the compiler alone, and nothing changed around it: the buffer for the call frames of the interpreter is there, and all of stack and heap is cleared (after the race) | 128, 5 | – | 1.60 [1.54, 1.93] |
 | jemalloc in both, on the 64 development blocks, before the freeze | 64, 5 | 3.55 [3.52, 3.93] | not measured |
 | the same, with the memory of jemalloc touched before the clock (after the race) | 64, 5 | 4.19 [4.14, 4.31] | not measured |
 | **Agave's own memory allocator, jemalloc, in both** (after the race) | 128, 5 | **3.74 [3.35, 3.97]** | see the last line |
@@ -140,9 +142,11 @@ Counted in other ways, from the same runs ([`results/main-facts.txt`](results/ma
 - "All other processes are stopped" was true for the processes of our project. Windows and other programs went on.
 - Emberdancer was announced as one more contestant. It cannot run inside Agave's replay program and was not ready for the race. It ran after it, in its own harness ([`emberdancer/`](emberdancer/README.md)).
   Our first series with it used a setting that made it hash whole programs again and again, so we repaired that and ran it once more. Firedancer cannot run inside Agave's replay program either, and we have not measured it.
-- The rules say of the compiler alone: "our engine, nothing else changed". One change outside the programs was on: no buffer for the call frames of the interpreter (`RS_SETUP=4`).
-- The rules do not say that our program's own code lies on 2 MB pages and Agave's does not. We measured it after the race: see the table above and [`race/README.md`](race/README.md). Nor do they say that our compiled
-  sBPF programs lie on such pages. trjitt asks for them too, solana-sbpf and lean-svm-jit do not. We did not measure what this brings.
+- The rules say of the compiler alone: "our engine, nothing else changed". Two changes outside the programs were on: no buffer for the call frames of the interpreter (`RS_SETUP=4`), and behind a
+  program only the used part of stack and heap was cleared (128 in `RS_OPT`). Until December 22 this page named only the first one.
+- The rules do not say that our program's own code lies on 2 MB pages and Agave's does not. We measured it after the race: see the table above and [`race/README.md`](race/README.md). Nor do they say
+  that our compiled sBPF programs lie on such pages. trjitt asks for them too, solana-sbpf and lean-svm-jit do not. We measured it after the race, with the compiler alone and nothing else changed:
+  1.60 [1.54, 1.93] times as fast as Agave with such pages, 1.62 [1.44, 1.81] without them ([table](results/after-the-race/compiler-alone.txt)).
 - Four of the announced controls are partial or missing. Agave without its code hardening ran only on the 16 older blocks (see above), not on these. jemalloc was measured for Agave, Fang and Fang's compiler, not for the
   other engines. The control on the half of the processor with the larger cache was not possible, because Windows decides which core is used; the line "a second virtual processor" is not that control. Agave's own engine with
   our changes around it ran only on the 64 open blocks: 1.57 times as fast as Agave [1.52, 1.60] ([table](results/before-the-freeze/open-blocks.txt)).
@@ -164,7 +168,7 @@ Without Lean on your machine `setup.sh` leaves out trjitt and builds the rest. O
 **What we tested of this.** Steps 1, 3 and 4 ran from a copy of this folder: all contestants of the race, one round on the 64 open blocks, every result right. With `agave` and `rattlesnake`, built from this folder, `race.py` also
 ran four timed rounds on the raced blocks, on a busier machine: Fang was 4.04 times as fast as Agave [3.31, 4.32] ([table](results/after-the-race/repeat.txt)). Step 1 was built without a network (`OFFLINE=1`), and its downloads
 were tested in an empty folder with an empty cargo cache: every file was equal to the one of the race. `agave-parrot` was built from a copy of this folder too, so far only without a network, and was right on the raced blocks
-(`race.py --check`). A complete run of `blocks/fetch.sh` is still missing. The collector that it starts is the one that fetched the raced blocks, [with one changed check](blocks/README.md#how-a-window-is-checked)
+(`race.py --check`). A complete run of `blocks/fetch.sh` from a fresh clone, for the window of the race, took 1 h 46 min on December 22, and every file was that of the race. The collector that it starts is the one that fetched the raced blocks, [with one changed check](blocks/README.md#how-a-window-is-checked)
 and the new addresses of the snapshot server's lists.
 
 Parts of it: `./setup.sh agave rattlesnake` builds only these two, `./setup.sh agave-parrot` builds Agave with the branch `parrot/perf`, `race/race.py blocks/SLOT --check` only checks the results, `race/table.py results/main.jsonl from=484198511` makes our table from our raw lines.

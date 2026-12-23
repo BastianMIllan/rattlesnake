@@ -114,10 +114,11 @@ rattlesnake's settings are sums of bits. Without them its program runs Agave's o
 | `RSX_PRE=3` | account data (1) and the tables of a program (2) are fetched into the cache before it starts | `flat.rs` |
 | `RS_HUGETEXT=1` | the replay program's own machine code moves to 2 MB pages before the clock | `hugetext.rs` |
 
-`rattlesnake-engine` has only the compiler: the changes around it are off, and Agave's own code does that work. One thing outside the programs stays
-different: `RS_SETUP=4`, no buffer for call frames of the interpreter. Outside programs and signature checks this contestant needs 988 ms, Agave 1,193 ms
-and the other engines 1,080 to 1,135 ms. With Agave's time for that part its result would be 1.60x instead of 1.69x (`facts.py`, part 3).
-`host-only` is the opposite: Agave's engine with our changes around it.
+`rattlesnake-engine` has only the compiler: the changes around it are off, and Agave's own code does that work. Two things outside the programs stay
+different: no buffer for call frames of the interpreter (`RS_SETUP=4`), and behind a program only the used part of stack and heap is cleared (128 in
+`RS_OPT`). Outside programs and signature checks this contestant needs 988 ms, Agave 1,193 ms and the other engines 1,080 to 1,135 ms. With Agave's
+time for that part its result would be 1.60x instead of 1.69x (`facts.py`, part 3). `rattlesnake-engine-plain` is the same compiler without these two
+changes. `host-only` is the opposite: Agave's engine with our changes around it.
 
 **What only rattlesnake got.** `RS_HUGETEXT=1` is set for `rattlesnake` and `rattlesnake-nofiles` only. The replay program of the others has the same switch,
 and it was off. In a short series after the race (4 rounds, same blocks, `results/after-the-race/pages.txt`) Agave with it was

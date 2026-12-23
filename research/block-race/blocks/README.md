@@ -38,7 +38,7 @@ blocks/fetch.sh newest     # 192 blocks behind the newest one
 
 This reads one whole snapshot, about 130 GB, once from the public server and keeps only the accounts it needs. It took us about 80 minutes for the raced window.
 The public servers are `snapshots.vx.tools` (the snapshot), `files.old-faithful.net` (the blocks) and `api.mainnet-beta.solana.com` (the receipts a second time). They belong to others, so please fetch a window once and keep it.
-`fetch.sh` cannot take a window with a skipped slot or the end of an epoch in it. If it stops for that reason, take another FILE or a smaller COUNT. A complete run of it is still missing ([what we tested](../README.md#run-it-yourself)).
+`fetch.sh` cannot take a window with a skipped slot or the end of an epoch in it. If it stops for that reason, take another FILE or a smaller COUNT. A complete run for the window of the race took 1 h 46 min on 22 December 2026 and gave exactly the files of the race ([what we tested](../README.md#run-it-yourself)).
 
 ## How a window is checked
 
