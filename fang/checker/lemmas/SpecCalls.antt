@@ -1,0 +1,243 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the system calls of the specification have in common: one that returns has cost at least ten units, and it has
+-- changed neither a register nor the frames. None ends the program, and none stops like a store that no region holds.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.vm.specs.Spec use
+    apart, charge, find, gather, k_abort, k_log, k_log64, k_memcmp, k_memcpy, k_memmove, k_memset, k_panic, k_pubkey,
+    k_sha256, k_units, le_bytes, map_load, map_store, maxn, mem_cost, move, read, read_onto, reg, region, sha256,
+    sys_log, sys_memcmp, sys_memset, sys_panic, sys_sha256, syscall, then, write
+from Rattle.vm.types use
+    AccessViolation, At, BudgetExceeded, Exited, Fault, Faulted, Gather, Gathered, InvalidString, Mapped, Outcome,
+    Panicked, Refused, Region, Running, State, Stopped
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, []
+from std.Path use refl, ◌≡◌
+
+-- `used` is n or more, registers and frames are those of s
+abbrev pub Paid : (s : State) (n : ℕ) → State → Type 0
+Paid s n u = (n ≤ u.used) × (u.regs ≡ s.regs) × (u.frames ≡ s.frames)
+
+-- a fault that is not that of a store that no region holds
+abbrev pub Other : Fault → Type 0
+Other (AccessViolation true a n) = ⊥
+Other f = Unit
+
+abbrev pub Costs : (s : State) (n : ℕ) → Outcome → Type 0
+Costs s n (Running u) = Paid s n u
+Costs s n (Exited r u) = ⊥
+Costs s n (Faulted f u) = Other f
+
+-- where a system call reads and writes
+abbrev Refuses : Mapped → Type 0
+Refuses (At k) = Unit
+Refuses (Refused f) = Other f
+
+refuses_cond : (b : Bool) {x y : Mapped} → Refuses x → Refuses y → Refuses (cond b x y)
+refuses_cond true one other = one
+refuses_cond false one other = other
+
+refuses_load : (mem : List Region) (a n : ℕ) → Refuses (map_load mem a n)
+refuses_load mem a n =
+    refuses_cond (eqb n 0) tt
+      (refuses_cond (leb (2 ^ 63) n) tt (refuses_cond (ltb (find mem a n) (length mem)) tt tt))
+
+refuses_store : (mem : List Region) (a n : ℕ) → Refuses (map_store mem a n)
+refuses_store mem a n =
+    refuses_cond (eqb n 0) tt
+      (refuses_cond (ltb (find mem a n) (length mem) && (region mem (find mem a n)).writable)
+        (refuses_cond (leb (2 ^ 63) n) tt tt) tt)
+
+at_least : (a b : ℕ) → a ≤ maxn a b
+at_least a b = by-bool (leb a b) (λ yes. grind (yes)) (λ no. grind (no))
+
+-- ## The slices of `sol_sha256`: each costs something
+
+abbrev Grows : ℕ → Gather → Type 0
+Grows n (Gathered used msg) = n ≤ used
+Grows n (Stopped f used) = Other f
+
+grows_cond : (n : ℕ) (b : Bool) {x y : Gather} → Grows n x → Grows n y → Grows n (cond b x y)
+grows_cond n true one other = one
+grows_cond n false one other = other
+
+grows : (n budget : ℕ) (mem : List Region) (table : List ℕ) (o count used : ℕ) (msg : List ℕ)
+    → n ≤ used
+    → Grows n (gather budget mem table o count used msg)
+grows n budget mem table o zero used msg enough = enough
+grows n budget mem table o (suc count) used msg enough =
+    by (map_load mem (le_bytes table o 8) (le_bytes table (o + 8) 8))
+      (refuses_load mem (le_bytes table o 8) (le_bytes table (o + 8) 8))
+      (λ later read more. grows n budget mem table (o + 16) count later read more)
+  where
+    p : ℕ
+    p = le_bytes table o 8
+    len : ℕ
+    len = le_bytes table (o + 8) 8
+    by : (m : Mapped)
+        → Refuses m
+        → ((later : ℕ) (read : List ℕ) → n ≤ later → Grows n (gather budget mem table (o + 16) count later read))
+        → Grows n
+          (elim m [
+              At k ↦ cond (leb (used + maxn 10 (len / 2)) budget)
+                       (gather budget mem table (o + 16) count (used + maxn 10 (len / 2)) (read_onto msg mem k p len))
+                       (Stopped BudgetExceeded budget)
+            | Refused f ↦ Stopped f used ])
+    by (At k) _ then =
+        grows_cond n (leb (used + maxn 10 (len / 2)) budget)
+          (then (used + maxn 10 (len / 2)) (read_onto msg mem k p len) (omega enough)) tt
+    by (Refused f) refused _ = refused
+
+-- ## The system calls
+
+mod _ (s : State) (n : ℕ) where
+  costs_cond : (b : Bool) {x y : Outcome} → Costs s n x → Costs s n y → Costs s n (cond b x y)
+  costs_cond true one other = one
+  costs_cond false one other = other
+
+  -- c units first, and then whatever does not give units back
+  costs_charge : (budget c : ℕ) (k : State → Outcome)
+      → n ≤ s.used + c
+      → ((u : State) → Paid s n u → Costs s n (k u))
+      → Costs s n (then (charge budget c s) k)
+  costs_charge budget c k enough later = by (leb (s.used + c) budget)
+    where
+      by : (b : Bool)
+          → Costs s n
+            (then
+              (cond b (Running (record s { used = s.used + c }))
+                (Faulted BudgetExceeded (record s { used = budget })))
+              k)
+      by true = later (record s { used = s.used + c }) (enough, refl, refl)
+      by false = tt
+
+  costs_mapped : (m : Mapped) {there : ℕ → Outcome} {refused : Fault → Outcome}
+      → Refuses m
+      → ((k : ℕ) → Costs s n (there k))
+      → ((f : Fault) → Other f → Costs s n (refused f))
+      → Costs s n (elim m [ At k ↦ there k | Refused f ↦ refused f ])
+  costs_mapped (At k) _ found not_found = found k
+  costs_mapped (Refused f) refused found not_found = not_found f refused
+
+  costs_move : (u : State) (dst src count : ℕ) → Paid s n u → Costs s n (move u dst src count)
+  costs_move u dst src count paid =
+      costs_cond (eqb count 0) paid
+        (costs_mapped (map_store u.mem dst count) (refuses_store u.mem dst count)
+          (λ to. costs_mapped (map_load u.mem src count) (refuses_load u.mem src count) (λ from. paid) (λ f it. it))
+          (λ f it. it))
+
+  costs_gathered : (g : Gather) (u : State) (mem : List ℕ → List Region)
+      → Paid s n u
+      → Grows n g
+      → Costs s n
+        (elim g [
+            Gathered used msg ↦ Running (record u { used = used; mem = mem msg })
+          | Stopped f used ↦ Faulted f (record u { used = used }) ])
+  costs_gathered (Gathered used msg) u mem paid enough = (enough, paid.1, paid.2)
+  costs_gathered (Stopped f used) u mem paid enough = enough
+
+  costs_sha : (budget : ℕ) → n ≤ s.used + 85 → Costs s n (sys_sha256 budget s)
+  costs_sha budget enough =
+      costs_cond (ltb 20000 (reg s 2)) tt
+        (costs_charge budget 85 _ enough λ u paid.
+          let first : ℕ → ℕ = λ from. reg s 1 - (region u.mem from).start in
+          costs_mapped (map_store u.mem (reg s 3) 32) (refuses_store u.mem (reg s 3) 32)
+            (λ to.
+              costs_cond (eqb (reg s 2) 0) paid
+                (costs_mapped (map_load u.mem (reg s 1) (16 * reg s 2)) (refuses_load u.mem (reg s 1) (16 * reg s 2))
+                  (λ from.
+                    costs_cond (eqb ((reg s 1 - (region u.mem from).start) % 8) 0)
+                      (costs_gathered
+                        (gather budget u.mem (region u.mem from).bytes (first from) (reg s 2) u.used [])
+                        u (λ msg. write u.mem to (reg s 3) (sha256 msg)) paid
+                        (grows n budget u.mem (region u.mem from).bytes (first from) (reg s 2) u.used [] paid.0))
+                      tt)
+                  (λ f it. it)))
+            (λ f it. it))
+
+  costs_log : (budget : ℕ) → n ≤ s.used + 100 → Costs s n (sys_log budget s)
+  costs_log budget enough =
+      costs_charge budget (maxn 100 (reg s 2)) _ (omega (enough, at_least 100 (reg s 2))) λ u paid.
+        costs_mapped (map_load u.mem (reg s 1) (reg s 2)) (refuses_load u.mem (reg s 1) (reg s 2))
+          (λ k. costs_cond (is_utf8 (read u.mem k (reg s 1) (reg s 2))) paid tt) (λ f it. it)
+
+  -- It never returns, so its price plays no part.
+  never_panics : (budget : ℕ) → Costs s n (sys_panic budget s)
+  never_panics budget = by (leb (s.used + reg s 2) budget)
+    where
+      fails : (u : State) (m : Mapped)
+          → Refuses m
+          → Costs s n
+            (elim m [
+                At k ↦ cond (is_utf8 (read u.mem k (reg s 1) (reg s 2))) (Faulted Panicked u) (Faulted InvalidString u)
+              | Refused f ↦ Faulted f u ])
+      fails u (At k) _ = costs_cond (is_utf8 (read u.mem k (reg s 1) (reg s 2))) tt tt
+      fails u (Refused f) refused = refused
+      by : (b : Bool)
+          → Costs s n
+            (then
+              (cond b (Running (record s { used = s.used + reg s 2 }))
+                (Faulted BudgetExceeded (record s { used = budget })))
+              (λ u.
+                elim (map_load u.mem (reg s 1) (reg s 2)) [
+                    At k ↦ cond (is_utf8 (read u.mem k (reg s 1) (reg s 2))) (Faulted Panicked u)
+                             (Faulted InvalidString u)
+                  | Refused f ↦ Faulted f u ]))
+      by true =
+          fails (record s { used = s.used + reg s 2 }) (map_load s.mem (reg s 1) (reg s 2))
+            (refuses_load s.mem (reg s 1) (reg s 2))
+      by false = tt
+
+  mod _ (budget : ℕ) (enough : n ≤ s.used + 10) where
+    paid_first : n ≤ s.used + mem_cost (reg s 3)
+    paid_first = omega (enough, at_least 10 (reg s 3 / 250))
+
+    costs_compare : Costs s n (sys_memcmp budget s)
+    costs_compare =
+        costs_charge budget (mem_cost (reg s 3)) _ paid_first λ u paid.
+          costs_mapped (map_load u.mem (reg s 1) (reg s 3)) (refuses_load u.mem (reg s 1) (reg s 3))
+            (λ one.
+              costs_mapped (map_load u.mem (reg s 2) (reg s 3)) (refuses_load u.mem (reg s 2) (reg s 3))
+                (λ two.
+                  costs_mapped (map_store u.mem (reg s 4) 4) (refuses_store u.mem (reg s 4) 4)
+                    (λ to. costs_cond (eqb ((reg s 4 - (region u.mem to).start) % 4) 0) paid tt) (λ f it. it))
+                (λ f it. it))
+            (λ f it. it)
+
+    costs_fill : Costs s n (sys_memset budget s)
+    costs_fill =
+        costs_charge budget (mem_cost (reg s 3)) _ paid_first λ u paid.
+          costs_cond (eqb (reg s 3) 0) paid
+            (costs_mapped (map_store u.mem (reg s 1) (reg s 3)) (refuses_store u.mem (reg s 1) (reg s 3)) (λ k. paid)
+              (λ f it. it))
+
+    any_costs : (key : ℕ) → Costs s n (syscall budget key s)
+    unfolding syscall
+    any_costs key =
+        costs_cond (eqb key k_abort) tt
+          (costs_cond (eqb key k_panic) (never_panics budget)
+            (costs_cond (eqb key k_log) (costs_log budget (omega enough))
+              (costs_cond (eqb key k_log64) (costs_charge budget 100 _ (omega enough) λ u paid. paid)
+                (costs_cond (eqb key k_units) (costs_charge budget 100 _ (omega enough) λ u paid. paid)
+                  (costs_cond (eqb key k_pubkey)
+                    (costs_charge budget 100 _ (omega enough) λ u paid.
+                      costs_cond (ltb (find u.mem (reg s 1) 32) (length u.mem)) paid tt)
+                    (costs_cond (eqb key k_memcpy)
+                      (costs_charge budget (mem_cost (reg s 3)) _ paid_first λ u paid.
+                        costs_cond (apart (reg s 2) (reg s 1) (reg s 3))
+                          (costs_move u (reg s 1) (reg s 2) (reg s 3) paid) tt)
+                      (costs_cond (eqb key k_memmove)
+                        (costs_charge budget (mem_cost (reg s 3)) _ paid_first λ u paid.
+                          costs_move u (reg s 1) (reg s 2) (reg s 3) paid)
+                        (costs_cond (eqb key k_memset) costs_fill
+                          (costs_cond (eqb key k_memcmp) costs_compare
+                            (costs_cond (eqb key k_sha256) (costs_sha budget (omega enough)) tt))))))))))
+
+pub costs : (budget key : ℕ) (s : State) → Costs s (s.used + 10) (syscall budget key s)
+costs budget key s = any_costs s (s.used + 10) budget omega key

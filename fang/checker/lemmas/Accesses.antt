@@ -1,0 +1,314 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Loads and stores of 1, 2, 4 and 8 bytes on the x86 model, for every address: what the instructions do, and one step
+-- of the thread for each. `Moves` puts the specification beside them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Insts use imm, mem, op, reg, scale, width
+from Rattle.checker.specs.Lemmas.Runs use one
+from Rattle.checker.specs.Lemmas.Stack use calls, each_may, pops, pushes, readable_too, returns, took, wrote
+from Rattle.checker.specs.Theorem use Goes
+from Rattle.checker.types use Eight, Four, Mem, One, Size, Two
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.machine.specs.Sizes use factor
+from Rattle.vm.specs.Spec use sext
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real, is_code
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_for, permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst
+use Rattle.x86_processor.specs.Lemmas.Rows as Rows
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes, store_bytes
+from RattleLemmas.Processor use at, set_gpr, set_mem
+from RattleLemmas.Proofs.Memory use load_bytes-lt, load_bytes_alike
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Widths use of_ℤ, w64
+from RattleLemmas.Words use displace
+from native.Bool use eqb, leb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The instructions
+
+abbrev pub count_of : Size → ℕ
+count_of One = 1
+count_of Two = 2
+count_of Four = 4
+count_of Eight = 8
+
+-- Register d gets that many bytes, and zeros above them. For a `Size` that is known, these are `real` of `Movzx`,
+-- `Mov`, `Store` and `StoreImm`.
+abbrev pub loading : Size → (d : ℕ) → X.Mem → X.Inst
+loading One d it = op (X.Op.Movzx X.Narrow.N8 (reg d) (X.Rm.Mem it))
+loading Two d it = op (X.Op.Movzx X.Narrow.N16 (reg d) (X.Rm.Mem it))
+loading Four d it = op (X.Op.Mov X.Size.S32 (reg d) (X.Rm.Mem it))
+loading Eight d it = op (X.Op.Mov X.Size.S64 (reg d) (X.Rm.Mem it))
+
+abbrev pub storing : Size → X.Mem → (r : ℕ) → X.Inst
+storing size it r = op (X.Op.Store (width size) it (reg r))
+
+abbrev pub storing_const : Size → X.Mem → (v : ℕ) → X.Inst
+storing_const size it v = op (X.Op.StoreImm it (imm size v))
+
+-- the number that `storing_const` writes: one of 8 bytes has 32 bits and a sign
+abbrev pub const_of : Size → ℕ → ℕ
+const_of One v = v
+const_of Two v = v
+const_of Four v = v
+const_of Eight v = sext 32 v
+
+-- ## Numbers
+
+pub signed_word : (v : ℕ) → v < 2 ^ 32 → of_ℤ w64 (signed 32 v) ≡ sext 32 v
+signed_word v small = grind_qf
+
+-- the address of an operand
+pub address_is : (g : ℕ → ℕ) (m : Mem)
+    → m.disp < 2 ^ 32
+    → address g (mem m)
+      ≡ (g m.base + cond (eqb m.index 16) 0 (g m.index * factor (scale m.scale)) + sext 32 m.disp) % 2 ^ 64
+address_is g m small = by (eqb m.index 16) refl
+  where
+    far : of_ℤ w64 (signed 32 m.disp) ≡ sext 32 m.disp
+    far = signed_word m.disp small
+    by : (b : Bool)
+        → eqb m.index 16 ≡ b
+        → address g (mem m)
+          ≡ (g m.base + cond (eqb m.index 16) 0 (g m.index * factor (scale m.scale)) + sext 32 m.disp) % 2 ^ 64
+    by true none = rw (none, far) (ap (λ x. (x + sext 32 m.disp) % 2 ^ 64) omega)
+    by false indexed = rw (indexed, far) refl
+
+-- A store looks at the low bytes of its number only.
+pub stores_alike : (size : Size) (bytes : ℕ → ℕ) (h v w : ℕ)
+    → v % 256 ^ count_of size ≡ w % 256 ^ count_of size
+    → store_bytes bytes (count_of size) h v ≡ store_bytes bytes (count_of size) h w
+unfolding store_bytes
+stores_alike size bytes h v w same = fun_ext λ a. by a (leb h a && ltb a (h + count_of size)) refl
+  where
+    digit : (size : Size) (k : ℕ)
+        → v % 256 ^ count_of size ≡ w % 256 ^ count_of size
+        → k < count_of size
+        → v / 256 ^ k % 256 ≡ w / 256 ^ k % 256
+    digit One zero same _ = omega same
+    digit One (suc _) _ never = absurd (omega never)
+    digit Two zero same _ = omega same
+    digit Two (suc zero) same _ = omega same
+    digit Two (suc (suc _)) _ never = absurd (omega never)
+    digit Four zero same _ = omega same
+    digit Four (suc zero) same _ = omega same
+    digit Four (suc (suc zero)) same _ = omega same
+    digit Four (suc (suc (suc zero))) same _ = omega same
+    digit Four (suc (suc (suc (suc _)))) _ never = absurd (omega never)
+    digit Eight zero same _ = omega same
+    digit Eight (suc zero) same _ = omega same
+    digit Eight (suc (suc zero)) same _ = omega same
+    digit Eight (suc (suc (suc zero))) same _ = omega same
+    digit Eight (suc (suc (suc (suc zero)))) same _ = omega same
+    digit Eight (suc (suc (suc (suc (suc zero))))) same _ = omega same
+    digit Eight (suc (suc (suc (suc (suc (suc zero)))))) same _ = omega same
+    digit Eight (suc (suc (suc (suc (suc (suc (suc zero))))))) same _ = omega same
+    digit Eight (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ never = absurd (omega never)
+    by : (a : ℕ) (b : Bool)
+        → (leb h a && ltb a (h + count_of size)) ≡ b
+        → cond (leb h a && ltb a (h + count_of size)) (v / 256 ^ (a - h) % 256) (bytes a)
+          ≡ cond (leb h a && ltb a (h + count_of size)) (w / 256 ^ (a - h) % 256) (bytes a)
+    by a true is =
+        let low : h ≤ a = grind_qf (is) in
+        let high : a < h + count_of size = grind_qf (is) in
+        ap (λ d. cond (leb h a && ltb a (h + count_of size)) d (bytes a)) (digit size (a - h) same (omega (low, high)))
+    by a false is = rw is refl
+
+-- ## What they do
+
+pub loads_is : (size : Size) (d next : ℕ) (it : X.Mem) (c : Core)
+    → allowed can_read c.perm (count_of size) (address c.gpr it) ≡ true
+    → ((a : ℕ) → c.mem a < 256)
+    → exec (loading size d it) next c
+      ≡ some (at next (set_gpr c d (load_bytes c.mem (count_of size) (address c.gpr it))))
+unfolding exec meaning perform
+loads_is One d next it c may small =
+    rw may (ap (λ v. some (at next (set_gpr c d v))) (mod-eq_of_lt (load_bytes-lt c.mem small 1 (address c.gpr it))))
+loads_is Two d next it c may small =
+    rw may (ap (λ v. some (at next (set_gpr c d v))) (mod-eq_of_lt (load_bytes-lt c.mem small 2 (address c.gpr it))))
+loads_is Four d next it c may small =
+    rw may (ap (λ v. some (at next (set_gpr c d v))) (mod-eq_of_lt (load_bytes-lt c.mem small 4 (address c.gpr it))))
+loads_is Eight d next it c may small = rw may refl
+
+pub stores_is : (size : Size) (r next : ℕ) (it : X.Mem) (c : Core)
+    → allowed can_write c.perm (count_of size) (address c.gpr it) ≡ true
+    → exec (storing size it r) next c
+      ≡ some (at next (set_mem c (store_bytes c.mem (count_of size) (address c.gpr it) (c.gpr r))))
+unfolding exec meaning perform
+stores_is One r next it c may =
+    rw may (ap (λ b. some (at next (set_mem c b)))
+      (stores_alike One c.mem (address c.gpr it) (c.gpr r % 2 ^ 8) (c.gpr r) omega))
+stores_is Two r next it c may =
+    rw may (ap (λ b. some (at next (set_mem c b)))
+      (stores_alike Two c.mem (address c.gpr it) (c.gpr r % 2 ^ 16) (c.gpr r) omega))
+stores_is Four r next it c may =
+    rw may (ap (λ b. some (at next (set_mem c b)))
+      (stores_alike Four c.mem (address c.gpr it) (c.gpr r % 2 ^ 32) (c.gpr r) omega))
+stores_is Eight r next it c may = rw may refl
+
+pub stores_const_is : (size : Size) (v next : ℕ) (it : X.Mem) (c : Core)
+    → v < 2 ^ 32
+    → allowed can_write c.perm (count_of size) (address c.gpr it) ≡ true
+    → exec (storing_const size it v) next c
+      ≡ some (at next (set_mem c (store_bytes c.mem (count_of size) (address c.gpr it) (const_of size v))))
+unfolding exec meaning perform
+stores_const_is One v next it c small may = rw may refl
+stores_const_is Two v next it c small may = rw may refl
+stores_const_is Four v next it c small may = rw may refl
+stores_const_is Eight v next it c small may =
+    let wide : of_ℤ w64 (signed 32 v) % 2 ^ 64 ≡ sext 32 v =
+        ap (λ x. x % 2 ^ 64) (signed_word v small) ∙ mod-eq_of_lt (grind_qf (small)) in
+    rw may (ap (λ x. some (at next (set_mem c (store_bytes c.mem 8 (address c.gpr it) x)))) wide)
+
+-- ## What the thread may do
+
+pub may_load : (image : Image) (readable writable : ℕ → Bool) (n h : ℕ)
+    → ((o : ℕ) → o < n → readable (h + o) ≡ true)
+    → allowed can_read (permissions image (plain readable writable)) n h ≡ true
+may_load image readable writable n h opens =
+    each_may can_read (permissions image (plain readable writable)) n h λ o o_in.
+      ap (λ r. can_read (permission_for (writable (h + o)) (is_code image (h + o)) r)) (opens o o_in)
+      ∙ readable_too (writable (h + o)) (is_code image (h + o))
+
+pub may_store : (image : Image) (readable writable : ℕ → Bool) (n h : ℕ)
+    → ((o : ℕ) → o < n → writable (h + o) ≡ true)
+    → allowed can_write (permissions image (plain readable writable)) n h ≡ true
+may_store image readable writable n h opens =
+    each_may can_write (permissions image (plain readable writable)) n h λ o o_in.
+      ap (λ b. can_write (permission_for b (is_code image (h + o)) (readable (h + o)))) (opens o o_in)
+
+-- ## One step of the thread. The address is h, and the memory is spoken of as the processor's bytes.
+
+mod _ {host : Host} {image : Image} {pc next : ℕ} {core : Core} {cpu : Cpu Real} {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ}
+    (readable writable : ℕ → Bool) (size : Size) (it : X.Mem) (h : ℕ) (shown : Rows.Shows host view core pc cpu)
+    (at_is : address core.gpr it ≡ h) where
+
+  -- the rights are no part of the state
+  abbrev pub allowing : Core
+  allowing = record core { perm = permissions image (plain readable writable) }
+
+  reads_alike : load_bytes core.mem (count_of size) (address core.gpr it) ≡ load_bytes cpu.bytes (count_of size) h
+  reads_alike =
+      ap (λ y. load_bytes core.mem (count_of size) y) at_is
+      ∙ load_bytes_alike core.mem cpu.bytes (count_of size) h h λ o _. sym (shown.bytes (h + o))
+
+  writes_alike : (v : ℕ)
+      → store_bytes core.mem (count_of size) (address core.gpr it) v ≡ store_bytes cpu.bytes (count_of size) h v
+  writes_alike v =
+      ap (λ y. store_bytes core.mem (count_of size) y v) at_is
+      ∙ ap (λ b. store_bytes b (count_of size) h v) (fun_ext (λ y. sym (shown.bytes y)))
+
+  pub loads_at : (d : ℕ)
+      → HasInst host image pc (loading size d it) next
+      → ((a : ℕ) → cpu.bytes a < 256)
+      → ((o : ℕ) → o < count_of size → readable (h + o) ≡ true)
+      → ((now : Cpu Real)
+          → Rows.Shows host view (set_gpr allowing d (load_bytes cpu.bytes (count_of size) h)) next now
+          → Goes host image (plain readable writable) gate Ask Back Goal place now)
+      → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+  loads_at d code_is small opens later =
+      one readable writable code_is shown
+        (loads_is size d next it allowing
+          (ap (λ y. allowed can_read (permissions image (plain readable writable)) (count_of size) y) at_is
+            ∙ may_load image readable writable (count_of size) h opens)
+          (λ a. subst (λ b. b < 256) (shown.bytes a) (small a))
+          ∙ ap (λ v. some (at next (set_gpr allowing d v))) reads_alike)
+        later
+
+  pub stores_at : (r : ℕ)
+      → HasInst host image pc (storing size it r) next
+      → ((o : ℕ) → o < count_of size → writable (h + o) ≡ true)
+      → ((now : Cpu Real)
+          → Rows.Shows host view (set_mem allowing (store_bytes cpu.bytes (count_of size) h (core.gpr r))) next now
+          → Goes host image (plain readable writable) gate Ask Back Goal place now)
+      → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+  stores_at r code_is opens later =
+      one readable writable code_is shown
+        (stores_is size r next it allowing
+          (ap (λ y. allowed can_write (permissions image (plain readable writable)) (count_of size) y) at_is
+            ∙ may_store image readable writable (count_of size) h opens)
+          ∙ ap (λ b. some (at next (set_mem allowing b))) (writes_alike (core.gpr r)))
+        later
+
+  pub stores_const_at : (v : ℕ)
+      → HasInst host image pc (storing_const size it v) next
+      → v < 2 ^ 32
+      → ((o : ℕ) → o < count_of size → writable (h + o) ≡ true)
+      → ((now : Cpu Real)
+          → Rows.Shows host view (set_mem allowing (store_bytes cpu.bytes (count_of size) h (const_of size v))) next now
+          → Goes host image (plain readable writable) gate Ask Back Goal place now)
+      → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+  stores_const_at v code_is small opens later =
+      one readable writable code_is shown
+        (stores_const_is size v next it allowing small
+          (ap (λ y. allowed can_write (permissions image (plain readable writable)) (count_of size) y) at_is
+            ∙ may_store image readable writable (count_of size) h opens)
+          ∙ ap (λ b. some (at next (set_mem allowing b))) (writes_alike (const_of size v)))
+        later
+
+-- ## Push, pop, call and return. The stack ends at sp behind a push or a call, and in front of a pop or a return.
+
+mod _ {host : Host} {image : Image} {pc next : ℕ} {core : Core} {cpu : Cpu Real} {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ}
+    (readable writable : ℕ → Bool) (sp : ℕ) (small : sp + 8 < 2 ^ 64) (shown : Rows.Shows host view core pc cpu) where
+
+  abbrev rights : ℕ → Permission
+  rights = permissions image (plain readable writable)
+
+  mod _ (ends : core.gpr 4 ≡ sp + 8) (opens : (o : ℕ) → o < 8 → writable (sp + o) ≡ true) where
+
+    pub push_at : (r : ℕ)
+        → HasInst host image pc (X.Inst.Push (record { n = r })) next
+        → ((now : Cpu Real)
+            → Rows.Shows host view (wrote core rights sp (core.gpr r)) next now
+            → Goes host image (plain readable writable) gate Ask Back Goal place now)
+        → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+    push_at r code_is later =
+        one readable writable code_is shown
+          (pushes r next sp core rights ends small (may_store image readable writable 8 sp opens)) later
+
+    pub call_at : (z : ℤ)
+        → HasInst host image pc (X.Inst.Call z) next
+        → displace next z < 2 ^ 47
+        → ((now : Cpu Real)
+            → Rows.Shows host view (wrote core rights sp next) (displace next z) now
+            → Goes host image (plain readable writable) gate Ask Back Goal place now)
+        → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+    call_at z code_is low later =
+        one readable writable code_is shown
+          (calls z next sp core rights ends small (may_store image readable writable 8 sp opens) low) later
+
+  mod _ (ends : core.gpr 4 ≡ sp) (opens : (o : ℕ) → o < 8 → readable (sp + o) ≡ true) where
+
+    pub pop_at : (r : ℕ)
+        → HasInst host image pc (X.Inst.Pop (record { n = r })) next
+        → ((now : Cpu Real)
+            → Rows.Shows host view (took core rights r sp) next now
+            → Goes host image (plain readable writable) gate Ask Back Goal place now)
+        → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+    pop_at r code_is later =
+        one readable writable code_is shown
+          (pops r next sp core rights ends small (may_load image readable writable 8 sp opens)) later
+
+    pub return_at : HasInst host image pc X.Inst.Ret next
+        → load_bytes core.mem 8 sp < 2 ^ 47
+        → ((now : Cpu Real)
+            → Rows.Shows host view (set_gpr (record core { perm = rights }) 4 (sp + 8)) (load_bytes core.mem 8 sp) now
+            → Goes host image (plain readable writable) gate Ask Back Goal place now)
+        → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+    return_at code_is low later =
+        one readable writable code_is shown
+          (returns next sp core rights ends small (may_load image readable writable 8 sp opens) low) later

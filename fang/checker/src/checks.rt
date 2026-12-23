@@ -1,0 +1,298 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Region checks: the code looks for the region of an address of the program and gets the distance to it. A check
+//! stands in the code of the program, or it is a call of a shared routine. If it finds nothing, the code is left;
+//! before a first write to a shared region it calls a handler.
+
+ghost { from Rattle.checker.specs.Walk use text_in };
+ghost { from Prim.Native.Nat use suc, ◌≤◌ };
+ghost { use Rattle.checker.specs.Checks as twin };
+ghost { from Rattle.checker.specs.Known use Leads };
+ghost { use Rattle.checker.specs.Lemmas.HostJumps as jumps };
+ghost { from Rattle.checker.specs.Lemmas.Lookup use limit_at };
+ghost { from Rattle.checker.specs.Prepared use Prepared };
+ghost { from Rattle.checker.specs.Reading use Reads };
+ghost { from Rattle.checker.specs.Routines use RoutineRight, RoutinesRight, more };
+ghost { from Rattle.checker.specs.Tested use Tested };
+ghost { from Rattle.checker.specs.Walk use Tree };
+ghost { from Rattle.checker.types use InMem };
+
+use crate::routines;
+use crate::tests;
+use crate::control::sync;
+use crate::read::{expect, read};
+use crate::walk::{find, Job, Walk};
+use crate::{Arith, Flags, HostSide, Inst, Jump, Mem, Op, Place, Table};
+
+/// A shared routine: the check itself, and what is done if the first guess was wrong.
+#[derive(Clone, Copy)]
+pub struct Routine {
+    pub place: usize,
+    pub second: usize,
+}
+
+/// Where the shared routines for region checks lie.
+pub struct Routines {
+    /// By 2 * span + 1 for a store, 2 * span for a load. A span is 1 to 256 bytes.
+    pub all: Vec<Routine>,
+    /// The one that calls the handler for a first write.
+    pub first: usize,
+}
+
+/// Whether the shared routines do what `job.checks` says. They are read once, before the walk starts.
+pub fn routines_right(job: &Job) -> bool
+    requires { Tested job.now }
+    ensures { result ≡ true → RoutinesRight job.now }
+{
+    routines::routines_right(job)
+}
+
+// ---- The code
+
+/// Where a jump or a call over the distance d leads that ends at q. The sum wraps: every distance leads somewhere.
+fn leads(q: usize, d: u32) -> usize
+    ensures { result ≡ twin.leads q d }
+    ensures fits { d < 2 ^ 32 }
+{
+    let far = if d < 1 << 31 { d as u64 } else { d as u64 + (u64::MAX << 32) };
+    q.wrapping_add(far as usize)
+}
+
+/// Where a jump leads that ends at q.
+fn target(q: usize, to: Jump) -> usize
+    ensures { result ≡ jumps.target q to }
+    ensures fits { jumps.FitsJump to }
+{
+    match to {
+        Jump::Near(d) => leads(q, d),
+        Jump::Short(d) => q.wrapping_add((if d < 1 << 7 { d as u64 } else { d as u64 + (u64::MAX << 8) }) as usize),
+    }
+}
+
+/// The word `disp` of the row that r10 names.
+fn row(disp: u32) -> Place
+    ensures { result ≡ InMem (twin.row disp) }
+{
+    Place::InMem(Mem { base: 7, index: 10, scale: 0, disp })
+}
+
+/// The numbers of bytes that a row has limits for.
+const SPANS: [usize; 3] = [1, 4, 8];
+
+/// The number of the limit that lies at this distance from the start of a row, and whether it is one for stores.
+fn limit(disp: u32) -> Option<(bool, usize)>
+    ensures { (stores : Bool) (i : ℕ) → result ≡ Option.some (stores, i) → (i < 3) × (disp ≡ limit_at stores i) }
+{
+    let stores = disp >= 40;
+    let first = if stores { 40 } else { 16 };
+    if disp < first || disp - first >= 24 || (disp - first) % 8 != 0 {
+        return None;
+    }
+    Some((stores, ((disp - first) / 8) as usize))
+}
+
+/// A check in the code: how many bytes it asks for, and whether they are to be stored; where it goes if they do not
+/// fit, and where if they do.
+#[derive(Clone, Copy)]
+struct Found {
+    stores: bool,
+    span: usize,
+    cold: usize,
+    next: usize,
+}
+
+/// The last three instructions of a check. `span` is the number of the limit.
+fn compares(code: &[u8], p: usize) -> Option<Found>
+    ensures { (x : _) → result ≡ Option.some x → twin.Compares code.now p x.stores x.span x.cold x.next }
+{
+    let (i, q) = read(code, p)?;
+    let Inst::Alu { op: Arith::Cmp, wide: true, dst: 11, src: Place::InMem(Mem { base: 7, index: 10, scale: 0, disp }) } = i else {
+        return None;
+    };
+    let (stores, span) = limit(disp)?;
+    let (i, r) = read(code, q)?;
+    let Inst::Jcc { cc: x64::Cond::Ae, to: Jump::Near(d) } = i else {
+        return None;
+    };
+    let next = expect(code, r, Inst::Mov { wide: true, dst: 11, src: row(8) })?;
+    Some(Found { stores, span, cold: leads(r, d), next })
+}
+
+/// Whether a row has no limit for v + 1 bytes, so that the last of them is looked up.
+fn is_wide(v: u32) -> bool
+    ensures { result ≡ true → (more (suc v) ≡ v) × (v < 2 ^ 31) }
+{
+    v != 0 && v != 3 && v != 7 && v < 1 << 31
+}
+
+/// The check that stands at p. i is its first instruction, `rorx r10, r11, 13`.
+fn stands(code: &[u8], p: usize, i: Inst, q: usize) -> Option<Found>
+    requires { Reads code.now p i q }
+    ensures { (x : _) → result ≡ Option.some x → twin.Stands code.now p x.stores x.span x.cold x.next }
+{
+    let Inst::Rorx { dst: 10, src: 11, by: _ } = i else {
+        return None;
+    };
+    let guess = Place::InMem(Mem { base: 7, index: 10, scale: 2, disp: 124 });
+    let q = expect(code, q, Inst::AluImm { op: Arith::And, wide: false, dst: Place::InReg(10), value: 4194303 })?;
+    let q = expect(code, q, Inst::Movsxd { dst: 10, src: guess })?;
+    let q = expect(code, q, Inst::Alu { op: Arith::Sub, wide: true, dst: 11, src: row(0) })?;
+    if let Some(x) = compares(code, q) {
+        return Some(Found { span: SPANS[x.span], ..x });
+    }
+    let (i, r) = read(code, q)?;
+    let Inst::AluImm { op: Arith::Add, wide: true, dst: Place::InReg(11), value } = i else {
+        return None;
+    };
+    let (i, s) = read(code, r)?;
+    let Inst::Jcc { cc: x64::Cond::B, to: Jump::Near(d) } = i else {
+        return None;
+    };
+    let x = compares(code, s)?;
+    if x.span != 0 || leads(s, d) != x.cold || !is_wide(value) {
+        return None;
+    }
+    Some(Found { span: value as usize + 1, ..x })
+}
+
+// ---- What is known behind a check
+
+/// Whether the node of a slot is a distance that is still right.
+fn lives(t: &Table, fresh: usize, n: usize) -> bool
+    ensures { result ≡ twin.lives t.now fresh n }
+{
+    n != 0 && fresh <= n && t.node(n).op.is(Op::Delta)
+}
+
+/// Before a store: a slot with a distance that is right gets a new node for the same bytes, and every other slot is
+/// forgotten.
+fn renew(t: &mut Table, h: &mut HostSide)
+    ensures { (t.new, h.new.slots) ≡ twin.renewed 15 0 h.old.fresh t.old h.old.slots }
+    ensures rest { h.new ≡ record h.old { slots = h.new.slots } }
+{
+    let mut i: usize = 0;
+    'slots: while i < 15 {
+        let n = h.slots[i];
+        h.slots[i] = if lives(t, h.fresh, n) { t.again(n).node } else { 0 };
+        i += 1;
+    }
+}
+
+/// r11 held the address of n bytes, and is the distance of their region.
+fn passed(t: &mut Table, h: &mut HostSide, n: usize, stores: bool)
+    ensures { (t.new, h.new) ≡ twin.passed t.old h.old n stores }
+{
+    let count = t.nodes.len();
+    if stores {
+        renew(t, h);
+        h.fresh = count;
+    }
+    let distance = t.delta(h.reg(11), n as u64, stores);
+    let other = t.var(0);
+    h.regs[11] = distance;
+    h.regs[10] = other;
+    h.flags = Flags::Lost;
+}
+
+// ---- The calls of the shared routines
+
+/// The shared routine for n bytes, if there is one.
+fn routine(job: &Job, n: usize, stores: bool) -> Option<Routine>
+    requires { Prepared job.now }
+    ensures {
+        (x : _)
+        → result ≡ Option.some x
+        → RoutineRight (text_in job.now).shared (text_in job.now).far job.now.missed job.now.first_write x stores n
+    }
+{
+    if n == 0 || n > 256 {
+        return None;
+    }
+    let k = 2 * n + if stores { 1 } else { 0 };
+    if k >= job.checks.all.len() {
+        return None;
+    }
+    Some(job.checks.all[k])
+}
+
+/// Whether i, which stands at p, calls the shared routine at `place`; r is the return address.
+fn calls(job: &Job, p: usize, i: Inst, r: usize, place: usize) -> bool
+    requires { Prepared job.now }
+    requires { Reads (text_in job.now).code p i r }
+    ensures { result ≡ true → twin.Calls job.now p place r }
+{
+    let Inst::Call(d) = i else {
+        return false;
+    };
+    job.text.at.wrapping_add(leads(r, d)) == place && place < job.text.far + job.text.shared.len()
+}
+
+/// Whether the code can be left in the routine that returns to r. The program is brought to the instruction that the
+/// table names.
+fn listed(job: &Job, r: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    requires { r ≤ length (text_in job.now).code }
+    ensures {
+        result ≡ true
+        → ((tree : Tree) (p : ℕ) → Leads job.now tree p w.old p w.new)
+          × twin.Listed job.now r w.new.h w.new.g
+    }
+{
+    let Some(i) = find(&job.sites, job.text.at + r) else {
+        return false;
+    };
+    let x = job.sites[i];
+    if !sync(job, x.pc, w) || x.owed >= 1 << 24 || w.g.ran > (job.program.bytes.len() / 8) as u64 {
+        return false;
+    }
+    w.h.paid == w.g.ran + x.owed
+}
+
+/// A check in the code of the program; i is its first instruction, `rorx r10, r11, 13`. Returns the position behind it,
+/// where r11 is the distance.
+pub fn check(job: &Job, p: usize, i: Inst, q: usize, w: &mut Walk) -> Option<usize>
+    requires { Prepared job.now }
+    requires { Reads (text_in job.now).code p i q }
+    ensures { (r : ℕ) → result ≡ Option.some r → (tree : Tree) → Leads job.now tree p w.old r w.new }
+{
+    let code = &job.text.code;
+    let x = stands(code, p, i, q)?;
+    let shared = routine(job, x.span, x.stores)?;
+    let (i, r) = read(code, x.cold)?;
+    if !calls(job, x.cold, i, r, shared.second) {
+        return None;
+    }
+    let (i, s) = read(code, r)?;
+    let Inst::Jmp(to) = i else {
+        return None;
+    };
+    if target(s, to) != x.next || !listed(job, r, w) {
+        return None;
+    }
+    passed(&mut w.table, &mut w.h, x.span, x.stores);
+    Some(x.next)
+}
+
+/// The number of the routine that starts at this place, if there is one.
+pub fn routine_at(job: &Job, place: usize) -> Option<usize> {
+    tests::routine_at(job, place)
+}
+
+/// i calls routine n of `job.checks.all`.
+pub fn called(job: &Job, p: usize, i: Inst, q: usize, n: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    requires { Reads (text_in job.now).code p i q }
+    ensures { result ≡ true → (tree : Tree) → Leads job.now tree p w.old q w.new }
+{
+    let span = n / 2;
+    let stores = n % 2 != 0;
+    let Some(x) = routine(job, span, stores) else {
+        return false;
+    };
+    if !calls(job, p, i, q, x.place) || !listed(job, q, w) {
+        return false;
+    }
+    passed(&mut w.table, &mut w.h, span, stores);
+    true
+}

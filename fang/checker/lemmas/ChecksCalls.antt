@@ -1,0 +1,237 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The call of a shared routine from the code of a program, and its two ends: behind the call the state is as `Behind`
+-- says, and where the code is left it is as `Sound` wants it, since the table of region checks has the return address.
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Checks use Calls, Listed
+from Rattle.checker.specs.Known use Known
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Lemmas.Accesses use call_at, signed_word
+from Rattle.checker.specs.Lemmas.ChecksKnown use Behind
+from Rattle.checker.specs.Lemmas.Ends use contract_here, not_far
+from Rattle.checker.specs.Lemmas.Homes use back_home, elsewhere
+from Rattle.checker.specs.Lemmas.Known use found, own
+from Rattle.checker.specs.Lemmas.Routines use around, from_ends, left_right
+from Rattle.checker.specs.Lemmas.Spaces use below_free, code_may, spill_in, stack_aside
+from Rattle.checker.specs.Lemmas.Staying use free_open, stays_free
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Prepared use Prepared
+from Rattle.checker.specs.Routines use Called, Kept, Reaches
+from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Theorem use Contract, cell, gpr, rip, spill, word
+from Rattle.checker.specs.Walk use Job, Right, Run, Tree, tables
+from Rattle.checker.types use GuestSide, HostSide, Table
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.vm.specs.Spec use reg, sext
+from Rattle.vm.types use State
+from Rattle.x64.specs.State use Core
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use store_bytes, update
+from RattleLemmas.Proofs.Memory use
+    load_bytes-store_bytes, load_bytes_alike, store_bytes-lt, store_bytes_outside, update_other, update_same
+from RattleLemmas.Words use displace
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
+from native.List use length
+from std.Bool use Bool
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Places
+
+-- where a jump over the distance d leads, for the processor
+pub lands : (base next d to : ℕ)
+    → d < 2 ^ 32
+    → (next + sext 32 d) % 2 ^ 64 ≡ to
+    → base + to < 2 ^ 47
+    → displace (base + next) (signed 32 d) ≡ base + to
+lands base next d to d_in is low =
+    ap (λ z. (base + next + z) % 2 ^ 64) (signed_word d d_in) ∙ omega (is, low)
+
+mod _ {job : Job} {tree : Tree} {p : ℕ} {table : Table} {h : HostSide} {g : GuestSide} (r : Run job) {place worth : ℕ → ℕ}
+    {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real} (ret : ℕ)
+    (known : Known job r tree p table h g place worth early units sp s core cpu) (ret_in : ret ≤ length (text_in job).code)
+    (nothing : h.pushes ≡ 0) where
+
+  abbrev back_at : ℕ
+  back_at = r.map.start + ((text_in job).at + ret)
+
+  back_low : back_at < 2 ^ 47
+  back_low = omega (r.low.code, ret_in)
+
+  ends : sp ≡ gpr cpu 4
+  ends = omega (known.stack_is, nothing, known.shown.gpr 4 omega)
+
+  -- the stack of the calls is far from the end of the 8 KB
+  room : r.map.top - 8192 + 48 ≤ sp
+  room = omega (known.held.stays.stack, known.held.stays.depth, r.low.stack)
+
+  under_top : sp ≤ r.map.top
+  under_top = omega known.held.stays.stack
+
+  -- The state where the routine starts: `cpu` was the state in front of the check, and since then only r10 and r11 have
+  -- changed, and the return address was pushed.
+  pub record Pushed (now : Cpu Real) : Type 0 where
+    pub same : (m : ℕ) → m < 16 → m ≢ 4 → m ≢ 10 → m ≢ 11 → gpr now m ≡ gpr cpu m
+    pub four : gpr now 4 ≡ sp - 8
+    pub bytes : (a : ℕ) → now.bytes a ≡ store_bytes cpu.bytes 8 (sp - 8) back_at a
+
+  mod _ {now : Cpu Real} (it : Pushed now) where
+
+    away : (a : ℕ) → (a < sp - 8) ⊎ (sp ≤ a) → now.bytes a ≡ cpu.bytes a
+    away a (inl low) = it.bytes a ∙ store_bytes_outside cpu.bytes 8 (sp - 8) back_at a (inl low)
+    away a (inr high) = it.bytes a ∙ store_bytes_outside cpu.bytes 8 (sp - 8) back_at a (inr (omega (high, room)))
+
+    -- the words of the state block are as before
+    pub block_word : (a : ℕ)
+        → r.map.block - 55488 ≤ a
+        → a + 8 ≤ r.map.block + 27263104
+        → word now.bytes a ≡ word cpu.bytes a
+    block_word a low high = load_bytes_alike now.bytes cpu.bytes 8 a a λ o o_in.
+        away (a + o)
+          (elim (stack_aside known.held.stays.world a (sp - 8) low high (omega room) (omega (room, under_top))) [
+            | inl under ↦ inl (omega (under, o_in))
+            | inr over ↦ inr (omega (over, room)) ])
+
+    pub cell_word : (i : ℕ) → i < 63 → word now.bytes (cell r.map.block i) ≡ word cpu.bytes (cell r.map.block i)
+    cell_word i i_in =
+        block_word (cell r.map.block i) (omega known.held.stays.world.above) (omega (known.held.stays.world.above, i_in))
+
+    pub back_is : word now.bytes (gpr now 4) ≡ back_at
+    back_is =
+        ap (λ a. word now.bytes a) it.four
+        ∙ load_bytes_alike now.bytes (store_bytes cpu.bytes 8 (sp - 8) back_at) 8 (sp - 8) (sp - 8)
+            (λ o _. it.bytes (sp - 8 + o))
+        ∙ load_bytes-store_bytes cpu.bytes 8 (sp - 8) back_at (omega back_low)
+
+    pub was : Called (around r) place sp s now
+    was = record {
+      stays =
+        stays_free now.bytes known.held.stays λ a not_free.
+          by-bool (ltb a (sp - 8))
+            (λ yes. let low : a < sp - 8 = grind_qf (yes) in away a (inl low))
+            (λ no.
+              let high : sp - 8 ≤ a = grind_qf (no) in
+              by-bool (ltb a sp)
+                (λ yes. let low : a < sp = grind_qf (yes) in absurd (not_free (inl (omega (high, room), low))))
+                (λ no. let over : sp ≤ a = grind_qf (no) in away a (inr over)));
+      small = λ a.
+        subst (λ b. b < 256) (sym (it.bytes a)) (store_bytes-lt cpu.bytes 8 (sp - 8) back_at known.held.small a);
+      alike = known.held.alike;
+      block_at = it.same 7 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ known.shown.gpr 7 omega ∙ known.block_is;
+      room = (omega (it.four, room), omega (it.four, room));
+      back_low = subst (λ a. a < 2 ^ 47) (sym back_is) back_low }
+
+    open_same : was.stays.world.is_open ≡ known.held.stays.world.is_open
+    unfolding was
+    open_same = free_open now.bytes known.held.stays _
+
+    slot_word : (i : ℕ)
+        → i < 15
+        → word now.bytes (cell r.map.block (spill i)) ≡ word cpu.bytes (cell r.map.block (spill i))
+    slot_word i i_in = cell_word (spill i) (spill_in i i_in).1
+
+    -- behind the call
+    pub behind_kept : {stores : Bool} {a n : ℕ} {new : ℕ → ℕ} {after : Cpu Real} (kept : Kept was stores new after)
+        → Checked new kept.stays.world.is_open r.start.mem stores a n (gpr after 11)
+        → Behind r known stores a n new (gpr after) after.bytes
+    behind_kept {new} {after} kept checked = record {
+      same = λ m m_in not_10 not_11. by-bool (eqb m 4)
+        (λ yes.
+          let four : m ≡ 4 = (eqb-eq-true_iff m 4).0 yes in
+          subst (λ m. gpr after m ≡ gpr cpu m) (sym four) (kept.popped ∙ omega (it.four, room, ends)))
+        (λ no.
+          let not_4 = (eqb-eq-false_iff m 4).0 no in
+          kept.same m m_in not_4 not_10 not_11 ∙ it.same m m_in not_4 not_10 not_11);
+      stays = kept.stays;
+      small = kept.small;
+      words_kept = λ i i_in. kept.words_kept i i_in ∙ cell_word i (omega i_in);
+      slots = λ i {right} {a} {n} i_in before.
+        kept.slots i i_in
+          (subst (λ o. Checked place o r.start.mem right a n (word now.bytes (cell r.map.block (spill i)))) (sym open_same)
+            (subst (λ d. Checked place known.held.stays.world.is_open r.start.mem right a n d) (sym (slot_word i i_in)) before));
+      still = λ not_so.
+        let still = kept.still not_so in
+        (still.0, still.1 ∙ open_same, λ i i_in. still.2 i i_in ∙ slot_word i i_in);
+      found = checked }
+
+    contract_now : (owed : ℕ)
+        → Contract (program_in job) (tables job) r.map (text_in job) place r.budget owed (gpr cpu 4) s cpu
+        → Contract (program_in job) (tables job) r.map (text_in job) place r.budget owed sp s now
+    contract_now owed contract = record {
+      stays = was.stays;
+      eleven = contract.eleven;
+      registers = λ i i_in.
+        it.same (home i) (back_home i i_in).1 (λ e. elsewhere i 4 i_in refl (sym e)) (λ e. elsewhere i 10 i_in refl (sym e))
+          (λ e. elsewhere i 11 i_in refl (sym e))
+        ∙ contract.registers i i_in;
+      frame =
+        it.same 15 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ contract.frame
+        ∙ ap (λ w. (reg s 10 + w) % 2 ^ 64) (sym (cell_word 33 omega));
+      block_at = it.same 7 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ contract.block_at;
+      meter = omega (it.same 5 omega (λ e. omega e) (λ e. omega e) (λ e. omega e), contract.meter) }
+
+    -- If it goes right from behind the call, then also from the start of the routine.
+    pub comes_back : {stores : Bool} {a n : ℕ}
+        → Prepared job
+        → Listed job ret h g
+        → Reaches (around r) job.missed job.first_write stores a n was
+        → ((new : ℕ → ℕ) (after : Cpu Real)
+            → rip after ≡ back_at
+            → Behind r known stores a n new (gpr after) after.bytes
+            → Right job r new after)
+        → Right job r place now
+    comes_back ready listed reaches later =
+        let x = listed.site in
+        from_ends r was reaches
+          (λ new after at kept checked. later new after (at ∙ back_is) (behind_kept kept checked))
+          (λ new after at way kept.
+            left_right r was x listed.is_in (listed.pc_is ∙ sym known.follows.place) refl
+              (back_is ∙ ap (λ a. r.map.start + a) (sym listed.name_is)) (omega (it.four, room))
+              (contract_now x.owed (contract_here r listed.settled known x.owed listed.paid_is)) known.reached
+              (not_far r x.owed ready.tested.short listed.few listed.small known) at way kept)
+
+  -- The call itself. `mid` is the state in front of it, where only r10 and r11 have changed.
+  pub calls_it : {c : Core} {mid : Cpu Real} {from target : ℕ} (call : Calls job from target ret)
+      → ((m : ℕ) → m < 16 → m ≢ 10 → m ≢ 11 → gpr mid m ≡ gpr cpu m)
+      → ((a : ℕ) → mid.bytes a ≡ cpu.bytes a)
+      → Shows r.host view c (r.map.start + ((text_in job).at + from)) mid
+      → ((now : Cpu Real)
+          → Pushed now
+          → rip now ≡ r.map.start + target
+          → gpr now 10 ≡ gpr mid 10
+          → gpr now 11 ≡ gpr mid 11
+          → Right job r place now)
+      → Right job r place mid
+  unfolding update
+  calls_it {c} {mid} {target} call same bytes shown later =
+      call_at r.map.readable r.map.writable (sp - 8) (omega (top_low, room)) shown four_is
+        (code_may 8 (sp - 8) back_at known.held.stays
+          (λ o o_in. below_free r.map sp (sp - 8) o (omega room) (omega room) o_in))
+        (signed 32 call.d) (found r own call.calls)
+        (subst (λ a. a < 2 ^ 47) (sym target_is) (omega (r.low.shared, call.place_in)))
+        λ now shows.
+          let regs : (m : ℕ) → m < 16 → m ≢ 4 → gpr now m ≡ gpr mid m =
+              λ m m_in not_4. shows.gpr m m_in ∙ update_other c.gpr 4 (sp - 8) m not_4 ∙ sym (shown.gpr m m_in) in
+          later now
+            (record {
+              same = λ m m_in not_4 not_10 not_11. regs m m_in not_4 ∙ same m m_in not_10 not_11;
+              four = shows.gpr 4 omega ∙ update_same c.gpr 4 (sp - 8);
+              bytes = λ a. shows.bytes a ∙ ap (λ b. store_bytes b 8 (sp - 8) back_at a) memory_is })
+            (shows.rip ∙ target_is) (regs 10 omega (λ e. omega e)) (regs 11 omega (λ e. omega e))
+    where
+      memory_is : c.mem ≡ cpu.bytes
+      memory_is = fun_ext (λ a. sym (shown.bytes a) ∙ bytes a)
+      four_is : c.gpr 4 ≡ sp - 8 + 8
+      four_is = omega (shown.gpr 4 omega, same 4 omega (λ e. omega e) (λ e. omega e), ends, room)
+      top_low : sp ≤ 2 ^ 47
+      top_low = omega (under_top, room, (known.held.stays.world.stack_open (r.map.top - 1) omega (omega room)).2)
+      target_is : displace back_at (signed 32 call.d) ≡ r.map.start + target
+      target_is =
+          lands r.map.start ((text_in job).at + ret) call.d target call.d_in (omega call.place_is)
+            (omega (r.low.shared, call.place_in))

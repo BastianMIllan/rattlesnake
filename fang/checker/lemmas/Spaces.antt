@@ -1,0 +1,293 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code may reach without asking the table of regions: the frame of the program, 32 KB of its heap, its
+-- read-only bytes, the words of the state block, its slots, and the host stack. And what is left of a check when the
+-- handler for a first write has moved a region.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Lemmas.Own use Free, Mine, opens
+from Rattle.checker.specs.Lemmas.Staying use free_open, moved_open, stays_free, stays_moved
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Theorem use
+    Alike, Map, Moved, Program, Row, Stays, Tables, Text, World, cell, gpr, size, spill, word
+from Rattle.vm.specs.Spec use reg, region, sext
+from Rattle.vm.types use Region, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use store_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike, store_bytes_outside
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The frame and the heap
+
+-- The 4096 bytes below r10 lie in the stack of the program, which is open.
+pub frame_there : {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State}
+    {bytes : ℕ → ℕ} (was : Stays p t m text place sp s bytes)
+    → Checked place was.world.is_open s.mem true (reg s 10 - 4096) 4096 (word bytes (cell m.block 33))
+frame_there {m} {place} {s} {bytes} was =
+    let w = was.world in
+    record {
+      which = w.stack;
+      is_there = w.stack_is.0;
+      low = omega (w.stack_is.1, was.deep);
+      high = omega (w.stack_is.1, w.stack_is.2, was.deep, was.depth);
+      leads = ap (λ a. (word bytes (cell m.block 33) + a) % 2 ^ 64) w.stack_is.1 ∙ w.stack_moves;
+      opened = λ _. w.stack_writes }
+
+-- r10 is far from both ends of the numbers
+pub tenth_low : {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ}
+    → Stays p t m text place sp s bytes
+    → (2 ^ 33 + 4096 ≤ reg s 10) × (reg s 10 ≤ 2 ^ 33 + 64 * 4096)
+tenth_low was = (omega was.deep, omega (was.deep, was.depth))
+
+-- Row 3 of the table, whose limits the routine for a new deepest frame moves, is the row of the stack.
+pub row_of_stack : {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ}
+    (w : World p m text place mem bytes) (r : Row m place w.is_open mem bytes (m.block - 39872))
+    → r.which ≡ w.stack
+row_of_stack w r =
+    let it = r.stack_row refl in
+    w.single r.which w.stack (2 ^ 33) r.is_there w.stack_is.0 (omega it.0) (omega (it.0, it.1)) (omega w.stack_is.1)
+      (omega (w.stack_is.1, w.stack_is.2))
+
+-- from the guest to the host addresses of the heap
+abbrev pub heap_moves : Map → (ℕ → ℕ) → ℕ
+heap_moves m bytes = (word bytes (cell m.block 34) + 2 ^ 64 - 3 * 2 ^ 32) % 2 ^ 64
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ}
+    (w : World p m text place mem bytes) where
+
+  heap_low : (c : ℕ) → c < 32768 → word bytes (cell m.block 34) + c < 2 ^ 47
+  heap_low c c_in = omega (w.heap_there, (w.reads w.heap c w.heap_is.0 (omega (c_in, w.heap_is.2))).1)
+
+  pub heap_there : Checked place w.is_open mem true (3 * 2 ^ 32) 32768 (heap_moves m bytes)
+  heap_there = record {
+    which = w.heap;
+    is_there = w.heap_is.0;
+    low = omega w.heap_is.1;
+    high = omega (w.heap_is.1, w.heap_is.2);
+    leads =
+      ap (λ a. (heap_moves m bytes + a) % 2 ^ 64) w.heap_is.1
+      ∙ omega (heap_low 0 omega, w.heap_there);
+    opened = λ _. w.heap_writes }
+
+  -- The code has the host address of the heap in cell 34: its byte c lies there + c.
+  pub heap_at : (c : ℕ)
+      → c < 32768
+      → (heap_moves m bytes + (3 * 2 ^ 32 + c)) % 2 ^ 64 ≡ word bytes (cell m.block 34) + c
+  heap_at c c_in = omega (heap_low c c_in)
+
+  -- ## The read-only bytes of the program
+
+  -- `load_step_there` then gives `le_bytes p.constants o size` for the address p.ro + o.
+  pub own_there : 0 < length p.constants
+      → Checked place w.is_open mem false p.ro (length p.constants) ((place w.own + 2 ^ 64 - p.ro) % 2 ^ 64)
+  own_there some = record {
+    which = w.own;
+    is_there = w.own_is.0;
+    low = omega w.own_is.1;
+    high = omega (w.own_is.1, long);
+    leads = ap (λ a. ((place w.own + 2 ^ 64 - p.ro) % 2 ^ 64 + a) % 2 ^ 64) w.own_is.1 ∙ omega (lowest, below);
+    opened = λ never. absurd (false≢true never) }
+    where
+      long : size mem w.own ≡ length p.constants
+      long = ap (λ b. length b) w.own_is.2
+      lowest : place w.own + 0 < 2 ^ 47
+      lowest = (w.reads w.own 0 w.own_is.0 (omega (some, long))).1
+      below : p.ro + length p.constants ≤ 2 ^ 64
+      below = omega (w.ends w.own w.own_is.0, w.own_is.1, long)
+
+  pub own_which : (some : 0 < length p.constants) → (own_there some).which ≡ w.own
+  unfolding own_there
+  own_which some = refl
+
+  -- ## The words of the state block
+
+  pub cell_reads : (i o : ℕ)
+      → i < 63
+      → o < 8
+      → (m.readable (cell m.block i + o) ≡ true) × (cell m.block i + o < 2 ^ 47)
+  cell_reads i o i_in o_in = w.block_open (cell m.block i + o) (omega w.above) (omega (w.above, i_in, o_in))
+
+  pub cell_in : (i : ℕ) → (m.block - 55488 ≤ cell m.block i) × (384 ≤ m.block + 8 * i)
+  cell_in i = (omega w.above, omega w.above)
+
+  -- The state block and the host stack do not meet: a store into the one leaves the words of the other.
+  pub stack_aside : (a b : ℕ)
+      → m.block - 55488 ≤ a
+      → a + 8 ≤ m.block + 27263104
+      → m.top - 8192 ≤ b
+      → b + 8 ≤ m.top
+      → (a + 8 ≤ b) ⊎ (b + 8 ≤ a)
+  stack_aside a b a_low a_high b_low b_high = elim w.aside [
+    | inl under ↦ inr (omega (under, a_low, b_high))
+    | inr over ↦ inl (omega (over, a_high, b_low)) ]
+
+-- the word that `[rdi + d]` names, with d as 32 bits with a sign
+pub cell_address : (block i d : ℕ)
+    → 384 ≤ block
+    → block < 2 ^ 47
+    → i < 63
+    → d < 2 ^ 32
+    → (d + 384) % 2 ^ 32 ≡ 8 * i
+    → (block + sext 32 d) % 2 ^ 64 ≡ cell block i
+cell_address block i d above low i_in d_in is =
+    by-bool (ltb d (2 ^ 31))
+      (λ so.
+        let less : d < 2 ^ 31 = grind_qf (so) in
+        let same : sext 32 d ≡ d = grind_qf (so, less) in
+        omega (same, less, is, above, low, i_in))
+      (λ not_so.
+        let more : 2 ^ 31 ≤ d = grind_qf (not_so) in
+        let same : sext 32 d ≡ d + 2 ^ 64 - 2 ^ 32 = grind_qf (not_so, more, d_in) in
+        omega (same, more, is, above, low, i_in, d_in))
+
+-- ## The slots
+
+-- eight words in front of rdi and seven behind the row that never fits
+pub spill_is : (i : ℕ) → i < 15 → ((i < 8) × (spill i ≡ 40 + i)) ⊎ ((8 ≤ i) × (spill i ≡ 48 + i))
+spill_is zero _ = inl (omega, refl)
+spill_is (suc zero) _ = inl (omega, refl)
+spill_is (suc (suc zero)) _ = inl (omega, refl)
+spill_is (suc (suc (suc zero))) _ = inl (omega, refl)
+spill_is (suc (suc (suc (suc zero)))) _ = inl (omega, refl)
+spill_is (suc (suc (suc (suc (suc zero))))) _ = inl (omega, refl)
+spill_is (suc (suc (suc (suc (suc (suc zero)))))) _ = inl (omega, refl)
+spill_is (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = inl (omega, refl)
+spill_is (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = inr (omega, refl)
+spill_is (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = inr (omega, refl)
+spill_is (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ = inr (omega, refl)
+spill_is (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ = inr (omega, refl)
+spill_is (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) _ = inr (omega, refl)
+spill_is (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) _ = inr (omega, refl)
+spill_is (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) _ = inr (omega, refl)
+spill_is (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _))))))))))))))) never =
+    absurd (omega never)
+
+pub spill_in : (i : ℕ) → i < 15 → (40 ≤ spill i) × (spill i < 63)
+spill_in i i_in = elim (spill_is i i_in) [
+  | inl it ↦ (omega it, omega it)
+  | inr it ↦ (omega (it, i_in), omega (it, i_in)) ]
+
+pub slot_free : (m : Map) (sp i o : ℕ) → 55488 < m.block → i < 15 → o < 8 → Free m sp (cell m.block (spill i) + o)
+slot_free m sp i o above i_in o_in = elim (spill_is i i_in) [
+  | inl it ↦ inr (inr (inr (inl (omega (it, above), omega (it, above, o_in)))))
+  | inr it ↦ inr (inr (inr (inr (omega (it, above), omega (it, above, o_in, i_in))))) ]
+
+-- two slots do not meet
+pub slots_apart : (m : Map) (i j : ℕ)
+    → 55488 < m.block
+    → i < 15
+    → j < 15
+    → i ≢ j
+    → (cell m.block (spill i) + 8 ≤ cell m.block (spill j)) ⊎ (cell m.block (spill j) + 8 ≤ cell m.block (spill i))
+slots_apart m i j above i_in j_in other =
+    by-bool (ltb i j)
+      (λ so. let less : i < j = grind_qf (so) in inl (below i j i_in j_in less))
+      (λ not_so.
+        let most : j ≤ i = grind_qf (not_so) in
+        let less : j < i = omega (most, other) in
+        inr (below j i j_in i_in less))
+  where
+    below : (i j : ℕ) → i < 15 → j < 15 → i < j → cell m.block (spill i) + 8 ≤ cell m.block (spill j)
+    below i j i_in j_in less = elim (spill_is i i_in) [
+      | inl one ↦ elim (spill_is j j_in) [
+        | inl two ↦ omega (one, two, less, above)
+        | inr two ↦ omega (one, two, less, above) ]
+      | inr one ↦ elim (spill_is j j_in) [
+        | inl two ↦ absurd (omega (one, two, less))
+        | inr two ↦ omega (one, two, less, above) ] ]
+
+-- ## A store of the code for itself: into a slot, or below the frames on the host stack
+
+pub below_free : (m : Map) (sp h o : ℕ) → m.top - 8192 ≤ h → h + 8 ≤ sp → o < 8 → Free m sp (h + o)
+below_free m sp h o low high o_in = inl (omega low, omega (high, o_in))
+
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ}
+    (n h v : ℕ) (was : Stays p t m text place sp s bytes) (free : (o : ℕ) → o < n → Free m sp (h + o)) where
+
+  only_there : (a : ℕ) → (Free m sp a → ⊥) → store_bytes bytes n h v a ≡ bytes a
+  only_there a away =
+      by-bool (ltb a h)
+        (λ so. let under : a < h = grind_qf (so) in store_bytes_outside bytes n h v a (inl under))
+        (λ not_so.
+          let low : h ≤ a = grind_qf (not_so) in
+          by-bool (ltb a (h + n))
+            (λ so.
+              let high : a < h + n = grind_qf (so) in
+              let at : h + (a - h) ≡ a = omega low in
+              absurd (away (subst (λ x. Free m sp x) at (free (a - h) (omega (low, high))))))
+            (λ more. let over : h + n ≤ a = grind_qf (more) in store_bytes_outside bytes n h v a (inr over)))
+
+  pub code_stores : Stays p t m text place sp s (store_bytes bytes n h v)
+  code_stores = stays_free (store_bytes bytes n h v) was only_there
+
+  pub code_stores_open : code_stores.world.is_open ≡ was.world.is_open
+  unfolding code_stores
+  code_stores_open = free_open (store_bytes bytes n h v) was only_there
+
+  -- the processor lets the code write there
+  pub code_may : (o : ℕ) → o < n → m.writable (h + o) ≡ true
+  code_may o o_in = opens bytes was.world (λ a _. refl) (h + o) (mine (free o o_in))
+    where
+      mine : Free m sp (h + o) → Mine m (h + o)
+      mine (inl on) = inl (on.0, omega (on.1, was.stack))
+      mine (inr others) = inr others
+
+-- ## Behind the handler for a first write
+
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {first : List Region} {old new : ℕ → ℕ} {sp : ℕ} {s : State}
+    (before after : Cpu Real) (moved : Moved p m text first old new before after) (alike : Alike first s.mem)
+    (ends : gpr before 4 ≤ sp) (was : Stays p t m text old sp s before.bytes) where
+
+  abbrev then_open : ℕ → Bool
+  then_open = (moved.moves s.mem alike was.world).0.is_open
+
+  pub stays_open : (stays_moved before after moved alike ends was).world.is_open ≡ then_open
+  stays_open = moved_open before after moved alike ends was
+
+  -- a slot that held a distance holds one for the same bytes
+  pub slot_moved : {stores : Bool} {a n : ℕ} (i : ℕ)
+      → i < 15
+      → Checked old was.world.is_open first stores a n (word before.bytes (cell m.block (spill i)))
+      → Checked new then_open first stores a n (word after.bytes (cell m.block (spill i)))
+  slot_moved i i_in c =
+      let it = moved.moves s.mem alike was.world in
+      let there : c.which < length s.mem = omega (c.is_there, alike.0) in
+      let from : (region s.mem c.which).start ≡ (region first c.which).start = (alike.1 c.which c.is_there).0 in
+      record {
+        which = c.which;
+        is_there = c.is_there;
+        low = c.low;
+        high = c.high;
+        leads =
+          ap (λ a. (word after.bytes (cell m.block (spill i)) + a) % 2 ^ 64) (sym from)
+          ∙ it.1 i c.which i_in there
+              (ap (λ a. (word before.bytes (cell m.block (spill i)) + a) % 2 ^ 64) from ∙ c.leads);
+        opened = λ so. ((c.opened so).0, it.3 c.which there (c.opened so).1) }
+
+  -- the answer: no right, or the distance for the store
+  pub answer : (gpr after 0 ≡ 0) ⊎ Checked new then_open first true (gpr before 6) (gpr before 2) (gpr after 0)
+  answer = elim (moved.moves s.mem alike was.world).2 [
+    | inl none ↦ inl none
+    | inr it ↦
+      let there : it.0 < length first = omega (it.1, alike.0) in
+      let same = alike.1 it.0 there in
+      inr (record {
+        which = it.0;
+        is_there = there;
+        low = omega (it.4, same.0);
+        high = omega (it.5, same.0, same.1);
+        leads = ap (λ a. (gpr after 0 + a) % 2 ^ 64) (sym same.0) ∙ it.6;
+        opened = λ _. (sym same.2 ∙ it.2, it.3) }) ]
+
+  -- what was pushed is still there
+  pub pushed_kept : (a : ℕ) → gpr before 4 ≤ a → a + 8 ≤ m.top → word after.bytes a ≡ word before.bytes a
+  pushed_kept a low high = load_bytes_alike after.bytes before.bytes 8 a a λ o o_in.
+      moved.stack_kept (a + o) (omega low) (omega (high, o_in))

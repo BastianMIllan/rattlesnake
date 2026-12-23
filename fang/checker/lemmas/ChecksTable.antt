@@ -1,0 +1,308 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `passed` writes into the table is true: r11 is the distance that was looked up, and each slot that is still
+-- known holds the number of its node. `far` says what distances promise behind the check, where the regions lie then.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Checks use lives, passed, renewed
+from Rattle.checker.specs.Lemmas.Sides use grows_up, host_in_later, number_later, set_in
+from Rattle.checker.specs.Lemmas.Terms use both, is_op_is
+from Rattle.checker.specs.Lemmas.TermsBack use grows_not, grows_on
+from Rattle.checker.specs.Lemmas.TermsRight use promises
+from Rattle.checker.specs.Sides use HostIn, host_reg
+from Rattle.checker.specs.Terms use again, delta, free, is_op, k, node, var
+from Rattle.checker.specs.Worth use Far, Gave, Good, Grows, Same, Spans, number
+from Rattle.checker.types use Delta, HostSide, Table, Value
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff
+from native.List use get_or, get_or-append, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The slots
+
+-- a distance that is still right is one in the table, and its node says so
+pub alive : (table : Table) (fresh n : ℕ)
+    → lives table fresh n ≡ true
+    → (n ≢ 0) × (fresh ≤ n) × ((node table n).op ≡ Delta)
+alive table fresh n is =
+    let one = both _ _ is in
+    let two = both (leb fresh n) (is_op (node table n).op Delta) one.1 in
+    ((λ none. grind (one.0, none)), (leb-eq-true_iff fresh n).0 two.0, is_op_is (node table n).op Delta two.1)
+
+-- the old nodes are where they were
+node_later : (table more : Table) (n : ℕ) → Grows table more → n < length table.nodes → node more n ≡ node table n
+node_later table more n grows n_in = ap (λ l. get_or l n free) grows.1 ∙ get_or-append table.nodes grows.0 free n n_in
+
+-- `y j` is the word that slot j holds. The table grew from `table`, and the new slots hold the numbers of their nodes.
+pub record Renewed (far : Far) (whole : ℕ) (table : Table) (worth y : ℕ → ℕ) (r : Table × List ℕ) : Type 0 where
+  pub grows : Grows table r.0
+  pub new : ℕ → ℕ
+  pub good : Good far whole r.0.nodes new
+  pub same : Same (length table.nodes) worth new
+  pub fifteen : length r.1 ≡ 15
+  pub slots_in : (j : ℕ) → j < 15 → get_or r.1 j 0 < length r.0.nodes
+  pub slots : (j : ℕ) → j < 15 → get_or r.1 j 0 ≢ 0 → y j ≡ new (get_or r.1 j 0)
+
+-- what is known when the loop is at slot i: those before it are done, those behind it hold distances for the same bytes
+-- as before
+record At (far : Far) (whole fresh i : ℕ) (table : Table) (worth y : ℕ → ℕ) (slots : List ℕ) : Type 0 where
+  good : Good far whole table.nodes worth
+  fifteen : length slots ≡ 15
+  slots_in : (j : ℕ) → j < 15 → get_or slots j 0 < length table.nodes
+  done : (j : ℕ) → j < i → get_or slots j 0 ≢ 0 → y j ≡ worth (get_or slots j 0)
+  still : (j : ℕ)
+      → i ≤ j
+      → j < 15
+      → lives table fresh (get_or slots j 0) ≡ true
+      → Spans far worth (node table (get_or slots j 0)) (y j)
+
+mod _ {far : Far} {whole fresh i : ℕ} {table : Table} {worth y : ℕ → ℕ} {slots : List ℕ}
+    (at : At far whole fresh i table worth y slots) (i_in : i < 15) where
+
+  -- slot i gets node n of a longer table
+  next : (more : Table) (new : ℕ → ℕ) (n : ℕ)
+      → Grows table more
+      → Good far whole more.nodes new
+      → Same (length table.nodes) worth new
+      → n < length more.nodes
+      → (n ≢ 0 → y i ≡ new n)
+      → At far whole fresh (suc i) more new y (set slots i n)
+  next more new n grows good same n_in is = record {
+    good = good;
+    fifteen = length-set slots i n ∙ at.fifteen;
+    slots_in = λ j j_in. elim (here j) [
+      | inl at_i ↦ omega (at_i.1, n_in)
+      | inr other ↦ omega (other.1, at.slots_in j j_in, grows_up table more grows) ];
+    done = λ j j_in some. elim (here j) [
+      | inl at_i ↦
+          ap y at_i.0 ∙ is (λ none. some (at_i.1 ∙ none)) ∙ sym (ap new at_i.1)
+      | inr other ↦
+          at.done j (omega (j_in, other.0)) (λ none. some (other.1 ∙ none))
+          ∙ sym (same (get_or slots j 0) (at.slots_in j (omega (j_in, i_in)))) ∙ sym (ap new other.1) ];
+    still = λ j low j_in alive. elim (here j) [
+      | inl at_i ↦ absurd (omega (at_i.0, low))
+      | inr other ↦
+          let m = get_or slots j 0 in
+          let m_in : m < length table.nodes = at.slots_in j j_in in
+          let old : node more m ≡ node table m = node_later table more m grows m_in in
+          let was : lives table fresh m ≡ true =
+              ap (λ x. not (eqb m 0) && (leb fresh m && is_op x.op Delta)) (sym old)
+              ∙ ap (λ n. lives more fresh n) (sym other.1) ∙ alive in
+          let older : (node table m).a.node < length table.nodes = omega ((at.good.each m m_in).0.0, m_in) in
+          rw other.1 (rw old
+            (subst (λ a. far (eqb (node table m).b.node 1) a (node table m).b.plus (y j))
+              (sym (number_later (length table.nodes) worth new (node table m).a same older)) (at.still j omega j_in was))) ] }
+    where
+      here : (j : ℕ) → ((j ≡ i) × (get_or (set slots i n) j 0 ≡ n)) ⊎ ((j ≢ i) × (get_or (set slots i n) j 0 ≡ get_or slots j 0))
+      here j = by (eqb i j) refl
+        where
+          by : (b : Bool)
+              → eqb i j ≡ b
+              → ((j ≡ i) × (get_or (set slots i n) j 0 ≡ n))
+                ⊎ ((j ≢ i) × (get_or (set slots i n) j 0 ≡ get_or slots j 0))
+          by true is_i =
+              let same_one : i ≡ j = (eqb-eq-true_iff i j).0 is_i in
+              inl (sym same_one, rw same_one (get_or-set_same slots j n 0 (omega (same_one, i_in, at.fifteen))))
+          by false not_i =
+              let other = (eqb-eq-false_iff i j).0 not_i in
+              inr ((λ e. other (sym e)), get_or-set-ne slots i j n 0 other)
+
+exact : (x : ℕ) → x < 2 ^ 64 → (x + 0) % 2 ^ 64 ≡ x
+exact x small = omega small
+
+-- one step, and then the rest
+follow : {far : Far} {whole : ℕ} {table more : Table} {worth y : ℕ → ℕ} {r : Table × List ℕ}
+    → (grows : Grows table more)
+    → (new : ℕ → ℕ)
+    → Same (length table.nodes) worth new
+    → Renewed far whole more new y r
+    → Renewed far whole table worth y r
+follow {table} {more} {worth} {r} grows new same it = record {
+  grows = grows_on table more r.0 grows it.grows;
+  new = it.new;
+  good = it.good;
+  same = λ n n_in. it.same n (omega (n_in, grows_up table more grows)) ∙ same n n_in;
+  fifteen = it.fifteen;
+  slots_in = it.slots_in;
+  slots = it.slots }
+
+renews : {far : Far} {whole fresh : ℕ} {y : ℕ → ℕ} (small : (j : ℕ) → j < 15 → y j < 2 ^ 64) (left i : ℕ) (table : Table)
+    (worth : ℕ → ℕ) (slots : List ℕ)
+    → i + left ≡ 15
+    → At far whole fresh i table worth y slots
+    → Renewed far whole table worth y (renewed left i fresh table slots)
+unfolding renewed
+renews small zero i table worth slots all at = record {
+  grows = grows_not table;
+  new = worth;
+  good = at.good;
+  same = λ _ _. refl;
+  fifteen = at.fifteen;
+  slots_in = at.slots_in;
+  slots = λ j j_in some. at.done j (omega (j_in, all)) some }
+renews {far} {whole} {fresh} {y} small (suc left) i table worth slots all at =
+    by (lives table fresh n) refl
+      (λ more new slots at. renews small left (suc i) more new slots (omega all) at)
+  where
+    n : ℕ
+    n = get_or slots i 0
+    i_in : i < 15
+    i_in = omega all
+    by : (b : Bool)
+        → lives table fresh n ≡ b
+        → ((more : Table) (new : ℕ → ℕ) (slots : List ℕ)
+            → At far whole fresh (suc i) more new y slots
+            → Renewed far whole more new y (renewed left (suc i) fresh more slots))
+        → Renewed far whole table worth y
+            (cond (lives table fresh n)
+              (renewed left (suc i) fresh (again table n).0 (set slots i (again table n).1.node))
+              (renewed left (suc i) fresh table (set slots i 0)))
+    by true lively rest =
+        let v = (again table n).1 in
+        let told = alive table fresh n lively in
+        let right = (promises far).again_right table n (at.slots_in i i_in) in
+        let gave = right.1 whole worth (y i) at.good (small i i_in) (at.still i omega i_in lively) told.2 in
+        let new_small : gave.new v.node < 2 ^ 64 = (gave.good.each v.node gave.is_in).1.0 in
+        rw lively
+          (follow right.0 gave.new gave.same
+            (rest (again table n).0 gave.new (set slots i v.node)
+              (next at i_in (again table n).0 gave.new v.node right.0 gave.good gave.same gave.is_in λ _.
+                sym gave.is ∙ exact (gave.new v.node) new_small)))
+    by false gone rest =
+        rw gone
+          (follow (grows_not table) worth (λ _ _. refl)
+            (rest table worth (set slots i 0)
+              (next at i_in table worth 0 (grows_not table) at.good (λ _ _. refl) (omega at.good.five) λ some.
+                absurd (some refl))))
+
+-- ## Behind the check
+
+-- a new node that may be worth every number that fits
+abbrev Added : Far → Table → Table × Value → ((worth : ℕ → ℕ) → ℕ → Type 0) → Type 0
+Added far table r Fitting =
+    Grows table r.0
+    × ((fresh : ℕ) (worth : ℕ → ℕ) (d : ℕ)
+        → Good far fresh table.nodes worth
+        → d < 2 ^ 64
+        → Fitting worth d
+        → Gave far fresh table worth r d)
+
+pub record Passed (far : Far) (table : Table) (worth y : ℕ → ℕ) (ten eleven : ℕ) (r : Table × HostSide) : Type 0 where
+  pub grows : Grows table r.0
+  pub new : ℕ → ℕ
+  pub good : Good far r.1.fresh r.0.nodes new
+  pub same : Same (length table.nodes) worth new
+  pub slots : (j : ℕ) → j < 15 → get_or r.1.slots j 0 ≢ 0 → y j ≡ new (get_or r.1.slots j 0)
+  pub ten_is : number new (host_reg r.1 10) ≡ ten
+  pub eleven_is : number new (host_reg r.1 11) ≡ eleven
+  pub host_in : HostIn r.0 r.1
+
+mod _ {far : Far} {table : Table} {h : HostSide} {worth y : ℕ → ℕ} (n : ℕ) (stores : Bool) (ins : HostIn table h)
+    (good : Good far (cond stores (length table.nodes) h.fresh) table.nodes worth) (small : (j : ℕ) → j < 15 → y j < 2 ^ 64)
+    (kept : stores ≡ false → (j : ℕ) → j < 15 → get_or h.slots j 0 ≢ 0 → y j ≡ worth (get_or h.slots j 0))
+    (moved : stores ≡ true
+        → (j : ℕ)
+        → j < 15
+        → lives table h.fresh (get_or h.slots j 0) ≡ true
+        → Spans far worth (node table (get_or h.slots j 0)) (y j)) where
+
+  whole : ℕ
+  whole = cond stores (length table.nodes) h.fresh
+
+  one : Table × List ℕ
+  one = cond stores (renewed 15 0 h.fresh table h.slots) (table, h.slots)
+
+  slots_right : Renewed far whole table worth y one
+  unfolding one whole
+  slots_right = by stores refl
+    where
+      by : (b : Bool)
+          → stores ≡ b
+          → Renewed far (cond stores (length table.nodes) h.fresh) table worth y
+              (cond stores (renewed 15 0 h.fresh table h.slots) (table, h.slots))
+      by true so =
+          rw so
+            (renews small 15 0 table worth h.slots refl (record {
+              good = subst (λ b. Good far (cond b (length table.nodes) h.fresh) table.nodes worth) so good;
+              fifteen = ins.fifteen;
+              slots_in = ins.slots_in;
+              done = λ j none. absurd (omega none);
+              still = λ j _ j_in. moved so j j_in }))
+      by false not_so =
+          rw not_so (record {
+            grows = grows_not table;
+            new = worth;
+            good = subst (λ b. Good far (cond b (length table.nodes) h.fresh) table.nodes worth) not_so good;
+            same = λ _ _. refl;
+            fifteen = ins.fifteen;
+            slots_in = ins.slots_in;
+            slots = kept not_so })
+
+  pub passed_right : (ten eleven : ℕ)
+      → ten < 2 ^ 64
+      → eleven < 2 ^ 64
+      → far stores (number worth (host_reg h 11)) n eleven
+      → Passed far table worth y ten eleven (passed table h n stores)
+  unfolding one whole
+  passed_right ten eleven ten_in eleven_in spans = record {
+    grows = grown;
+    new = last.new;
+    good = last.good;
+    same = λ i i_in. last.same i (omega (i_in, up_one, up_two)) ∙ mid.same i (omega (i_in, up_one)) ∙ first.same i i_in;
+    slots = λ j j_in some.
+      let s_in = first.slots_in j j_in in
+      first.slots j j_in some ∙ sym (mid.same (get_or one.1 j 0) s_in)
+      ∙ sym (last.same (get_or one.1 j 0) (omega (s_in, up_two)));
+    ten_is = ap (number last.new) (get_or-set_same (set h.regs 11 two.1) 10 three.1 (k 0) (omega sixteen)) ∙ last.is;
+    eleven_is =
+      ap (number last.new) (get_or-set-ne (set h.regs 11 two.1) 10 11 three.1 (k 0) (λ e. omega e)
+        ∙ get_or-set_same h.regs 11 two.1 (k 0) (omega ins.sixteen))
+      ∙ number_later (length two.0.nodes) mid.new last.new two.1 last.same mid.is_in ∙ mid.is;
+    host_in = record {
+      sixteen = length-set (set h.regs 11 two.1) 10 three.1 ∙ sixteen;
+      regs_in = λ r r_in.
+        set_in three.0 (set h.regs 11 two.1) 16 10 r three.1 sixteen last.is_in
+          (λ r r_in. set_in three.0 h.regs 16 11 r two.1 ins.sixteen (omega (mid.is_in, up_three)) wide.regs_in r_in) r_in;
+      flags_in = tt;
+      divisor_in = wide.divisor_in;
+      fifteen = first.fifteen;
+      slots_in = λ j j_in. omega (first.slots_in j j_in, up_two, up_three);
+      four = wide.four;
+      pushed_in = wide.pushed_in } }
+    where
+      first : Renewed far (cond stores (length table.nodes) h.fresh) table worth y one
+      first = slots_right
+      up_one : length table.nodes ≤ length one.0.nodes
+      up_one = grows_up table one.0 first.grows
+      two : Table × Value
+      two = delta one.0 (host_reg h 11) n stores
+      eleventh : (host_reg h 11).node < length table.nodes
+      eleventh = ins.regs_in 11 omega
+      more_two : Added far one.0 two (λ worth d. far stores (number worth (host_reg h 11)) n d)
+      more_two = (promises far).delta_right one.0 (host_reg h 11) n stores (omega (eleventh, up_one))
+      up_two : length one.0.nodes ≤ length two.0.nodes
+      up_two = grows_up one.0 two.0 more_two.0
+      mid : Gave far (cond stores (length table.nodes) h.fresh) one.0 first.new two eleven
+      mid =
+          more_two.1 (cond stores (length table.nodes) h.fresh) first.new eleven first.good eleven_in
+            (subst (λ a. far stores a n eleven)
+              (sym (number_later (length table.nodes) worth first.new (host_reg h 11) first.same eleventh)) spans)
+      three : Table × Value
+      three = var two.0 0
+      more_three : Added far two.0 three (λ _ _. Unit)
+      more_three =
+          let it = (promises far).var_right two.0 0 in
+          (it.0, λ fresh worth d good small _. it.1 fresh worth d good small)
+      up_three : length two.0.nodes ≤ length three.0.nodes
+      up_three = grows_up two.0 three.0 more_three.0
+      last : Gave far (cond stores (length table.nodes) h.fresh) two.0 mid.new three ten
+      last = more_three.1 (cond stores (length table.nodes) h.fresh) mid.new ten mid.good ten_in tt
+      sixteen : length (set h.regs 11 two.1) ≡ 16
+      sixteen = length-set h.regs 11 two.1 ∙ ins.sixteen
+      grown : Grows table three.0
+      grown = grows_on table one.0 three.0 first.grows (grows_on one.0 two.0 three.0 more_two.0 more_three.0)
+      wide : HostIn three.0 h
+      wide = host_in_later table three.0 h grown ins

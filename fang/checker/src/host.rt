@@ -1,0 +1,271 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What one instruction of the machine code does to the values. Every function returns what its twin in
+//! `specs/Host.antt` or `specs/Sides.antt` returns.
+
+ghost { use Rattle.checker.specs.Host as twin };
+ghost { use Rattle.checker.specs.Sides as sides };
+ghost { from Rattle.checker.types use Lost };
+ghost { use Rattle.vm.specs.Spec as sbpf };
+
+use crate::terms::constant;
+use crate::{Arith, Divisor, Flags, HostSide, Inst, Place, Size, Table, Value};
+
+/// A register that is known by a value.
+#[inline]
+fn is_known(r: u8) -> bool
+    ensures { result ≡ twin.is_known r }
+{
+    r < 16 && (r != 4 && (r != 5 && r != 7))
+}
+
+/// The constant of an instruction, with its sign.
+#[inline]
+fn signed(v: u32) -> u64
+    ensures { result ≡ sbpf.sext 32 v }
+{
+    if v < 1 << 31 { v as u64 } else { v as u64 + (u64::MAX << 32) }
+}
+
+#[inline]
+fn byte_mask(size: x64::Narrow) -> u64
+    ensures { result ≡ twin.byte_mask size }
+{
+    match size {
+        x64::Narrow::N8 => 0xff,
+        x64::Narrow::N16 => 0xffff,
+    }
+}
+
+/// The constant of a test, as a number of 64 bits.
+#[inline]
+fn test_mask(size: Size, v: u32) -> u64
+    ensures { result ≡ twin.test_mask size v }
+{
+    match size {
+        Size::One => v as u64 % (1 << 8),
+        Size::Two => v as u64 % (1 << 16),
+        Size::Four => v as u64,
+        Size::Eight => signed(v),
+    }
+}
+
+impl HostSide {
+    #[inline]
+    pub fn reg(&self, r: u8) -> Value
+        ensures { result ≡ sides.host_reg self.now r }
+    {
+        if r < 16 { self.regs[r as usize] } else { constant(0) }
+    }
+
+    /// Register d gets v, and the flags stay.
+    #[inline]
+    fn set(&mut self, d: u8, v: Value)
+        ensures { self.new ≡ sides.set_host self.old d v }
+    {
+        if d < 16 {
+            self.regs[d as usize] = v;
+        }
+    }
+
+    /// Register d gets v, and the flags are lost.
+    #[inline]
+    fn gets(&mut self, d: u8, v: Value)
+        ensures { self.new ≡ record (sides.set_host self.old d v) { flags = Lost } }
+    {
+        self.set(d, v);
+        self.flags = Flags::Lost;
+    }
+
+    /// x is not 0, in 64 or 32 bits: it is a constant, or it was compared with 0 before.
+    fn is_nonzero(&self, wide: bool, x: Value) -> bool
+        ensures { result ≡ twin.is_nonzero self.now wide x }
+    {
+        let word = if wide { x.plus } else { x.plus % (1 << 32) };
+        let seen = match self.divisor {
+            Divisor::NoneSeen => false,
+            Divisor::NotZero(w, v) => (if wide { w } else { !w }) && v.same(x),
+        };
+        (x.is_const() && word != 0) || seen
+    }
+}
+
+/// Register d and b.
+fn arith(op: Arith, wide: bool, d: u8, b: Value, t: &mut Table, h: &mut HostSide)
+    ensures { (t.new, h.new) ≡ twin.arith_step op wide d b t.old h.old }
+{
+    let a = h.reg(d);
+    match op {
+        Arith::Add => {
+            let v = t.add(wide, a, b);
+            h.gets(d, v);
+        }
+        Arith::Or => {
+            let v = t.disj(wide, a, b);
+            h.gets(d, v);
+        }
+        Arith::And => {
+            let v = t.conj(wide, a, b);
+            h.gets(d, v);
+        }
+        Arith::Sub => {
+            let v = t.sub(wide, a, b);
+            h.gets(d, v);
+        }
+        Arith::Xor => {
+            let v = t.xor(wide, a, b);
+            h.gets(d, v);
+        }
+        Arith::Cmp => h.flags = Flags::Compared(wide, a, b),
+    }
+}
+
+/// rax and rdx get the quotient and the remainder of rax by x.
+fn div(wide: bool, x: Value, t: &mut Table, h: &mut HostSide)
+    ensures { (t.new, h.new) ≡ twin.div_step wide x t.old h.old }
+{
+    let a = h.reg(0);
+    let q = t.div(wide, false, a, x);
+    let r = t.div(wide, true, a, x);
+    h.set(0, q);
+    h.gets(2, r);
+}
+
+/// Does what i does and returns true, or refuses i and changes nothing.
+pub fn step(i: Inst, t: &mut Table, h: &mut HostSide) -> bool
+    ensures { (t.new, h.new, result) ≡ sides.done (twin.step i t.old h.old) t.old h.old }
+{
+    match i {
+        Inst::Mov { wide, dst, src: Place::InReg(src) } => {
+            if !(is_known(dst) && is_known(src)) {
+                return false;
+            }
+            let a = h.reg(src);
+            let v = if wide { a } else { t.zext32(a) };
+            h.set(dst, v);
+        }
+        Inst::Const { dst, value } => {
+            if !is_known(dst) {
+                return false;
+            }
+            h.set(dst, constant(value));
+        }
+        Inst::Movzx { size, dst, src: Place::InReg(src) } => {
+            if !(is_known(dst) && is_known(src)) {
+                return false;
+            }
+            let v = t.and64(h.reg(src), constant(byte_mask(size)));
+            h.set(dst, v);
+        }
+        Inst::Movsxd { dst, src: Place::InReg(src) } => {
+            if !(is_known(dst) && is_known(src)) {
+                return false;
+            }
+            let v = t.sext32(h.reg(src));
+            h.set(dst, v);
+        }
+        Inst::Lea { dst, src: m } => {
+            if !(m.index == 16 && (is_known(dst) && is_known(m.base))) {
+                return false;
+            }
+            h.set(dst, h.reg(m.base).plus(signed(m.disp)));
+        }
+        Inst::Alu { op, wide, dst, src: Place::InReg(src) } => {
+            if !(is_known(dst) && is_known(src)) {
+                return false;
+            }
+            arith(op, wide, dst, h.reg(src), t, h);
+        }
+        Inst::AluTo { op, wide, dst: Place::InReg(dst), src } => {
+            if !(is_known(dst) && is_known(src)) {
+                return false;
+            }
+            arith(op, wide, dst, h.reg(src), t, h);
+        }
+        Inst::AluImm { op, wide, dst: Place::InReg(dst), value } => {
+            if dst == 5 {
+                // the meter
+                let units = value as u64;
+                let takes = match op {
+                    Arith::Sub => !wide,
+                    _ => false,
+                };
+                if !(takes && (0 < units && (units < 1 << 24 && h.paid < 1 << 24))) {
+                    return false;
+                }
+                h.flags = Flags::Metered;
+                h.paid += units;
+                return true;
+            }
+            if !is_known(dst) {
+                return false;
+            }
+            arith(op, wide, dst, constant(signed(value)), t, h);
+        }
+        Inst::Test { wide, a, b } => {
+            if !(is_known(a) && is_known(b)) {
+                return false;
+            }
+            let (x, y) = (h.reg(a), h.reg(b));
+            h.flags = if x.same(y) { Flags::Compared(wide, x, constant(0)) } else { Flags::Tested(wide, x, y) };
+        }
+        Inst::TestImm { size, a, value } => {
+            if !is_known(a) {
+                return false;
+            }
+            h.flags = Flags::Tested(true, h.reg(a), constant(test_mask(size, value)));
+        }
+        Inst::Neg { wide, dst } => {
+            if !is_known(dst) {
+                return false;
+            }
+            let v = t.neg(wide, h.reg(dst));
+            h.gets(dst, v);
+        }
+        Inst::Swap { wide, dst } => {
+            if !is_known(dst) {
+                return false;
+            }
+            let v = t.swap(if wide { Size::Eight } else { Size::Four }, h.reg(dst));
+            h.set(dst, v);
+        }
+        Inst::Shift { op, wide, dst, by } => {
+            if !is_known(dst) {
+                return false;
+            }
+            let v = t.shift(op, wide, h.reg(dst), constant(by as u64));
+            h.gets(dst, v);
+        }
+        Inst::Shx { op, wide, dst, src, by } => {
+            if !(is_known(dst) && (is_known(src) && is_known(by))) {
+                return false;
+            }
+            let v = t.shift(op, wide, h.reg(src), h.reg(by));
+            h.set(dst, v);
+        }
+        Inst::Imul { wide, dst, src } => {
+            if !(is_known(dst) && is_known(src)) {
+                return false;
+            }
+            let v = t.mul(wide, h.reg(dst), h.reg(src));
+            h.gets(dst, v);
+        }
+        Inst::ImulImm { wide, dst, src, value } => {
+            if !(is_known(dst) && is_known(src)) {
+                return false;
+            }
+            let v = t.mul(wide, h.reg(src), constant(signed(value)));
+            h.gets(dst, v);
+        }
+        Inst::Div { wide, by } => {
+            let x = h.reg(by);
+            if !(is_known(by) && (h.reg(2).same(constant(0)) && h.is_nonzero(wide, x))) {
+                return false;
+            }
+            div(wide, x, t, h);
+        }
+        _ => return false,
+    }
+    true
+}

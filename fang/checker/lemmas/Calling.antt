@@ -1,0 +1,333 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Calls and exits of the program, as ends of a way. `by_exit`: the exit code leads to the place behind the call that is
+-- open, which is an entry, or behind the first call. `by_call`: a call leads to the entry code of a function, to the
+-- shared routine for calls through a register, or in front of the handler of a system call, where the code is left.
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Calls use ExitCode, Meets, Reaches, Stands, function, system, taken_from, through
+from Rattle.checker.specs.Known use Ends, From, Known, Leads
+from Rattle.checker.specs.Lemmas.Bound use exits
+from Rattle.checker.specs.Lemmas.Calls use called
+from Rattle.checker.specs.Lemmas.Ends use contract_here, hands_over, not_far
+from Rattle.checker.specs.Lemmas.Frames use
+    call_step, call_step_3, call_step_register, exit_step, reached, return_step
+from Rattle.checker.specs.Lemmas.Fronts use calls_function, calls_there, calls_through
+from Rattle.checker.specs.Lemmas.Known use found, own
+from Rattle.checker.specs.Lemmas.Opens use goes_on, grows_same, leads_out
+from Rattle.checker.specs.Lemmas.Returns use Popped, comes_back, lands, returned
+from Rattle.checker.specs.Lemmas.Stack use comes_up
+use Rattle.checker.specs.Lemmas.Trace as trace
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Prepared use Prepared
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Theorem use
+    Contract, Is, Leave, Program, World, arrived, ends, gpr, is_system, late, nowhere, rip, word
+from Rattle.checker.specs.Walk use Bound, Job, Next, Right, Root, Run, Starts, Tree, Walk, count, return, tables
+from Rattle.checker.types use Call, GuestSide, HostSide, Table
+from Rattle.vm.specs.Spec use fetch, func, index, lookup, reg, rel, rel_ok, sext, step
+from Rattle.vm.types use Exited, Insn, Running, State
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff, ltb
+from native.List use get_or, get_or_irrel, length
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- An entry that is in a list stands at its position.
+pub listed : (x : Leave) (xs : List Leave) (it : Is x xs) → get_or xs it.0 nowhere ≡ x
+listed x xs it = sym (get_or_irrel xs x nowhere it.1) ∙ it.2
+
+pub is_row : (xs : List Leave) {i : ℕ} → i < length xs → Is (get_or xs i nowhere) xs
+is_row xs {i} low = (i, low, get_or_irrel xs (get_or xs i nowhere) nowhere low)
+
+-- ## What is known in front of a call or an exit
+
+mod _ {job : Job} {tree : Tree} {h : HostSide} {g : GuestSide} (ready : Prepared job) (at : Stands job tree h g)
+    (r : Run job) {p : ℕ} {table : Table} {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+    (known : Known job r tree p table h g place worth early units sp s core cpu) where
+
+  -- One unit is paid for the instruction that ends the way.
+  pub contract_at : Contract (program_in job) (tables job) r.map (text_in job) place r.budget 1 (gpr cpu 4) s cpu
+  contract_at = contract_here r at.settled known 1 (omega at.paid)
+
+  -- The program reads an instruction of its own.
+  pub inside_at : leb (length (program_in job).bytes) (8 * s.pc) ≡ false
+  inside_at =
+      (leb-eq-false_iff (length (program_in job).bytes) (8 * s.pc)).1 (omega (at.inside, known.follows.place))
+
+  -- That instruction is the same on both sides.
+  pub opcode_at : {opc : ℕ} → (fetch (program_in job).bytes g.pc).opc ≡ opc → (fetch (program_in job).bytes s.pc).opc ≡ opc
+  opcode_at is = ap (λ pc. (fetch (program_in job).bytes pc).opc) known.follows.place ∙ is
+
+  -- The units are near the budget.
+  pub near_at : suc s.used ≤ r.budget + 2 ^ 31
+  near_at = omega (not_far r 1 ready.tested.short (omega at.few) omega known)
+
+-- ## An exit
+
+mod _ {job : Job} {tree : Tree} {h : HostSide} {g : GuestSide} (ready : Prepared job) (at : Stands job tree h g)
+    (is_exit : (fetch (program_in job).bytes g.pc).opc ≡ 149)
+    (r : Run job) {p : ℕ} {table : Table} {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+    (known : Known job r tree p table h g place worth early units sp s core cpu) (now : Cpu Real) (popped : Popped (gpr cpu 4) cpu now)
+    (up : gpr now 4 ≡ gpr cpu 4 + 40) (to : rip now ≡ word cpu.bytes (gpr cpu 4 + 32)) where
+
+  -- a call is open: the way goes on behind it
+  returns_to : 0 < length s.frames → Right job r place now
+  returns_to some =
+      let was = contract_at ready at r known in
+      let stays = was.stays in
+      let it = lands stays was.eleven some in
+      let i = it.1.0 in
+      let here : return job i ≡ it.0 = listed it.0 job.returns it.1 in
+      let back = comes_back now was some popped in
+      let next : Next (program_in job) s (returned s) = record {
+          runs = λ big room.
+            return_step (program_in job).v3 (program_in job).bytes (program_in job).text (program_in job).funcs (program_in job).sys big s
+              (opcode_at ready at r known is_exit) ((leb-eq-false_iff big s.used).1 room) (inside_at ready at r known) some;
+          counts = refl } in
+      let one : length s.frames ≡ suc (length (returned s).frames) = omega (stays.stack, back.stays.stack) in
+      known.later.returns i place (returned s) now it.1.1 (omega known.follows.used)
+        (subst (λ x. (x.owed ≡ 0) → Starts job r x Root.Behind place (returned s) now) (sym here)
+          (λ free. record {
+            reached = trace.one_more known.reached next;
+            alike = known.held.alike;
+            bound =
+              subst (λ u. Bound r.budget (count job) (length (returned s).frames) Root.Behind it.0.pc u)
+                (ap suc (sym known.follows.used))
+                (exits {tree = tree} {h = h} {g = g} known.bound known.tested stays.depth at.way (length (returned s).frames) it.0.pc one
+                  at.few at.inside);
+            pc_is = it.3;
+            rip_is = to ∙ it.2;
+            contract =
+              subst (λ n. Contract (program_in job) (tables job) r.map (text_in job) place r.budget n (gpr now 4) (returned s) now) (sym free)
+                (subst (λ a. Contract (program_in job) (tables job) r.map (text_in job) place r.budget 0 a (returned s) now) (sym up) back);
+            small = λ a. subst (λ b. b a < 256) (sym popped.bytes_kept) (known.held.small a) })
+          (ready.tested.returns_free i it.1.1))
+
+  -- no call is open: the program ends
+  ends_there : length s.frames ≡ 0 → Right job r place now
+  ends_there none =
+      let was = contract_at ready at r known in
+      let reached = known.reached in
+      let last : State = record s { used = suc s.used } in
+      let stops : (big : ℕ)
+              → s.used < big
+              → step (program_in job).v3 (program_in job).bytes (program_in job).text (program_in job).funcs (program_in job).sys big s
+                ≡ Exited (reg s 0) last =
+          λ big room.
+          exit_step (program_in job).v3 (program_in job).bytes (program_in job).text (program_in job).funcs (program_in job).sys big s
+            (opcode_at ready at r known is_exit) ((leb-eq-false_iff big s.used).1 room) (inside_at ready at r known) none in
+      let at_end : rip now ≡ r.map.start + job.ended =
+          let there : gpr cpu 4 + 40 * length s.frames + 32 ≡ gpr cpu 4 + 32 = omega none in
+          to ∙ ap (λ a. word cpu.bytes a) (sym there) ∙ was.stays.last in
+      let top : gpr now 4 ≡ r.map.top = omega (up, was.stays.stack, none) in
+      let block : gpr now 7 ≡ r.map.block = popped.same 7 refl ∙ was.block_at in
+      let result : gpr now 0 ≡ reg s 0 = popped.same 0 refl ∙ was.registers 0 omega in
+      let meter : (gpr now 5 + suc s.used) % 2 ^ 32 ≡ r.budget =
+          let same : gpr now 5 ≡ gpr cpu 5 = popped.same 5 refl in
+          omega (same, was.meter) in
+      let world =
+          subst (λ b. World (program_in job) r.map (text_in job) place s.mem b) (sym popped.bytes_kept) was.stays.world in
+      by-bool (leb r.budget s.used)
+        (λ over.
+          let over_is : r.budget ≤ s.used = (leb-eq-true_iff r.budget s.used).0 over in
+          let out = trace.ran_out r.budget reached r.within over_is in
+          arrived
+            (late (suc s.used) reached.steps (reg s 0) s last out.0 out.1 (omega over_is) (near_at ready at r known)
+              (trace.lasts (suc s.used) reached omega) (trace.counted reached.trace) (stops (suc s.used) omega) at_end
+              (top, block) (result, meter) world))
+        (λ room.
+          let room_is : s.used < r.budget = (leb-eq-false_iff r.budget s.used).0 room in
+          arrived
+            (ends reached.steps (reg s 0) s last
+              (trace.exits r.budget (reg s 0) last reached (omega room_is) (stops r.budget room_is))
+              (trace.lasts r.budget reached (omega room_is)) (trace.counted reached.trace) (stops r.budget room_is) at_end
+              (top, block) (result, meter) world))
+
+pub by_exit : {job : Job} {tree : Tree} {p q : ℕ} {table : Table} {h : HostSide} {g : GuestSide}
+    → Prepared job
+    → Stands job tree h g
+    → (fetch (program_in job).bytes g.pc).opc ≡ 149
+    → ExitCode (text_in job).code p q
+    → From job tree ((text_in job).at + p) table h g
+by_exit {job} {tree} {p} {q} {table} {h} {g} ready at is_exit code = record { goes = λ r known. exits_here r known }
+  where
+    exits_here : (r : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+        → Known job r tree ((text_in job).at + p) table h g place worth early units sp s core cpu
+        → Right job r place cpu
+    exits_here r {place} {s} {cpu} known =
+        let was = contract_at ready at r known in
+        let stays = was.stays in
+        let open_at : (o : ℕ)
+                → o < 40
+                → (r.map.readable (gpr cpu 4 + o) ≡ true) × (r.map.writable (gpr cpu 4 + o) ≡ true) × (gpr cpu 4 + o < 2 ^ 47) =
+            λ o o_in.
+            stays.world.stack_open (gpr cpu 4 + o) (omega (stays.stack, stays.depth)) (omega (stays.stack, o_in)) in
+        let small : gpr cpu 4 + 40 < 2 ^ 64 = omega (open_at 39 omega).2 in
+        let cases : (length s.frames ≡ 0) ⊎ (0 < length s.frames) = omega in
+        let low : word cpu.bytes (gpr cpu 4 + 32) < 2 ^ 47 =
+            elim cases [
+              | inl none ↦
+                  let there : gpr cpu 4 + 40 * length s.frames + 32 ≡ gpr cpu 4 + 32 = omega none in
+                  omega (ap (λ a. word cpu.bytes a) there, stays.last, ready.tested.ended_in, r.low.shared)
+              | inr some ↦
+                  let it = lands stays was.eleven some in
+                  let named = ready.tested.returns_in it.1.0 it.1.1 in
+                  let is = ap (λ x. x.name) (listed it.0 job.returns it.1) in
+                  omega (it.2, named, is, r.low.code) ] in
+        comes_up r.map.readable r.map.writable (gpr cpu 4) (found r own code.ninth) (found r own code.eighth)
+          (found r own code.seventh) (found r own code.sixth) (found r own code.down) (found r own code.back)
+          (λ o o_in. (open_at o o_in).0) small low refl known.shown
+          λ now to up popped.
+            elim cases [
+              | inl none ↦ ends_there ready at is_exit r known now popped up to none
+              | inr some ↦ returns_to ready at is_exit r known now popped up to some ]
+
+-- `run` led to the exit
+pub exit_ends : {job : Job} {tree : Tree} {p q : ℕ} (old new : Walk)
+    → Prepared job
+    → Leads job tree p old p new
+    → Stands job tree new.h new.g
+    → (fetch (program_in job).bytes new.g.pc).opc ≡ 149
+    → ExitCode (text_in job).code p q
+    → Ends job tree p old new
+exit_ends old new ready led at is_exit code =
+    leads_out led λ _.
+      goes_on new new (grows_same new.table new.table refl) refl (λ _. by_exit ready at is_exit code)
+
+-- ## The program calls
+
+inside_is : (p : Program) (s : State) → s.pc < length p.bytes / 8 → leb (length p.bytes) (8 * s.pc) ≡ false
+inside_is p s inside = (leb-eq-false_iff (length p.bytes) (8 * s.pc)).1 (omega inside)
+
+target_is : (p : Program) (target : ℕ) → target < length p.bytes / 8 → leb (8 * suc target) (length p.bytes) ≡ true
+target_is p target inside = (leb-eq-true_iff (8 * suc target) (length p.bytes)).1 (omega inside)
+
+-- i is a call of the function `target` in version 0
+abbrev pub Called : Program → Insn → (target : ℕ) → Type 0
+Called p i target =
+    (i.opc ≡ 133)
+    × (ltb (index p.sys i.imm) (length p.sys) ≡ false)
+    × (ltb (lookup p.funcs i.imm) (length p.funcs) ≡ true)
+    × ((func p.funcs (lookup p.funcs i.imm)).pc ≡ target)
+
+pub reaches : (p : Program) (pc target : ℕ)
+    → p.v3 ≡ false
+    → pc < length p.bytes / 8
+    → Called p (fetch p.bytes pc) target
+    → Reaches p pc target
+reaches p pc target old inside it s same shallow target_in =
+    let here : Called p (fetch p.bytes s.pc) target = subst (λ pc. Called p (fetch p.bytes pc) target) (sym same) it in
+    let there : (func p.funcs (lookup p.funcs (fetch p.bytes s.pc).imm)).pc < length p.bytes / 8 = omega (here.3, target_in) in
+    record {
+      runs = λ big room.
+        subst (λ v3. step v3 p.bytes p.text p.funcs p.sys big s ≡ Running (called s target)) (sym old)
+          (call_step p.bytes p.text p.funcs p.sys big s here.0 here.1 here.2
+              (target_is p (func p.funcs (lookup p.funcs (fetch p.bytes s.pc).imm)).pc there)
+              ((leb-eq-false_iff big s.used).1 room) (inside_is p s (omega (same, inside))) shallow
+            ∙ ap (λ t. Running (called s t)) here.3);
+      counts = refl }
+
+-- and in version 3
+abbrev pub Called_3 : Program → (pc : ℕ) → Insn → (target : ℕ) → Type 0
+Called_3 p pc i target =
+    (i.opc ≡ 133) × (i.src ≡ 1) × (rel_ok p.bytes pc i.imm ≡ true) × (rel pc i.imm ≡ target)
+
+pub reaches_3 : (p : Program) (pc target : ℕ)
+    → p.v3 ≡ true
+    → pc < length p.bytes / 8
+    → Called_3 p pc (fetch p.bytes pc) target
+    → Reaches p pc target
+reaches_3 p pc target new inside it s same shallow target_in =
+    let here : Called_3 p s.pc (fetch p.bytes s.pc) target =
+      subst (λ pc. Called_3 p pc (fetch p.bytes pc) target) (sym same) it in
+    let there : rel s.pc (fetch p.bytes s.pc).imm < length p.bytes / 8 = omega (here.3, target_in) in
+    record {
+      runs = λ big room.
+        subst (λ v3. step v3 p.bytes p.text p.funcs p.sys big s ≡ Running (called s target)) (sym new)
+          (call_step_3 p.bytes p.text p.funcs p.sys big s here.0 here.1 here.2
+              (target_is p (rel s.pc (fetch p.bytes s.pc).imm) there) ((leb-eq-false_iff big s.used).1 room)
+              (inside_is p s (omega (same, inside))) shallow
+            ∙ ap (λ t. Running (called s t)) here.3);
+      counts = refl }
+
+-- through a register: `reached` is the instruction that its value names
+through_register : (p : Program) (pc : ℕ)
+    → pc < length p.bytes / 8
+    → (fetch p.bytes pc).opc ≡ 141
+    → (s : State)
+    → s.pc ≡ pc
+    → suc (length s.frames) < 64
+    → let target = (reg s (taken_from p pc) + 2 ^ 64 - p.text % 2 ^ 64) % 2 ^ 64 / 8 in
+      target < length p.bytes / 8
+    → Next p s (called s target)
+through_register p pc inside is s same =
+    subst
+      (λ pc.
+        (fetch p.bytes pc).opc ≡ 141
+        → suc (length s.frames) < 64
+        → (reg s (taken_from p pc) + 2 ^ 64 - p.text % 2 ^ 64) % 2 ^ 64 / 8 < length p.bytes / 8
+        → Next p s (called s ((reg s (taken_from p pc) + 2 ^ 64 - p.text % 2 ^ 64) % 2 ^ 64 / 8))) same
+      (λ is shallow target_in. record {
+        runs = λ big room.
+          call_step_register p.v3 p.bytes p.text p.funcs p.sys big s is
+            (target_is p (reached p.v3 p.text (fetch p.bytes s.pc) s) target_in) ((leb-eq-false_iff big s.used).1 room)
+            (inside_is p s (omega (same, inside))) shallow;
+        counts = refl })
+      is
+
+-- ## A call
+
+pub by_call : {job : Job} {tree : Tree} {p q d there : ℕ} {table : Table} {h : HostSide} {g : GuestSide} (back : Leave)
+    → Prepared job
+    → Stands job tree h g
+    → Reads (text_in job).code p (Call d) q
+    → d < 2 ^ 32
+    → ((text_in job).at + q + sext 32 d) % 2 ^ 64 ≡ there
+    → Is back job.returns
+    → back.name ≡ (text_in job).at + q
+    → back.pc ≡ suc g.pc
+    → Meets job h g there
+    → From job tree ((text_in job).at + p) table h g
+by_call back ready at reads d_in leads is_known named behind (function x front is reaches) =
+    calls_function x back (λ r. r.low.stack) front reads d_in (leads ∙ sym is) is_known named behind at.settled
+      (omega at.paid) at.few at.inside at.way reaches
+by_call {job} {g} back ready at reads d_in leads is_known named behind (through opc from_in same is) =
+    calls_through (taken_from (program_in job) g.pc) back (λ r. r.low.stack) ready.fronts.through reads d_in (leads ∙ sym is)
+      is_known named behind at.settled (omega at.paid) at.few at.inside at.way from_in same
+      (through_register (program_in job) g.pc at.inside opc)
+by_call {job} {there} {g} back ready at reads d_in leads is_known named behind (system it) = record {
+  goes = λ r {s} known.
+    let key = (fetch (program_in job).bytes g.pc).imm in
+    let low : r.map.start + there < 2 ^ 47 = omega (it.1, r.low.system key) in
+    calls_there there back reads d_in leads is_known named behind at.settled (omega at.paid) at.few at.inside at.way r
+      r.low.stack low known (λ _. count job) (λ _ _. refl) (λ _ never. absurd (omega never))
+      λ now to calling.
+        hands_over r calling.reached (omega (near_at ready at r known))
+          (inr (inr (inr
+            (key, calling.back, subst (λ pc. is_system (program_in job) pc key) (sym known.follows.place) it.0, calling.is_known,
+              to ∙ ap (λ a. r.map.start + a) (sym it.1), calling.way, calling.behind, refl, refl))))
+          calling.contract }
+
+pub call_ends : {job : Job} {tree : Tree} {p q d there : ℕ} (old new : Walk) (back : Leave)
+    → Prepared job
+    → Leads job tree p old p new
+    → Stands job tree new.h new.g
+    → Reads (text_in job).code p (Call d) q
+    → d < 2 ^ 32
+    → ((text_in job).at + q + sext 32 d) % 2 ^ 64 ≡ there
+    → Is back job.returns
+    → back.name ≡ (text_in job).at + q
+    → back.pc ≡ suc new.g.pc
+    → Meets job new.h new.g there
+    → Ends job tree p old new
+call_ends old new back ready led at reads d_in leads is_known named behind meets =
+    leads_out led λ _.
+      goes_on new new (grows_same new.table new.table refl) refl
+        (λ _. by_call back ready at reads d_in leads is_known named behind meets)

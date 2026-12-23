@@ -1,0 +1,168 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a trace says about the run with the budget: it is the same run as long as the units last, and a fault
+-- afterwards.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Theorem use Program, go, whole
+from Rattle.checker.specs.Walk use Next, Reached, Trace, here, more
+from Rattle.vm.specs.Spec use run_for, step
+from Rattle.vm.types use ExceededMaxInstructions, Exited, Faulted, Outcome, Running, State
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from std.Bool use true
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Adding a step
+
+pub here_is : (p : Program) (s : State) → Reached p s s
+here_is p s = record { steps = 0; trace = here }
+
+pub one_more : {p : Program} {s t u : State} → Reached p s t → Next p t u → Reached p s u
+one_more was next = record { steps = suc was.steps; trace = more was.trace next }
+
+-- each instruction costs one unit
+pub counted : {p : Program} {s u : State} {k : ℕ} → Trace p s k u → u.used ≡ s.used + k
+counted here = omega
+counted (more before next) = omega (counted before, next.counts)
+
+pub grows : {p : Program} {s u : State} → Reached p s u → s.used ≤ u.used
+grows was = omega (counted was.trace)
+
+-- ## The run of k instructions
+
+go_more : (p : Program) (budget k : ℕ) (s t u : State)
+    → go p budget k s ≡ Running t
+    → step p.v3 p.bytes p.text p.funcs p.sys budget t ≡ Running u
+    → go p budget (suc k) s ≡ Running u
+go_more p budget zero s t u first last =
+    let same : s ≡ t = cc in
+    subst (λ x. go p budget 1 x ≡ Running u) (sym same)
+      (ap (λ o. elim o [ Running y ↦ go p budget 0 y | Exited r y ↦ Exited r y | Faulted f y ↦ Faulted f y ]) last)
+go_more p budget (suc k) s t u first last =
+    by (step p.v3 p.bytes p.text p.funcs p.sys budget s) (λ y then. go_more p budget k y t u then last) first
+  where
+    by : (o : Outcome)
+        → ((y : State) → go p budget k y ≡ Running t → go p budget (suc k) y ≡ Running u)
+        → elim o [ Running y ↦ go p budget k y | Exited r y ↦ Exited r y | Faulted f y ↦ Faulted f y ] ≡ Running t
+        → elim o [ Running y ↦ go p budget (suc k) y | Exited r y ↦ Exited r y | Faulted f y ↦ Faulted f y ] ≡ Running u
+    by (Running y) on then = on y then
+    by (Exited r y) on then = absurd cc
+    by (Faulted f y) on then = absurd cc
+
+runs : {p : Program} {s u : State} {k : ℕ} (budget : ℕ) → Trace p s k u → u.used ≤ budget → go p budget k s ≡ Running u
+runs budget here _ = refl
+runs {p} {s} {u} budget (more {k} {t} before next) within =
+    go_more p budget k s t u (runs budget before (omega (within, next.counts)))
+      (next.runs budget (omega (within, next.counts)))
+
+pub lasts : {p : Program} {s u : State} (budget : ℕ) (was : Reached p s u)
+    → u.used ≤ budget
+    → go p budget was.steps s ≡ Running u
+lasts budget was within = runs budget was.trace within
+
+-- ## The whole run
+
+-- `all` is the fuel of the whole run, and `rest` what is left of it after k instructions
+runs_on : (p : Program) (budget k all rest : ℕ) (s t : State)
+    → all ≡ rest + k
+    → go p budget k s ≡ Running t
+    → run_for p.v3 p.bytes p.text p.funcs p.sys budget all s
+      ≡ run_for p.v3 p.bytes p.text p.funcs p.sys budget rest t
+runs_on p budget zero all rest s t fuel is =
+    let same : s ≡ t = cc in
+    ap (λ n. run_for p.v3 p.bytes p.text p.funcs p.sys budget n s) (omega fuel)
+    ∙ ap (λ x. run_for p.v3 p.bytes p.text p.funcs p.sys budget rest x) same
+runs_on p budget (suc k) zero rest s t fuel is = absurd (omega fuel)
+runs_on p budget (suc k) (suc all) rest s t fuel is =
+    by (step p.v3 p.bytes p.text p.funcs p.sys budget s)
+      (λ y then. runs_on p budget k all rest y t (omega fuel) then) is
+  where
+    by : (o : Outcome)
+        → ((y : State)
+            → go p budget k y ≡ Running t
+            → run_for p.v3 p.bytes p.text p.funcs p.sys budget all y
+              ≡ run_for p.v3 p.bytes p.text p.funcs p.sys budget rest t)
+        → elim o [ Running y ↦ go p budget k y | Exited r y ↦ Exited r y | Faulted f y ↦ Faulted f y ] ≡ Running t
+        → elim o [
+              Running y ↦ run_for p.v3 p.bytes p.text p.funcs p.sys budget all y
+            | Exited r y ↦ Exited r y
+            | Faulted f y ↦ Faulted f y ]
+          ≡ run_for p.v3 p.bytes p.text p.funcs p.sys budget rest t
+    by (Running y) on then = on y then
+    by (Exited r y) on then = absurd cc
+    by (Faulted f y) on then = absurd cc
+
+-- the whole run ends as its last step does
+ends_so : (p : Program) (budget k : ℕ) (s t : State) (end : Outcome)
+    → go p budget k s ≡ Running t
+    → k ≤ budget
+    → step p.v3 p.bytes p.text p.funcs p.sys budget t ≡ end
+    → ((fuel : ℕ)
+        → elim end [
+              Running y ↦ run_for p.v3 p.bytes p.text p.funcs p.sys budget fuel y
+            | Exited r y ↦ Exited r y
+            | Faulted f y ↦ Faulted f y ]
+          ≡ end)
+    → whole p budget s ≡ end
+ends_so p budget k s t end is few last stops =
+    runs_on p budget k (suc budget) (suc (budget - k)) s t (omega few) is
+    ∙ ap
+        (λ o. elim o [
+            Running y ↦ run_for p.v3 p.bytes p.text p.funcs p.sys budget (budget - k) y
+          | Exited r y ↦ Exited r y
+          | Faulted f y ↦ Faulted f y ])
+        last
+    ∙ stops (budget - k)
+
+-- the last instruction ends the program
+pub exits : {p : Program} {s t : State} (budget r : ℕ) (u : State)
+    → Reached p s t
+    → t.used ≤ budget
+    → step p.v3 p.bytes p.text p.funcs p.sys budget t ≡ Exited r u
+    → whole p budget s ≡ Exited r u
+exits {p} {s} {t} budget r u was within last =
+    ends_so p budget was.steps s t (Exited r u) (lasts budget was within) (omega (counted was.trace, within)) last
+      λ fuel. refl
+
+-- somewhere on the way the units were used up exactly
+record Middle (p : Program) (s : State) (budget : ℕ) : Type 0 where
+  steps : ℕ
+  at : State
+  trace : Trace p s steps at
+  used_up : at.used ≡ budget
+
+middle : {p : Program} {s u : State} {k : ℕ} (budget : ℕ)
+    → Trace p s k u
+    → s.used ≤ budget
+    → budget ≤ u.used
+    → Middle p s budget
+middle {s} budget here within over = record { steps = 0; at = s; trace = here; used_up = omega (within, over) }
+middle {u} budget (more {k} {t} before next) within over =
+    by-bool (leb budget t.used)
+      (λ so. middle budget before within ((leb-eq-true_iff budget t.used).0 so))
+      (λ not_so.
+        let less : t.used < budget = (leb-eq-false_iff budget t.used).0 not_so in
+        record { steps = suc k; at = u; trace = more before next; used_up = omega (less, over, next.counts) })
+
+at_the_end : (p : Program) (budget : ℕ) (t : State)
+    → t.used ≡ budget
+    → step p.v3 p.bytes p.text p.funcs p.sys budget t ≡ Faulted ExceededMaxInstructions t
+unfolding step
+at_the_end p budget t used_up =
+    let so : leb budget t.used ≡ true = (leb-eq-true_iff budget t.used).1 (omega used_up) in
+    rw so refl
+
+-- With the budget the units ran out before.
+pub ran_out : {p : Program} {s u : State} (budget : ℕ)
+    → Reached p s u
+    → s.used ≤ budget
+    → budget ≤ u.used
+    → (v : State) × (whole p budget s ≡ Faulted ExceededMaxInstructions v)
+ran_out {p} {s} budget was within over =
+    let it = middle budget was.trace within over in
+    (it.at,
+      ends_so p budget it.steps s it.at (Faulted ExceededMaxInstructions it.at)
+        (runs budget it.trace (omega it.used_up)) (omega (counted it.trace, it.used_up))
+        (at_the_end p budget it.at it.used_up) λ fuel. refl)

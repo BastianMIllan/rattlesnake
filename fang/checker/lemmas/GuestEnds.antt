@@ -1,0 +1,109 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a program runs out of its text: exactly where pc is outside. No instruction and no system call gives this
+-- fault.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.GuestSteps use counted, overruns
+from Rattle.vm.specs.Spec use
+    execute, fetch, gather, reg, step, sys_log, sys_log64, sys_memcmp, sys_memcpy, sys_memmove, sys_memset, sys_panic,
+    sys_pubkey, sys_sha256, sys_units, syscall
+from Rattle.vm.types use
+    ExecutionOverrun, Fault, Faulted, Func, Gather, Gathered, Insn, Outcome, Region, State, Stopped
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, false, not, true
+from std.List use List
+from std.Path use refl, ◌≡◌
+
+abbrev is_end : Fault → Bool
+is_end ExecutionOverrun = true
+is_end _ = false
+
+-- the program ends because there is no instruction at pc
+abbrev pub ran_out : Outcome → Bool
+ran_out (Faulted f _) = is_end f
+ran_out _ = false
+
+-- ## System calls
+
+panic_stays : (budget : ℕ) (s : State) → ran_out (sys_panic budget s) ≡ false
+panic_stays budget s = grind
+
+log_stays : (budget : ℕ) (s : State) → ran_out (sys_log budget s) ≡ false
+log_stays budget s = grind
+
+log64_stays : (budget : ℕ) (s : State) → ran_out (sys_log64 budget s) ≡ false
+log64_stays budget s = grind
+
+units_stays : (budget : ℕ) (s : State) → ran_out (sys_units budget s) ≡ false
+units_stays budget s = grind
+
+pubkey_stays : (budget : ℕ) (s : State) → ran_out (sys_pubkey budget s) ≡ false
+pubkey_stays budget s = grind
+
+memcpy_stays : (budget : ℕ) (s : State) → ran_out (sys_memcpy budget s) ≡ false
+memcpy_stays budget s = grind
+
+memmove_stays : (budget : ℕ) (s : State) → ran_out (sys_memmove budget s) ≡ false
+memmove_stays budget s = grind
+
+memset_stays : (budget : ℕ) (s : State) → ran_out (sys_memset budget s) ≡ false
+memset_stays budget s = grind
+
+memcmp_stays : (budget : ℕ) (s : State) → ran_out (sys_memcmp budget s) ≡ false
+memcmp_stays budget s = grind
+
+abbrev keeps_on : Gather → Bool
+keeps_on (Gathered _ _) = true
+keeps_on (Stopped f _) = not (is_end f)
+
+gather_stays : (n budget : ℕ) (mem : List Region) (table : List ℕ) (o used : ℕ) (msg : List ℕ)
+    → keeps_on (gather budget mem table o n used msg) ≡ true
+gather_stays zero budget mem table o used msg = refl
+gather_stays (suc n) budget mem table o used msg = grind (gather_stays n budget mem table (o + 16))
+
+sha256_stays : (budget : ℕ) (s : State) → ran_out (sys_sha256 budget s) ≡ false
+sha256_stays budget s = grind (gather_stays (reg s 2) budget)
+
+syscall_stays : (budget key : ℕ) (s : State) → ran_out (syscall budget key s) ≡ false
+unfolding syscall
+syscall_stays budget key s =
+    grind (panic_stays budget s, log_stays budget s, log64_stays budget s, units_stays budget s, pubkey_stays budget s,
+      memcpy_stays budget s, memmove_stays budget s, memset_stays budget s, memcmp_stays budget s,
+      sha256_stays budget s)
+
+-- ## Instructions
+
+execute_stays : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn)
+    (s : State)
+    → ran_out (execute v3 prog text funcs sys budget i s) ≡ false
+execute_stays v3 prog text funcs sys budget i s = grind (syscall_stays budget i.imm s)
+
+-- With units left: outside the text the program ends with this fault, and the unit of the missing instruction is
+-- counted. Inside, the instruction at pc is executed.
+pub lands : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (t : State)
+    → leb budget t.used ≡ false
+    → (length prog ≤ 8 * t.pc
+        → step v3 prog text funcs sys budget t ≡ Faulted ExecutionOverrun (record t { used = suc t.used }))
+      × (8 * t.pc < length prog
+        → step v3 prog text funcs sys budget t
+          ≡ execute v3 prog text funcs sys budget (fetch prog t.pc) (record t { used = suc t.used }))
+lands v3 prog text funcs sys budget t room =
+    (λ outside. overruns v3 prog text funcs sys budget t room ((leb-eq-true_iff (length prog) (8 * t.pc)).1 outside),
+      λ inside. counted v3 prog text funcs sys budget t room ((leb-eq-false_iff (length prog) (8 * t.pc)).1 inside))
+
+-- With units left, the next step ends the program for want of an instruction if and only if pc is outside the text.
+pub ends_outside : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (t : State)
+    → leb budget t.used ≡ false
+    → ran_out (step v3 prog text funcs sys budget t) ≡ leb (length prog) (8 * t.pc)
+ends_outside v3 prog text funcs sys budget t room = by (leb (length prog) (8 * t.pc)) refl
+  where
+    by : (outside : Bool)
+        → leb (length prog) (8 * t.pc) ≡ outside
+        → ran_out (step v3 prog text funcs sys budget t) ≡ outside
+    by true is = rw (overruns v3 prog text funcs sys budget t room is) refl
+    by false is =
+        rw (counted v3 prog text funcs sys budget t room is)
+          (execute_stays v3 prog text funcs sys budget (fetch prog t.pc) (record t { used = suc t.used }))

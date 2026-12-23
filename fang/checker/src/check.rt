@@ -1,0 +1,485 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The walk itself: a block, the tree of an entry, all entries.
+
+ghost { from Rattle.checker.specs.Walk use program_in, text_in };
+ghost { from Rattle.checker.specs.Check use InOrder };
+ghost { use Rattle.checker.specs.Known as known };
+ghost { from Rattle.checker.specs.Known use AllEntries, Ends, Entry, Leads, Waits };
+ghost { from Rattle.checker.specs.Known use plain_guest, plain_host, plain_table };
+ghost { from Rattle.checker.specs.Prepared use Prepared };
+ghost { from Rattle.checker.specs.Reading use Reads };
+ghost { from Rattle.checker.specs.Routines use RoutinesRight };
+ghost { from Rattle.checker.specs.Terms use back };
+ghost { from Rattle.checker.specs.Tested use Tested };
+ghost { from Rattle.checker.specs.Theorem use Is, Low, Map, One, Sound };
+ghost { from Rattle.checker.specs.Walk use Tree, root_of, tables };
+ghost { from Rattle.checker.specs.Worth use Grows };
+ghost { from std.Logic use ◌⊎◌ };
+
+use crate::tests;
+use crate::calls::{call, exit, fronts_right};
+use crate::checks::{called, routine_at, routines_right};
+use crate::control::{branch, go, jump, look, run, stub};
+use crate::memory::{access, stack, word};
+use crate::read::read;
+use crate::terms::constant;
+use crate::walk::{run_host, Job, Leave, Root, Tree, Walk};
+use crate::{checks, Divisor, Flags, GuestSide, HostSide, Inst, Jump, Mem, Place, Table, Value};
+use vm::{decode, fetch, Cmp, Kind};
+
+// ---- What the hints say. No contract speaks of them: whatever they say, only right code is accepted.
+
+/// The block that holds an instruction: its usual code ends at the position `end`, its rare code lies from `rare` to
+/// `rare_end`, and the next block of the program starts at the instruction `next`.
+#[derive(Clone, Copy)]
+struct Lies {
+    end: usize,
+    rare: usize,
+    rare_end: usize,
+    next: usize,
+}
+
+fn lies(job: &Job, pc: usize) -> Option<Lies> {
+    let all = &job.hints;
+    let mut low: usize = 0;
+    let mut high: usize = all.len();
+    'halves: while low < high {
+        let i = low + (high - low) / 2;
+        if all[i].pc <= pc {
+            low = i + 1;
+        } else {
+            high = i;
+        }
+    }
+    if low == 0 || low > all.len() {
+        return None;
+    }
+    let x = all[low - 1];
+    let at = job.text.at;
+    Some(Lies {
+        end: x.end.wrapping_sub(at),
+        rare: x.rare.wrapping_sub(at),
+        rare_end: x.rare_end.wrapping_sub(at),
+        next: if low < all.len() { all[low].pc } else { job.program.bytes.len() / 8 },
+    })
+}
+
+/// Which function follows an instruction.
+#[derive(Clone, Copy)]
+enum Way {
+    /// It changes registers.
+    Moves,
+    Access,
+    Word,
+    Stack,
+    /// It leads to a stop.
+    Look,
+    /// It is a call of this shared routine for region checks.
+    Called(usize),
+    /// A region check starts here.
+    Check,
+    /// The way ends here: a stop, a call, an exit, or the jump of the program.
+    Last,
+}
+
+/// Where a jump leads whose next instruction is at q.
+fn lands(q: usize, to: Jump) -> usize {
+    let far = match to {
+        Jump::Short(d) => if d < 128 { d as u64 } else { (d as u64).wrapping_sub(256) },
+        Jump::Near(d) => if d < 1 << 31 { d as u64 } else { (d as u64).wrapping_sub(1 << 32) },
+    };
+    (q as u64).wrapping_add(far) as usize
+}
+
+fn touches(m: Mem) -> Way {
+    if m.base == 7 && m.index == 16 { Way::Word } else { Way::Access }
+}
+
+/// i is an instruction of the block x, and q the position behind it.
+fn way(job: &Job, x: Lies, i: Inst, q: usize, pushes: usize) -> Way {
+    match i {
+        Inst::Const { dst, .. } => {
+            let code = &job.text.code;
+            if dst == 11 && q < code.len() && (code[q] == 0xe9 || code[q] == 0xeb) { Way::Last } else { Way::Moves }
+        }
+        Inst::Mov { src: Place::InMem(m), .. } => touches(m),
+        Inst::Movzx { src: Place::InMem(m), .. } => touches(m),
+        Inst::Movsxd { src: Place::InMem(m), .. } => touches(m),
+        Inst::Alu { src: Place::InMem(m), .. } => touches(m),
+        Inst::AluTo { dst: Place::InMem(m), .. } => touches(m),
+        Inst::AluImm { dst: Place::InMem(m), .. } => touches(m),
+        Inst::Store { dst, .. } => touches(dst),
+        Inst::StoreImm { dst, .. } => touches(dst),
+        Inst::Rorx { .. } => Way::Check,
+        Inst::Push(_) => Way::Stack,
+        Inst::Pop(r) => if r == 12 && pushes == 0 { Way::Last } else { Way::Stack },
+        Inst::Jcc { to, .. } => {
+            let there = lands(q, to);
+            if x.rare <= there && there < x.rare_end { Way::Look } else { Way::Last }
+        }
+        Inst::Call(d) => match routine_at(job, lands(q, Jump::Near(d)).wrapping_add(job.text.at)) {
+            Some(n) => Way::Called(n),
+            None => Way::Last,
+        },
+        _ => Way::Moves,
+    }
+}
+
+// ---- A block
+
+/// Follows i, behind which the code goes on at q.
+fn plain(job: &Job, way: Way, p: usize, i: Inst, q: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    requires { Reads (text_in job.now).code p i q }
+    ensures { result ≡ true → (tree : Tree) → Leads job.now tree p w.old q w.new }
+{
+    match way {
+        Way::Moves => run_host(job, p, i, q, w),
+        Way::Access => access(job, p, i, q, w),
+        Way::Word => word(job, p, i, q, w),
+        Way::Stack => stack(job, p, i, q, w),
+        Way::Look => look(job, p, i, q, w),
+        Way::Called(n) => called(job, p, i, q, n, w),
+        Way::Check | Way::Last => false,
+    }
+}
+
+/// Whether the program jumps without a condition at pc.
+fn is_ja(job: &Job, pc: usize) -> bool {
+    match decode(job.program.v3, fetch(&job.program.bytes, pc as u64).opc) {
+        Kind::Jump(Cmp::Ja, false) => true,
+        _ => false,
+    }
+}
+
+/// The program goes on up to the end of its block, the instruction `next`. The usual code ends at p, and so does the
+/// way.
+fn leave(job: &Job, tree: Tree, next: usize, p: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    ensures { result ≡ true → Ends job.now tree p w.old w.new }
+{
+    run(job, next, w);
+    if w.g.pc == next {
+        return go(job, tree, p, w);
+    }
+    if !is_ja(job, w.g.pc) {
+        return branch(job, tree, p, w);
+    }
+    if !jump(job, w) {
+        return false;
+    }
+    go(job, tree, p, w)
+}
+
+/// Follows i, with which the way ends.
+fn last(job: &Job, tree: Tree, next: usize, p: usize, i: Inst, q: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    requires { Reads (text_in job.now).code p i q }
+    ensures { result ≡ true → Ends job.now tree p w.old w.new }
+{
+    match i {
+        Inst::Const { .. } => stub(job, p, w),
+        Inst::Pop(_) => exit(job, tree, p, i, q, w),
+        Inst::Jcc { .. } => leave(job, tree, next, p, w),
+        Inst::Call(_) => call(job, tree, p, i, q, w),
+        _ => false,
+    }
+}
+
+/// Follows the machine code from position p to the end of the block.
+pub fn block(job: &Job, tree: Tree, p: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    ensures { result ≡ true → Ends job.now tree p w.old w.new }
+{
+    let Some(x) = lies(job, w.g.pc) else {
+        return false;
+    };
+    let mut at = p;
+    'code: while at < x.end {
+        let Some((i, q)) = read(&job.text.code, at) else {
+            return false;
+        };
+        let way = way(job, x, i, q, w.h.pushes);
+        match way {
+            Way::Last => return last(job, tree, x.next, at, i, q, w),
+            Way::Check => {
+                let Some(r) = check_at(job, at, i, q, w) else {
+                    return false;
+                };
+                at = r;
+            }
+            _ => {
+                if !plain(job, way, at, i, q, w) {
+                    return false;
+                }
+                at = q;
+            }
+        }
+    }
+    if at != x.end {
+        return false;
+    }
+    leave(job, tree, x.next, at, w)
+}
+
+/// A region check that starts at p, and the position behind it.
+fn check_at(job: &Job, p: usize, i: Inst, q: usize, w: &mut Walk) -> Option<usize>
+    requires { Prepared job.now }
+    requires { Reads (text_in job.now).code p i q }
+    ensures leads { (r : ℕ) → result ≡ Option.some r → (tree : Tree) → Leads job.now tree p w.old r w.new }
+    ensures later { (r : ℕ) → result ≡ Option.some r → p < r }
+{
+    let r = checks::check(job, p, i, q, w)?;
+    if r <= p {
+        return None;
+    }
+    Some(r)
+}
+
+// ---- A tree
+
+/// So many nodes are in the table at the start of every tree: the five fixed ones, and one for each register of the
+/// processor.
+const FIXED: usize = 21;
+
+/// The value of node n.
+const fn nth(n: usize) -> Value
+    ensures { result ≡ known.nth n }
+{
+    Value { node: n, plus: 0 }
+}
+
+/// What is known of the processor at an entry that owes these units: nothing but that r15 is the frame. Every other
+/// register has a node of its own.
+fn host_there(owed: u64) -> HostSide
+    ensures { result ≡ plain_host owed }
+{
+    HostSide {
+        regs: [
+            nth(5),
+            nth(6),
+            nth(7),
+            nth(8),
+            nth(9),
+            nth(10),
+            nth(11),
+            nth(12),
+            nth(13),
+            nth(14),
+            nth(15),
+            nth(16),
+            nth(17),
+            nth(18),
+            nth(19),
+            nth(3),
+        ],
+        slots: [0; 15],
+        pushed: [constant(0); 4],
+        pushes: 0,
+        flags: Flags::Lost,
+        divisor: Divisor::NoneSeen,
+        paid: owed,
+        tested: false,
+        fresh: FIXED,
+    }
+}
+
+/// The program in front of its instruction pc, with its registers where they belong.
+fn guest_there(pc: usize) -> GuestSide
+    ensures { result ≡ plain_guest pc }
+{
+    GuestSide {
+        regs: [nth(5), nth(11), nth(7), nth(6), nth(13), nth(14), nth(8), nth(18), nth(19), nth(17), nth(1)],
+        pc,
+        ran: 0,
+    }
+}
+
+/// The start of a walk. It takes the memory for the table, so one walk serves for all entries.
+pub fn start() -> Walk
+    ensures { Grows plain_table result.table }
+{
+    let mut table = Table::new();
+    let mut n: usize = 5;
+    'free: while n < FIXED {
+        let _ = table.var(0);
+        n += 1;
+    }
+    Walk { table, h: host_there(0), g: guest_there(0), waiting: Vec::new() }
+}
+
+/// Gives the memory back.
+pub fn end(w: Walk) {
+    let Walk { table, h, g, waiting } = w;
+}
+
+/// The state of an entry. Only the nodes that every tree starts with are left in the table.
+fn reset(pc: usize, owed: u64, w: &mut Walk)
+    ensures {
+        w.new
+        ≡ record { table = back w.old.table 21; h = plain_host owed; g = plain_guest pc; waiting = [] }
+    }
+{
+    w.table.back(FIXED);
+    w.h = host_there(owed);
+    w.g = guest_there(pc);
+    w.waiting.clear();
+}
+
+/// How many places may wait at a time. Without a limit a program could choose how much memory the check needs.
+const PLACES: usize = 1 << 16;
+
+/// Follows the places that wait, and those that are put aside on the way. `left` blocks may still be followed: it only
+/// ends the loop.
+fn places(job: &Job, tree: Tree, w: &mut Walk, left: &mut usize) -> bool
+    requires prepared { Prepared job.now }
+    requires in_order { InOrder w.old }
+    ensures rights { result ≡ true → Waits job.now tree w.old.table w.old.waiting }
+    ensures grows { result ≡ true → Grows plain_table w.new.table }
+{
+    'places: while let Some(x) = w.waiting.pop() {
+        if *left == 0 || w.waiting.len() > PLACES {
+            return false;
+        }
+        *left -= 1;
+        w.table.back(x.count);
+        w.h = x.h;
+        w.g = x.g;
+        if !block(job, tree, x.place, w) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Follows the first block of a tree. Behind a call the next block starts at once: there may be no instruction in front
+/// of it.
+fn first(job: &Job, tree: Tree, p: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    ensures { result ≡ true → Ends job.now tree p w.old w.new }
+{
+    match tree.root {
+        Root::Behind => go(job, tree, p, w),
+        _ => block(job, tree, p, w),
+    }
+}
+
+/// Follows the tree that starts at the entry x.
+pub fn entry(job: &Job, root: Root, x: Leave, w: &mut Walk, left: &mut usize) -> bool
+    requires prepared { Prepared job.now }
+    requires grown { Grows plain_table w.old.table }
+    ensures rights { result ≡ true → Entry job.now root x }
+    ensures grows { result ≡ true → Grows plain_table w.new.table }
+{
+    if x.name < job.text.at {
+        return false;
+    }
+    let p = x.name - job.text.at;
+    let tree = Tree { root, pc: x.pc };
+    reset(x.pc, x.owed, w);
+    if !first(job, tree, p, w) {
+        return false;
+    }
+    places(job, tree, w, left)
+}
+
+// ---- All entries
+
+/// What kind of entry the i-th of `enters` is.
+fn root(job: &Job, i: usize) -> Root
+    ensures { result ≡ root_of job.now i }
+{
+    if i < job.fronts.len() && job.fronts[i] { Root::Front } else { Root::Other }
+}
+
+/// Follows all entries, one after the other. A block that is no entry belongs to one tree and is followed once, so no
+/// more of them can wait than there are blocks.
+fn all(job: &Job, w: &mut Walk) -> bool
+    requires prepared { Prepared job.now }
+    requires grown { Grows plain_table w.old.table }
+    ensures { result ≡ true → AllEntries job.now }
+{
+    let mut left = job.hints.len();
+    let mut i: usize = 0;
+    'enters: while i < job.enters.len() {
+        if !entry(job, root(job, i), job.enters[i], w, &mut left) {
+            return false;
+        }
+        i += 1;
+    }
+    let mut j: usize = 0;
+    'returns: while j < job.returns.len() {
+        if !entry(job, Root::Behind, job.returns[j], w, &mut left) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// How many rows of the table of functions all calls together may look at: each one searches it from the first row on,
+/// except in version 3. Without a limit a program could choose how long the check takes.
+const ROWS: usize = 1 << 32;
+
+/// Follows all entries.
+pub fn entries(job: &Job) -> bool
+    requires { Prepared job.now }
+    ensures { result ≡ true → AllEntries job.now }
+{
+    if !job.program.v3 && job.returns.len() > ROWS / (job.program.funcs.len() + 1) {
+        return false;
+    }
+    let mut w = start();
+    let good = all(job, &mut w);
+    end(w);
+    good
+}
+
+/// Tests what can be seen from the lengths and the tables alone.
+pub fn tested(job: &Job) -> bool
+    ensures { result ≡ true → Tested job.now }
+{
+    tests::tested(job)
+}
+
+/// Tests what the functions of the walk take as given, but for the shared routines.
+pub fn ready(job: &Job) -> bool
+    requires { RoutinesRight job.now }
+    ensures { result ≡ true → Prepared job.now }
+{
+    tested(job) && fronts_right(job)
+}
+
+/// True: the machine code is right, in its tables every name has one entry, and if places are addresses, the processor
+/// can go to all of them. The shared routines have to be right, they are read once for all programs.
+pub fn accepts(job: &Job) -> bool
+    requires { RoutinesRight job.now }
+    ensures {
+        result ≡ true
+        → Sound (program_in job.now) (text_in job.now) (tables job.now)
+          × One job.now.stops
+          × One job.now.sites
+          × One job.now.returns
+          × ((m : Map) → m.start ≡ 0 → 8192 ≤ m.top → Low (tables job.now) m (text_in job.now))
+          × ((x : _) → Is x job.now.enters ⊎ Is x job.now.returns → x.name < 2 ^ 47)
+    }
+{
+    ready(job) && entries(job)
+}
+
+/// The same, and the shared routines are read too.
+pub fn check(job: &Job) -> bool
+    ensures {
+        result ≡ true
+        → Sound (program_in job.now) (text_in job.now) (tables job.now)
+          × One job.now.stops
+          × One job.now.sites
+          × One job.now.returns
+          × ((m : Map) → m.start ≡ 0 → 8192 ≤ m.top → Low (tables job.now) m (text_in job.now))
+          × ((x : _) → Is x job.now.enters ⊎ Is x job.now.returns → x.name < 2 ^ 47)
+    }
+{
+    tested(job) && routines_right(job) && accepts(job)
+}

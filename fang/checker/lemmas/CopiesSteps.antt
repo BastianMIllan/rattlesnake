@@ -1,0 +1,702 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One step of the thread for each instruction that the routines for memory have: moves through vector registers, and
+-- the few kinds of arithmetic. What the processor holds is spoken of in three functions, for the general registers, the
+-- vector registers and the memory.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Copies use Code, Now, bytes_in, with_one
+from Rattle.checker.specs.Insts use in_reg, jump, mem, op, reg
+from Rattle.checker.specs.Lemmas.Accesses use address_is, count_of, loading, loads_is, may_load, may_store, stores_is, storing
+from Rattle.checker.specs.Lemmas.CopiesNumbers use repeated, repeated-lt, spread_is
+from Rattle.checker.specs.Lemmas.NativeNumbers use sext_back
+from Rattle.checker.specs.Lemmas.Runs use jumps, leaps, one
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Native use
+    Line, Piece, at_reg, before_sum, double, fetching, full, half, putting, short, single, spreading, to_vector
+from Rattle.checker.specs.Theorem use Goes, gpr, rip
+from Rattle.checker.types use Size
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.machine.specs.Sizes use size
+from Rattle.vm.specs.Spec use sext
+from Rattle.x64.specs.Bitwise use shift_flags, shift_val
+from Rattle.x64.specs.Exec use distance, exec
+from Rattle.x64.specs.Flags use Flags
+from Rattle.x64.specs.Meaning use longer, meaning
+from Rattle.x64.specs.Shuffles use broadcast_val
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use alu_flags, alu_val, holds
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_flags_is, and_is, sub_is
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from Rattle.x64_theory.specs.Lemmas.Shifts use shift_shr
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from Rattle.x86_processor.specs.Internal use core_of
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, shows_its_core
+use Rattle.x86_processor.specs.Lemmas.Rows as Rows
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleIntegers.Integer use negative, pos
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Processor use at, get_whole, set_flags, set_gpr, set_high, set_mem, set_vec, set_whole
+from RattleLemmas.Proofs.Memory use load_bytes-lt, load_bytes_alike
+from RattleLemmas.Widths use Width, bits, of_ℤ, w32, w64, w8
+from RattleLemmas.Words use displace, low_part
+from X86.Init use if◌then◌else◌
+from X86.Syntax.Operand use Length
+from native.Bits use bit_and-bit_not-add, bit_and-two-pow-sub-one, bit_not, bit_not_of_lt
+from native.Bool use eqb, ltb
+from native.List use drop, take
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Any instruction
+
+-- The core holds these numbers.
+pub record Holds (c : Core) (g x b : ℕ → ℕ) : Type 0 where
+  pub regs : (r : ℕ) → r < 16 → c.gpr r ≡ g r
+  pub vecs : (r : ℕ) → r < 32 → get_whole c r 32 ≡ x r
+  pub low : (r : ℕ) → r < 32 → c.vec r < 2 ^ 128
+  pub bytes : (a : ℕ) → c.mem a ≡ b a
+
+-- Wherever the core holds g, x and b, instruction i goes on at `to` with g', x' and b'.
+pub Does : (image : Image) (readable writable : ℕ → Bool) (i : X.Inst) (next : ℕ) (g x b : ℕ → ℕ) (to : ℕ)
+    (g' x' b' : ℕ → ℕ)
+    → Type 0
+Does image readable writable i next g x b to g' x' b' =
+    (c : Core)
+    → c.perm ≡ permissions image (plain readable writable)
+    → Holds c g x b
+    → (after : Core) × (exec i next c ≡ some (at to after)) × Holds after g' x' b'
+
+-- a vector register has 512 bits where the system has turned them on, 256 elsewhere
+cut_down : (long : Bool) (a b : ℕ)
+    → a % 2 ^ (if long then 512 else 256) ≡ b % 2 ^ (if long then 512 else 256)
+    → a % 2 ^ 256 ≡ b % 2 ^ 256
+cut_down true a b same = omega (same)
+cut_down false a b same = same
+
+seen : {host : Host} {core : Core} {pc : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real}
+    → Rows.Shows host view core pc cpu
+    → Holds core g x b
+    → Now cpu pc g x b
+seen {host} shown held = record {
+  pc_is = shown.rip;
+  regs = λ r r_in. shown.gpr r r_in ∙ held.regs r r_in;
+  vecs = λ r r_in. cut_down host.config.xcr0.zmmHi256 _ _ (shown.vec r r_in).0 ∙ held.vecs r r_in;
+  bytes = λ a. shown.bytes a ∙ held.bytes a }
+
+shown_by : {host : Host} {pc : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real}
+    → Now cpu pc g x b
+    → Rows.Shows host view (core_of cpu) pc cpu
+shown_by {host} {cpu} here =
+    subst (λ p. Rows.Shows host view (core_of cpu) p cpu) here.pc_is (shows_its_core host cpu)
+
+held_by : {pc : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real} {perm : ℕ → Permission}
+    → Now cpu pc g x b
+    → Holds (record (core_of cpu) { perm = perm }) g x b
+held_by here = record {
+  regs = here.regs;
+  vecs = λ r r_in. omega ∙ here.vecs r r_in;
+  low = λ r _. omega;
+  bytes = here.bytes }
+
+pub goes_on :
+    {host : Host} {image : Image} {readable writable : ℕ → Bool} {pc next to : ℕ} {i : X.Inst}
+    {g x b g' x' b' : ℕ → ℕ} {cpu : Cpu Real} {gate : ℕ}
+    {Ask : (ℕ → ℕ) → Cpu Real → Type 0} {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0}
+    {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ}
+    → HasInst host image pc i next
+    → Does image readable writable i next g x b to g' x' b'
+    → Now cpu pc g x b
+    → ((now : Cpu Real) → Now now to g' x' b' → Goes host image (plain readable writable) gate Ask Back Goal place now)
+    → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+unfolding Does
+goes_on {image} {readable} {writable} {cpu} code does here later =
+    let own : Core = record (core_of cpu) { perm = permissions image (plain readable writable) } in
+    let ran = does own refl (held_by here) in
+    one readable writable code (shown_by here) ran.1 λ now after. later now (seen after ran.2)
+
+-- ## What a write into one place does to the three functions
+
+mod _ {c : Core} {g x b : ℕ → ℕ} (held : Holds c g x b) where
+
+  pub flags_set : (f : Flags) → Holds (set_flags c f) g x b
+  flags_set f = record { regs = held.regs; vecs = held.vecs; low = held.low; bytes = held.bytes }
+
+  pub reg_set : (d v w : ℕ) → v ≡ w → Holds (set_gpr c d v) (with_one g d w) x b
+  unfolding update
+  reg_set d v w same = record {
+    regs = λ r r_in. ap₂ (cond (eqb r d)) same (held.regs r r_in);
+    vecs = held.vecs;
+    low = held.low;
+    bytes = held.bytes }
+
+  pub mem_set : (m now : ℕ → ℕ) → ((a : ℕ) → m a ≡ now a) → Holds (set_mem c m) g x now
+  mem_set m now same = record { regs = held.regs; vecs = held.vecs; low = held.low; bytes = same }
+
+  -- a write to the low 128 bits clears the others
+  pub vec_set : (d v w : ℕ) → v ≡ w → v < 2 ^ 128 → Holds (set_vec c d v) g (with_one x d w) b
+  unfolding update
+  vec_set d v w same small = record {
+    regs = held.regs;
+    vecs = λ r r_in. by r (held.vecs r r_in) (eqb r d);
+    low = λ r r_in. grind_qf only (held.low r r_in, small);
+    bytes = held.bytes }
+    where
+      by : (r : ℕ)
+          → get_whole c r 32 ≡ x r
+          → (t : Bool)
+          → (cond t v (c.vec r) + 2 ^ 128 * cond t 0 (c.high r)) % 256 ^ 32 ≡ cond t w (x r)
+      by r was true = omega (small, same)
+      by r was false = was
+
+  pub whole_set : (d v w : ℕ) → v ≡ w → v < 2 ^ 256 → Holds (set_whole c d v) g (with_one x d w) b
+  unfolding update
+  whole_set d v w same small = record {
+    regs = held.regs;
+    vecs = λ r r_in. by r (held.vecs r r_in) (eqb r d);
+    low = λ r r_in. below (eqb r d) (held.low r r_in);
+    bytes = held.bytes }
+    where
+      by : (r : ℕ)
+          → get_whole c r 32 ≡ x r
+          → (t : Bool)
+          → (cond t (v % 2 ^ 128) (c.vec r) + 2 ^ 128 * cond t (v / 2 ^ 128) (c.high r)) % 256 ^ 32 ≡ cond t w (x r)
+      by r was true = omega (small, same)
+      by r was false = was
+      below : {l : ℕ} (t : Bool) → l < 2 ^ 128 → cond t (v % 2 ^ 128) l < 2 ^ 128
+      below true _ = omega
+      below false is = is
+
+-- ## What loads and stores of 4, 8, 16 and 32 bytes do, through vector registers
+
+-- where a loaded piece goes, and what a store takes
+abbrev landed : Piece → Core → (d v : ℕ) → Core
+landed full c d v = set_whole c d v
+landed _ c d v = set_vec c d v
+
+abbrev lifted : Piece → Core → (r : ℕ) → ℕ
+lifted single c r = c.vec r % 2 ^ 32
+lifted double c r = c.vec r % 2 ^ 64
+lifted half c r = c.vec r
+lifted full c r = get_whole c r 32
+
+fetches_is : (piece : Piece) (d next : ℕ) (it : X.Mem) (c : Core)
+    → allowed can_read c.perm (bytes_in piece) (address c.gpr it) ≡ true
+    → ltb (address c.gpr it + bytes_in piece) (2 ^ 64) ≡ true
+    → exec (fetching piece d it) next c
+      ≡ some (at next (landed piece c d (load_bytes c.mem (bytes_in piece) (address c.gpr it))))
+unfolding exec meaning perform longer
+fetches_is single d next it c may low = rw may refl
+fetches_is double d next it c may low = rw may refl
+fetches_is half d next it c may low = rw (may, low) refl
+fetches_is full d next it c may low = rw (may, low) refl
+
+puts_is : (piece : Piece) (r next : ℕ) (it : X.Mem) (c : Core)
+    → allowed can_write c.perm (bytes_in piece) (address c.gpr it) ≡ true
+    → ltb (address c.gpr it + bytes_in piece) (2 ^ 64) ≡ true
+    → exec (putting piece it r) next c
+      ≡ some (at next (set_mem c (store_bytes c.mem (bytes_in piece) (address c.gpr it) (lifted piece c r))))
+unfolding exec meaning perform longer
+puts_is single r next it c may low = rw may refl
+puts_is double r next it c may low = rw may refl
+puts_is half r next it c may low = rw (low, may) refl
+puts_is full r next it c may low = rw (low, may) refl
+
+-- ## Loads and stores
+
+-- The operand names address h, as long as the registers hold g.
+abbrev pub PointsTo : (g : ℕ → ℕ) → X.Mem → (h : ℕ) → Type 0
+PointsTo g it h = (f : ℕ → ℕ) → ((r : ℕ) → r < 16 → f r ≡ g r) → address f it ≡ h
+
+mod _ {image : Image} {readable writable : ℕ → Bool} {next : ℕ} {g x b : ℕ → ℕ} (it : X.Mem) (h : ℕ)
+    (points : PointsTo g it h) where
+
+  may_read : (n : ℕ) (c : Core)
+      → ((o : ℕ) → o < n → readable (h + o) ≡ true)
+      → c.perm ≡ permissions image (plain readable writable)
+      → Holds c g x b
+      → allowed can_read c.perm n (address c.gpr it) ≡ true
+  may_read n c opens rights held =
+      ap₂ (λ p a. allowed can_read p n a) rights (points c.gpr held.regs) ∙ may_load image readable writable n h opens
+
+  may_write : (n : ℕ) (c : Core)
+      → ((o : ℕ) → o < n → writable (h + o) ≡ true)
+      → c.perm ≡ permissions image (plain readable writable)
+      → Holds c g x b
+      → allowed can_write c.perm n (address c.gpr it) ≡ true
+  may_write n c opens rights held =
+      ap₂ (λ p a. allowed can_write p n a) rights (points c.gpr held.regs) ∙ may_store image readable writable n h opens
+
+  reads : (n : ℕ) (c : Core) → Holds c g x b → load_bytes c.mem n (address c.gpr it) ≡ load_bytes b n h
+  reads n c held =
+      ap (load_bytes c.mem n) (points c.gpr held.regs) ∙ load_bytes_alike c.mem b n h h λ o _. held.bytes (h + o)
+
+  writes : (n v : ℕ) (c : Core)
+      → Holds c g x b
+      → (a : ℕ)
+      → store_bytes c.mem n (address c.gpr it) v a ≡ store_bytes b n h v a
+  writes n v c held a = ap₂ (λ m t. store_bytes m n t v a) (fun_ext held.bytes) (points c.gpr held.regs)
+
+  -- 1, 2, 4 and 8 bytes to and from general registers
+  pub loads_small : (size : Size) (d : ℕ)
+      → ((a : ℕ) → b a < 256)
+      → ((o : ℕ) → o < count_of size → readable (h + o) ≡ true)
+      → Does image readable writable (loading size d it) next g x b next
+          (with_one g d (load_bytes b (count_of size) h)) x b
+  unfolding Does
+  loads_small size d small opens c rights held = (
+    set_gpr c d (load_bytes c.mem (count_of size) (address c.gpr it)),
+    loads_is size d next it c (may_read (count_of size) c opens rights held)
+      (λ a. subst⁻¹ (λ y. y < 256) (held.bytes a) (small a)),
+    reg_set held d _ _ (reads (count_of size) c held))
+
+  pub stores_small : (size : Size) (r : ℕ)
+      → r < 16
+      → ((o : ℕ) → o < count_of size → writable (h + o) ≡ true)
+      → Does image readable writable (storing size it r) next g x b next g x (store_bytes b (count_of size) h (g r))
+  unfolding Does
+  stores_small size r r_in opens c rights held = (
+    set_mem c (store_bytes c.mem (count_of size) (address c.gpr it) (c.gpr r)),
+    stores_is size r next it c (may_write (count_of size) c opens rights held),
+    mem_set held _ _
+      (λ a. writes (count_of size) (c.gpr r) c held a ∙ ap (λ v. store_bytes b (count_of size) h v a) (held.regs r r_in)))
+
+  -- 4, 8, 16 and 32 bytes to and from vector registers
+  mod _ (piece : Piece) (inside : h + bytes_in piece < 2 ^ 64) where
+    no_wrap : (c : Core) → Holds c g x b → ltb (address c.gpr it + bytes_in piece) (2 ^ 64) ≡ true
+    no_wrap c held =
+          ap (λ a. ltb (a + bytes_in piece) (2 ^ 64)) (points c.gpr held.regs) ∙ grind_qf only (inside)
+
+    pub fetches : (d : ℕ)
+        → ((a : ℕ) → b a < 256)
+        → ((o : ℕ) → o < bytes_in piece → readable (h + o) ≡ true)
+        → Does image readable writable (fetching piece d it) next g x b next
+            g (with_one x d (load_bytes b (bytes_in piece) h)) b
+    unfolding Does
+    fetches d small opens c rights held = (
+      landed piece c d (load_bytes c.mem (bytes_in piece) (address c.gpr it)),
+      fetches_is piece d next it c (may_read (bytes_in piece) c opens rights held) (no_wrap c held),
+      lands piece (reads (bytes_in piece) c held) (load_bytes-lt c.mem bytes_small (bytes_in piece) (address c.gpr it)))
+      where
+        bytes_small : (a : ℕ) → c.mem a < 256
+        bytes_small a = subst⁻¹ (λ y. y < 256) (held.bytes a) (small a)
+        lands : (piece : Piece) {v w : ℕ}
+            → v ≡ w
+            → v < 256 ^ bytes_in piece
+            → Holds (landed piece c d v) g (with_one x d w) b
+        lands single same fits = vec_set held d _ _ same (omega (fits))
+        lands double same fits = vec_set held d _ _ same (omega (fits))
+        lands half same fits = vec_set held d _ _ same (omega (fits))
+        lands full same fits = whole_set held d _ _ same (omega (fits))
+
+    pub puts : (r : ℕ)
+        → r < 32
+        → ((o : ℕ) → o < bytes_in piece → writable (h + o) ≡ true)
+        → Does image readable writable (putting piece it r) next g x b next
+            g x (store_bytes b (bytes_in piece) h (x r % 256 ^ bytes_in piece))
+    unfolding Does
+    puts r r_in opens c rights held = (
+      set_mem c (store_bytes c.mem (bytes_in piece) (address c.gpr it) (lifted piece c r)),
+      puts_is piece r next it c (may_write (bytes_in piece) c opens rights held) (no_wrap c held),
+      mem_set held _ _ λ a.
+        writes (bytes_in piece) (lifted piece c r) c held a
+        ∙ ap (λ v. store_bytes b (bytes_in piece) h v a) (takes piece (held.vecs r r_in) (held.low r r_in)))
+      where
+        takes : (piece : Piece)
+            → get_whole c r 32 ≡ x r
+            → c.vec r < 2 ^ 128
+            → lifted piece c r ≡ x r % 256 ^ bytes_in piece
+        takes single is low = omega (is, low)
+        takes double is low = omega (is, low)
+        takes half is low = omega (is, low)
+        takes full is low = omega (is, low)
+
+-- ## Vector registers without memory
+
+mod _ {image : Image} {readable writable : ℕ → Bool} {next : ℕ} {g x b : ℕ → ℕ} where
+
+  pub word_to_vector : (d r : ℕ) → r < 16 → Does image readable writable (to_vector d r) next g x b next
+      g (with_one x d (g r % 2 ^ 32)) b
+  unfolding exec meaning perform Does
+  word_to_vector d r r_in c rights held = (
+    set_vec c d (c.gpr r % 2 ^ 32),
+    refl,
+    vec_set held d _ _ (ap (λ v. v % 2 ^ 32) (held.regs r r_in)) omega)
+
+  pub spreads : (d r : ℕ) → r < 32 → Does image readable writable (spreading d r) next g x b next
+      g (with_one x d (repeated 32 (x r % 256))) b
+  unfolding exec meaning perform longer Does
+  spreads d r r_in c rights held =
+      let same : broadcast_val Length.v256 w8 (c.vec r) ≡ repeated 32 (x r % 256) =
+        spread_is (c.vec r) ∙ ap (repeated 32) (omega (held.vecs r r_in, held.low r r_in)) in
+      (set_whole c d (broadcast_val Length.v256 w8 (c.vec r)),
+        refl,
+        whole_set held d _ _ same (rw same (repeated-lt 32 (x r % 256) omega)))
+
+  pub clears : Does image readable writable X.Inst.Vzeroupper next g x b next
+      g (λ r. cond (ltb r 16) (x r % 2 ^ 128) (x r)) b
+  unfolding exec Does
+  clears c rights held = (
+    set_high c (λ r. cond (ltb r 16) 0 (c.high r)),
+    refl,
+    record {
+      regs = held.regs;
+      vecs = λ r r_in. by r (held.vecs r r_in) (held.low r r_in) (ltb r 16);
+      low = held.low;
+      bytes = held.bytes })
+    where
+      by : (r : ℕ)
+          → get_whole c r 32 ≡ x r
+          → c.vec r < 2 ^ 128
+          → (t : Bool)
+          → (c.vec r + 2 ^ 128 * cond t 0 (c.high r)) % 256 ^ 32 ≡ cond t (x r % 2 ^ 128) (x r)
+      by r is low true = omega (is, low)
+      by r is low false = is
+
+-- ## Arithmetic
+
+-- The same for an instruction whose flags decide a jump behind it that asks for k: it is taken if `way`.
+pub Decides : (image : Image) (readable writable : ℕ → Bool) (i : X.Inst) (next : ℕ) (g x b : ℕ → ℕ) (k : X.Cond)
+    (way : Bool) (g' x' b' : ℕ → ℕ)
+    → Type 0
+Decides image readable writable i next g x b k way g' x' b' =
+    (c : Core)
+    → c.perm ≡ permissions image (plain readable writable)
+    → Holds c g x b
+    → (after : Core) × (exec i next c ≡ some (at next after)) × (holds k after.flags ≡ some way) × Holds after g' x' b'
+
+pub below_is : (w : Width) (a b : ℕ)
+    → a < 2 ^ bits w
+    → b < 2 ^ bits w
+    → holds X.Cond.B (alu_flags X.AluOp.Cmp 0 w a b) ≡ some (ltb a b)
+below_is w a b first second =
+    ap (holds X.Cond.B) (alu_flags_is X.AluOp.Cmp false w a b first second) ∙ holds_is X.Cond.B _
+
+pub above_is : (a b : ℕ)
+    → a < 2 ^ 32
+    → b < 2 ^ 32
+    → holds X.Cond.A (alu_flags X.AluOp.Cmp 0 w32 a b) ≡ some (ltb b a)
+above_is a b first second =
+    ap (holds X.Cond.A) (alu_flags_is X.AluOp.Cmp false w32 a b first second)
+    ∙ holds_is X.Cond.A _
+    ∙ ap some (
+      by-bool (ltb b a)
+        (λ is.
+          let less : b < a = grind_qf only (is) in
+          let far : 0 < (a + 2 ^ 32 - b) % 2 ^ 32 = omega (less, first) in
+          grind_qf only (less, far))
+        (λ no.
+          let most : a ≤ b = grind_qf only (no) in
+          by-bool (ltb a b) (λ is. rw is (sym no)) λ other.
+            let least : b ≤ a = grind_qf only (other) in
+            let near : (a + 2 ^ 32 - b) % 2 ^ 32 ≡ 0 = omega (most, least, first) in
+            grind_qf only (no, near)))
+
+-- a multiple of 32
+rounded : (a : ℕ) → a < 2 ^ 64 → bit_and a (2 ^ 64 - 32) ≡ a - a % 32
+rounded a small =
+    let parts : bit_and a (bit_not 64 31) + bit_and a 31 % 2 ^ 64 ≡ a % 2 ^ 64 = bit_and-bit_not-add 64 a 31 in
+    let low : bit_and a 31 ≡ a % 32 = bit_and-two-pow-sub-one 5 a in
+    let mask : bit_not 64 31 ≡ 2 ^ 64 - 32 = bit_not_of_lt 64 31 omega in
+    omega ((rw (mask, low) at parts), small)
+
+mod _ {image : Image} {readable writable : ℕ → Bool} {next : ℕ} {g x b : ℕ → ℕ} where
+
+  pub addresses : (s : X.Size) (d : ℕ) (it : X.Mem) (h : ℕ)
+      → PointsTo g it h
+      → Does image readable writable (op (X.Op.Lea s (reg d) it)) next g x b next (with_one g d (low_part (size s) h)) x b
+  unfolding exec meaning perform Does
+  addresses s d it h points c rights held = (
+    set_gpr c d (low_part (size s) (address c.gpr it)),
+    refl,
+    reg_set held d _ _ (ap (low_part (size s)) (points c.gpr held.regs)))
+
+  pub moves : (s : X.Size) (d r : ℕ)
+      → r < 16
+      → g r < 2 ^ bits (size s)
+      → Does image readable writable (op (X.Op.Mov s (reg d) (in_reg r))) next g x b next (with_one g d (g r)) x b
+  unfolding exec meaning perform Does
+  moves X.Size.S32 d r r_in small c rights held = (
+    set_gpr c d (c.gpr r % 2 ^ 32),
+    refl,
+    reg_set held d _ _ (omega (held.regs r r_in, small)))
+  moves X.Size.S64 d r r_in small c rights held = (
+    set_gpr c d (c.gpr r),
+    refl,
+    reg_set held d _ _ (held.regs r r_in))
+
+  pub subtracts : (d r : ℕ)
+      → d < 16
+      → r < 16
+      → g r < 2 ^ 64
+      → Does image readable writable (op (X.Op.AluTo X.AluOp.Sub X.Width.W64 (in_reg d) (reg r))) next g x b next
+          (with_one g d ((g d + 2 ^ 64 - g r) % 2 ^ 64)) x b
+  unfolding exec meaning perform Does
+  subtracts d r d_in r_in small c rights held = (
+    set_gpr (set_flags c (alu_flags X.AluOp.Sub 0 w64 (c.gpr d) (c.gpr r))) d
+      (alu_val X.AluOp.Sub 0 w64 (c.gpr d) (c.gpr r)),
+    refl,
+    reg_set (flags_set held _) d _ _ (
+      sub_is w64 (c.gpr d) (c.gpr r) (omega (held.regs r r_in, small))
+      ∙ omega (held.regs d d_in, held.regs r r_in)))
+
+  pub negates : (r : ℕ)
+      → r < 16
+      → g r < 2 ^ 64
+      → Does image readable writable (op (X.Op.Unary X.UnaryOp.Neg X.Width.W64 (in_reg r))) next g x b next
+          (with_one g r ((2 ^ 64 - g r) % 2 ^ 64)) x b
+  unfolding exec meaning perform Does
+  negates r r_in small c rights held = (
+    set_gpr (set_flags c (alu_flags X.AluOp.Sub 0 w64 0 (c.gpr r))) r (alu_val X.AluOp.Sub 0 w64 0 (c.gpr r)),
+    refl,
+    reg_set (flags_set held _) r _ _ (
+      sub_is w64 0 (c.gpr r) (omega (held.regs r r_in, small)) ∙ omega (held.regs r r_in)))
+
+  pub halves : (r : ℕ)
+      → r < 16
+      → g r < 2 ^ 32
+      → Does image readable writable (op (X.Op.Shift X.ShiftOp.Shr X.Size.S32 (in_reg r) 1)) next g x b next
+          (with_one g r (g r / 2)) x b
+  unfolding exec meaning perform Does
+  halves r r_in small c rights held = (
+    set_gpr (set_flags c (shift_flags X.ShiftOp.Shr w32 (c.gpr r % 2 ^ 32) 1 c.flags)) r
+      (shift_val X.ShiftOp.Shr w32 (c.gpr r % 2 ^ 32) 1),
+    refl,
+    reg_set (flags_set held _) r _ _ (shift_shr w32 (c.gpr r % 2 ^ 32) omega 1 ∙ omega (held.regs r r_in, small)))
+
+  -- `cmp` with a constant in front of `ja` or `jb`, on 32 bits
+  pub asks_above : (r v : ℕ)
+      → r < 16
+      → g r < 2 ^ 32
+      → v < 2 ^ 32
+      → Decides image readable writable (op (X.Op.AluImm X.AluOp.Cmp (in_reg r) (X.Imm.I32 v))) next g x b X.Cond.A
+          (ltb v (g r)) g x b
+  unfolding exec meaning perform Decides
+  asks_above r v r_in small const c rights held =
+      let is : c.gpr r % 2 ^ 32 ≡ g r = omega (held.regs r r_in, small) in
+      let same : v % 2 ^ 32 ≡ v = omega const in
+      (set_flags c (alu_flags X.AluOp.Cmp 0 w32 (c.gpr r % 2 ^ 32) (v % 2 ^ 32)),
+        refl,
+        rw (is, same) (above_is (g r) v small const),
+        flags_set held _)
+
+  pub asks_below : (r v : ℕ)
+      → r < 16
+      → g r < 2 ^ 32
+      → v < 2 ^ 32
+      → Decides image readable writable (op (X.Op.AluImm X.AluOp.Cmp (in_reg r) (X.Imm.I32 v))) next g x b X.Cond.B
+          (ltb (g r) v) g x b
+  unfolding exec meaning perform Decides
+  asks_below r v r_in small const c rights held =
+      let is : c.gpr r % 2 ^ 32 ≡ g r = omega (held.regs r r_in, small) in
+      let same : v % 2 ^ 32 ≡ v = omega const in
+      (set_flags c (alu_flags X.AluOp.Cmp 0 w32 (c.gpr r % 2 ^ 32) (v % 2 ^ 32)),
+        refl,
+        rw (is, same) (below_is w32 (g r) v small const),
+        flags_set held _)
+
+  -- `cmp` of two registers in front of `jb`
+  pub asks_order : (r s : ℕ)
+      → r < 16
+      → s < 16
+      → g r < 2 ^ 64
+      → g s < 2 ^ 64
+      → Decides image readable writable (op (X.Op.AluTo X.AluOp.Cmp X.Width.W64 (in_reg r) (reg s))) next g x b X.Cond.B
+          (ltb (g r) (g s)) g x b
+  unfolding exec meaning perform Decides
+  asks_order r s r_in s_in first second c rights held = (
+    set_flags c (alu_flags X.AluOp.Cmp 0 w64 (c.gpr r) (c.gpr s)),
+    refl,
+    rw (held.regs r r_in, held.regs s s_in) (below_is w64 (g r) (g s) first second),
+    flags_set held _)
+
+  -- `and` with -32, in front of `je`
+  pub cuts : (r : ℕ)
+      → r < 16
+      → g r < 2 ^ 64
+      → Decides image readable writable (op (X.Op.AluImm X.AluOp.And (in_reg r) (X.Imm.I64 (negative 32)))) next g x b
+          X.Cond.E (eqb (g r - g r % 32) 0) (with_one g r (g r - g r % 32)) x b
+  unfolding exec meaning perform Decides
+  cuts r r_in small c rights held = (
+    set_gpr (set_flags c (alu_flags X.AluOp.And 0 w64 (c.gpr r) (2 ^ 64 - 32))) r
+      (alu_val X.AluOp.And 0 w64 (c.gpr r) (2 ^ 64 - 32)),
+    refl,
+    rw (held.regs r r_in) (
+      ap (holds X.Cond.E) (alu_flags_is X.AluOp.And false w64 (g r) (2 ^ 64 - 32) small omega)
+      ∙ holds_is X.Cond.E _
+      ∙ ap (λ v. some (eqb v 0)) (rounded (g r) small)),
+    reg_set (flags_set held _) r _ _ (
+      and_is w64 (c.gpr r) (2 ^ 64 - 32) omega ∙ rw (held.regs r r_in) (rounded (g r) small)))
+
+  -- `sub` with 32 in front of `jne`
+  pub steps_down : (r : ℕ)
+      → r < 16
+      → g r < 2 ^ 64
+      → 32 ≤ g r
+      → Decides image readable writable (op (X.Op.AluImm X.AluOp.Sub (in_reg r) (X.Imm.I64 (pos 32)))) next g x b X.Cond.Ne
+          (not (eqb (g r - 32) 0)) (with_one g r (g r - 32)) x b
+  unfolding exec meaning perform Decides
+  steps_down r r_in small least c rights held =
+      let down : (g r + 2 ^ 64 - 32) % 2 ^ 64 ≡ g r - 32 = omega (small, least) in
+      (set_gpr (set_flags c (alu_flags X.AluOp.Sub 0 w64 (c.gpr r) 32)) r (alu_val X.AluOp.Sub 0 w64 (c.gpr r) 32),
+        refl,
+        rw (held.regs r r_in) (
+          ap (holds X.Cond.Ne) (alu_flags_is X.AluOp.Sub false w64 (g r) 32 small omega)
+          ∙ holds_is X.Cond.Ne _
+          ∙ ap (λ v. some (not (eqb v 0))) down),
+        reg_set (flags_set held _) r _ _ (sub_is w64 (c.gpr r) 32 omega ∙ rw (held.regs r r_in) down))
+
+-- without a jump behind it
+pub quietly : {image : Image} {readable writable : ℕ → Bool} {i : X.Inst} {next : ℕ} {g x b : ℕ → ℕ} {k : X.Cond}
+    {way : Bool} {g' x' b' : ℕ → ℕ}
+    → Decides image readable writable i next g x b k way g' x' b'
+    → Does image readable writable i next g x b next g' x' b'
+unfolding Decides Does
+quietly does c rights held = let ran = does c rights held in (ran.0, ran.1, ran.3)
+
+-- ## Jumps
+
+pub goes_to : {image : Image} {readable writable : ℕ → Bool} {next : ℕ} {g x b : ℕ → ℕ} (to : X.Rel) (target : ℕ)
+    → displace next (distance to) ≡ target
+    → target < 2 ^ 47
+    → Does image readable writable (X.Inst.Jmp to) next g x b target g x b
+unfolding Does
+goes_to {next} to target is low c rights held = (
+  c,
+  jumps to next c (rw is low) ∙ ap (λ t. some (at t c)) is,
+  held)
+
+-- An instruction that sets the flags, and the jump behind it.
+pub branches :
+    {host : Host} {image : Image} {readable writable : ℕ → Bool} {pc mid next target : ℕ} {i : X.Inst} {k : X.Cond}
+    {way : Bool} {g x b g' x' b' : ℕ → ℕ} {cpu : Cpu Real} {gate : ℕ}
+    {Ask : (ℕ → ℕ) → Cpu Real → Type 0} {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0}
+    {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ} (to : X.Rel)
+    → HasInst host image pc i mid
+    → HasInst host image mid (X.Inst.Jcc k to) next
+    → Decides image readable writable i mid g x b k way g' x' b'
+    → displace next (distance to) ≡ target
+    → target < 2 ^ 47
+    → Now cpu pc g x b
+    → (way ≡ true
+      → (now : Cpu Real)
+      → Now now target g' x' b'
+      → Goes host image (plain readable writable) gate Ask Back Goal place now)
+    → (way ≡ false
+      → (now : Cpu Real)
+      → Now now next g' x' b'
+      → Goes host image (plain readable writable) gate Ask Back Goal place now)
+    → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+unfolding Decides
+branches {host} {image} {readable} {writable} {pc} {mid} {next} {target} {k} {way} {g'} {x'} {b'} {cpu} {gate} {Ask} {Back}
+    {Goal} {place} to code jump does is low here there on =
+    let own : Core = record (core_of cpu) { perm = permissions image (plain readable writable) } in
+    let ran = does own refl (held_by here) in
+    one readable writable code (shown_by here) ran.1 λ now after.
+      one readable writable jump after
+        (leaps k to next (record ran.0 { perm = permissions image (plain readable writable) }) way ran.2 (rw is low))
+        λ new behind.
+          by-bool way
+            (λ taken. there taken new (at_place (ap (λ w. cond w (displace next (distance to)) next) taken ∙ is) ran.3 behind))
+            (λ passed. on passed new (at_place (ap (λ w. cond w (displace next (distance to)) next) passed) ran.3 behind))
+  where
+    at_place : {there spot : ℕ} {c : Core} {now : Cpu Real}
+        → there ≡ spot
+        → Holds c g' x' b'
+        → Rows.Shows host view (record c { perm = permissions image (plain readable writable) }) there now
+        → Now now spot g' x' b'
+    at_place {c} {now} same held shown =
+        subst (λ p. Now now p g' x' b') same (
+          seen shown (record { regs = held.regs; vecs = held.vecs; low = held.low; bytes = held.bytes }))
+
+-- ## Operands
+
+-- [base]
+pub at_base : {g : ℕ → ℕ} (base : ℕ) {h : ℕ} → base < 16 → g base ≡ h → h < 2 ^ 64 → PointsTo g (mem (at_reg base)) h
+at_base base in_16 is low f same = omega (same base in_16, is, low)
+
+-- [base + index - k]
+pub at_index : {g : ℕ → ℕ} (base index k : ℕ) {h n : ℕ}
+    → base < 16
+    → index < 16
+    → g base ≡ h
+    → g index ≡ n
+    → (0 < k) × (k ≤ n) × (k ≤ 2 ^ 31)
+    → h + n < 2 ^ 64
+    → PointsTo g (mem (before_sum base index k)) (h + (n - k))
+at_index base index k {h} {n} base_in index_in base_is index_is fits low f same =
+    let far : sext 32 (2 ^ 32 - k) ≡ 2 ^ 32 - k + (2 ^ 64 - 2 ^ 32) = sext_back (2 ^ 32 - k) (omega (fits)) in
+    let there : eqb index 16 ≡ false = grind_qf only (index_in) in
+    address_is f (before_sum base index k) (omega (fits))
+    ∙ ap (λ b. (f base + cond b 0 (f index * 1) + sext 32 (2 ^ 32 - k)) % 2 ^ 64) there
+    ∙ omega (far, fits, low, same base base_in ∙ base_is, same index index_in ∙ index_is)
+
+-- ## Jumps in a list whose places count from q
+
+pub leads : (q a b : ℕ) {next target : ℕ}
+    → next + b ≡ target + a
+    → (a ≤ b + 128) × (b < a + 128)
+    → target < 2 ^ 47
+    → displace next (distance (jump (short (q + a) (q + b)))) ≡ target
+leads q a b {next} {target} same near low =
+    let d = (q + b + 2 ^ 8 - (q + a)) % 2 ^ 8 in
+    let word : of_ℤ w64 (signed 8 d) ≡ sext 8 d = grind_qf in
+    ap (λ z. (next + z) % 2 ^ 64) word
+    ∙ by-bool (ltb d (2 ^ 7))
+      (λ is.
+        let less : d < 2 ^ 7 = grind_qf only (is) in
+        let on : sext 8 d ≡ d = grind_qf only (is) in
+        omega (on, less, same, near, low))
+      (λ other.
+        let least : 2 ^ 7 ≤ d = grind_qf only (other) in
+        let back : sext 8 d ≡ d + (2 ^ 64 - 2 ^ 8) = grind_qf only (other) in
+        omega (back, least, same, near, low))
+
+-- ## A piece of code in two parts
+
+abbrev pub length_of : List Line → ℕ
+length_of [] = 0
+length_of ((size, _) ∷ rest) = size + length_of rest
+
+-- the first k lines, and the others
+pub cut : (k : ℕ) {host : Host} {image : Image} {lines : List Line} {pc : ℕ}
+    → Code host image pc lines
+    → Code host image pc (take k lines) × Code host image (pc + length_of (take k lines)) (drop k lines)
+unfolding Code
+cut zero {host} {image} {lines} {pc} code =
+    let same : pc ≡ pc + 0 = omega in (tt, subst (λ p. Code host image p lines) same code)
+cut (suc k) {host} {image} {lines = []} {pc} code =
+    let same : pc ≡ pc + 0 = omega in (tt, subst (λ p. Code host image p []) same code)
+cut (suc k) {host} {image} {lines = (size, i) ∷ rest} {pc} code =
+    let same : pc + size + length_of (take k rest) ≡ pc + (size + length_of (take k rest)) = omega in
+    let parts = cut k {pc = pc + size} code.1 in
+    ((code.0, parts.0), subst (λ p. Code host image p (drop k rest)) same parts.1)
+
+-- Where code stands is a place that a jump can reach.
+pub stands_low : {host : Host} {image : Image} {line : Line} {rest : List Line} {pc : ℕ}
+    → Code host image pc (line ∷ rest)
+    → pc < 2 ^ 47
+unfolding Code
+stands_low {line = (size, i)} code = omega (code.0.ends.1)
+
+pub same_place : {p q : ℕ} {g x b : ℕ → ℕ} {now : Cpu Real} → p ≡ q → Now now p g x b → Now now q g x b
+same_place {g} {x} {b} {now} same here = subst (λ p. Now now p g x b) same here
+
+-- The registers may be named by any function that is the same everywhere.
+pub other_names : {pc : ℕ} {g x b : ℕ → ℕ} {now : Cpu Real}
+    → Now now pc g x b
+    → (g' : ℕ → ℕ)
+    → ((r : ℕ) → g r ≡ g' r)
+    → Now now pc g' x b
+other_names here g' same = record {
+  pc_is = here.pc_is;
+  regs = λ r r_in. here.regs r r_in ∙ same r;
+  vecs = here.vecs;
+  bytes = here.bytes }

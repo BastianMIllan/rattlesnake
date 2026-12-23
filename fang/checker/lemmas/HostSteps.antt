@@ -1,0 +1,125 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The step and the jumps on the processor, wherever the instruction stands: from every processor that the old state
+-- describes the instruction may run, and every step leads to a processor that the new state describes.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Host use step
+from Rattle.checker.specs.Insts use Fits, real
+from Rattle.checker.specs.Lemmas.Both use Known, Moved
+from Rattle.checker.specs.Lemmas.Host use host_right
+from Rattle.checker.specs.Lemmas.HostJumps use FitsJump, jcc_runs, jmp_runs, target
+from Rattle.checker.specs.Lemmas.Sides use follows_later, guest_in_later
+from Rattle.checker.specs.Promises use Promises
+from Rattle.checker.specs.Worth use Far
+from Rattle.checker.types use GuestSide, HostSide, Inst, Jcc, Jmp, Jump, Table
+from Rattle.vm.types use State
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use holds
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Host, MayRun, Registers, Step
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, executes
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, Image, plain
+from std.Bool use Bool, cond, true
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- All that `Moved` says, and the pointers to the stack and to the state block are the old ones.
+pub record Arrived (far : Far) (units early fresh : ℕ) (table : Table) (h : HostSide) (g : GuestSide)
+    (before : Core) (s : State) (host : Host) (next : ℕ) (cpu : Cpu Registers) : Type 0 where
+  pub moved : Moved far units early fresh table h g before s host next cpu
+  pub stack_kept : moved.core.gpr 4 ≡ before.gpr 4
+  pub block_kept : moved.core.gpr 7 ≡ before.gpr 7
+
+mod _ {far : Far} {units early fresh : ℕ} {table : Table} {h : HostSide} {g : GuestSide} {worth : ℕ → ℕ}
+    {core : Core} {s : State} {host : Host} {image : Image} {place next : ℕ} {cpu : Cpu Registers}
+    (readable writable : ℕ → Bool) where
+
+  -- an instruction that `step` accepts
+  pub step_goes : Promises far
+      → (i : Inst) (r : Table × HostSide)
+      → Fits i
+      → step i table h ≡ some r
+      → HasInst host image place (real i) next
+      → Shows host view core place cpu
+      → Known far units early fresh table h g worth core s
+      → MayRun host image (plain readable writable) cpu
+        × ((new : Cpu Registers)
+            → Step host image (plain readable writable) cpu new
+            → Arrived far units early fresh r.0 r.1 g core s host next new)
+  step_goes all i r fits is code shown known =
+      let account = host_right far all i fits table h r known.host_in is in
+      let it = account.2 fresh worth known.good in
+      let here = record core { perm = permissions image (plain readable writable) } in
+      let now = it.steps units next here known.holds in
+      let run = executes (plain readable writable) code shown tt now.runs in
+      (run.0, λ new step. record {
+        moved = record {
+          worth = it.new;
+          core = now.after;
+          shown = run.1 new step;
+          known = record {
+            good = it.good;
+            host_in = it.is_in;
+            guest_in = guest_in_later table r.0 g account.0 known.guest_in;
+            holds = now.holds;
+            follows = follows_later early table g worth it.new s it.same known.guest_in known.follows };
+          mem_kept = now.kept.mem };
+        stack_kept = now.kept.stack;
+        block_kept = now.kept.block })
+
+  -- A jump changes nothing but the place.
+  jumped : {there : ℕ} (new : Cpu Registers)
+      → Shows host view (record core { perm = permissions image (plain readable writable) }) there new
+      → Known far units early fresh table h g worth core s
+      → Arrived far units early fresh table h g core s host there new
+  jumped new shown known = record {
+    moved = record {
+      worth = worth;
+      core = record core { perm = permissions image (plain readable writable) };
+      shown = shown;
+      known = record {
+        good = known.good;
+        host_in = known.host_in;
+        guest_in = known.guest_in;
+        holds = known.holds;
+        follows = known.follows };
+      mem_kept = refl };
+    stack_kept = refl;
+    block_kept = refl }
+
+  -- a conditional jump whose condition is known, both ways
+  pub jcc_goes : (c : X.Cond) (to : Jump) (way : Bool)
+      → FitsJump to
+      → holds c core.flags ≡ some way
+      → (way ≡ true → target next to < 2 ^ 47)
+      → HasInst host image place (real (Jcc c to)) next
+      → Shows host view core place cpu
+      → Known far units early fresh table h g worth core s
+      → MayRun host image (plain readable writable) cpu
+        × ((new : Cpu Registers)
+            → Step host image (plain readable writable) cpu new
+            → Arrived far units early fresh table h g core s host (cond way (target next to) next) new)
+  jcc_goes c to way fits is low code shown known =
+      let here = record core { perm = permissions image (plain readable writable) } in
+      let run = executes (plain readable writable) code shown tt (jcc_runs c to next here way fits is low) in
+      (run.0, λ new step. jumped new (run.1 new step) known)
+
+  pub jmp_goes : (to : Jump)
+      → FitsJump to
+      → target next to < 2 ^ 47
+      → HasInst host image place (real (Jmp to)) next
+      → Shows host view core place cpu
+      → Known far units early fresh table h g worth core s
+      → MayRun host image (plain readable writable) cpu
+        × ((new : Cpu Registers)
+            → Step host image (plain readable writable) cpu new
+            → Arrived far units early fresh table h g core s host (target next to) new)
+  jmp_goes to fits low code shown known =
+      let here = record core { perm = permissions image (plain readable writable) } in
+      let run = executes (plain readable writable) code shown tt (jmp_runs to next here fits low) in
+      (run.0, λ new step. jumped new (run.1 new step) known)

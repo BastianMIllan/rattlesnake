@@ -1,0 +1,165 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the checker does with the instruction of the program at pc. `step` runs an instruction that only changes
+-- registers, `jump` the jump without a condition, and `branch` says what a conditional jump asks of the machine code.
+-- Each is what the function of this name in src/guest.rt returns.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.checker.specs.Claims use code, wanted
+from Rattle.checker.specs.Sides use guest_reg, set_guest
+from Rattle.checker.specs.Terms use
+    add, and64, conj, disj, div, is_const, k, mul, neg, same_value, sext32, shift, sub, swap, xor, zext32
+from Rattle.checker.types use
+    Branch, Divisor, Eight, Four, GuestSide, NoneSeen, NotZero, Sar, Shl, Shr, Table, Two, Value
+from Rattle.vm.specs.Spec use decode, fetch, le_bytes, sext, target, width
+from Rattle.vm.types use
+    Add, Alu32, Alu64, AluOp, And, Arsh, Cmp, Div, Insn, Ja, Jump, Jump32, Kind, Lddw, Load, Lsh, Mod, Mov, Mul, Neg,
+    Or, Rsh, Sub, ToBe, ToLe, Xor
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, map, none, some
+
+-- inside the program; the second test keeps the count in its word
+abbrev pub is_here : (prog : List ℕ) → GuestSide → Bool
+is_here prog g = ltb (8 * g.pc) (length prog) && ltb g.ran (2 ^ 32)
+
+-- r10 is never written
+abbrev pub regs_ok : Insn → Bool
+regs_ok i = leb i.dst 9 && leb i.src 10
+
+-- the second operand: a register, or the immediate with its sign
+abbrev pub operand : GuestSide → Insn → (x : Bool) → Value
+operand g i x = cond x (guest_reg g i.src) (k (sext 32 i.imm))
+
+-- ## Arithmetic
+
+abbrev pub with_sign : (wide : Bool) → Table × Value → Table × Value
+with_sign wide r = cond wide r (sext32 r.0 r.1)
+
+-- an operation on 64 bits, or on 32
+abbrev pub alu : AluOp → (wide : Bool) → Table → (a b : Value) → Table × Value
+alu Add wide t a b = with_sign wide (add t wide a b)
+alu Sub wide t a b = with_sign wide (sub t wide a b)
+alu Mul wide t a b = with_sign wide (mul t wide a b)
+alu Div wide t a b = div t wide false a b
+alu Or wide t a b = disj t wide a b
+alu And wide t a b = conj t wide a b
+alu Lsh wide t a b = shift t Shl wide a b
+alu Rsh wide t a b = shift t Shr wide a b
+alu Neg wide t a b = neg t wide a
+alu Mod wide t a b = div t wide true a b
+alu Xor wide t a b = xor t wide a b
+alu Mov wide t a b = cond wide (t, b) (zext32 t b)
+alu Arsh wide t a b = shift t Sar wide a b
+
+-- the machine code has seen that v is not 0
+abbrev pub was_seen : Divisor → (wide : Bool) → Value → Bool
+was_seen NoneSeen wide v = false
+was_seen (NotZero w u) wide v = cond w wide (not wide) && same_value u v
+
+-- A divisor must be a constant that is not 0, or a register that was seen not to be 0.
+abbrev pub not_zero : Divisor → (x wide : Bool) → Value → Bool
+not_zero d x wide b =
+    is_const b && not (eqb (cond wide (b.plus % 2 ^ 64) (b.plus % 2 ^ 32)) 0) || x && was_seen d wide b
+
+abbrev pub has_result : AluOp → Divisor → (x wide : Bool) → Value → Bool
+has_result Div d x wide b = not_zero d x wide b
+has_result Mod d x wide b = not_zero d x wide b
+has_result _ d x wide b = true
+
+abbrev pub to_le : Table → (size : ℕ) → Value → Option (Table × Value)
+to_le t size a =
+    cond (eqb size 16) (some (and64 t a (k 65535)))
+      (cond (eqb size 32) (some (zext32 t a)) (cond (eqb size 64) (some (t, a)) none))
+
+abbrev pub to_be : Table → (size : ℕ) → Value → Option (Table × Value)
+to_be t size a =
+    cond (eqb size 16) (some (swap t Two a))
+      (cond (eqb size 32) (some (swap t Four a)) (cond (eqb size 64) (some (swap t Eight a)) none))
+
+-- what a function that changes the table in place returns
+abbrev pub given : Option (Table × Value) → Table → Table × Option Value
+given (some r) t = (r.0, some r.1)
+given none t = (t, none)
+
+-- ## Constants
+
+-- how far behind `start` a load reads whose address is b
+abbrev pub distance : (start : ℕ) → (b : Value) → (off : ℕ) → ℕ
+distance start b off = (b.plus + sext 16 off + 2 ^ 64 - start % 2 ^ 64) % 2 ^ 64
+
+-- a load of `size` read-only bytes of the program, which lie at `start`
+abbrev pub constant : (start : ℕ) → (constants : List ℕ) → (b : Value) → (off size : ℕ) → Option Value
+constant start constants b off size =
+    cond (is_const b && leb (distance start b off + size) (length constants))
+      (some (k (le_bytes constants (distance start b off) size))) none
+
+-- ## One instruction
+
+-- The value that an instruction gives to its register, by the kind that the specification finds in its opcode. There is
+-- none if it does something else, or may fail.
+abbrev pub value : (start : ℕ) → (constants prog : List ℕ) → Kind → Insn → Divisor → Table → GuestSide
+    → Option (Table × Value)
+value start constants prog (Alu64 op x) i d t g =
+    cond (has_result op d x true (operand g i x)) (some (alu op true t (guest_reg g i.dst) (operand g i x))) none
+value start constants prog (Alu32 op x) i d t g =
+    cond (has_result op d x false (operand g i x)) (some (alu op false t (guest_reg g i.dst) (operand g i x))) none
+value start constants prog ToLe i d t g = to_le t i.imm (guest_reg g i.dst)
+value start constants prog ToBe i d t g = to_be t i.imm (guest_reg g i.dst)
+value start constants prog Lddw i d t g = some (t, k (i.imm + (fetch prog (suc g.pc)).imm * 2 ^ 32))
+value start constants prog Load i d t g =
+    map (λ v. (t, v)) (constant start constants (guest_reg g i.src) i.off (width i.opc))
+value start constants prog _ i d t g = none
+
+-- where the program goes on: `lddw` takes two slots
+abbrev pub behind : Kind → (pc : ℕ) → ℕ
+behind Lddw pc = suc (suc pc)
+behind _ pc = suc pc
+
+-- register r gets a value, and the program goes on at `next`
+abbrev pub gets : GuestSide → (r next : ℕ) → Table × Value → Table × GuestSide
+gets g r next v = (v.0, record (set_guest g r v.1) { pc = next; ran = suc g.ran })
+
+-- `d` is a value that the machine code has seen not to be 0.
+abbrev pub step : (start : ℕ) → (constants : List ℕ) → (v3 : Bool) → (prog : List ℕ) → Divisor → Table → GuestSide
+    → Option (Table × GuestSide)
+step start constants v3 prog d t g =
+    cond (is_here prog g && regs_ok (fetch prog g.pc))
+      (map (gets g (fetch prog g.pc).dst (behind (decode v3 (fetch prog g.pc).opc) g.pc))
+        (value start constants prog (decode v3 (fetch prog g.pc).opc) (fetch prog g.pc) d t g))
+      none
+
+-- ## Jumps
+
+abbrev pub jump_from : Kind → Insn → Table → GuestSide → Option (Table × GuestSide)
+jump_from (Jump Ja false) i t g = some (t, record g { pc = target g.pc i.off; ran = suc g.ran })
+jump_from _ i t g = none
+
+abbrev pub jump : (v3 : Bool) → (prog : List ℕ) → Divisor → Table → GuestSide → Option (Table × GuestSide)
+jump v3 prog d t g =
+    cond (is_here prog g) (jump_from (decode v3 (fetch prog g.pc).opc) (fetch prog g.pc) t g) none
+
+abbrev pub is_test : Cmp → Bool
+is_test Ja = false
+is_test _ = true
+
+abbrev pub asked : Cmp → (wide x : Bool) → Insn → GuestSide → Option Branch
+asked c wide x i g =
+    cond (is_test c)
+      (some (record {
+        want = wanted c wide (not x) (guest_reg g i.dst) (operand g i x);
+        cc = code c;
+        there = target g.pc i.off })) none
+
+abbrev pub asks : Kind → Insn → GuestSide → Option Branch
+asks (Jump c x) i g = asked c true x i g
+asks (Jump32 c x) i g = asked c false x i g
+asks _ i g = none
+
+abbrev pub branch : (v3 : Bool) → (prog : List ℕ) → GuestSide → Option Branch
+branch v3 prog g =
+    cond (is_here prog g && (leb (fetch prog g.pc).dst 10 && leb (fetch prog g.pc).src 10))
+      (asks (decode v3 (fetch prog g.pc).opc) (fetch prog g.pc) g) none

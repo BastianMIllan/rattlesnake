@@ -1,0 +1,475 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The second part of a shared routine, behind a row that did not fit: it takes the test back, asks the second index
+-- for the first row of the page, tries this one and the one behind it, and notes a row that fits as the guess for the
+-- page. If there is none, r11 is the address again, and nothing has changed but r10 and the flags.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Insts use mem as operand
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Lemmas.Accesses use address_is, may_load, may_store, stores_is
+from Rattle.checker.specs.Lemmas.HostJumps use jmp_runs, tested
+from Rattle.checker.specs.Lemmas.HostNumbers use is_small, sext_low
+from Rattle.checker.specs.Lemmas.HostRuns use alu_imm_runs, mov_runs, shift_runs, sums, test_runs, test_zero
+from Rattle.checker.specs.Lemmas.RoutinesCode use
+    Jumps, Lies, SecondLies, first_row, mem_at, next_row, notes, own, page_test, row_test, undo
+from Rattle.checker.specs.Lemmas.RoutinesFirst use Ends, takes_out, tests
+from Rattle.checker.specs.Lemmas.RoutinesHeld use
+    Held, Here, Paged, See, block_here, block_paged, ends_here, held_guess, held_on, held_own, here_on, paged_on, see_on
+from Rattle.checker.specs.Lemmas.RoutinesRow use
+    Looked, block_low, found as stands, here, in_64, leads, may_block, only_on, same_word, undoes
+from Rattle.checker.specs.Lemmas.RoutinesSteps use
+    Bytes, Only, cmp_mem, goes_to, movsxd_mem, puts_down, seen, sets, takes_up, tests_and_jumps, writes
+from Rattle.checker.specs.Lemmas.Runs use not_below
+from Rattle.checker.specs.Lemmas.Stack use pops as pop_runs, pushes
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Routines use Around, Called, Failed, more
+from Rattle.checker.specs.Theorem use Row, cell, gpr, half, rip, word
+from Rattle.checker.types use Add, And, Four, Near, Pop, Shr
+from Rattle.vm.specs.Spec use sext
+from Rattle.vm.types use State
+from Rattle.x64.specs.State use address
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use core_of
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Memory use allowed, can_read, can_write, store_bytes
+from RattleLemmas.Processor use at as state_at, set_mem
+from RattleLemmas.Proofs.Memory use
+    load_bytes-lt, load_bytes-store_bytes, load_bytes-store_bytes_apart, load_bytes_alike
+from RattleLemmas.Widths use w32, w64
+from RattleLemmas.Words use low_part
+from native.Bits use bit_and_self
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {shared : List ℕ} {far : ℕ} {r : Around shared far} {place : ℕ → ℕ} {sp : ℕ} {s : State} {before : Cpu Real}
+    (was : Called r place sp s before) {missed gate : ℕ} {stores : Bool} {a n : ℕ} (a_in : a < 2 ^ 64) where
+
+  abbrev Out : Cpu Real → Type 0
+  Out cpu = Ends was {missed = missed} {gate = gate} {stores = stores} {a = a} {n = n} cpu
+
+  -- ## Whether the page has a row: cmp r11, [rdi - 216]; jae last
+
+  below_bound : {cpu : Cpu Real} {p q last : ℕ}
+      → Here was cpu
+      → gpr cpu 11 ≡ a
+      → Lies shared p page_test q last
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real) → rip now ≡ here r q → Here was now → gpr now 11 ≡ a → a < 5 * 2 ^ 32 → Out now)
+      → ((now : Cpu Real) → rip now ≡ here r last → Here was now → gpr now 11 ≡ a → Out now)
+      → Out cpu
+  below_bound {cpu} {q} {last} it is_a (p1, compares, (p2, (d, jumps, to), ends)) at_p below above =
+      let w = it.held.stays.world in
+      let h = cell r.map.block 21 in
+      let there : address (gpr cpu) (operand (own 4294967080)) ≡ h =
+          address_is (gpr cpu) (own 4294967080) omega ∙ omega (block_here was it, block_low r w, w.above) in
+      tests_and_jumps (alu_flags X.AluOp.Cmp 0 w64 (gpr cpu 11) (word cpu.bytes h))
+        (not (ltb (gpr cpu 11) (word cpu.bytes h)))
+        (here r last) (stands r compares) (stands r jumps) at_p
+        (cmp_mem 11 (here r p1) h (operand (own 4294967080)) (seen r.image r.map.readable r.map.writable cpu) there
+          (may_block r w 8 h (omega (w.above)) (omega (w.above))))
+        (not_below (gpr cpu 11) (word cpu.bytes h) (in_64 cpu 11) (load_bytes-lt cpu.bytes it.held.small 8 h)) to.0
+        (leads r to).0 (leads r to).1
+        λ now at_now on.
+      let here_now : Here was now = record {
+        same = λ n n_in not_10 not_11. on.same n n_in ∙ it.same n n_in not_10 not_11;
+        held = held_on was it.held on.held } in
+      by-bool (ltb (gpr cpu 11) (word cpu.bytes h))
+        (λ less.
+          let is : gpr cpu 11 < word cpu.bytes h = grind_qf (less) in
+          below now (at_now ∙ ap (λ t. cond (not t) (here r last) (here r p2)) less ∙ ap (here r) ends) here_now
+            (on.same 11 omega ∙ is_a) (omega (is, is_a, w.paged)))
+        (λ more_than.
+          above now (at_now ∙ ap (λ t. cond (not t) (here r last) (here r p2)) more_than) here_now
+            (on.same 11 omega ∙ is_a))
+
+  -- ## The first row of the page
+  -- push rax; mov rax, r11; shr rax, 13; movsxd r10, [rdi + 4 * rax + 16777344]; test r10d, r10d; je none
+
+  abbrev pub page : ℕ
+  page = a / 2 ^ 13
+
+  -- the number in the index is negative, read as 32 bits
+  names : (block h : ℕ)
+      → block < 2 ^ 47
+      → h < 2 ^ 32
+      → block - 40064 ≤ block + h - 2 ^ 32
+      → block + h - 2 ^ 32 + 448 ≤ block
+      → 55488 < block
+      → (block + sext 32 h) % 2 ^ 64 ≡ block + h - 2 ^ 32
+  names block h small h_in low high above = by-bool (ltb h (2 ^ 31))
+      (λ less. absurd (omega (ltb_is h less, above, low)))
+      (λ more_than.
+        ap (λ b. (block + cond b h (h + (2 ^ 64 - 2 ^ 32))) % 2 ^ 64) more_than
+        ∙ omega (small, h_in, low, high, above))
+    where
+      ltb_is : (h : ℕ) → ltb h (2 ^ 31) ≡ true → h < 2 ^ 31
+      ltb_is h less = grind_qf (less)
+
+  -- a page has a row, and the one behind it may be looked at too
+  pub two_rows : {bytes : ℕ → ℕ} (it : Held was bytes) (h : ℕ)
+      → page < 5 * 2 ^ 19
+      → h ≡ half bytes (r.map.block + 16777344 + 4 * page)
+      → h ≢ 0
+      → See was bytes ((r.map.block + sext 32 h) % 2 ^ 64) × See was bytes ((r.map.block + sext 32 h) % 2 ^ 64 + 64)
+  two_rows {bytes} it h page_in is other =
+      let w = it.stays.world in
+      let h_in : h < 2 ^ 32 =
+          omega (is, load_bytes-lt bytes it.small 4 (r.map.block + 16777344 + 4 * page)) in
+      elim (w.firsts page page_in) [
+        | inl none ↦ absurd (other (is ∙ none))
+        | inr both ↦
+            let at : (r.map.block + sext 32 h) % 2 ^ 64
+                ≡ r.map.block + half bytes (r.map.block + 16777344 + 4 * page) - 2 ^ 32 =
+                names r.map.block h (block_low r w) h_in (omega (both.0.low, is)) (omega (both.0.high, is)) w.above
+                ∙ ap (λ x. r.map.block + x - 2 ^ 32) is in
+            let open_as = λ (o : ℕ → Bool). λ (x : ℕ). Looked r.map place o s.mem bytes x in
+            subst (λ x. See was bytes x × See was bytes (x + 64)) (sym at)
+              (subst (λ o. open_as o (r.map.block + half bytes (r.map.block + 16777344 + 4 * page) - 2 ^ 32)
+                  × open_as o (r.map.block + half bytes (r.map.block + 16777344 + 4 * page) - 2 ^ 32 + 64)) it.opened
+                (record { low = both.0.low; high = omega (both.0.high); what = inl both.0 },
+                  elim both.1 [
+                    | inl next ↦ record { low = next.low; high = omega (next.high); what = inl next }
+                    | inr idle ↦ record { low = idle.low; high = omega (idle.high); what = inr idle.zero } ])) ]
+
+  -- the eight bytes below the return address
+  mod _ {cpu : Cpu Real} (it : Here was cpu) where
+    below_end : (r.map.top - 8192 + 32 ≤ gpr before 4 - 8) × (gpr cpu 4 ≡ gpr before 4 - 8 + 8)
+    below_end = (omega (was.room), omega (ends_here was it, was.room))
+
+    push_in : gpr before 4 - 8 + 8 < 2 ^ 64
+    push_in =
+        omega
+          (was.room,
+            (was.stays.world.stack_open (gpr before 4) (omega (was.room)) (omega (was.room, was.stays.stack))).2)
+
+    may_push : allowed can_write (permissions r.image (plain r.map.readable r.map.writable)) 8 (gpr before 4 - 8) ≡ true
+    may_push = may_store r.image r.map.readable r.map.writable 8 (gpr before 4 - 8) λ o o_in.
+        (was.stays.world.stack_open (gpr before 4 - 8 + o) (omega (was.room))
+          (omega (was.room, was.stays.stack, o_in))).1
+
+  pub finds_row : {cpu : Cpu Real} {p q none : ℕ}
+      → Here was cpu
+      → gpr cpu 11 ≡ a
+      → a < 5 * 2 ^ 32
+      → Lies shared p first_row q none
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real) (row : ℕ)
+          → rip now ≡ here r q
+          → Paged was page now
+          → gpr now 11 ≡ a
+          → (r.map.block + gpr now 10) % 2 ^ 64 ≡ row
+          → See was now.bytes row
+          → See was now.bytes (row + 64)
+          → Out now)
+      → ((now : Cpu Real) → rip now ≡ here r none → Paged was page now → gpr now 11 ≡ a → Out now)
+      → Out cpu
+  finds_row {cpu} {q} {none} it is_a low
+    (p1, push, (p2, moves, (p3, shifts, (p4, loads, (p5, compares, (p6, (d, jumps, to), ends)))))) at_p finds nothing =
+      let end = gpr before 4 - 8 in
+      puts_down end (gpr cpu 0) (stands r push) at_p
+        (pushes 0 (here r p1) end (core_of cpu) (permissions r.image (plain r.map.readable r.map.writable))
+          (below_end it).1 (push_in it) (may_push it))
+        λ c1 at_1 down.
+      let held : Held was c1.bytes = held_on was
+        (held_own was 8 end (gpr cpu 0) it.held (λ o o_in. inl (omega (was.room), omega (was.room, o_in)))) down.held in
+      let pushed : word c1.bytes end ≡ gpr before 0 =
+          ap (λ b. word b end) (fun_ext down.held)
+          ∙ load_bytes-store_bytes cpu.bytes 8 end (gpr cpu 0) (omega (in_64 cpu 0))
+          ∙ it.same 0 omega (λ e. omega e) (λ e. omega e) in
+      sets 0 (gpr c1 11) (core_of c1).flags omega (stands r moves) at_1
+        (mov_runs true 0 11 (here r p2) (seen r.image r.map.readable r.map.writable c1))
+        λ c2 at_2 on_2 rax_2.
+      sets 0 (gpr c2 0 / 2 ^ 13) _ omega (stands r shifts) at_2
+        (shift_runs Shr true 0 13 (here r p3) (seen r.image r.map.readable r.map.writable c2) (in_64 c2 0))
+        λ c3 at_3 on_3 rax_3.
+      let on = only_on on_2 on_3 in
+      let is_page : gpr c3 0 ≡ page =
+          rax_3
+          ∙ ap (λ x. x / 2 ^ 13) (rax_2 ∙ down.same 11 omega (λ e. omega e) ∙ is_a) in
+      let page_in : page < 5 * 2 ^ 19 = omega low in
+      let w = held.stays.world in
+      let h = r.map.block + 16777344 + 4 * page in
+      let same : (x : ℕ) → c3.bytes x ≡ c1.bytes x = on.held in
+      let there : (gpr c3 7 + gpr c3 0 * 4 + 16777344) % 2 ^ 64 ≡ h =
+          omega (on.same 7 omega (λ e. omega e), down.same 7 omega (λ e. omega e), block_here was it, is_page, page_in,
+            block_low r w) in
+      sets 10 (sext 32 (half c3.bytes h % 2 ^ 32)) (core_of c3).flags omega (stands r loads) at_3
+        (movsxd_mem 10 (here r p4) h (operand (mem_at 7 0 2 16777344)) (seen r.image r.map.readable r.map.writable c3)
+          (address_is (gpr c3) (mem_at 7 0 2 16777344) omega ∙ there) (may_block r w 4 h omega (omega page_in)))
+        λ c4 at_4 on_4 is_number.
+      let v = half c1.bytes h in
+      let v_in : v < 2 ^ 32 = load_bytes-lt c1.bytes held.small 4 h in
+      let r10 : gpr c4 10 ≡ sext 32 v =
+          is_number
+          ∙ ap (λ x. sext 32 (x % 2 ^ 32)) (load_bytes_alike c3.bytes c1.bytes 4 h h (λ o _. same (h + o)))
+          ∙ ap (sext 32) (small_mod v v_in) in
+      let low_half : low_part w32 (bit_and (gpr c4 10) (gpr c4 10)) ≡ v =
+          ap (λ x. x % 2 ^ 32) (bit_and_self (gpr c4 10) ∙ r10) ∙ sext_low v v_in in
+      tests_and_jumps (sums And false (gpr c4 10) (gpr c4 10)) (eqb v 0) (here r none) (stands r compares)
+        (stands r jumps)
+        at_4 (test_runs false 10 10 (here r p5) (seen r.image r.map.readable r.map.writable c4))
+        (tested (sums And false (gpr c4 10) (gpr c4 10))
+          (test_zero false (gpr c4 10) (gpr c4 10) (is_small false (gpr c4 10) (in_64 c4 10))
+              (is_small false (gpr c4 10) (in_64 c4 10))
+            ∙ ap (λ x. some (eqb x 0)) low_half)).0
+        to.0 (leads r to).0 (leads r to).1
+        λ now at_now still.
+      let all : (x : ℕ) → now.bytes x ≡ c1.bytes x = λ x. still.held x ∙ on_4.held x ∙ same x in
+      let ends_now : gpr now 4 ≡ end =
+          still.same 4 omega ∙ on_4.same 4 omega (λ e. omega e) ∙ on.same 4 omega (λ e. omega e) ∙ down.ends in
+      let paged : Paged was page now = record {
+        same = λ n n_in not_0 not_4 not_10 not_11.
+          still.same n n_in ∙ on_4.same n n_in not_10 ∙ on.same n n_in not_0 ∙ down.same n n_in not_4
+          ∙ it.same n n_in not_10 not_11;
+        lower = omega (ends_now, was.room);
+        page_at = still.same 0 omega ∙ on_4.same 0 omega (λ e. omega e) ∙ is_page;
+        pushed =
+          ap (λ x. word now.bytes x) ends_now ∙ load_bytes_alike now.bytes c1.bytes 8 end end (λ o _. all (end + o))
+          ∙ pushed;
+        held = held_on was held all } in
+      let r11 : gpr now 11 ≡ a =
+          still.same 11 omega ∙ on_4.same 11 omega (λ e. omega e) ∙ on.same 11 omega (λ e. omega e)
+          ∙ down.same 11 omega (λ e. omega e) ∙ is_a in
+      by-bool (eqb v 0)
+        (λ zero. nothing now (at_now ∙ ap (λ t. cond t (here r none) (here r p6)) zero) paged r11)
+        (λ not_zero.
+          let rows = two_rows held v page_in refl (λ e. grind (e, not_zero)) in
+          finds now ((r.map.block + sext 32 v) % 2 ^ 64)
+            (at_now ∙ ap (λ t. cond t (here r none) (here r p6)) not_zero ∙ ap (here r) ends) paged r11
+            (ap (λ x. (r.map.block + x) % 2 ^ 64) (still.same 10 omega ∙ r10)) (see_on was all rows.0)
+            (see_on was all rows.1))
+    where
+      small_mod : (x : ℕ) → x < 2 ^ 32 → x % 2 ^ 32 ≡ x
+      small_mod x less = omega less
+
+  -- pop rax: all registers but r10 and r11 are as at the start again
+  pops_page : {cpu : Cpu Real} {p q : ℕ} {page : ℕ}
+      → Paged was page cpu
+      → Reads shared p (Pop 0) q
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real)
+          → rip now ≡ here r q
+          → Here was now
+          → gpr now 10 ≡ gpr cpu 10
+          → gpr now 11 ≡ gpr cpu 11
+          → ((x : ℕ) → now.bytes x ≡ cpu.bytes x)
+          → Out now)
+      → Out cpu
+  pops_page {cpu} {q} it code at_p later =
+      let end = gpr before 4 - 8 in
+      let ends : gpr cpu 4 ≡ end = omega (it.lower) in
+      let may : allowed can_read (permissions r.image (plain r.map.readable r.map.writable)) 8 end ≡ true =
+          may_load r.image r.map.readable r.map.writable 8 end (λ o o_in.
+            (was.stays.world.stack_open (end + o) (omega (was.room)) (omega (was.room, was.stays.stack, o_in))).0) in
+      let high = (was.stays.world.stack_open (gpr before 4) (omega (was.room)) (omega (was.room, was.stays.stack))).2 in
+      takes_up 0 end omega (λ e. omega e) (stands r code) at_p
+        (pop_runs 0 (here r q) end (core_of cpu) (permissions r.image (plain r.map.readable r.map.writable)) ends
+          (omega (was.room, high)) may)
+        λ now at_now up.
+      let same : (n : ℕ) → n < 16 → n ≢ 10 → n ≢ 11 → gpr now n ≡ gpr before n = λ n n_in not_10 not_11.
+        by-bool (eqb n 0)
+          (λ is_0.
+            let is : n ≡ 0 = grind_qf (is_0) in
+            subst (λ n. gpr now n ≡ gpr before n) (sym is)
+              (up.taken ∙ ap (word cpu.bytes) (sym ends) ∙ it.pushed))
+          (λ not_0. by-bool (eqb n 4)
+            (λ is_4.
+              let is : n ≡ 4 = grind_qf (is_4) in
+              subst (λ n. gpr now n ≡ gpr before n) (sym is) (up.ends ∙ omega (was.room)))
+            (λ not_4.
+              let far_0 : n ≢ 0 = λ e. grind (e, not_0) in
+              let far_4 : n ≢ 4 = λ e. grind (e, not_4) in
+              up.same n n_in far_4 far_0 ∙ it.same n n_in far_0 far_4 not_10 not_11)) in
+      later now at_now (record { same = same; held = held_on was it.held up.held })
+        (up.same 10 omega (λ e. omega e) (λ e. omega e)) (up.same 11 omega (λ e. omega e) (λ e. omega e)) up.held
+
+  -- ## A row that fits is the guess from here on
+  -- mov [rdi + 4 * rax + 124], r10d; pop rax; mov r11, [rdi + r10 + 8]; ret
+
+  pub notes_row : {cpu : Cpu Real} {p q row : ℕ}
+      → page < 5 * 2 ^ 19
+      → Paged was page cpu
+      → Lies shared p notes q 0
+      → rip cpu ≡ here r p
+      → (r.map.block + gpr cpu 10) % 2 ^ 64 ≡ row
+      → Row r.map place was.stays.world.is_open s.mem cpu.bytes row
+      → Checked place was.stays.world.is_open r.first stores a n (word cpu.bytes (row + 8))
+      → Out cpu
+  notes_row {cpu} {row} page_in it (p1, writes_it, (p2, pop, takes)) at_p named is_row c =
+      let w = it.held.stays.world in
+      let h = r.map.block + 124 + 4 * page in
+      let new = store_bytes cpu.bytes 4 h (gpr cpu 10) in
+      let there : address (gpr cpu) (operand (mem_at 7 0 2 124)) ≡ h =
+          address_is (gpr cpu) (mem_at 7 0 2 124) omega
+          ∙ omega (block_paged was it, it.page_at, page_in, block_low r w) in
+      let may : allowed can_write (permissions r.image (plain r.map.readable r.map.writable)) 4 h ≡ true =
+          may_store r.image r.map.readable r.map.writable 4 h (λ o o_in.
+            let at : h + o ≡ r.map.block + 55612 - 55488 + (4 * page + o) = omega in
+            ap (λ x. r.map.writable x) at ∙ w.own_open 6 (4 * page + o) omega (omega (page_in, o_in))) in
+      writes new (stands r writes_it) at_p
+        (stores_is Four 10 (here r p1) (operand (mem_at 7 0 2 124)) (seen r.image r.map.readable r.map.writable cpu)
+            (ap (λ x. allowed can_write (permissions r.image (plain r.map.readable r.map.writable)) 4 x) there ∙ may)
+          ∙ ap (λ x.
+              some (state_at (here r p1)
+                (set_mem (seen r.image r.map.readable r.map.writable cpu) (store_bytes cpu.bytes 4 x (gpr cpu 10)))))
+              there)
+        λ c1 at_1 on_1.
+      let names_it : r.map.block + gpr cpu 10 % 2 ^ 32 ≡ row + 2 ^ 32 =
+          omega (named, in_64 cpu 10, is_row.low, is_row.high, w.above, block_low r w) in
+      let held : Held was c1.bytes = held_on was
+        (held_guess was page (gpr cpu 10) it.held (omega page_in)
+          (subst (λ o. Row r.map place o s.mem cpu.bytes row) (sym it.held.opened) is_row) names_it) on_1.held in
+      let apart : (gpr cpu 4 + 8 ≤ h) ⊎ (h + 4 ≤ gpr cpu 4) = elim w.aside [
+        | inl under ↦ inl (omega (under, it.lower, was.room, was.stays.stack))
+        | inr over ↦ inr (omega (over, it.lower, was.room, page_in)) ] in
+      let ends : gpr c1 4 ≡ gpr cpu 4 = on_1.same 4 omega in
+      let paged : Paged was page c1 = record {
+        same = λ n n_in not_0 not_4 not_10 not_11. on_1.same n n_in ∙ it.same n n_in not_0 not_4 not_10 not_11;
+        lower = omega (ends, it.lower);
+        page_at = on_1.same 0 omega ∙ it.page_at;
+        pushed =
+          ap (λ b. word b (gpr c1 4)) (fun_ext on_1.held) ∙ ap (λ x. word new x) ends
+          ∙ load_bytes-store_bytes_apart cpu.bytes 4 h (gpr cpu 10) 8 (gpr cpu 4) apart ∙ it.pushed;
+        held = held } in
+      let distance : word c1.bytes (row + 8) ≡ word cpu.bytes (row + 8) =
+          ap (λ b. word b (row + 8)) (fun_ext on_1.held)
+          ∙ load_bytes-store_bytes_apart cpu.bytes 4 h (gpr cpu 10) 8 (row + 8) (inl (omega (is_row.high))) in
+      pops_page paged pop at_1 λ c2 at_2 two r10 r11 same.
+      takes_out was {out = 0} two takes at_2 (is_row.low, omega (is_row.high))
+        (ap (λ x. (r.map.block + x) % 2 ^ 64) (r10 ∙ on_1.same 10 omega) ∙ named)
+        (subst (λ d. Checked place was.stays.world.is_open r.first stores a n d)
+          (sym (load_bytes_alike c2.bytes c1.bytes 8 (row + 8) (row + 8) (λ o _. same (row + 8 + o)) ∙ distance)) c)
+
+  -- ## The test with rax on the stack, and what it leaves if the row does not fit: the address
+
+  tries_row : {cpu : Cpu Real} {p q x y row : ℕ}
+      → 0 < n
+      → n < 2 ^ 31
+      → Paged was page cpu
+      → gpr cpu 11 ≡ a
+      → (r.map.block + gpr cpu 10) % 2 ^ 64 ≡ row
+      → See was cpu.bytes row
+      → Lies shared p (row_test stores n) q x
+      → Lies shared x (undo n) y 0
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real)
+          → rip now ≡ here r q
+          → Paged was page now
+          → (r.map.block + gpr now 10) % 2 ^ 64 ≡ row
+          → Row r.map place was.stays.world.is_open s.mem now.bytes row
+          → Checked place was.stays.world.is_open r.first stores a n (word now.bytes (row + 8))
+          → Out now)
+      → ((now : Cpu Real)
+          → rip now ≡ here r y
+          → Paged was page now
+          → gpr now 11 ≡ a
+          → gpr now 10 ≡ gpr cpu 10
+          → ((h : ℕ) → now.bytes h ≡ cpu.bytes h)
+          → Out now)
+      → Out cpu
+  tries_row {cpu} {row} n_in most it is_a named sees test takes_back at_p hit missed =
+      tests was it.held n_in most a_in sees (block_paged was it) named is_a test at_p
+        (λ now at_now on is_row c.
+          hit now at_now (paged_on was (inr refl) it on)
+            (ap (λ v. (r.map.block + v) % 2 ^ 64) (on.same 10 omega (λ e. omega e)) ∙ named)
+            (subst (λ b. Row r.map place was.stays.world.is_open s.mem b row) (sym (fun_ext on.held)) is_row)
+            (subst (λ d. Checked place was.stays.world.is_open r.first stores a n d) (sym (same_word on (row + 8))) c))
+        (λ c1 at_1 on made.
+          let one = paged_on was (inr refl) it on in
+          undoes r one.held.stays.world one.held.small sees.low sees.high (block_paged was one)
+            (ap (λ v. (r.map.block + v) % 2 ^ 64) (on.same 10 omega (λ e. omega e)) ∙ named) most a_in takes_back at_1
+            (made ∙ ap (λ v. (a + 2 ^ 64 - v + more n) % 2 ^ 64) (sym (same_word on row)))
+            λ now at_now back is.
+              missed now at_now (paged_on was (inr refl) one back) is
+                (back.same 10 omega (λ e. omega e) ∙ on.same 10 omega (λ e. omega e)) (λ h. back.held h ∙ on.held h))
+
+  -- ## The whole of it
+
+  still_only : {cpu now : Cpu Real} → Bytes cpu.bytes cpu now → Only 10 cpu now
+  still_only on = record { same = λ n n_in _. on.same n n_in; held = on.held }
+
+  -- add r10, 64: the row behind this one
+  one_further : {cpu : Cpu Real} {p q row : ℕ}
+      → Paged was page cpu
+      → Lies shared p next_row q 0
+      → rip cpu ≡ here r p
+      → (r.map.block + gpr cpu 10) % 2 ^ 64 ≡ row
+      → row + 64 ≤ r.map.block
+      → ((now : Cpu Real)
+          → rip now ≡ here r q
+          → Paged was page now
+          → gpr now 11 ≡ gpr cpu 11
+          → (r.map.block + gpr now 10) % 2 ^ 64 ≡ row + 64
+          → ((h : ℕ) → now.bytes h ≡ cpu.bytes h)
+          → Out now)
+      → Out cpu
+  one_further {cpu} it (p1, adds, ends) at_p named high later =
+      sets 10 ((gpr cpu 10 + 64) % 2 ^ 64) (sums Add true (gpr cpu 10) 64) omega (stands r adds) at_p
+        (alu_imm_runs Add true 10 64 (here r p1) (seen r.image r.map.readable r.map.writable cpu) (λ e. grind (e)) omega
+          (in_64 cpu 10))
+        λ now at_now on is.
+      later now (at_now ∙ ap (here r) ends) (paged_on was (inl refl) it on) (on.same 11 omega (λ e. omega e))
+        (omega (is, named, high, block_low r it.held.stays.world)) on.held
+
+  jumps_to_notes : {cpu : Cpu Real} {p q hit : ℕ}
+      → Paged was page cpu
+      → Lies shared p [ Jumps ] q hit
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real) → rip now ≡ here r hit → Paged was page now → Bytes cpu.bytes cpu now → Out now)
+      → Out cpu
+  jumps_to_notes {cpu} it (p1, (d, jumps, to), _) at_p later =
+      goes_to (stands r jumps) at_p
+        (jmp_runs (Near d) (here r p1) (seen r.image r.map.readable r.map.writable cpu) to.0
+          (subst (λ x. x < 2 ^ 47) (sym (leads r to).0) (leads r to).1))
+        λ now at_now on. later now (at_now ∙ (leads r to).0) (paged_on was (inl refl) it (still_only on)) on
+
+  pub second_part : {cpu : Cpu Real} {start last : ℕ}
+      → 0 < n
+      → n < 2 ^ 31
+      → Here was cpu
+      → Failed r.map a n cpu
+      → SecondLies shared stores n start last
+      → rip cpu ≡ here r start
+      → ((now : Cpu Real) → rip now ≡ here r last → Here was now → gpr now 11 ≡ a → Out now)
+      → Out cpu
+  second_part {last} n_in most it f code at_p gives =
+      undoes r it.held.stays.world it.held.small f.row_in.0 f.row_in.1 (block_here was it) f.named most a_in code.undoes
+        at_p f.made λ c1 at_1 on is_a.
+      below_bound (here_on was (inr refl) it on) is_a code.bounded at_1
+        (λ c2 at_2 two r11 low.
+          let page_in : page < 5 * 2 ^ 19 = omega low in
+          finds_row two r11 low code.looks at_2
+            (λ c3 row at_3 three r11 named sees next.
+              tries_row n_in most three r11 named sees code.tries code.undoes_it at_3
+                (λ c4 at_4 four named is_row c. notes_row page_in four code.notes_it at_4 named is_row c)
+                λ c4 at_4 four r11 r10 same.
+              one_further four code.goes_on at_4 (ap (λ v. (r.map.block + v) % 2 ^ 64) r10 ∙ named) next.high
+                λ c5 at_5 five r11_same named same_5.
+              tries_row n_in most five (r11_same ∙ r11) named (see_on was (λ h. same_5 h ∙ same h) next) code.tries_next
+                code.undoes_next at_5
+                (λ c6 at_6 six named is_row c.
+                  jumps_to_notes six code.notes_next at_6 λ c7 at_7 seven on_7.
+                  notes_row page_in seven code.notes_it at_7
+                    (ap (λ v. (r.map.block + v) % 2 ^ 64) (on_7.same 10 omega) ∙ named)
+                    (subst (λ b. Row r.map place was.stays.world.is_open s.mem b (row + 64)) (sym (fun_ext on_7.held))
+                      is_row)
+                    (subst (λ b. Checked place was.stays.world.is_open r.first stores a n (word b (row + 64 + 8)))
+                      (sym (fun_ext on_7.held)) c))
+                (λ c6 at_6 six r11 _ _. none c6 at_6 six r11))
+            none)
+        gives
+    where
+      none : (now : Cpu Real) → rip now ≡ here r code.none → Paged was page now → gpr now 11 ≡ a → Out now
+      none now at_now paged r11 =
+          pops_page paged code.pops_it.1 at_now λ after at_after here_now _ r11_same _.
+          gives after (at_after ∙ ap (here r) code.pops_it.2) here_now (r11_same ∙ r11)

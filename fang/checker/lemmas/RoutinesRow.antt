@@ -1,0 +1,432 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The test of a row of the table of regions in the shared routines, for every number n of bytes and both directions.
+-- A row that fits belongs to a region that has these n bytes, and its second word is the distance of the region. If
+-- it does not fit, r11 holds a number that `undo` turns back into the address.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Insts use mem as operand, real
+from Rattle.checker.specs.Lemmas.Access use Checked, behind
+from Rattle.checker.specs.Lemmas.Accesses use address_is, may_load
+from Rattle.checker.specs.Lemmas.HostJumps use carried, target
+from Rattle.checker.specs.Lemmas.HostRuns use alu_imm_runs
+from Rattle.checker.specs.Lemmas.RoutinesCode use
+    Leads, Lies, Runs, Want, in_row, kind, limit, long_test, mem_at, row_test, short_test, undo
+from Rattle.checker.specs.Lemmas.RoutinesSteps use
+    Bytes, Only, add_mem, cmp_mem, seen, sets, sets_and_jumps, sub_mem, tests_and_jumps
+from Rattle.checker.specs.Lemmas.Runs use not_below
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Routines use Around, more
+from Rattle.checker.specs.Theorem use Asked, Goes, Map, Moved, Program, Row, Text, World, gpr, rip, size, span, word
+from Rattle.checker.types use Add, Alu, AluImm, Cmp, InReg, Inst, Jcc, Near, Sub
+from Rattle.vm.specs.Spec use region, sext
+from Rattle.vm.types use Region
+from Rattle.x64.specs.State use address
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Memory use allowed, can_read
+from RattleLemmas.Proofs.Memory use load_bytes-lt, load_bytes_alike
+from RattleLemmas.Widths use w64
+use X86.Base.Table
+from X86.State.Regs use Gpr-ofNumber
+from X86.Std.BitVec use toNat_lt
+from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Numbers
+
+pub in_64 : (cpu : Cpu Real) (n : ℕ) → gpr cpu n < 2 ^ 64
+in_64 cpu n = omega (toNat_lt (Table.get cpu.registers.gpr (Gpr-ofNumber n)))
+
+pub sext_same : (d : ℕ) → d < 2 ^ 31 → sext 32 d ≡ d
+sext_same d less = rw ((ltb-eq-true_iff d (2 ^ 31)).1 less) refl
+
+-- of n bytes the last `span` ones are looked up, `more n` bytes behind the first
+abbrev KindRight : ℕ → Type 0
+KindRight n = (kind n < 3) × (0 < span (kind n)) × (span (kind n) ≤ n) × (n - span (kind n) ≡ more n)
+
+pub kind_is : (n : ℕ) → 0 < n → KindRight n
+kind_is n some = by-bool (eqb n 4)
+    (λ is. let same : n ≡ 4 = grind_qf (is) in subst KindRight (sym same) (omega, omega, omega, refl))
+    (λ not_4. by-bool (eqb n 8)
+      (λ is. let same : n ≡ 8 = grind_qf (is) in subst KindRight (sym same) (omega, omega, omega, refl))
+      (λ not_8.
+        let first : kind n ≡ 0 = rw (not_4, not_8) refl in
+        rw first (omega, omega, omega some, by-bool (eqb n 1)
+          (λ is. let same : n ≡ 1 = grind_qf (is) in rw same refl)
+          (λ not_1. rw (not_1, not_4, not_8) refl))))
+
+-- ## What a row that fits is good for
+
+-- a row that the code may look at: it belongs to a region, or it fits no address
+pub record Looked (m : Map) (place : ℕ → ℕ) (is_open : ℕ → Bool) (mem : List Region) (bytes : ℕ → ℕ) (row : ℕ) : Type 0
+  where
+  pub low : m.block - 40064 ≤ row
+  pub high : row ≤ m.block
+  pub what : Row m place is_open mem bytes row ⊎ ((i : ℕ) → i < 6 → word bytes (row + 16 + 8 * i) ≡ 0)
+
+-- the address and the n bytes behind it lie between the ends of the region
+between : (start size skip named a n s limit : ℕ)
+    → named ≡ start + skip
+    → start + size ≤ 2 ^ 64
+    → limit ≤ suc size - s - skip
+    → (a + 2 ^ 64 - named) % 2 ^ 64 + (n - s) < limit
+    → 0 < s
+    → s ≤ n
+    → a < 2 ^ 64
+    → (start ≤ a) × (a + n ≤ start + size)
+between start size skip named a n s limit same ends small pass some enough low =
+    (omega (same, ends, small, pass, some, enough, low), omega (same, ends, small, pass, some, enough, low))
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ}
+    (w : World p m text place mem bytes) {row a n : ℕ} (some : 0 < n) (a_in : a < 2 ^ 64) where
+
+  by_row : {most : ℕ} (stores : Bool) (r : Row m place w.is_open mem bytes row)
+      → most ≤ suc (size mem r.which) - span (kind n) - r.skip
+      → (stores ≡ true → ((region mem r.which).writable ≡ true) × (w.is_open r.which ≡ true))
+      → behind bytes row a + more n < most
+      → Checked place w.is_open mem stores a n (word bytes (row + 8))
+  by_row {most} stores r small opened pass =
+      let k = kind_is n some in
+      let last : behind bytes row a + (n - span (kind n)) < most = omega (pass, k.3) in
+      let both =
+          between (region mem r.which).start (size mem r.which) r.skip (word bytes row) a n (span (kind n)) most r.start
+            (w.ends r.which r.is_there) small last k.1 k.2 a_in in
+      record {
+        which = r.which;
+        is_there = r.is_there;
+        low = both.0;
+        high = both.1;
+        leads = r.moves;
+        opened = opened }
+
+  -- a store fits only a region that is open
+  opens : (most : ℕ) (r : Row m place w.is_open mem bytes row)
+      → most
+        ≤ cond (w.is_open r.which && (region mem r.which).writable) (suc (size mem r.which) - span (kind n) - r.skip) 0
+      → 0 < most
+      → (most ≤ suc (size mem r.which) - span (kind n) - r.skip)
+        × ((region mem r.which).writable ≡ true)
+        × (w.is_open r.which ≡ true)
+  opens most r least over = by-bool (w.is_open r.which && (region mem r.which).writable)
+      (λ so.
+        let is = ap (λ b. cond b (suc (size mem r.which) - span (kind n) - r.skip) 0) so in
+        (omega (least, is), grind (so), grind (so)))
+      (λ not_so.
+        let is = ap (λ b. cond b (suc (size mem r.which) - span (kind n) - r.skip) 0) not_so in
+        absurd (omega (least, is, over)))
+
+  pub fits : (stores : Bool)
+      → Looked m place w.is_open mem bytes row
+      → behind bytes row a + more n < word bytes (row + limit stores n)
+      → Row m place w.is_open mem bytes row × Checked place w.is_open mem stores a n (word bytes (row + 8))
+  fits stores it pass = by stores it.what pass
+    where
+      k : KindRight n
+      k = kind_is n some
+      by : (stores : Bool)
+          → Row m place w.is_open mem bytes row ⊎ ((i : ℕ) → i < 6 → word bytes (row + 16 + 8 * i) ≡ 0)
+          → behind bytes row a + more n < word bytes (row + limit stores n)
+          → Row m place w.is_open mem bytes row × Checked place w.is_open mem stores a n (word bytes (row + 8))
+      by false (inl r) pass =
+          let same : row + (16 + 8 * kind n) ≡ row + 16 + 8 * kind n = omega in
+          let most = ap (λ x. word bytes x) same in
+          (r, by_row false r (omega (r.loads (kind n) k.0, most)) (λ never. absurd (false≢true never)) pass)
+      by true (inl r) pass =
+          let same : row + (40 + 8 * kind n) ≡ row + 40 + 8 * kind n = omega in
+          let most = ap (λ x. word bytes x) same in
+          let it = opens (word bytes (row + (40 + 8 * kind n))) r (omega (r.stores (kind n) k.0, most)) (omega pass) in
+          (r, by_row true r it.0 (λ _. (it.1, it.2)) pass)
+      by false (inr none) pass =
+          let same : row + (16 + 8 * kind n) ≡ row + 16 + 8 * kind n = omega in
+          absurd (omega (pass, ap (λ x. word bytes x) same, none (kind n) (omega k.0)))
+      by true (inr none) pass =
+          let same : row + (40 + 8 * kind n) ≡ row + 16 + 8 * (kind n + 3) = omega in
+          absurd (omega (pass, ap (λ x. word bytes x) same, none (kind n + 3) (omega k.0)))
+
+-- ## The thread in the shared text
+
+mod _ {shared : List ℕ} {far : ℕ} (r : Around shared far) where
+
+  -- place p of the shared text
+  abbrev pub here : ℕ → ℕ
+  here p = r.map.start + far + p
+
+  pub found : {p q : ℕ} {i : Inst} → Reads shared p i q → HasInst r.host r.image (here p) (real i) (here q)
+  found it = it.finds r.host r.image (r.map.start + far) r.recent r.has_shared
+
+  pub leads : {q d out : ℕ} → Leads shared q d out → (target (here q) (Near d) ≡ here out) × (here out < 2 ^ 47)
+  leads {q} {d} {out} it = (omega (it.0, it.1, it.2, r.low), omega (it.2, r.low))
+
+  -- it comes to a goal
+  abbrev pub On : (gate : ℕ) (Goal : (ℕ → ℕ) → Cpu Real → Type 0) (place : ℕ → ℕ) → Cpu Real → Type 0
+  On gate Goal place cpu =
+      Goes r.host r.image (plain r.map.readable r.map.writable) gate (Asked r.program r.map r.text r.first)
+        (Moved r.program r.map r.text r.first) Goal place cpu
+
+  abbrev pub may_be_read : (n h : ℕ) → Type 0
+  may_be_read n h =
+      allowed can_read (permissions r.image (plain r.map.readable r.map.writable)) n h ≡ true
+
+  mod _ {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} (w : World r.program r.map r.text place mem bytes) where
+
+    pub may_block : (n h : ℕ) → r.map.block - 55488 ≤ h → h + n ≤ r.map.block + 27263104 → may_be_read n h
+    may_block n h low high = may_load r.image r.map.readable r.map.writable n h λ o o_in.
+        (w.block_open (h + o) (omega low) (omega (high, o_in))).0
+
+    pub block_low : r.map.block < 2 ^ 47
+    block_low = (w.block_open r.map.block omega omega).1
+
+    -- word d of a row
+    pub may_row : {row : ℕ} (d : ℕ) → r.map.block - 40064 ≤ row → row ≤ r.map.block → d < 92 → may_be_read 8 (row + d)
+    may_row {row} d low high d_in = may_block 8 (row + d) (omega low) (omega (high, d_in))
+
+-- as long as rdi and r10 name the row, the operand is its word d
+pub row_word : (block : ℕ) (g : ℕ → ℕ) {row : ℕ} (d : ℕ)
+    → d < 92
+    → block < 2 ^ 47
+    → row ≤ block
+    → g 7 ≡ block
+    → (block + g 10) % 2 ^ 64 ≡ row
+    → address g (operand (mem_at 7 10 0 d)) ≡ row + d
+row_word block g d d_in low high block_at named =
+    address_is g (mem_at 7 10 0 d) (omega d_in)
+    ∙ omega (sext_same d (omega d_in), low, high, block_at, named, d_in)
+
+-- ## Steps that change r11 only
+
+pub only_on : {d : ℕ} {a b c : Cpu Real} → Only d a b → Only d b c → Only d a c
+only_on one two = record {
+  same = λ n n_in other. two.same n n_in other ∙ one.same n n_in other;
+  held = λ x. two.held x ∙ one.held x }
+
+pub only_still : {d : ℕ} {a b c : Cpu Real} → Only d a b → Bytes b.bytes b c → Only d a c
+only_still one two = record {
+  same = λ n n_in other. two.same n n_in ∙ one.same n n_in other;
+  held = λ x. two.held x ∙ one.held x }
+
+-- a word after steps that wrote nothing
+pub same_word : {d : ℕ} {a b : Cpu Real} → Only d a b → (h : ℕ) → word b.bytes h ≡ word a.bytes h
+same_word {a} {b} it h = load_bytes_alike b.bytes a.bytes 8 h h λ o _. it.held (h + o)
+
+-- ## The test
+
+mod _ {shared : List ℕ} {far : ℕ} (r : Around shared far) {gate : ℕ} {Goal : (ℕ → ℕ) → Cpu Real → Type 0}
+    {place : ℕ → ℕ} {mem : List Region} {cpu : Cpu Real} {row a n : ℕ} (stores : Bool)
+    (w : World r.program r.map r.text place mem cpu.bytes) (small : (x : ℕ) → cpu.bytes x < 256)
+    (it : Looked r.map place w.is_open mem cpu.bytes row) (block_at : gpr cpu 7 ≡ r.map.block)
+    (named : (r.map.block + gpr cpu 10) % 2 ^ 64 ≡ row) (some : 0 < n) (most : n < 2 ^ 31) (a_in : a < 2 ^ 64) where
+
+  -- the thread behind a row that fits, and behind one that does not
+  abbrev pub Hit : ℕ → Type 0
+  Hit q =
+      (now : Cpu Real)
+      → rip now ≡ here r q
+      → Only 11 cpu now
+      → Row r.map place w.is_open mem cpu.bytes row
+      → Checked place w.is_open mem stores a n (word cpu.bytes (row + 8))
+      → On r gate Goal place now
+
+  abbrev pub Missed : ℕ → Type 0
+  Missed out =
+      (now : Cpu Real)
+      → rip now ≡ here r out
+      → Only 11 cpu now
+      → gpr now 11 ≡ (a + 2 ^ 64 - word cpu.bytes row + more n) % 2 ^ 64
+      → On r gate Goal place now
+
+  -- the limit is compared with v, the distance of the last byte that is looked up
+  against : {from : Cpu Real} {p mid q d out v : ℕ}
+      → Reads shared p (Alu Cmp true 11 (in_row (limit stores n))) mid
+      → Reads shared mid (Jcc X.Cond.Ae (Near d)) q
+      → Leads shared q d out
+      → rip from ≡ here r p
+      → Only 11 cpu from
+      → gpr from 11 ≡ v
+      → v ≡ behind cpu.bytes row a + more n
+      → Hit q
+      → Missed out
+      → On r gate Goal place from
+  against {from} {mid} {q} {out} {v} compares jumps to at_p on is_v last hit missed =
+      let limit_in : limit stores n < 92 = by-bool stores
+        (λ so. rw so (omega (kind_is n some).0)) (λ not_so. rw not_so (omega (kind_is n some).0)) in
+      let goes = leads r to in
+      tests_and_jumps
+        (alu_flags X.AluOp.Cmp 0 w64 (gpr from 11) (word from.bytes (row + limit stores n)))
+        (not (ltb (gpr from 11) (word from.bytes (row + limit stores n)))) (here r out) (found r compares)
+        (found r jumps)
+        at_p
+        (cmp_mem 11 (here r mid) (row + limit stores n) (operand (mem_at 7 10 0 (limit stores n)))
+          (seen r.image r.map.readable r.map.writable from)
+          (row_word r.map.block (gpr from) (limit stores n) limit_in (block_low r w) it.high
+            (on.same 7 omega (λ e. omega e) ∙ block_at)
+            (ap (λ x. (r.map.block + x) % 2 ^ 64) (on.same 10 omega (λ e. omega e)) ∙ named))
+          (may_row r w (limit stores n) it.low it.high limit_in))
+        (not_below (gpr from 11) (word from.bytes (row + limit stores n)) (in_64 from 11)
+          (load_bytes-lt from.bytes (λ x. subst (λ b. b < 256) (sym (on.held x)) (small x)) 8 (row + limit stores n)))
+        to.0 goes.0 goes.1
+        λ now at_now still. by-bool (ltb (gpr from 11) (word from.bytes (row + limit stores n)))
+          (λ less.
+            let below : gpr from 11 < word from.bytes (row + limit stores n) = grind_qf (less) in
+            let pass : behind cpu.bytes row a + more n < word cpu.bytes (row + limit stores n) =
+                omega (below, is_v, last, same_word on (row + limit stores n)) in
+            let good = fits w some a_in stores it pass in
+            hit now (at_now ∙ ap (λ t. cond (not t) (here r out) (here r q)) less) (only_still on still) good.0 good.1)
+          (λ more_than.
+            missed now (at_now ∙ ap (λ t. cond (not t) (here r out) (here r q)) more_than) (only_still on still)
+              (still.same 11 omega ∙ is_v ∙ last ∙ omega (in_64 from 11, is_v, last)))
+
+  -- r11 is the distance from the start of the row
+  from_start : {p mid : ℕ}
+      → Reads shared p (Alu Sub true 11 (in_row 0)) mid
+      → rip cpu ≡ here r p
+      → gpr cpu 11 ≡ a
+      → ((now : Cpu Real)
+          → rip now ≡ here r mid
+          → Only 11 cpu now
+          → gpr now 11 ≡ behind cpu.bytes row a
+          → On r gate Goal place now)
+      → On r gate Goal place cpu
+  from_start {mid} subtracts at_p is_a later =
+      let first : row + 0 ≡ row = omega in
+      sets 11 ((gpr cpu 11 + 2 ^ 64 - word cpu.bytes (row + 0)) % 2 ^ 64)
+        (alu_flags X.AluOp.Sub 0 w64 (gpr cpu 11) (word cpu.bytes (row + 0))) omega (found r subtracts) at_p
+        (sub_mem 11 (here r mid) (row + 0) (operand (mem_at 7 10 0 0))
+          (seen r.image r.map.readable r.map.writable cpu)
+          (row_word r.map.block (gpr cpu) 0 omega (block_low r w) it.high block_at named)
+          (may_row r w 0 it.low it.high omega) (load_bytes-lt cpu.bytes small 8 (row + 0)))
+        λ now at_now on is.
+          later now at_now on
+            (is ∙ ap (λ x. (gpr cpu 11 + 2 ^ 64 - word cpu.bytes x) % 2 ^ 64) first
+              ∙ ap (λ x. (x + 2 ^ 64 - word cpu.bytes row) % 2 ^ 64) is_a)
+
+  short : {p q out : ℕ}
+      → more n ≡ 0
+      → Lies shared p (short_test stores n) q out
+      → rip cpu ≡ here r p
+      → gpr cpu 11 ≡ a
+      → Hit q
+      → Missed out
+      → On r gate Goal place cpu
+  short {q} {out} none (p1, subtracts, (p2, compares, (p3, (d, jumps, to), ends))) at_p is_a hit missed =
+      from_start subtracts at_p is_a λ now at_now on is.
+        against compares jumps to at_now on is (omega none)
+          (λ new at_new. hit new (at_new ∙ ap (here r) ends)) missed
+
+  long : {p q out : ℕ}
+      → Lies shared p (long_test stores n) q out
+      → rip cpu ≡ here r p
+      → gpr cpu 11 ≡ a
+      → Hit q
+      → Missed out
+      → On r gate Goal place cpu
+  long {q} {out} (p1, subtracts, (p2, adds, (p3, (e, early, to_1), (p4, compares, (p5, (d, jumps, to_2), ends))))) at_p
+    is_a hit
+    missed =
+      let k = more n in
+      let k_in : k < 2 ^ 31 = by-bool (eqb n 1 || (eqb n 4 || eqb n 8))
+        (λ so. rw so omega) (λ not_so. rw not_so (omega most)) in
+      let same : sext 32 k ≡ k = sext_same k k_in in
+      from_start subtracts at_p is_a λ from at_from on is.
+        sets_and_jumps 11 ((gpr from 11 + sext 32 k) % 2 ^ 64) (alu_flags X.AluOp.Add 0 w64 (gpr from 11) (sext 32 k))
+          (leb (2 ^ 64) (gpr from 11 + sext 32 k)) (here r out) omega (found r adds) (found r early) at_from
+          (alu_imm_runs Add true 11 k (here r p2) (seen r.image r.map.readable r.map.writable from) (λ e. grind (e))
+            (omega k_in) (in_64 from 11))
+          (carried (gpr from 11) (sext 32 k) (in_64 from 11) (omega (same, k_in))) to_1.0 (leads r to_1).0
+          (leads r to_1).1
+          λ now at_now next sum. by-bool (leb (2 ^ 64) (gpr from 11 + sext 32 k))
+            (λ over.
+              missed now (at_now ∙ ap (λ t. cond t (here r out) (here r p3)) over) (only_on on next)
+                (sum ∙ omega (is, same, load_bytes-lt cpu.bytes small 8 row)))
+            (λ room.
+              let less : gpr from 11 + sext 32 k < 2 ^ 64 = grind_qf (room) in
+              against compares jumps to_2 (at_now ∙ ap (λ t. cond t (here r out) (here r p3)) room) (only_on on next)
+                sum
+                (omega (less, is, same)) (λ new at_new. hit new (at_new ∙ ap (here r) ends)) missed)
+
+  pub tests_row : {p q out : ℕ}
+      → Lies shared p (row_test stores n) q out
+      → rip cpu ≡ here r p
+      → gpr cpu 11 ≡ a
+      → Hit q
+      → Missed out
+      → On r gate Goal place cpu
+  tests_row {p} {q} {out} lies at_p is_a hit missed = by-bool (eqb (more n) 0)
+      (λ none.
+        short (grind_qf (none))
+          (subst (λ b. Lies shared p (cond b (short_test stores n) (long_test stores n)) q out) none lies)
+          at_p is_a hit missed)
+      (λ some_more.
+        long (subst (λ b. Lies shared p (cond b (short_test stores n) (long_test stores n)) q out) some_more lies)
+          at_p is_a hit missed)
+
+-- ## Back to the address
+
+mod _ {shared : List ℕ} {far : ℕ} (r : Around shared far) {gate : ℕ} {Goal : (ℕ → ℕ) → Cpu Real → Type 0}
+    {place : ℕ → ℕ} {mem : List Region} {cpu : Cpu Real} {row a n : ℕ}
+    (w : World r.program r.map r.text place mem cpu.bytes) (small : (x : ℕ) → cpu.bytes x < 256)
+    (low : r.map.block - 40064 ≤ row) (high : row ≤ r.map.block) (block_at : gpr cpu 7 ≡ r.map.block)
+    (named : (r.map.block + gpr cpu 10) % 2 ^ 64 ≡ row) (most : n < 2 ^ 31) (a_in : a < 2 ^ 64) where
+
+  abbrev Back : ℕ → Type 0
+  Back q = (now : Cpu Real) → rip now ≡ here r q → Only 11 cpu now → gpr now 11 ≡ a → On r gate Goal place now
+
+  adds_back : {from : Cpu Real} {p q : ℕ}
+      → Reads shared p (Alu Add true 11 (in_row 0)) q
+      → rip from ≡ here r p
+      → Only 11 cpu from
+      → gpr from 11 ≡ (a + 2 ^ 64 - word cpu.bytes row) % 2 ^ 64
+      → Back q
+      → On r gate Goal place from
+  adds_back {from} {q} adds at_p on is back =
+      let first : row + 0 ≡ row = omega in
+      let start : word from.bytes (row + 0) ≡ word cpu.bytes row = same_word on (row + 0) ∙ ap (word cpu.bytes) first in
+      sets 11 ((gpr from 11 + word from.bytes (row + 0)) % 2 ^ 64)
+        (alu_flags X.AluOp.Add 0 w64 (gpr from 11) (word from.bytes (row + 0))) omega (found r adds) at_p
+        (add_mem 11 (here r q) (row + 0) (operand (mem_at 7 10 0 0)) (seen r.image r.map.readable r.map.writable from)
+          (row_word r.map.block (gpr from) 0 omega (block_low r w) high (on.same 7 omega (λ e. omega e) ∙ block_at)
+            (ap (λ x. (r.map.block + x) % 2 ^ 64) (on.same 10 omega (λ e. omega e)) ∙ named))
+          (may_row r w 0 low high omega))
+        λ now at_now next sum.
+          back now at_now (only_on on next) (sum ∙ omega (is, start, load_bytes-lt cpu.bytes small 8 row, a_in))
+
+  pub undoes : {p q out : ℕ}
+      → Lies shared p (undo n) q out
+      → rip cpu ≡ here r p
+      → gpr cpu 11 ≡ (a + 2 ^ 64 - word cpu.bytes row + more n) % 2 ^ 64
+      → Back q
+      → On r gate Goal place cpu
+  undoes {p} {q} {out} lies at_p is back = by-bool (eqb (more n) 0)
+      (λ none.
+        let (p1, adds, ends) = subst (λ b. Lies shared p (cond b one two) q out) none lies in
+        let no_more : more n ≡ 0 = grind_qf (none) in
+        adds_back adds at_p (record { same = λ _ _ _. refl; held = λ _. refl }) (is ∙ omega no_more)
+          (λ now at_now. back now (at_now ∙ ap (here r) ends)))
+      (λ some_more.
+        let (p1, takes_off, (p2, adds, ends)) = subst (λ b. Lies shared p (cond b one two) q out) some_more lies in
+        let k = more n in
+        let k_in : k < 2 ^ 31 = by-bool (eqb n 1 || (eqb n 4 || eqb n 8))
+          (λ so. rw so omega) (λ not_so. rw not_so (omega most)) in
+        let same : sext 32 k ≡ k = sext_same k k_in in
+        sets 11 ((gpr cpu 11 + 2 ^ 64 - sext 32 k) % 2 ^ 64) (alu_flags X.AluOp.Sub 0 w64 (gpr cpu 11) (sext 32 k))
+          omega
+          (found r takes_off) at_p
+          (alu_imm_runs Sub true 11 k (here r p1) (seen r.image r.map.readable r.map.writable cpu) (λ e. grind (e))
+            (omega k_in) (in_64 cpu 11))
+          λ now at_now on less.
+            adds_back adds at_now on (less ∙ omega (is, same, k_in, load_bytes-lt cpu.bytes small 8 row))
+              (λ new at_new. back new (at_new ∙ ap (here r) ends)))
+    where
+      one : List Want
+      one = [ Runs (Alu Add true 11 (in_row 0)) ]
+      two : List Want
+      two = [ Runs (AluImm Sub true (InReg 11) (more n)), Runs (Alu Add true 11 (in_row 0)) ]

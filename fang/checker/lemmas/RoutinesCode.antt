@@ -1,0 +1,252 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the shared routines for region checks look like: the instructions of their pieces, for every number n of bytes
+-- and both directions. r11 is the address, then the distance; r10 names a row of the table of regions, which lies at
+-- rdi + r10; rax is the number of a page of addresses.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Routines use more
+from Rattle.checker.types use
+    Add, Alu, AluImm, And, Call, CallReg, Cmp, Const, Eight, Four, InMem, InReg, Inst, Jcc, Jmp, Mem, Mov, Movsxd, Near,
+    Place, Pop, Push, Ret, Rorx, Shift, Shr, Store, StoreImm, Sub, Test
+from Rattle.vm.specs.Spec use sext
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- ## Pieces of code
+
+-- what stands at one place: an instruction, or a jump or call that leads to the place `out` of the whole piece
+pub data Want : Type 0 where
+  Runs : Inst → Want
+  JumpsIf : X.Cond → Want
+  Jumps : Want
+  Calls : Want
+
+-- a jump with the distance d, which ends at q, leads to `out`
+abbrev pub Leads : (code : List ℕ) (q d out : ℕ) → Type 0
+Leads code q d out = (d < 2 ^ 32) × ((q + sext 32 d) % 2 ^ 64 ≡ out) × (out ≤ length code)
+
+abbrev pub Stands : (code : List ℕ) (p : ℕ) → Want → (q out : ℕ) → Type 0
+Stands code p (Runs i) q out = Reads code p i q
+Stands code p (JumpsIf c) q out = (d : ℕ) × Reads code p (Jcc c (Near d)) q × Leads code q d out
+Stands code p Jumps q out = (d : ℕ) × Reads code p (Jmp (Near d)) q × Leads code q d out
+Stands code p Calls q out = (d : ℕ) × Reads code p (Call d) q × Leads code q d out
+
+-- The code has these instructions from p on, and they end at q. The jumps in them lead to `out`.
+abbrev pub Lies : (code : List ℕ) (p : ℕ) → List Want → (q out : ℕ) → Type 0
+Lies code p [] q out = p ≡ q
+Lies code p (w ∷ ws) q out = (next : ℕ) × Stands code p w next out × Lies code next ws q out
+
+-- the same for instructions without jumps
+abbrev pub Straight : (code : List ℕ) (p : ℕ) → List Inst → (q : ℕ) → Type 0
+Straight code p [] q = p ≡ q
+Straight code p (i ∷ is) q = (next : ℕ) × Reads code p i next × Straight code next is q
+
+-- ## Operands
+
+abbrev pub mem_at : (base index scale disp : ℕ) → Mem
+mem_at base index scale disp = record { base = base; index = index; scale = scale; disp = disp }
+
+-- a word of the state block, d bytes behind rdi, or `2 ^ 32 - d` bytes in front of it
+abbrev pub own : ℕ → Mem
+own d = mem_at 7 16 0 d
+
+-- byte d of the row
+abbrev pub in_row : ℕ → Place
+in_row d = InMem (mem_at 7 10 0 d)
+
+-- which of the three limits: that for 1, 4 or 8 bytes
+abbrev pub kind : ℕ → ℕ
+kind n = cond (eqb n 4) 1 (cond (eqb n 8) 2 0)
+
+abbrev pub limit : (stores : Bool) (n : ℕ) → ℕ
+limit stores n = cond stores 40 16 + 8 * kind n
+
+-- ## The first part
+
+-- the guess for this address names a row
+abbrev pub guesses : List Want
+guesses = [
+  Runs (Rorx 10 11 13),
+  Runs (AluImm And false (InReg 10) 4194303),
+  Runs (Movsxd 10 (InMem (mem_at 7 10 2 124))) ]
+
+-- Whether the row fits: r11 is the distance from its start then. If not, it goes on at `out`.
+abbrev pub short_test : (stores : Bool) (n : ℕ) → List Want
+short_test stores n = [
+  Runs (Alu Sub true 11 (in_row 0)),
+  Runs (Alu Cmp true 11 (in_row (limit stores n))),
+  JumpsIf X.Cond.Ae ]
+
+-- the last byte is looked up
+abbrev pub long_test : (stores : Bool) (n : ℕ) → List Want
+long_test stores n = [
+  Runs (Alu Sub true 11 (in_row 0)),
+  Runs (AluImm Add true (InReg 11) (more n)),
+  JumpsIf X.Cond.B,
+  Runs (Alu Cmp true 11 (in_row (limit stores n))),
+  JumpsIf X.Cond.Ae ]
+
+abbrev pub row_test : (stores : Bool) (n : ℕ) → List Want
+row_test stores n = cond (eqb (more n) 0) (short_test stores n) (long_test stores n)
+
+-- the distance of the region
+abbrev pub takes : List Want
+takes = [ Runs (Mov true 11 (in_row 8)), Runs Ret ]
+
+-- ## The second part
+
+-- r11 is the address again
+abbrev pub undo : ℕ → List Want
+undo n =
+    cond (eqb (more n) 0) [ Runs (Alu Add true 11 (in_row 0)) ]
+      [ Runs (AluImm Sub true (InReg 11) (more n)), Runs (Alu Add true 11 (in_row 0)) ]
+
+-- whether the page of the address has an entry in the second index
+abbrev pub page_test : List Want
+page_test = [ Runs (Alu Cmp true 11 (InMem (own 4294967080))), JumpsIf X.Cond.Ae ]
+
+-- the entry names the first row of the page
+abbrev pub first_row : List Want
+first_row = [
+  Runs (Push 0),
+  Runs (Mov true 0 (InReg 11)),
+  Runs (Shift Shr true 0 13),
+  Runs (Movsxd 10 (InMem (mem_at 7 0 2 16777344))),
+  Runs (Test false 10 10),
+  JumpsIf X.Cond.E ]
+
+-- the row is the guess from here on
+abbrev pub notes : List Want
+notes = [ Runs (Store Four (mem_at 7 0 2 124) 10), Runs (Pop 0), Runs (Mov true 11 (in_row 8)), Runs Ret ]
+
+abbrev pub next_row : List Want
+next_row = [ Runs (AluImm Add true (InReg 10) 64) ]
+
+abbrev pub pops : List Want
+pops = [ Runs (Pop 0) ]
+
+-- the return address names the check
+abbrev pub gives_up : List Want
+gives_up = [ Runs (Pop 11), Jumps ]
+
+-- ## The way through the handler for a first write
+
+abbrev pub asks : ℕ → List Want
+asks n = [ Runs (StoreImm Four (own 4294911832) n), Calls ]
+
+abbrev pub answers : List Want
+answers = [ JumpsIf X.Cond.E, Runs Ret ]
+
+-- the registers that the handler does not keep, and where they lie meanwhile
+abbrev pub saved : List ℕ
+saved = [ 0, 1, 2, 6, 8, 9, 5 ]
+
+abbrev pub lies_at : ℕ → Mem
+lies_at k = own (4294911880 + 8 * k)
+
+abbrev pub saves : List Want
+saves = [
+  Runs (Store Eight (lies_at 0) 0),
+  Runs (Store Eight (lies_at 1) 1),
+  Runs (Store Eight (lies_at 2) 2),
+  Runs (Store Eight (lies_at 3) 6),
+  Runs (Store Eight (lies_at 4) 8),
+  Runs (Store Eight (lies_at 5) 9),
+  Runs (Store Eight (lies_at 6) 5) ]
+
+abbrev pub calls_out : (first_write : ℕ) → List Want
+calls_out first_write = [
+  Runs (Mov true 6 (InReg 11)),
+  Runs (Mov false 2 (InMem (own 4294911832))),
+  Runs (Push 7),
+  Runs (Mov true 5 (InReg 4)),
+  Runs (AluImm And true (InReg 4) 4294967280),
+  Runs (Const 0 first_write),
+  Runs (CallReg 0) ]
+
+abbrev pub comes_back : List Want
+comes_back = [ Runs (Mov true 4 (InReg 5)), Runs (Pop 7), Runs (Mov true 11 (InReg 0)) ]
+
+abbrev pub loads : List Want
+loads = [
+  Runs (Mov true 0 (InMem (lies_at 0))),
+  Runs (Mov true 1 (InMem (lies_at 1))),
+  Runs (Mov true 2 (InMem (lies_at 2))),
+  Runs (Mov true 6 (InMem (lies_at 3))),
+  Runs (Mov true 8 (InMem (lies_at 4))),
+  Runs (Mov true 9 (InMem (lies_at 5))),
+  Runs (Mov true 5 (InMem (lies_at 6))) ]
+
+abbrev pub tells : List Want
+tells = [ Runs (Test true 11 11), Runs Ret ]
+
+-- ## The pieces of a routine, and where each of them begins
+
+pub record FirstLies (code : List ℕ) (stores : Bool) (n start second : ℕ) : Type 0 where
+  pub test : ℕ
+  pub take : ℕ
+  pub end : ℕ
+  pub guess : Lies code start guesses test 0
+  pub tests : Lies code test (row_test stores n) take second
+  pub taken : Lies code take takes end 0
+
+pub record SecondLies (code : List ℕ) (stores : Bool) (n start last : ℕ) : Type 0 where
+  pub bound : ℕ
+  pub index : ℕ
+  pub first : ℕ
+  pub hit : ℕ
+  pub missed : ℕ
+  pub step : ℕ
+  pub next : ℕ
+  pub again : ℕ
+  pub missed_again : ℕ
+  pub none : ℕ
+  pub end : ℕ
+  pub over : ℕ
+  pub undoes : Lies code start (undo n) bound 0
+  pub bounded : Lies code bound page_test index last
+  pub looks : Lies code index first_row first none
+  pub tries : Lies code first (row_test stores n) hit missed
+  pub notes_it : Lies code hit notes end 0
+  pub undoes_it : Lies code missed (undo n) step 0
+  pub goes_on : Lies code step next_row next 0
+  pub tries_next : Lies code next (row_test stores n) again missed_again
+  pub notes_next : Lies code again [ Jumps ] over hit
+  pub undoes_next : Lies code missed_again (undo n) none 0
+  pub pops_it : Lies code none pops last 0
+
+-- what a routine for stores does before it gives up: `call` is the routine that calls the handler
+pub record AsksLies (code : List ℕ) (n start call last : ℕ) : Type 0 where
+  pub back : ℕ
+  pub end : ℕ
+  pub calls : Lies code start (asks n) back call
+  pub answered : Lies code back answers end last
+
+pub record HandlerLies (code : List ℕ) (first_write start : ℕ) : Type 0 where
+  pub saved_at : ℕ
+  pub called : ℕ
+  pub restored : ℕ
+  pub loaded : ℕ
+  pub end : ℕ
+  pub saves_all : Lies code start saves saved_at 0
+  pub calls_it : Lies code saved_at (calls_out first_write) called 0
+  pub returns_it : Lies code called comes_back restored 0
+  pub loads_all : Lies code restored loads loaded 0
+  pub tells_it : Lies code loaded tells end 0
+
+-- A whole routine. `first` is the routine that calls the handler, `out` the place where the code is left.
+pub record RoutineLies (code : List ℕ) (first out : ℕ) (stores : Bool) (n start second : ℕ) : Type 0 where
+  pub last : ℕ
+  pub gives : ℕ
+  pub end : ℕ
+  pub starts : FirstLies code stores n start second
+  pub goes_on : SecondLies code stores n second last
+  pub asks_it : cond stores (AsksLies code n last first gives) (last ≡ gives)
+  pub gives_it : Lies code gives gives_up end out

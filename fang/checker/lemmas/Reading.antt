@@ -1,0 +1,121 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the code has the bytes that the encoder writes for an instruction, the processor model finds that instruction.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembly_theory.specs.Follows use IsVersion3
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Insts use Fits, real
+from Rattle.checker.specs.Reading use Finds, Reads, SameBytes
+from Rattle.checker.types use Inst
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.parts.specs.Spells use Encodable, Wrote, bytes_of
+from Rattle.parts.specs.Table use Fit
+from Rattle.x64.specs.Needs use state
+from Rattle.x86_processor.specs.Instruction use Host
+from Rattle.x86_processor.specs.Lemmas.Execute use CanRun, is_special
+from Rattle.x86_processor.specs.Lemmas.Rows use Enables
+from RattleLemmas.Lists use overwrite
+from RattleLemmas.Proofs.Lists.Edits use get_or-set_other
+from X86.Syntax.Operand use Encoding
+from native.List use get_elem?, get_or, get_or-set_same, length, length-set, set
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes that were written
+
+-- A write leaves what is before it.
+early : (new xs : List ℕ) (at k : ℕ) → k < at → get_or (overwrite xs at new) k 0 ≡ get_or xs k 0
+early [] _ _ _ _ = refl
+early (x ∷ new) xs at k is_before =
+    early new (set xs at x) (suc at) k omega ∙ get_or-set_other xs at k x 0 omega
+
+pub written : (new xs : List ℕ) (at : ℕ)
+    → at + length new ≤ length xs
+    → (j : ℕ) → j < length new → get_or (overwrite xs at new) (at + j) 0 ≡ get_or new j 0
+written [] _ _ _ _ never = absurd (omega only never)
+written (x ∷ new) xs at _room zero _ =
+    let same : at + 0 ≡ at = omega in
+    rw same (early new (set xs at x) (suc at) at omega ∙ get_or-set_same xs at x 0 omega)
+written (x ∷ new) xs at _room (suc j) _is_in =
+    let same : at + suc j ≡ suc at + j = omega in
+    rw same (written new (set xs at x) (suc at) (omega (length-set xs at x)) j omega)
+
+pub element : (xs : List ℕ) (k x : ℕ) → get_elem? xs k ≡ some x → get_or xs k 0 ≡ x
+element [] _ _ is = absurd (cc is)
+element (_ ∷ _) zero _ is = cc is
+element (_ ∷ rest) (suc k) x is = element rest k x is
+
+pub one_more : {own code : List ℕ} {p k : ℕ}
+    → SameBytes own code p k
+    → get_or own k 0 ≡ get_or code (p + k) 0
+    → SameBytes own code p (k + 1)
+one_more {k} before here j _small =
+    let cases : (j < k) ⊎ (j ≡ k) = omega in
+    elim cases [ inl less ↦ before j less | inr last ↦ rw last here ]
+
+-- ## The instruction
+
+is_legacy : (i : Inst) → state (real i) ≡ Encoding.legacy
+is_legacy i = grind_qf
+
+pub can_run : (host : Host) → IsVersion3 host → (i : Inst) → CanRun host (real i)
+can_run host is_recent i =
+    (λ core. grind_qf only (host.has_baseline core, is_recent.has_features core),
+      subst⁻¹ (Enables host) (is_legacy i) tt)
+
+pub is_simple : (i : Inst) → is_special (real i) ≡ false
+is_simple i = grind_qf
+
+pub finds : (code : List ℕ) (p : ℕ) (i : Inst)
+    → Fit (real i)
+    → Encodable (real i)
+    → p + length (bytes_of (real i)) ≤ length code
+    → SameBytes (bytes_of (real i)) code p (length (bytes_of (real i)))
+    → Finds code p i (p + length (bytes_of (real i)))
+finds code p i fit numbered is_in same host image start is_recent has =
+    let own = bytes_of (real i) in
+    record {
+      bytes = own;
+      in_image = λ j small.
+          let place : start + p + j ≡ start + (p + j) = omega in
+          rw (same j small, place) (has.each (p + j) omega);
+      ends = (omega, omega has.is_low);
+      encodes = ((encodes (real i) fit numbered).0, record { fit = fit; real = numbered });
+      can_run = can_run host is_recent i;
+      is_simple = is_simple i;
+    }
+
+-- What the encoder says when it has written an instruction to the start of a buffer.
+abbrev pub Encoded : (old own : List ℕ) (count : ℕ) → X.Inst → Type 0
+Encoded old own count i =
+    Fit i × Encodable i × (length (bytes_of i) ≤ 15) × Wrote old 0 (bytes_of i) own count
+
+pub confirmed : {old own code : List ℕ} {p count : ℕ} {it : X.Inst} (i : Inst)
+    → it ≡ real i
+    → Fits i
+    → 15 ≤ length old
+    → Encoded old own count it
+    → 0 < count
+    → p + count ≤ length code
+    → SameBytes own code p count
+    → Reads code p i (p + count)
+confirmed {old} {own} {code} {p} {count} i is fits room encoded goes_on is_in same =
+    let (fit, numbered, short, wrote) = subst (Encoded old own count) is encoded in
+    let bytes = bytes_of (real i) in
+    let ends : count ≡ length bytes = omega wrote.ends in
+    record {
+      finds = rw ends
+          (finds code p i fit numbered omega λ j is_low.
+            let there : get_or own j 0 ≡ get_or bytes j 0 =
+              rw wrote.holds
+                (ap (λ k. get_or (overwrite old 0 bytes) k 0) omega ∙ written bytes old 0 omega j is_low) in
+            sym there ∙ same j omega);
+      fits = fits;
+      goes_on = omega goes_on;
+      is_in = is_in;
+    }

@@ -1,0 +1,393 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine code reads memory. First the case in which the number that lies there is known, as for the words of the
+-- state block; then a load of the program, where both sides get the same number, and the table a new node for it.
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.checker.specs.Guest use is_here, regs_ok
+from Rattle.checker.specs.Host use is_known
+from Rattle.checker.specs.Insts use mem
+from Rattle.checker.specs.Known use Anything, At, From, Held, Inside, Kept, Known, Leads, Opens
+from Rattle.checker.specs.Lemmas.Access use Checked, may_read
+from Rattle.checker.specs.Lemmas.Accesses use count_of, may_load
+from Rattle.checker.specs.Lemmas.Guest use not_past, regs_after as regs_behind
+from Rattle.checker.specs.Lemmas.GuestAlu use already, grows_twice
+from Rattle.checker.specs.Lemmas.Host use known_is, reg_in, reg_is, regs_after, tells_same, written
+from Rattle.checker.specs.Lemmas.Known use found, held_later, held_state, own
+from Rattle.checker.specs.Lemmas.MemoryAims use Aimed, aimed
+from Rattle.checker.specs.Lemmas.MemoryForms use is_move, lands, load_fine, load_taken
+from Rattle.checker.specs.Lemmas.Moves use got, load_step, tenth_stays
+from Rattle.checker.specs.Lemmas.Opens use goes_on
+from Rattle.checker.specs.Lemmas.Runs use one
+from Rattle.checker.specs.Lemmas.Sides use
+    follows_later, guest_in_later, holds_later, host_in_later, set_guest_in, set_host_in
+from Rattle.checker.specs.Lemmas.Terms use both, chosen, same_value_is
+from Rattle.checker.specs.Lemmas.TermsRight use promises
+from Rattle.checker.specs.Lemmas.Trace use one_more
+from Rattle.checker.specs.Memory use aim, is_load, load, load_of, loaded_at, loads_next, takes, went
+from Rattle.checker.specs.Promises use In
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Sides use FlagsIn, HostIn, Tells, guest_reg, host_reg, set_guest
+from Rattle.checker.specs.Terms use add, conj, disj, k, plus, sub, var, xor
+from Rattle.checker.specs.Walk use Job, Right, Run, Tree, Walk
+from Rattle.checker.specs.Worth use Far, Gives, Grows, number
+from Rattle.checker.types use
+    Add, And, Arith, Cmp, Eight, Flags, Four, GuestSide, HostSide, Inst, Lost, One, Or, Size, Sub, Table, Two, Value,
+    Xor, memory-Load as Load
+from Rattle.vm.specs.Spec use addr, decode, fetch, reg, sext, step, width
+use Rattle.vm.types as vm
+from Rattle.vm.types use Running, State
+use Rattle.x64.specs.Flags as F
+from Rattle.x64.specs.State use Core, address
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Memory use load_bytes, update
+from RattleLemmas.Proofs.Memory use load_bytes-lt, update_other
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb
+from native.List use get_or-set-ne, length, length-set, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What a form that reads does to the table
+
+-- the value that the register gets, if the number in memory is worth b
+abbrev value_of : Option Arith → (wide : Bool) → (a b : Value) → Table → Table × Value
+value_of none wide a b t = (t, b)
+value_of (some Add) wide a b t = add t wide a b
+value_of (some Or) wide a b t = disj t wide a b
+value_of (some And) wide a b t = conj t wide a b
+value_of (some Sub) wide a b t = sub t wide a b
+value_of (some Xor) wide a b t = xor t wide a b
+value_of (some Cmp) wide a b t = (t, b)
+
+takes_is : (op : Option Arith) (wide : Bool) (d : ℕ) (b : Value) (t : Table) (h : HostSide)
+    → op ≢ some Cmp
+    → takes op wide d b t h
+      ≡ ((value_of op wide (host_reg h d) b t).0, written (is_move op) h d (value_of op wide (host_reg h d) b t).1)
+takes_is none wide d b t h other = refl
+takes_is (some Add) wide d b t h other = refl
+takes_is (some Or) wide d b t h other = refl
+takes_is (some And) wide d b t h other = refl
+takes_is (some Sub) wide d b t h other = refl
+takes_is (some Xor) wide d b t h other = refl
+takes_is (some Cmp) wide d b t h other = absurd (other refl)
+
+value_right : (far : Far) (op : Option Arith) (wide : Bool) (t : Table) (a b : Value)
+    → op ≢ some Cmp
+    → In a t
+    → In b t
+    → Gives far t (value_of op wide a b t) (λ worth. lands op wide (number worth a) (number worth b))
+value_right far none wide t a b other a_in b_in = already t b (λ worth. number worth b) b_in (λ _ _. refl)
+value_right far (some Add) wide t a b other a_in b_in = (promises far).add_right wide t a b a_in b_in
+value_right far (some Or) wide t a b other a_in b_in = (promises far).or_right wide t a b a_in b_in
+value_right far (some And) wide t a b other a_in b_in = (promises far).and_right wide t a b a_in b_in
+value_right far (some Sub) wide t a b other a_in b_in = (promises far).sub_right wide t a b a_in b_in
+value_right far (some Xor) wide t a b other a_in b_in = (promises far).xor_right wide t a b a_in b_in
+value_right far (some Cmp) wide t a b other a_in b_in = absurd (other refl)
+
+still : (kept : Bool) (worth gpr then : ℕ → ℕ) (f g : F.Flags) (flags : Flags)
+    → (kept ≡ true → f ≡ g)
+    → then 5 ≡ gpr 5
+    → Tells worth gpr g flags
+    → Tells worth then f (cond kept flags Lost)
+still true worth gpr then f g flags same meter it = tells_same worth gpr then f g flags (same refl) meter it
+still false worth gpr then f g flags same meter it = tt
+
+written_in : (kept : Bool) (table : Table) (h : HostSide) (d : ℕ) (v : Value)
+    → In v table
+    → HostIn table h
+    → HostIn table (written kept h d v)
+written_in kept table h d v v_in ins =
+    let it = set_host_in table h d v v_in ins in
+    record {
+      sixteen = it.sixteen;
+      regs_in = it.regs_in;
+      flags_in = by kept;
+      divisor_in = it.divisor_in;
+      fifteen = it.fifteen;
+      slots_in = it.slots_in;
+      four = it.four;
+      pushed_in = it.pushed_in }
+  where
+    by : (b : Bool) → FlagsIn (cond b h.flags Lost) table
+    by true = ins.flags_in
+    by false = tt
+
+-- ## A number that is known
+
+mod _ {job : Job} {tree : Tree} {p q : ℕ} {i : Inst} (l : Load) (t : Table) (h : HostSide) (g : GuestSide) (b : Value)
+    (reads : Reads (text_in job).code p i q) (is_load : load_of i ≡ some l) (known_to : is_known l.to ≡ true) (b_in : In b t)
+    where
+
+  abbrev u : Table × HostSide
+  u = takes l.op l.wide l.to b t h
+
+  abbrev r : Table × Value
+  r = value_of l.op l.wide (host_reg h l.to) b t
+
+  -- What the checker itself keeps up.
+  pub read_inside : Inside t h g → Grows t u.0 × Inside u.0 u.1 g
+  read_inside kept =
+      let other = (load_fine i l is_load reads.fits).0 in
+      let a_in = reg_in kept.host_in l.to known_to in
+      let gives = value_right Anything l.op l.wide t (host_reg h l.to) b other a_in b_in in
+      let it = gives.1 h.fresh kept.worth kept.good in
+      subst (λ x. Grows t x.0 × Inside x.0 x.1 g) (sym (takes_is l.op l.wide l.to b t h other)) (gives.0, record {
+        worth = it.new;
+        good = it.good;
+        host_in = written_in (is_move l.op) r.0 h l.to r.1 it.is_in (host_in_later t r.0 h gives.0 kept.host_in);
+        guest_in = guest_in_later t r.0 g gives.0 kept.guest_in;
+        tenth = kept.tenth })
+
+  mod _ (run : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+      (known : Known job run tree ((text_in job).at + p) t h g place worth early units sp s core cpu)
+      (opens : (o : ℕ) → o < count_of l.size → run.map.readable (address core.gpr (mem l.from) + o) ≡ true)
+      (is : load_bytes cpu.bytes (count_of l.size) (address core.gpr (mem l.from)) ≡ number worth b)
+      (then : From job tree ((text_in job).at + q) u.0 u.1 g) where
+
+    -- i reads what b stands for.
+    pub read_on : Right job run place cpu
+    read_on =
+        let other = (load_fine i l is_load reads.fits).0 in
+        let rights = permissions run.image (plain run.map.readable run.map.writable) in
+        let next = run.map.start + ((text_in job).at + q) in
+        let d = l.to in
+        let there = address core.gpr (mem l.from) in
+        let same_bytes : cpu.bytes ≡ core.mem = fun_ext known.shown.bytes in
+        let taken = load_taken next (record core { perm = rights })
+            (λ a. subst (λ m. m a < 256) same_bytes (known.held.small a)) i l is_load in
+        let where_d = known_is d known_to in
+        let old_is : core.gpr d ≡ number worth (host_reg h d) = reg_is known.holds d known_to in
+        let one_step = taken (may_load run.image run.map.readable run.map.writable (count_of l.size) there opens)
+            (subst (λ n. n < 2 ^ 64) (sym old_is) omega) in
+        one run.map.readable run.map.writable (found run own reads) known.shown one_step.writes λ after shown.
+          let far : Far = Checked place known.held.stays.world.is_open run.start.mem in
+          let gives = value_right far l.op l.wide t (host_reg h d) b other (reg_in known.host_in d known_to) b_in in
+          let it = gives.1 h.fresh worth known.held.good in
+          let v = lands l.op l.wide (core.gpr d) (load_bytes core.mem (count_of l.size) there) in
+          let v_is : number it.new r.1 ≡ v =
+              it.is
+              ∙ ap₂ (lands l.op l.wide) (sym old_is)
+                  (sym is ∙ ap (λ m. load_bytes m (count_of l.size) there) same_bytes) in
+          let later = holds_later units t h worth it.new core.gpr core.flags it.same known.host_in known.holds in
+          let meter = update_other core.gpr d v 5 (λ e. where_d.2 (sym e)) in
+          let bytes : cpu.bytes ≡ after.bytes = same_bytes ∙ sym (fun_ext shown.bytes) in
+          let onward : From job tree ((text_in job).at + q) r.0 (written (is_move l.op) h d r.1) g =
+              subst (λ x. From job tree ((text_in job).at + q) x.0 x.1 g) (takes_is l.op l.wide d b t h other) then in
+          onward.goes run (record {
+            shown = shown;
+            held = subst (λ m. Held job run place r.0 (written (is_move l.op) h d r.1) it.new sp s m) bytes
+              (held_later t r.0 h (written (is_move l.op) h d r.1) it.new known.held known.host_in it.same refl refl
+                refl it.good);
+            host_in = written_in (is_move l.op) r.0 h d r.1 it.is_in (host_in_later t r.0 h gives.0 known.host_in);
+            guest_in = guest_in_later t r.0 g gives.0 known.guest_in;
+            holds = record {
+              regs = regs_after h it.new core.gpr d v r.1 known.host_in.sixteen where_d.0 v_is later.regs;
+              flags =
+                still (is_move l.op) it.new core.gpr (update core.gpr d v) one_step.flags core.flags h.flags
+                  one_step.same meter later.flags;
+              divisor = later.divisor;
+              meter = ap (λ m. (m + h.paid) % 2 ^ 32) meter ∙ later.meter };
+            follows = follows_later early t g worth it.new s it.same known.guest_in known.follows;
+            stack_is =
+              ap (λ a. a + 8 * h.pushes) (update_other core.gpr d v 4 (λ e. where_d.1 (sym e))) ∙ known.stack_is;
+            block_is = update_other core.gpr d v 7 (λ e. where_d.3 (sym e)) ∙ known.block_is;
+            reached = known.reached;
+            meter = known.meter;
+            bound = known.bound;
+            tested = known.tested;
+            later = known.later })
+
+-- ## A load of the program
+
+pub some_bytes : (size : Size) → 0 < count_of size
+some_bytes One = omega
+some_bytes Two = omega
+some_bytes Four = omega
+some_bytes Eight = omega
+
+fits_word : (size : Size) (x : ℕ) → x < 256 ^ count_of size → x < 2 ^ 64
+fits_word One x less = omega less
+fits_word Two x less = omega less
+fits_word Four x less = omega less
+fits_word Eight x less = omega less
+
+is_a_load : (kind : vm.Kind) → is_load kind ≡ true → kind ≡ vm.Load
+is_a_load vm.Load _ = refl
+is_a_load _ never = absurd (grind never)
+
+-- what `loads_next` says of the instruction
+record Loads (v3 : Bool) (prog : List ℕ) (g : GuestSide) (a : Value) (n : ℕ) : Type 0 where
+  pub here : ltb (8 * g.pc) (length prog) ≡ true
+  pub dst_in : (fetch prog g.pc).dst < 10
+  pub src_in : (fetch prog g.pc).src < 11
+  pub kind : decode v3 (fetch prog g.pc).opc ≡ vm.Load
+  pub wide : width (fetch prog g.pc).opc ≡ n
+  pub at_is : plus (guest_reg g (fetch prog g.pc).src) (sext 16 (fetch prog g.pc).off) ≡ a
+
+loads_there : (v3 : Bool) (prog : List ℕ) (g : GuestSide) (a : Value) (n : ℕ)
+    → loads_next v3 prog g a n ≡ true
+    → Loads v3 prog g a n
+loads_there v3 prog g a n is =
+    let x = fetch prog g.pc in
+    let one = both (is_here prog g) _ is in
+    let two = both (regs_ok x) _ one.1 in
+    let three = both (is_load (decode v3 x.opc)) _ two.1 in
+    let four = both (eqb (width x.opc) n) _ three.1 in
+    let regs = both (leb x.dst 9) (leb x.src 10) two.0 in
+    record {
+      here = (both (ltb (8 * g.pc) (length prog)) (ltb g.ran (2 ^ 32)) one.0).0;
+      dst_in = omega ((leb-eq-true_iff x.dst 9).0 regs.0);
+      src_in = omega ((leb-eq-true_iff x.src 10).0 regs.1);
+      kind = is_a_load (decode v3 x.opc) three.0;
+      wide = (eqb-eq-true_iff (width x.opc) n).0 four.0;
+      at_is = same_value_is (plus (guest_reg g x.src) (sext 16 x.off)) a four.1 }
+
+mod _ {job : Job} (t : Table) (h : HostSide) (g : GuestSide) (size : Size) (a : Value)
+    (next : loads_next (program_in job).v3 (program_in job).bytes g a (count_of size) ≡ true) where
+
+  abbrev more : Table
+  more = (var t (count_of size)).0
+
+  abbrev v : Value
+  v = (var t (count_of size)).1
+
+  abbrev behind : GuestSide
+  behind = went (set_guest g (fetch (program_in job).bytes g.pc).dst v)
+
+  pub var_inside : Inside t h g → Grows t more × In v more × Inside more h behind
+  var_inside kept =
+      let x = loads_there (program_in job).v3 (program_in job).bytes g a (count_of size) next in
+      let gives = (promises Anything).var_right t (count_of size) in
+      let it = gives.1 h.fresh kept.worth 0 kept.good omega in
+      let ins = set_guest_in more g (fetch (program_in job).bytes g.pc).dst v it.is_in
+          (guest_in_later t more g gives.0 kept.guest_in) in
+      (gives.0, it.is_in, record {
+        worth = it.new;
+        good = it.good;
+        host_in = host_in_later t more h gives.0 kept.host_in;
+        guest_in = record { eleven = ins.eleven; regs_in = ins.regs_in };
+        tenth =
+          get_or-set-ne g.regs (fetch (program_in job).bytes g.pc).dst 10 v (k 0) (λ e. omega (e, x.dst_in)) ∙ kept.tenth })
+
+  -- The program loads the number that lies at the address a, and that the processor finds at `there`.
+  pub loads_on : {tree : Tree} {p : ℕ} (run : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State}
+      {core : Core} {cpu : Cpu Real} (there : ℕ)
+      (known : Known job run tree p t h g place worth early units sp s core cpu)
+      → Aimed place known.held.stays.world.is_open s.mem false (count_of size) (number worth a) there
+      → (new : ℕ → ℕ) × (u : State)
+        × Known job run tree p more h behind place new early units sp u core cpu
+        × (load_bytes cpu.bytes (count_of size) there ≡ number new v)
+  loads_on run {place} {worth} {early} {units} {sp} {s} {core} {cpu} there known aims =
+      let prog = (program_in job) in
+      let x = fetch prog.bytes g.pc in
+      let tests = loads_there prog.v3 prog.bytes g a (count_of size) next in
+      let y = load_bytes cpu.bytes (count_of size) there in
+      let far : Far = Checked place known.held.stays.world.is_open run.start.mem in
+      let gives = (promises far).var_right t (count_of size) in
+      let it = gives.1 h.fresh worth y known.held.good
+          (fits_word size y (load_bytes-lt cpu.bytes known.held.small (count_of size) there)) in
+      let x_is : fetch prog.bytes s.pc ≡ x = ap (fetch prog.bytes) known.follows.place in
+      let at_is : addr (reg s x.src) x.off ≡ aims.first + aims.o =
+          omega (known.follows.regs x.src tests.src_in, ap (number worth) tests.at_is, aims.a_is) in
+      let past = not_past prog.bytes g s known.follows.place tests.here in
+      let step_is : (big : ℕ) → s.used < big
+          → step prog.v3 prog.bytes prog.text prog.funcs prog.sys big s ≡ Running (got s x.dst y) =
+          λ big room.
+            load_step big s known.held.stays.world aims.checked aims.o (count_of size) aims.inside (some_bytes size)
+              (ap (λ (i : vm.Insn). decode prog.v3 i.opc) x_is ∙ tests.kind)
+              (ap (λ (i : vm.Insn). width i.opc) x_is ∙ tests.wide)
+              (ap (λ (i : vm.Insn). addr (reg s i.src) i.off) x_is ∙ at_is) ((leb-eq-false_iff big s.used).1 room) past
+            ∙ ap₂ (λ (i : vm.Insn) z. Running (got s i.dst (load_bytes cpu.bytes (count_of size) z))) x_is
+                (sym aims.there_is) in
+      let ins = set_guest_in more g x.dst v it.is_in (guest_in_later t more g gives.0 known.guest_in) in
+      let then = follows_later early t g worth it.new s it.same known.guest_in known.follows in
+      (it.new, got s x.dst y, record {
+        shown = known.shown;
+        held =
+          held_state (set s.regs x.dst y) (suc s.pc) (suc s.used) (tenth_stays s x.dst y tests.dst_in)
+            (held_later t more h h it.new known.held known.host_in it.same refl refl refl it.good);
+        host_in = host_in_later t more h gives.0 known.host_in;
+        guest_in = record { eleven = ins.eleven; regs_in = ins.regs_in };
+        holds = holds_later units t h worth it.new core.gpr core.flags it.same known.host_in known.holds;
+        follows = record {
+          all = length-set s.regs x.dst y ∙ known.follows.all;
+          regs =
+            regs_behind g it.new s x.dst y v known.follows.all known.guest_in.eleven (omega tests.dst_in) it.is
+              then.regs;
+          place = ap suc known.follows.place;
+          used = omega (known.follows.used) };
+        stack_is = known.stack_is;
+        block_is = known.block_is;
+        reached = one_more known.reached (record { runs = step_is; counts = refl });
+        meter = known.meter;
+        bound = known.bound;
+        tested = known.tested;
+        later = known.later }, sym it.is)
+
+-- what `load` tests, and the state behind it
+loaded_is : (job : Job) (l : Load) (w new : Walk) (o : Option Value)
+    → loaded_at job l w o ≡ some new
+    → (a : Value) × (o ≡ some a) × (is_known l.to ≡ true)
+      × (loads_next (program_in job).v3 (program_in job).bytes w.g a (count_of l.size) ≡ true)
+      × (record {
+          table = (takes l.op l.wide l.to (var w.table (count_of l.size)).1 (var w.table (count_of l.size)).0 w.h).0;
+          h = (takes l.op l.wide l.to (var w.table (count_of l.size)).1 (var w.table (count_of l.size)).0 w.h).1;
+          g = went (set_guest w.g (fetch (program_in job).bytes w.g.pc).dst (var w.table (count_of l.size)).1);
+          waiting = w.waiting } ≡ new)
+loaded_is job l w new none is = absurd (grind is)
+loaded_is job l w new (some a) is =
+    let it = chosen (is_known l.to && loads_next (program_in job).v3 (program_in job).bytes w.g a (count_of l.size)) _ new is in
+    let tests = both (is_known l.to) (loads_next (program_in job).v3 (program_in job).bytes w.g a (count_of l.size)) it.0 in
+    (a, refl, tests.0, tests.1, it.1)
+
+mod _ {job : Job} {tree : Tree} {p q : ℕ} {i : Inst} (l : Load) (t : Table) (h : HostSide) (g : GuestSide) (a : Value)
+    (reads : Reads (text_in job).code p i q) (is_load : load_of i ≡ some l) (known_to : is_known l.to ≡ true)
+    (aims : aim t h l.from (count_of l.size) false ≡ some a)
+    (next : loads_next (program_in job).v3 (program_in job).bytes g a (count_of l.size) ≡ true)
+    (in_more : In (var t (count_of l.size)).1 (var t (count_of l.size)).0)
+    (then : From job tree ((text_in job).at + q)
+      (takes l.op l.wide l.to (var t (count_of l.size)).1 (var t (count_of l.size)).0 h).0
+      (takes l.op l.wide l.to (var t (count_of l.size)).1 (var t (count_of l.size)).0 h).1
+      (went (set_guest g (fetch (program_in job).bytes g.pc).dst (var t (count_of l.size)).1))) where
+
+  load_on : (run : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+      → Known job run tree ((text_in job).at + p) t h g place worth early units sp s core cpu
+      → Right job run place cpu
+  load_on run {core} known =
+      let n = count_of l.size in
+      let some_n = some_bytes l.size in
+      let there = address core.gpr (mem l.from) in
+      let small = (load_fine i l is_load reads.fits).1 in
+      let aimed_at = aimed known.held n false some_n known.holds known.host_in l.from small a aims in
+      let now = loads_on t h g l.size a next run there known aimed_at in
+      let opens : (o : ℕ) → o < n → run.map.readable (there + o) ≡ true =
+          λ o o_in.
+          ap (λ y. run.map.readable (y + o)) aimed_at.there_is
+          ∙ (may_read known.held.stays.world aimed_at.checked aimed_at.o n aimed_at.inside some_n o o_in).0 in
+      read_on l (var t n).0 h (went (set_guest g (fetch (program_in job).bytes g.pc).dst (var t n).1)) (var t n).1 reads
+        is_load known_to in_more run now.2 opens now.3 then
+
+pub load_leads : {job : Job} {tree : Tree} (p q : ℕ) (i : Inst) (l : Load) (old new : Walk)
+    → Reads (text_in job).code p i q
+    → load_of i ≡ some l
+    → load job l old ≡ some new
+    → Leads job tree p old q new
+load_leads {job} {tree} p q i l old new reads is_load is kept =
+    let n = count_of l.size in
+    let it = loaded_is job l old new (aim old.table old.h l.from n false) is in
+    let one = var_inside {job = job} old.table old.h old.g l.size it.0 it.3 kept in
+    let more = (var old.table n).0 in
+    let v = (var old.table n).1 in
+    let g = went (set_guest old.g (fetch (program_in job).bytes old.g.pc).dst v) in
+    let two = read_inside {job = job} {tree = tree} l more old.h g v reads is_load it.2 one.1 one.2 in
+    subst (λ w. Kept w × Opens job tree old w (At job tree q w) (At job tree p old)) it.4
+      (two.1,
+        goes_on old _ (grows_twice old.table more (takes l.op l.wide l.to v more old.h).0 one.0 two.0) refl λ then.
+          record { goes = load_on l old.table old.h old.g it.0 reads is_load it.2 it.1 it.3 one.1 then })

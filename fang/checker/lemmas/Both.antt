@@ -1,0 +1,117 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two sides together: `host_goes` lifts any instruction of the machine code to the processor and `guest_goes` any
+-- instruction of the program to the specification, from what `HostRight` and `GuestRight` promise.
+
+from Prim.Native.Nat use ℕ
+from Rattle.checker.specs.Claims use GuestRight, HostRight, StateKept
+from Rattle.checker.specs.Insts use Fits, real
+from Rattle.checker.specs.Lemmas.Sides use follows_later, guest_in_later, holds_later, host_in_later
+from Rattle.checker.specs.Sides use AllBytes, Follows, GuestIn, Holds, HostIn
+from Rattle.checker.specs.Worth use Far, Good
+from Rattle.checker.types use Divisor, GuestSide, HostSide, Inst, Table
+from Rattle.vm.specs.Spec use step
+from Rattle.vm.types use Func, Region, Running, State
+from Rattle.x64.specs.State use Core
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Host, MayRun, Registers, Step
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, executes
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, Image, plain
+from native.Bool use leb
+from std.Bool use Bool, false
+from std.List use List
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- Everything that is known between two steps: `core` is the processor, s the specification, and `worth` the numbers
+-- of this run.
+pub record Known (far : Far) (units early fresh : ℕ) (table : Table) (h : HostSide) (g : GuestSide)
+    (worth : ℕ → ℕ) (core : Core) (s : State) : Type 0 where
+  pub good : Good far fresh table.nodes worth
+  pub host_in : HostIn table h
+  pub guest_in : GuestIn table g
+  pub holds : Holds units h worth core.gpr core.flags
+  pub follows : Follows early g worth s
+
+-- what the processor is after a step
+pub record Moved (far : Far) (units early fresh : ℕ) (table : Table) (h : HostSide) (g : GuestSide) (before : Core)
+    (s : State) (host : Host) (next : ℕ) (cpu : Cpu Registers) : Type 0 where
+  pub worth : ℕ → ℕ
+  pub core : Core
+  pub shown : Shows host view core next cpu
+  pub known : Known far units early fresh table h g worth core s
+  pub mem_kept : core.mem ≡ before.mem
+
+-- One instruction of the machine code: the processor may run it, and whatever comes out is known again.
+pub host_goes : {far : Far} {units early fresh : ℕ} {table : Table} {h : HostSide} {g : GuestSide} {worth : ℕ → ℕ}
+    {core : Core} {s : State} {host : Host} {image : Image} {place next : ℕ} {cpu : Cpu Registers}
+    (readable writable : ℕ → Bool) (i : Inst) (does : Table → HostSide → Option (Table × HostSide))
+    (r : Table × HostSide)
+    → HostRight far i does
+    → Fits i
+    → does table h ≡ some r
+    → HasInst host image place (real i) next
+    → Shows host view core place cpu
+    → Known far units early fresh table h g worth core s
+    → MayRun host image (plain readable writable) cpu
+      × ((new : Cpu Registers)
+          → Step host image (plain readable writable) cpu new
+          → Moved far units early fresh r.0 r.1 g core s host next new)
+host_goes {far} {units} {early} {fresh} {table} {h} {g} {worth} {core} {s} {image} {next} readable writable i does r
+  right fits is code shown known =
+    let account = right fits table h r known.host_in is in
+    let it = account.2 fresh worth known.good in
+    let now = it.steps units next (record core { perm = permissions image (plain readable writable) }) known.holds in
+    let run = executes (plain readable writable) code shown tt now.runs in
+    (run.0, λ new step. record {
+      worth = it.new;
+      core = now.after;
+      shown = run.1 new step;
+      known = record {
+        good = it.good;
+        host_in = it.is_in;
+        guest_in = guest_in_later table r.0 g account.0 known.guest_in;
+        holds = now.holds;
+        follows = follows_later early table g worth it.new s it.same known.guest_in known.follows };
+      mem_kept = now.kept.mem })
+
+-- what the specification is after a step
+pub record Gone (far : Far) (units early fresh : ℕ) (table : Table) (h : HostSide) (g : GuestSide) (core : Core)
+    (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (before : State) : Type 0
+  where
+  pub worth : ℕ → ℕ
+  pub after : State
+  pub runs : step v3 prog text funcs sys budget before ≡ Running after
+  pub known : Known far units early fresh table h g worth core after
+  pub kept : StateKept before after
+
+-- One instruction of the program: the specification goes on, and everything is known again.
+pub guest_goes : {far : Far} {Mem : List Region → Type 0} {units early fresh : ℕ} {table : Table} {h : HostSide}
+    {g : GuestSide} {worth : ℕ → ℕ} {core : Core} {s : State}
+    (does : (v3 : Bool) → (prog : List ℕ) → Divisor → Table → GuestSide → Option (Table × GuestSide))
+    (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (r : Table × GuestSide)
+    → GuestRight far Mem does
+    → AllBytes prog
+    → does v3 prog h.divisor table g ≡ some r
+    → Mem s.mem
+    → leb budget s.used ≡ false
+    → Known far units early fresh table h g worth core s
+    → Gone far units early fresh r.0 h r.1 core v3 prog text funcs sys budget s
+guest_goes {units} {early} {fresh} {table} {h} {g} {worth} {core} {s} does v3 prog text funcs sys budget r right bytes
+  is mem_is room known =
+    let it = right v3 prog h.divisor table g r bytes known.guest_in is fresh worth known.good in
+    let now = it.steps text funcs sys budget early s mem_is known.holds.divisor known.follows room in
+    record {
+      worth = it.new;
+      after = now.after;
+      runs = now.runs;
+      known = record {
+        good = it.good;
+        host_in = host_in_later table r.0 h it.grows known.host_in;
+        guest_in = it.is_in;
+        holds = holds_later units table h worth it.new core.gpr core.flags it.same known.host_in known.holds;
+        follows = now.follows };
+      kept = now.kept }

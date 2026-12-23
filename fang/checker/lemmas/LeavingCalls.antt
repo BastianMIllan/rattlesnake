@@ -1,0 +1,516 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the fixed routines have in common: the call of a handler with C's calling convention, and that nothing in
+-- `World` and `Stays` changes when they write into the state block and below the frames.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Leaving use
+    Noted, Room, Sees, Stands, aligns, alike, all_apart, all_own, calls_register, copies, fits, jumps_near, none_in,
+    nothing, pops_at, pushes_at, sets, slot, stored, stored_at, stored_other, stored_range
+from Rattle.checker.specs.Lemmas.Rows use same_first, same_guess
+from Rattle.checker.specs.Lemmas.Staying use Listed, same_way
+from Rattle.checker.specs.Around use Saved
+from Rattle.checker.specs.Run use InPlace, Returned, Run, Saves, Setting, instruction, rust_stack
+from Rattle.checker.specs.Shared use
+    Want, asks_handler, comes_back, ended_code, entry_code, fail_code, finish_rest, first_code, note_kind, slow_rest,
+    sysr_code, way_code
+from Rattle.checker.specs.Theorem use
+    Goes, Map, Program, Stays, Tables, Text, World, arrived, asks, cell, gpr, half, rip, steps, word
+from Rattle.checker.types use Pop
+from Rattle.vm.specs.Spec use index
+from Rattle.vm.types use Region, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Memory use load_bytes, store_bytes, update
+from RattleLemmas.Proofs.Memory use
+    load_bytes-store_bytes, load_bytes-store_bytes_apart, load_bytes_alike, store_bytes-lt, store_bytes_outside
+from native.Bool use eqb, leb, ltb, of_all_below
+from native.List use get_or, get_or-eq_default, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Threads
+
+-- A thread that comes, without any handler, to a place from where a run leads to the goal
+abbrev pub Way : (e : Setting) (goal : (ℕ → ℕ) → Cpu Real → Type 0) (place : ℕ → ℕ) (cpu : Cpu Real) → Type 0
+Way e goal place cpu =
+    Goes e.host e.image (plain e.map.readable e.map.writable) 0 (λ _ _. ⊥) (λ _ _ _ _. ⊥)
+      (λ there now. Run e goal there now) place
+      cpu
+
+-- It is a run itself.
+pub runs : {e : Setting} {goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ} {cpu : Cpu Real}
+    → Way e goal place cpu
+    → Run e goal place cpu
+runs (arrived run) = run
+runs (steps may later) = instruction may λ after step. runs (later after step)
+runs (asks _ never _) = absurd never
+
+-- two memories with the same bytes are the same
+pub same_bytes : {b c : ℕ → ℕ} → ((a : ℕ) → b a ≡ c a) → b ≡ c
+same_bytes same = λ i a. same a i
+
+-- ## The rights
+
+pub room_of : (e : Setting) {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ}
+    → InPlace e
+    → World e.program e.map e.text place mem bytes
+    → Room e.map
+room_of e loaded w = record {
+    above = w.above;
+    block_open = λ a low high. w.block_open a low (omega high);
+    own_open = λ a noted. elim noted [
+      | inl front ↦ loaded.front_open a front.0 (omega (front.1, w.above))
+      | inr words ↦ loaded.words_open a (omega (words.0, w.above)) (omega (words.1, w.above)) ];
+    stack_open = w.stack_open;
+    caller_open = λ i i_in. ((loaded.way_back i i_in).0, (loaded.way_back i i_in).2);
+    aside = elim w.aside [
+      | inl below ↦ inl (gap (ltb (e.map.block - 55488) (e.map.top + 8)) refl below)
+      | inr over ↦ inr (omega over) ] }
+  where
+    -- the return address is closed, the front of the state block is open
+    gap : (touch : Bool)
+        → ltb (e.map.block - 55488) (e.map.top + 8) ≡ touch
+        → e.map.top ≤ e.map.block - 55488
+        → e.map.top + 8 ≤ e.map.block - 55488
+    gap false is _ = grind_qf (is)
+    gap true is below =
+        let near : e.map.block - 55488 < e.map.top + 8 = grind_qf (is) in
+        let i = e.map.block - 55488 - e.map.top in
+        let there : e.map.top + i ≡ e.map.block - 55488 = omega (below) in
+        let closed = (loaded.way_back i (omega (near, below))).1 in
+        let front_open = loaded.front_open (e.map.block - 55488) omega omega in
+        absurd (grind_qf (there, closed, front_open))
+
+-- ## The call of a handler
+
+-- the registers that the call itself changes, and those that a function keeps
+abbrev pub is_used : ℕ → ℕ
+is_used n = get_or [ 1, 0, 0, 0, 1, 1 ] n 0
+
+abbrev pub is_kept : ℕ → ℕ
+is_kept n = get_or [ 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 ] n 0
+
+pub kept_few : (n : ℕ) → is_kept n ≡ 1 → n < 16
+kept_few n kept = by (ltb n 16) refl
+  where
+    by : (few : Bool) → ltb n 16 ≡ few → n < 16
+    by true few = grind_qf (few)
+    by false many =
+        let large : 16 ≤ n = grind_qf (many) in
+        let none : is_kept n ≡ 0 = get_or-eq_default [ 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 ] 0 large in
+        absurd (omega (none, kept))
+
+-- but for rbp they are rbx and r12 to r15
+pub kept_is : (n : ℕ) → is_kept n ≡ 1 → n ≢ 5 → ((n ≡ 3) ⊎ ((12 ≤ n) × (n < 16))) × (is_used n ≡ 0)
+kept_is n kept not_5 =
+    let it =
+      of_all_below 16
+        (λ n. not (eqb (is_kept n) 1) || eqb n 5 || ((eqb n 3 || leb 12 n) && eqb (is_used n) 0)) refl n
+          (kept_few n kept) in
+    let few = kept_few n kept in
+    grind_qf (it, few, kept, not_5)
+
+-- In front of the first instruction of a handler. The thread had registers f and bytes b in front of the call, and the
+-- handler finds the same but for rax, rbp and rsp, and at most 31 bytes below the stack. The stack is aligned as C
+-- wants it.
+pub record Entered (address next : ℕ) (f b : ℕ → ℕ) (cpu : Cpu Real) : Type 0 where
+  pub here : rip cpu ≡ address
+  pub same : (n : ℕ) → n < 16 → is_used n ≡ 0 → gpr cpu n ≡ f n
+  pub stack : (gpr cpu 4 + 16 ≤ f 4) × (f 4 ≤ gpr cpu 4 + 31) × (gpr cpu 4 % 16 ≡ 8)
+  pub bytes : (a : ℕ) → (a < gpr cpu 4) ⊎ (f 4 ≤ a) → cpu.bytes a ≡ b a
+  pub small : (a : ℕ) → cpu.bytes a < 256
+  -- for the way back: the address of the return, and above it rdi, at the place that rbp has
+  pub way : word cpu.bytes (gpr cpu 4) ≡ next
+  pub base : gpr cpu 5 ≡ f 4 - 8
+  pub pushed : word cpu.bytes (f 4 - 8) ≡ f 7
+
+-- behind the call rsp and rdi are as in front of it
+abbrev pub again : (f g : ℕ → ℕ) → ℕ → ℕ
+again f g = update (update g 4 (f 4)) 7 (f 7)
+
+-- where the return address of the handler lies
+abbrev called_end : (f : ℕ → ℕ) → ℕ
+called_end f = f 4 - 8 - (f 4 - 8) % 16 - 8
+
+-- the registers and the bytes in front of the first instruction of the handler
+abbrev called_regs : (address : ℕ) → (f : ℕ → ℕ) → ℕ → ℕ
+called_regs address f =
+    update (update (update (update (update f 4 (f 4 - 8)) 5 (f 4 - 8)) 4 (f 4 - 8 - (f 4 - 8) % 16)) 0
+      (address % 2 ^ 64)) 4
+      (called_end f)
+
+abbrev called_bytes : (next : ℕ) → (f b : ℕ → ℕ) → ℕ → ℕ
+called_bytes next f b = store_bytes (store_bytes b 8 (f 4 - 8) (f 7)) 8 (called_end f) next
+
+entered : {address next : ℕ} {f b : ℕ → ℕ} {at : Cpu Real}
+    → 32 ≤ f 4
+    → next < 2 ^ 64
+    → f 7 < 2 ^ 64
+    → ((a : ℕ) → b a < 256)
+    → Sees (called_regs address f) (called_bytes next f b) address at
+    → Entered address next f b at
+unfolding update
+entered {next = next} {f} {b} {at} low small_next small_7 small sees = record {
+    here = sees.here;
+    same = same;
+    stack = (omega (end, low), omega (end, low), omega (end, low));
+    bytes = bytes;
+    small = λ a. omega (sees.bytes a, bounded a);
+    way =
+      ap (λ a. word at.bytes a) end
+      ∙ load_bytes_alike at.bytes (called_bytes next f b) 8 (called_end f) (called_end f)
+        (λ o _. sees.bytes (called_end f + o))
+      ∙ load_bytes-store_bytes (store_bytes b 8 (f 4 - 8) (f 7)) 8 (called_end f) next (omega small_next);
+    base = sees.regs 5 omega;
+    pushed =
+      load_bytes_alike at.bytes (called_bytes next f b) 8 (f 4 - 8) (f 4 - 8) (λ o _. sees.bytes (f 4 - 8 + o))
+      ∙ load_bytes-store_bytes_apart (store_bytes b 8 (f 4 - 8) (f 7)) 8 (called_end f) next 8 (f 4 - 8)
+        (inr (omega low))
+      ∙ load_bytes-store_bytes b 8 (f 4 - 8) (f 7) (omega small_7) }
+  where
+    end : gpr at 4 ≡ called_end f
+    end = sees.regs 4 omega
+    same : (n : ℕ) → n < 16 → is_used n ≡ 0 → gpr at n ≡ f n
+    same n n_in free =
+        let not_0 : n ≢ 0 = λ e. let never : 1 ≡ 0 = sym (ap is_used e) ∙ free in omega never in
+        let not_4 : n ≢ 4 = λ e. let never : 1 ≡ 0 = sym (ap is_used e) ∙ free in omega never in
+        let not_5 : n ≢ 5 = λ e. let never : 1 ≡ 0 = sym (ap is_used e) ∙ free in omega never in
+        sees.regs n n_in ∙ grind_qf (not_0, not_4, not_5)
+    bytes : (a : ℕ) → (a < gpr at 4) ⊎ (f 4 ≤ a) → at.bytes a ≡ b a
+    bytes a out =
+        sees.bytes a
+        ∙ store_bytes_outside (store_bytes b 8 (f 4 - 8) (f 7)) 8 (called_end f) next a (omega (out, end, low))
+        ∙ store_bytes_outside b 8 (f 4 - 8) (f 7) a (omega (out, end, low))
+    bounded : (a : ℕ) → called_bytes next f b a < 256
+    bounded = store_bytes-lt (store_bytes b 8 (f 4 - 8) (f 7)) 8 (called_end f) next
+      (store_bytes-lt b 8 (f 4 - 8) (f 7) small)
+
+mod _ {e : Setting} {goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ} (room : Room e.map) (origin : ℕ) where
+
+  -- to the handler
+  pub calls_run : (address : ℕ) (rest : List Want) (end : ℕ) {f b : ℕ → ℕ} {pc : ℕ} {cpu : Cpu Real}
+      → address < 2 ^ 47
+      → (e.map.top - 8192 + 32 ≤ f 4) × (f 4 ≤ e.map.top)
+      → ((a : ℕ) → b a < 256)
+      → Stands e.host e.image origin pc (asks_handler address rest) end
+      → Sees f b pc cpu
+      → ((next : ℕ) (at : Cpu Real)
+          → Stands e.host e.image origin next (comes_back rest) end
+          → Entered address next f b at
+          → Way e goal place at)
+      → Way e goal place cpu
+  unfolding update
+  calls_run address rest end {f} {b} low inside small c1 sees later =
+      let c2 = c1.2 in
+      let c3 = c2.2 in
+      let c4 = c3.2 in
+      let c5 = c4.2 in
+      let top_low : e.map.top + 0 < 2 ^ 47 = (room.caller_open 0 omega).1 in
+      let small_next : c5.0 < 2 ^ 64 = omega (c5.1.ends.1) in
+      pushes_at e.map.readable e.map.writable sees (f 4 - 8) omega 7 c1.1 omega (opens (f 4 - 8) omega omega) λ _ it1.
+      copies e.map.readable e.map.writable it1 5 4 c2.1 λ _ it2.
+      aligns e.map.readable e.map.writable it2 c3.1 omega λ _ it3.
+      sets e.map.readable e.map.writable it3 0 address c4.1 λ _ it4.
+      calls_register e.map.readable e.map.writable it4 (called_end f) omega 0 address c5.1 (λ e. omega e)
+        omega low omega
+        (opens (called_end f) omega omega) λ at it5.
+      later c5.0 at c5.2 (entered (omega inside) small_next (fits sees 7 omega) small it5)
+    where
+      opens : (a : ℕ) → e.map.top - 8192 ≤ a → a + 8 ≤ e.map.top → (o : ℕ) → o < 8 → e.map.writable (a + o) ≡ true
+      opens a a_low a_high o o_in = (room.stack_open (a + o) (omega a_low) (omega (a_high, o_in))).1
+
+  -- and from there back into the code
+  pub returns_run : (address next : ℕ) (rest : List Want) (end : ℕ) {f b : ℕ → ℕ} {at after : Cpu Real}
+      → (e.map.top - 8192 + 32 ≤ f 4) × (f 4 ≤ e.map.top)
+      → Stands e.host e.image origin next (comes_back rest) end
+      → Entered address next f b at
+      → Returned e.map at after
+      → ((mid : ℕ) (now : Cpu Real)
+          → Stands e.host e.image origin mid rest end
+          → Sees (again f (gpr after)) after.bytes mid now
+          → Way e goal place now)
+      → Way e goal place after
+  unfolding update
+  returns_run address next rest end {f} {at = at} {after} inside c6 entered returned later =
+      let c7 = c6.2 in
+      let top_low : e.map.top + 0 < 2 ^ 47 = (room.caller_open 0 omega).1 in
+      let behind : Sees (gpr after) after.bytes next after =
+          record { here = returned.back.0 ∙ entered.way; regs = λ _ _. refl; bytes = λ _. refl } in
+      copies e.map.readable e.map.writable behind 4 5 c6.1 λ _ it6.
+      pops_at e.map.readable e.map.writable it6 (f 4 - 8) omega 7 c7.1 (returned.kept 5 refl ∙ entered.base)
+        (λ o o_in. (room.stack_open (f 4 - 8 + o) omega (omega (inside, o_in))).0) λ now it7.
+      later c7.0 now c7.2 (alike it7 restored)
+    where
+      pushed : word after.bytes (f 4 - 8) ≡ f 7
+      pushed =
+          load_bytes_alike after.bytes at.bytes 8 (f 4 - 8) (f 4 - 8)
+            (λ o o_in. returned.stack_kept (f 4 - 8 + o) (omega (entered.stack, inside)) (omega (o_in, inside)))
+          ∙ entered.pushed
+      restored : (n : ℕ)
+          → n < 16
+          → update (update (update (gpr after) 4 (gpr after 5)) 4 (f 4 - 8 + 8)) 7 (word after.bytes (f 4 - 8)) n
+            ≡ again f (gpr after) n
+      restored n _ =
+          let same : f 4 - 8 + 8 ≡ f 4 = omega (inside) in
+          grind_qf (same, pushed)
+
+  pub jump_run : (to : ℕ) {end : ℕ} {f b : ℕ → ℕ} {pc : ℕ} {cpu : Cpu Real}
+      → Stands e.host e.image origin pc [ Want.Goes to ] end
+      → origin + to < 2 ^ 47
+      → Sees f b pc cpu
+      → ((now : Cpu Real) → Sees f b (origin + to) now → Way e goal place now)
+      → Way e goal place cpu
+  jump_run to code low sees later =
+      jumps_near e.map.readable e.map.writable sees code.1.0 (origin + to) code.1.1 (code.1.2 ∙ omega low) low later
+
+-- ## Nothing that the code relies on changes
+
+-- the bytes that a routine writes when the frames of open calls begin at sp
+abbrev pub Touched : Map → (sp a : ℕ) → Type 0
+Touched m sp a = ((m.top - 8192 ≤ a) × (a < sp)) ⊎ Noted m a
+
+pub touched_open : {m : Map} (room : Room m) (a : ℕ) → Touched m m.top a → m.writable a ≡ true
+touched_open room a (inl on) = (room.stack_open a on.0 on.1).1
+touched_open room a (inr noted) = room.own_open a noted
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} (after : ℕ → ℕ)
+    (room : Room m) (w : World p m text place mem bytes)
+    (there : (a : ℕ) → (Touched m m.top a → ⊥) → after a ≡ bytes a) where
+
+  same : (n a : ℕ) → ((o : ℕ) → o < n → Touched m m.top (a + o) → ⊥) → load_bytes after n a ≡ load_bytes bytes n a
+  same n a away = load_bytes_alike after bytes n a a λ o o_in. there (a + o) (away o o_in)
+
+  -- the rows
+  rows : (a : ℕ) → m.block - 40064 ≤ a → a + 392 ≤ m.block → word after a ≡ word bytes a
+  rows a low high = same 8 a λ o o_in it. omega (it, low, high, o_in, w.above, w.aside)
+
+  -- words 18 to 62 of the state block, the row that never fits and the two indices
+  behind : (n a : ℕ) → m.block - 240 ≤ a → a + n ≤ m.block + 27263104 → load_bytes after n a ≡ load_bytes bytes n a
+  behind n a low high = same n a λ o o_in it. omega (it, low, high, o_in, w.above, w.aside)
+
+  cells : (i : ℕ) → 18 ≤ i → i < 48 → word after (cell m.block i) ≡ word bytes (cell m.block i)
+  cells i low high = behind 8 (cell m.block i) (omega (low, w.above)) (omega high)
+
+  halves : (a : ℕ) → m.block + 124 ≤ a → a + 4 ≤ m.block + 27263104 → half after a ≡ half bytes a
+  halves a low high = behind 4 a (omega low) high
+
+  -- the table for calls through a register
+  pub table_same : (i : ℕ) → i < length p.bytes / 8 → half after (m.table + 4 * i) ≡ half bytes (m.table + 4 * i)
+  table_same i i_in = same 4 (m.table + 4 * i) λ o o_in it.
+      let at : m.table + 4 * i + o ≡ m.table + (4 * i + o) = omega in
+      let closed : m.writable (m.table + 4 * i + o) ≡ false =
+          ap (λ a. m.writable a) at ∙ (w.table_stays (4 * i + o) (omega (i_in, o_in))).1 in
+      let open_there : m.writable (m.table + 4 * i + o) ≡ true = touched_open room (m.table + 4 * i + o) it in
+      grind_qf (closed, open_there)
+
+  pub world_same : World p m text place mem after
+  world_same = record {
+    holds = λ k j k_in j_in.
+      there (place k + j) (λ it. omega (it, w.off_block k j k_in j_in, w.off_stack k j k_in j_in, w.above))
+      ∙ w.holds k j k_in j_in;
+    apart = w.apart;
+    off_block = w.off_block;
+    off_stack = w.off_stack;
+    aside = w.aside;
+    reads = w.reads;
+    is_open = w.is_open;
+    writes = w.writes;
+    above = w.above;
+    block_open = w.block_open;
+    own_open = w.own_open;
+    stack_open = w.stack_open;
+    code_stays = w.code_stays;
+    shared_stays = w.shared_stays;
+    ends = w.ends;
+    single = w.single;
+    stack = w.stack;
+    stack_is = w.stack_is;
+    stack_writes = w.stack_writes;
+    stack_moves = ap (λ v. (v + 2 ^ 33) % 2 ^ 64) (cells 33 omega omega) ∙ w.stack_moves;
+    heap = w.heap;
+    heap_is = w.heap_is;
+    heap_writes = w.heap_writes;
+    heap_there = cells 34 omega omega ∙ w.heap_there;
+    own = w.own;
+    own_is = w.own_is;
+    own_closed = w.own_closed;
+    never = λ i i_in. behind 8 (m.block + 16 + 8 * i) omega (omega i_in) ∙ w.never i i_in;
+    guesses = λ g g_in.
+      same_guess rows halves refl (λ l. (refl, refl, refl)) (m.block + 124 + 4 * g) omega (omega g_in)
+        (w.guesses g g_in);
+    paged = omega (w.paged, cells 21 omega omega);
+    firsts = λ g g_in.
+      same_first rows halves refl (λ l. (refl, refl, refl)) (m.block + 16777344 + 4 * g) omega (omega g_in)
+        (w.firsts g g_in);
+    limit = omega (w.limit, cells 22 omega omega);
+    deepest = omega (w.deepest, cells 22 omega omega, cells 32 omega omega);
+    steps = ap (λ v. v % 4096) (cells 32 omega omega) ∙ w.steps;
+    grows = λ i i_in.
+      let row = rows (m.block - 39832 + 8 * i) omega (omega (w.above, i_in)) in
+      omega (w.grows i i_in, cells 22 omega omega, cells 32 omega omega, row);
+    code_at = cells 19 omega omega ∙ w.code_at;
+    text_at = cells 20 omega omega ∙ w.text_at;
+    count_at = cells 28 omega omega ∙ w.count_at;
+    table_at = cells 18 omega omega ∙ w.table_at;
+    table_stays = w.table_stays }
+
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ}
+    (after : ℕ → ℕ) (room : Room m) (was : Stays p t m text place sp s bytes)
+    (there : (a : ℕ) → (Touched m sp a → ⊥) → after a ≡ bytes a) where
+
+  wider : (a : ℕ) → (Touched m m.top a → ⊥) → after a ≡ bytes a
+  wider a away = there a λ it. away (elim it [
+    | inl on ↦ inl (on.0, omega (on.1, was.stack))
+    | inr noted ↦ inr noted ])
+
+  -- the frames of the open calls are no part of it
+  frames_same : (a : ℕ) → sp ≤ a → a + 8 ≤ m.top → word after a ≡ word bytes a
+  frames_same a low high = load_bytes_alike after bytes 8 a a λ o o_in.
+      there (a + o) λ it. omega (it, low, high, o_in, was.stack, was.depth, was.world.above, was.world.aside)
+
+  pub stays_same : Stays p t m text place sp s after
+  stays_same = record {
+    world = world_same after room was.world wider;
+    depth = was.depth;
+    deep = was.deep;
+    stack = was.stack;
+    last = frames_same (sp + 40 * length s.frames + 32) omega (omega was.stack) ∙ was.last;
+    frames = λ i i_in. (
+      same_way (sp + 40 * i) (λ a low high. frames_same a (omega low) (omega (high, i_in, was.stack)))
+        (was.frames i i_in).0,
+      (was.frames i i_in).1);
+    functions = λ i i_in.
+      subst (λ n. Listed t text n i) (sym (table_same after room was.world wider i i_in)) (was.functions i i_in) }
+
+-- Rust's notes fit as before.
+pub notes_same : (e : Setting) (place : ℕ → ℕ) (s : State) {bytes : ℕ → ℕ} (after : ℕ → ℕ)
+    → Room e.map
+    → e.notes.Fit place s bytes
+    → ((a : ℕ) → (Touched e.map e.map.top a → ⊥) → after a ≡ bytes a)
+    → e.notes.Fit place s after
+notes_same e place s after room fits there =
+    e.notes.lasts fits (refl, λ _ _. (refl, refl, refl)) refl λ a closed.
+      there a λ it. let never = touched_open room a it in absurd (grind_qf (closed, never))
+
+-- What `entry` has saved lasts as long as nobody writes there.
+pub saved_same : {e : Setting} {start : Cpu Real} {bytes : ℕ → ℕ} (after : ℕ → ℕ)
+    → Room e.map
+    → Saved e start bytes
+    → ((a : ℕ) → Saves e.map a → after a ≡ bytes a)
+    → ((a : ℕ) → e.map.top ≤ a → a < e.map.top + 8 → after a ≡ bytes a)
+    → Saved e start after
+saved_same {e} {bytes = bytes} after room saved words way = record {
+    stack =
+      load_bytes_alike after bytes 8 (rust_stack e.map) (rust_stack e.map)
+        (λ o o_in. words (rust_stack e.map + o) (inl (omega (room.above, o_in))))
+      ∙ saved.stack;
+    registers = λ i i_in.
+      load_bytes_alike after bytes 8 (cell e.map.block (12 + i)) (cell e.map.block (12 + i))
+        (λ o o_in. words (cell e.map.block (12 + i) + o) (inr (omega (room.above, i_in, o_in))))
+      ∙ saved.registers i i_in;
+    way = load_bytes_alike after bytes 8 e.map.top e.map.top (λ o o_in. way (e.map.top + o) omega omega) ∙ saved.way;
+    way_low = saved.way_low }
+
+-- A handler does not write there.
+pub saved_behind : {e : Setting} {start at after : Cpu Real}
+    → Room e.map
+    → gpr at 4 + 8 ≤ e.map.top
+    → Returned e.map at after
+    → Saved e start at.bytes
+    → Saved e start after.bytes
+saved_behind {after = after} room low returned saved =
+    saved_same after.bytes room saved returned.saved_kept λ a from_top to_top.
+      returned.stack_kept a (omega (from_top, low)) to_top
+
+-- ## What a handler finds behind a run of stores
+
+-- a run of stores that leaves alone what `entry` has saved
+abbrev pub all_past : List (ℕ × ℕ) → Bool
+all_past list = all_own list && none_in list 0 8 && none_in list 55200 55248
+
+mod _ {m : Map} (room : Room m) (list : List (ℕ × ℕ)) (f b : ℕ → ℕ) (past : all_past list ≡ true) where
+
+  pub stored_saves : (a : ℕ) → Saves m a → stored m.block list f b a ≡ b a
+  stored_saves a (inl front) = stored_range m.block list 0 8 f b a (grind_qf (past)) (omega front.0) (omega front.1)
+  stored_saves a (inr words) =
+      stored_range m.block list 55200 55248 f b a (grind_qf (past)) (omega (words.0, room.above))
+        (omega (words.1, room.above))
+
+  pub stored_way : (a : ℕ) → m.top ≤ a → a < m.top + 8 → stored m.block list f b a ≡ b a
+  stored_way a low high = stored_other m.block list f b a room.above (grind_qf (past))
+    (omega (low, high, room.aside, room.above))
+
+mod _ {m : Map} (room : Room m) (list : List (ℕ × ℕ)) (f g b : ℕ → ℕ) (address next : ℕ) (at : Cpu Real)
+    (called : Entered address next g (stored m.block list f b) at)
+      (inside : (m.top - 8192 + 32 ≤ g 4) × (g 4 ≤ m.top)) where
+
+  -- the call has not touched the state block
+  pub block_same : (n o : ℕ)
+      → o + n ≤ 55488
+      → load_bytes at.bytes n (slot m.block o) ≡ load_bytes (stored m.block list f b) n (slot m.block o)
+  block_same n o low =
+      load_bytes_alike at.bytes (stored m.block list f b) n (slot m.block o) (slot m.block o) λ j j_in.
+        called.bytes (slot m.block o + j) (omega (room.aside, room.above, inside, called.stack, j_in, low))
+
+  -- the registers lie where the stores have put them
+  pub word_there : ((n : ℕ) → n < 16 → f n < 2 ^ 64)
+      → all_apart list ≡ true
+      → (i : ℕ)
+      → i < length list
+      → (get_or list i nothing).1 ≤ 55480
+      → word at.bytes (slot m.block (get_or list i nothing).1) ≡ f (get_or list i nothing).0
+  word_there small apart i i_in low =
+      block_same 8 (get_or list i nothing).1 (omega low) ∙ stored_at m.block list f b small apart i i_in
+
+  mod _ (past : all_past list ≡ true) where
+
+    pub others_same : (a : ℕ) → (Touched m (g 4) a → ⊥) → at.bytes a ≡ b a
+    others_same a away =
+        called.bytes a (grind (away, called.stack, inside))
+        ∙ stored_other m.block list f b a room.above (grind_qf (past)) (grind (room.above, away))
+
+    pub saves_same : (a : ℕ) → Saves m a → at.bytes a ≡ b a
+    saves_same a on =
+        called.bytes a (omega (room.aside, room.above, inside, called.stack, on)) ∙ stored_saves room list f b past a on
+
+    pub way_same : (a : ℕ) → m.top ≤ a → a < m.top + 8 → at.bytes a ≡ b a
+    way_same a low high = called.bytes a (omega (low, inside)) ∙ stored_way room list f b past a low high
+
+-- ## Where the routines stand
+
+-- The fixed code stands in memory, at the places that the tables, `entry` and `sysr` name. Its own jumps count from
+-- `origin`. For every system call that is not native a small piece of code leads to `sysr`.
+pub record Placed (e : Setting) : Type 0 where
+  pub origin : ℕ
+  pub fail : ℕ
+  pub slow_join : ℕ
+  pub finish_join : ℕ
+  pub over : ℕ
+  pub fail_is : (end : ℕ) × Stands e.host e.image origin (origin + fail) fail_code end
+  pub slow_is : (end : ℕ)
+      × Stands e.host e.image origin (e.map.start + e.tables.slow) (note_kind 0 ∷ [ Want.Goes slow_join ]) end
+  pub missed_is : Stands e.host e.image origin (e.map.start + e.tables.missed) [ note_kind 1 ] (origin + slow_join)
+  pub slow_rest_is : (end : ℕ) × Stands e.host e.image origin (origin + slow_join) (slow_rest fail e.handlers.slow) end
+  pub finish_is : (end : ℕ)
+      × Stands e.host e.image origin (e.map.start + e.tables.finish) (note_kind 2 ∷ [ Want.Goes finish_join ]) end
+  pub undone_is :
+      Stands e.host e.image origin (e.map.start + e.tables.undone) (Want.Is (Pop 11) ∷ [ note_kind 3 ])
+        (origin + finish_join)
+  pub finish_rest_is : (end : ℕ)
+      × Stands e.host e.image origin (origin + finish_join) (finish_rest fail e.handlers.finish) end
+  pub sysr_is : (end : ℕ) × Stands e.host e.image origin (e.map.start + e.sysr) (sysr_code fail e.handlers.sys) end
+  pub entry_is :
+      Stands e.host e.image origin (e.map.start + e.entry) (entry_code over) (e.map.start + e.tables.ended)
+  pub ended_is : (end : ℕ) × Stands e.host e.image origin (e.map.start + e.tables.ended) ended_code end
+  pub over_is : (end : ℕ) × Stands e.host e.image origin (origin + over) first_code end
+  pub way_is : (key : ℕ)
+      → index e.program.sys key < length e.program.sys
+      → e.handlers.native key ≡ false
+      → (e.handlers.function key < 2 ^ 64)
+        × (end : ℕ)
+        × Stands e.host e.image e.map.start (e.map.start + e.tables.system key)
+            (way_code (e.handlers.function key) e.sysr) end

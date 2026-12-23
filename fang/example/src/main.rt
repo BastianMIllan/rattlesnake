@@ -1,0 +1,584 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Gives the machine code of a real program to the proved checker in `../checker` and prints its answer.
+//!
+//!   `check FILE`: asks for the code as it is.
+//!   `check FILE --change PLACE BYTE`: changes one byte of the code first. Both numbers are hexadecimal, and PLACE
+//!     counts from the first byte of the program's code.
+//!   `check FILE --try COUNT [SEED]`: asks COUNT times, each time with another value for one byte at a random place. It
+//!     counts the answers and lists every change that was accepted.
+//!
+//! FILE is a program file of this folder. `shared.bin` has to lie next to it: it holds the routines that all programs
+//! share. README.md describes both formats. The exit status is 0 if the code was accepted, and for `--try`; 1 if it was
+//! refused; 2 for a wrong file or option.
+//!
+//! Every answer comes from the function `check` below, and its contract is proved. The rest of this file is not proved
+//! right: that it reads the files as README.md says, that it prints what `check` has answered, and what it says about
+//! the place of a byte. The machine code is only read here. It never runs.
+#![dialect(Rust)]
+
+ghost { from Rattle.checker.specs.Door use SharedRight };
+ghost { from Rattle.checker.specs.Engine use Right };
+
+use std::env;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::process;
+use std::time::Instant;
+
+use checker::door::{
+    self, Answer, Block, Check, Enter, Function, Places, Program, Return, Shared, Site, Stop, System, accepts_program,
+    accepts_shared,
+};
+
+// ---- The question
+
+/// The checker's reasons for the shared part and for the program. 0 stands for accepted. If the shared part is refused,
+/// the checker is not asked about the program.
+struct Reasons {
+    shared: u32,
+    program: Option<u32>,
+}
+
+/// True: the checker accepts the shared part and the program. Then every run of this machine code is one that the sBPF
+/// specification has for the program. `Right` in `../checker/specs/Engine.antt` says it in full, with all that the
+/// engine has to do for it.
+fn check<level l>(shared: &Shared, program: &Program, reasons: &mut Reasons) -> bool
+where
+    l >= 1,
+    logic l,
+    ensures { result ≡ true → SharedRight shared.now × Right shared.now program.now }
+{
+    let mut answer = Answer { reason: 0, pc: 0, place: 0, done: 0 };
+    let first = accepts_shared(shared, &mut answer);
+    if first != 0 {
+        *reasons = Reasons { shared: first, program: None };
+        return false;
+    }
+    let second = accepts_program(shared, program, &mut answer);
+    *reasons = Reasons { shared: 0, program: Some(second) };
+    second == 0
+}
+
+// ---- The files
+
+/// Where the machine code starts in a file.
+const CODE: usize = 4096;
+
+/// No file is longer, and no program lies further behind the shared part.
+const LIMIT: usize = 1 << 28;
+
+/// The part of a file that has not been read yet. Each function takes something from its front, and gives `None` if
+/// there is too little left.
+struct Rest<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Rest<'a> {
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        if count > self.bytes.len() {
+            return None;
+        }
+        let (front, rest) = self.bytes.split_at(count);
+        self.bytes = rest;
+        Some(front)
+    }
+
+    fn word(&mut self) -> Option<u32> {
+        let b = self.take(4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn long(&mut self) -> Option<u64> {
+        let low = self.word()?;
+        let high = self.word()?;
+        Some((high as u64) << 32 | low as u64)
+    }
+
+    /// A text of at most 48 bytes, filled up with zeros.
+    fn name(&mut self) -> Option<String> {
+        let mut bytes = self.take(48)?.to_vec();
+        while bytes.last() == Some(&0) {
+            bytes.pop();
+        }
+        String::from_utf8(bytes).ok()
+    }
+
+    /// The number of rows, and then the rows.
+    fn list<T>(&mut self, row: fn(&mut Rest<'a>) -> Option<T>) -> Option<Vec<T>> {
+        let count = self.word()?;
+        let mut rows = Vec::new();
+        for _ in 0..count {
+            rows.push(row(self)?);
+        }
+        Some(rows)
+    }
+
+    /// The same for rows of `size` bytes, as one piece.
+    fn bytes(&mut self, size: usize) -> Option<Vec<u8>> {
+        let count = self.word()? as usize;
+        Some(self.take(count * size)?.to_vec())
+    }
+}
+
+/// What the file of a program holds.
+struct Loaded {
+    text_at: u64,
+    constants_at: u64,
+    /// From the first byte of the shared part to the first byte of the code.
+    distance: u64,
+    version: u32,
+    entry: u32,
+    first: u32,
+    heap_end: u32,
+    name: String,
+    address: String,
+    code: Vec<u8>,
+    text: Vec<u8>,
+    constants: Vec<u8>,
+    functions: Vec<Function>,
+    stops: Vec<Stop>,
+    sites: Vec<Site>,
+    returns: Vec<Return>,
+    enters: Vec<Enter>,
+    leaves: Vec<Enter>,
+    entries: Vec<u32>,
+    blocks: Vec<Block>,
+}
+
+fn function(r: &mut Rest) -> Option<Function> {
+    Some(Function { key: r.word()?, pc: r.word()? })
+}
+
+fn stop(r: &mut Rest) -> Option<Stop> {
+    Some(Stop { pc: r.word()?, units: r.word()? })
+}
+
+fn site(r: &mut Rest) -> Option<Site> {
+    Some(Site { place: r.word()?, pc: r.word()?, units: r.word()? })
+}
+
+fn behind(r: &mut Rest) -> Option<Return> {
+    Some(Return { place: r.word()?, pc: r.word()? })
+}
+
+fn enter(r: &mut Rest) -> Option<Enter> {
+    Some(Enter { pc: r.word()?, place: r.word()? })
+}
+
+fn word(r: &mut Rest) -> Option<u32> {
+    r.word()
+}
+
+fn block(r: &mut Rest) -> Option<Block> {
+    Some(Block { pc: r.word()?, start: r.word()?, end: r.word()?, rare: r.word()?, rare_end: r.word()? })
+}
+
+fn loaded(file: &[u8]) -> Option<Loaded> {
+    let mut head = Rest { bytes: file };
+    head.take(8)?;
+    let text_at = head.long()?;
+    let constants_at = head.long()?;
+    let distance = head.long()?;
+    let version = head.word()?;
+    let entry = head.word()?;
+    let first = head.word()?;
+    let heap_end = head.word()?;
+    let size = head.word()? as usize;
+    let name = head.name()?;
+    let address = head.name()?;
+    let mut r = Rest { bytes: file };
+    r.take(CODE)?;
+    let loaded = Loaded {
+        text_at,
+        constants_at,
+        distance,
+        version,
+        entry,
+        first,
+        heap_end,
+        name,
+        address,
+        code: r.take(size)?.to_vec(),
+        text: r.bytes(8)?,
+        constants: r.bytes(1)?,
+        functions: r.list(function)?,
+        stops: r.list(stop)?,
+        sites: r.list(site)?,
+        returns: r.list(behind)?,
+        enters: r.list(enter)?,
+        leaves: r.list(enter)?,
+        entries: r.list(word)?,
+        blocks: r.list(block)?,
+    };
+    if r.bytes.len() == 0 { Some(loaded) } else { None }
+}
+
+/// What `shared.bin` holds. In a row of `system`, `place` counts from the start of the code: it is no address yet.
+struct Common {
+    sys: u64,
+    slow: u64,
+    finish: u64,
+    first_write: u64,
+    places: Places,
+    code: Vec<u8>,
+    checks: Vec<Check>,
+    system: Vec<System>,
+}
+
+fn routine(r: &mut Rest) -> Option<Check> {
+    Some(Check { place: r.word()?, second: r.word()? })
+}
+
+fn call(r: &mut Rest) -> Option<System> {
+    Some(System { key: r.long()?, function: r.long()?, place: r.long()? })
+}
+
+fn common(file: &[u8]) -> Option<Common> {
+    let mut head = Rest { bytes: file };
+    head.take(8)?;
+    let sys = head.long()?;
+    let slow = head.long()?;
+    let finish = head.long()?;
+    let first_write = head.long()?;
+    let places = Places {
+        fail: head.word()?,
+        sysr: head.word()?,
+        slow_ix: head.word()?,
+        slow_ra: head.word()?,
+        fin_ix: head.word()?,
+        finret: head.word()?,
+        deepr: head.word()?,
+        callxr: head.word()?,
+        firstr: head.word()?,
+        entry: head.word()?,
+        ended: head.word()?,
+        memcpy: head.word()?,
+        memcmp: head.word()?,
+        memset: head.word()?,
+        memmove: head.word()?,
+    };
+    let size = head.word()? as usize;
+    let mut r = Rest { bytes: file };
+    r.take(CODE)?;
+    let common = Common {
+        sys,
+        slow,
+        finish,
+        first_write,
+        places,
+        code: r.take(size)?.to_vec(),
+        checks: r.list(routine)?,
+        system: r.list(call)?,
+    };
+    if r.bytes.len() == 0 { Some(common) } else { None }
+}
+
+/// The bytes of a file that begins with this word.
+fn read(path: &str, begin: &str, what: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let done = match File::open(path) {
+        Ok(file) => file.take(LIMIT as u64).read_to_end(&mut bytes),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = done {
+        return Err(format!("{}: {}", path, error));
+    }
+    if !bytes.starts_with(begin.as_bytes()) {
+        return Err(format!("{}: this is not {}", path, what));
+    }
+    Ok(bytes)
+}
+
+/// Whether the text is the part of the constants at its address. In version 0 the loader has both in one region.
+fn holds_text(l: &Loaded) -> bool {
+    if l.text_at < l.constants_at || l.text_at - l.constants_at > l.constants.len() as u64 {
+        return false;
+    }
+    l.constants[(l.text_at - l.constants_at) as usize..].starts_with(&l.text)
+}
+
+// ---- What is printed
+
+fn say(text: &str) {
+    // Nobody may be listening any more. That is no error here.
+    let _ = io::stdout().write_all(text.as_bytes());
+}
+
+const START: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a, as `runner load` uses it.
+fn hash(start: u64, bytes: &[u8]) -> u64 {
+    let mut h = start;
+    for &b in bytes {
+        h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// The line that `runner load` prints for the ELF file of the program. In version 0 the hash of the constants covers
+/// the text too.
+fn load_line(l: &Loaded) -> String {
+    let mut functions = l.functions.clone();
+    functions.sort_by_key(|f| f.key);
+    let mut h = START;
+    for f in &functions {
+        h = hash(h, &f.key.to_le_bytes());
+        h = hash(h, &(f.pc as u64).to_le_bytes());
+    }
+    format!(
+        "1 {:x} {} {:x} {:x} {} {} {} {:x} {}",
+        l.constants_at,
+        l.constants.len(),
+        hash(START, &l.constants),
+        l.text_at,
+        l.text.len(),
+        l.entry,
+        functions.len(),
+        h,
+        vm::verify(l.version == 3, &l.text) as u32
+    )
+}
+
+fn reason(number: u32) -> String {
+    let text = match number {
+        door::ACCEPTED => return format!("accepted"),
+        door::VERSION => "the version is neither 0 nor 3",
+        door::HIGH => "an address is 2^47 or above",
+        door::ENTRIES => "`entries` does not have one row for each instruction",
+        door::MEMORY => "the system has no memory for the tables",
+        door::BEGIN => "the place where the program starts is no entry for its first instruction",
+        door::TABLES => "a table is not in order, or a place lies outside of its text",
+        door::ROUTINES => "a shared routine for memory checks is not right",
+        door::FRONTS => "the entry code of a function is not right, or a shared routine for calls",
+        door::CODE => "the code of a block is not right, or a way from it",
+        door::ELSEWHERE => "the code does not lie at the address that is given for it",
+        door::AROUND => "a routine that leads into the code or out of it is not right",
+        door::SYSTEM => "a system call has no way to its function",
+        door::NATIVE => "a routine that does the work of a system call is not right, or another call leads to it",
+        _ => "a reason that this program does not know",
+    };
+    format!("refused, reason {}: {}", number, text)
+}
+
+/// Whose code the byte at this place is, by the table `blocks` of the file. The checker does not say this.
+fn whose(l: &Loaded, place: usize) -> String {
+    let mut found = None;
+    let mut near = 0;
+    for (i, b) in l.blocks.iter().enumerate() {
+        for (start, end) in [(b.start as usize, b.end as usize), (b.rare as usize, b.rare_end as usize)] {
+            if start < end && start <= place && start >= near {
+                found = Some((i, place < end));
+                near = start;
+            }
+        }
+    }
+    let Some((i, inside)) = found else { return format!("in front of the first block") };
+    let last = if i + 1 < l.blocks.len() { l.blocks[i + 1].pc as usize } else { l.text.len() / 8 };
+    format!(
+        "{} of the sBPF instructions {} to {}",
+        if inside { "in the code" } else { "in the jump behind the code" },
+        l.blocks[i].pc,
+        last.saturating_sub(1)
+    )
+}
+
+fn milliseconds(start: Instant) -> String {
+    let us = start.elapsed().as_micros();
+    format!("{}.{} ms", us / 1000, us % 1000 / 100)
+}
+
+// ---- What the options ask for
+
+/// The program as the checker gets it.
+fn row<'a>(l: &'a Loaded, code: &'a [u8]) -> Program<'a> {
+    Program {
+        text: &l.text,
+        constants: &l.constants,
+        text_at: l.text_at,
+        constants_at: l.constants_at,
+        version: l.version,
+        entry: l.entry,
+        functions: &l.functions,
+        code,
+        at: code.as_ptr().addr() as u64,
+        stops: &l.stops,
+        sites: &l.sites,
+        returns: &l.returns,
+        enters: &l.enters,
+        leaves: &l.leaves,
+        entries: &l.entries,
+        first: l.first,
+        heap_end: l.heap_end,
+        blocks: &l.blocks,
+    }
+}
+
+/// A number below `below`. The generator is splitmix64.
+fn random(state: &mut u64, below: u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut x = *state;
+    x = (x ^ x >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ x >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ x >> 31) % below
+}
+
+/// Many changes of one byte. Each one is taken back before the next one.
+fn tries(shared: &Shared, l: &Loaded, code: &mut [u8], count: u64, seed: u64) {
+    let start = Instant::now();
+    let mut reasons = Reasons { shared: 0, program: None };
+    let mut state = seed;
+    let mut accepted: u64 = 0;
+    for _ in 0..count {
+        let place = random(&mut state, code.len() as u64) as usize;
+        let old = code[place];
+        code[place] = old ^ (1 + random(&mut state, 255) as u8);
+        if check(shared, &row(l, code), &mut reasons) {
+            accepted += 1;
+            say(&format!("accepted  byte {:x} from {:02x} to {:02x}, {}\n", place, old, code[place], whose(l, place)));
+        }
+        code[place] = old;
+    }
+    say(&format!("tried     {} changes of one byte with seed {}\n", count, seed));
+    say(&format!("refused   {}\n", count - accepted));
+    say(&format!("accepted  {}\n", accepted));
+    say(&format!("time      {}\n", milliseconds(start)));
+}
+
+/// What to do with the code.
+enum Task {
+    Ask,
+    Change(usize, u8),
+    Try(u64, u64),
+}
+
+/// True: accepted.
+fn run(path: &str, task: Task) -> Result<bool, String> {
+    let folder = match path.rfind('/') {
+        Some(i) => &path[..i + 1],
+        None => "",
+    };
+    let beside = format!("{}shared.bin", folder);
+    let damaged = "the file is damaged: it is too short or too long, or a number in it is wrong";
+    let Some(l) = loaded(&read(path, "fangprog", "a program file of this example")?) else {
+        return Err(format!("{}: {}", path, damaged));
+    };
+    let Some(c) = common(&read(&beside, "fangshar", "the shared part of this example")?) else {
+        return Err(format!("{}: {}", beside, damaged));
+    };
+    if l.code.len() == 0 || l.distance < c.code.len() as u64 || l.distance > LIMIT as u64 {
+        return Err(format!("{}: {}", path, damaged));
+    }
+    if l.version == 0 && !holds_text(&l) {
+        return Err(format!("{}: the text is not the part of the constants at its address", path));
+    }
+
+    // One piece of memory for both, with the distance between them that they had when the code was written. The code
+    // reaches the shared part by such distances, so no byte of it has to change. The checker compares the addresses
+    // that it gets with those of the bytes.
+    let distance = l.distance as usize;
+    let mut memory = vec![0u8; distance + l.code.len()];
+    memory[..c.code.len()].copy_from_slice(&c.code);
+    memory[distance..].copy_from_slice(&l.code);
+    let (front, code) = memory.split_at_mut(distance);
+    let front: &[u8] = &front[..c.code.len()];
+    let far = front.as_ptr().addr() as u64;
+    let mut system = c.system.clone();
+    for x in &mut system {
+        x.place = x.place.wrapping_add(far);
+    }
+    let shared = Shared {
+        code: front,
+        far,
+        sys: c.sys,
+        slow: c.slow,
+        finish: c.finish,
+        first_write: c.first_write,
+        places: c.places,
+        zero: 0,
+        checks: &c.checks,
+        system: &system,
+    };
+
+    say(&format!("program   {}, {}\n", l.name, l.address));
+    say(&format!("sBPF      version {}, {} instructions\n", l.version, l.text.len() / 8));
+    say(&format!("loaded    {}\n", load_line(&l)));
+    say(&format!("code      {} bytes of x86-64, and {} bytes that all programs share\n", l.code.len(), c.code.len()));
+    if let Task::Change(place, new) = task {
+        if place >= code.len() {
+            return Err(format!("{:x} lies behind the code, its last byte is {:x}", place, code.len() - 1));
+        }
+        say(&format!("changed   byte {:x} from {:02x} to {:02x}, {}\n", place, code[place], new, whose(&l, place)));
+        code[place] = new;
+    }
+    if let Task::Try(count, seed) = task {
+        tries(&shared, &l, code, count, seed);
+        return Ok(true);
+    }
+
+    let start = Instant::now();
+    let mut reasons = Reasons { shared: 0, program: None };
+    let accepted = check(&shared, &row(&l, code), &mut reasons);
+    let time = milliseconds(start);
+    let program = match reasons.program {
+        Some(number) => reason(number),
+        None => format!("refused, because the shared part is"),
+    };
+    say(&format!("shared    {}\n", reason(reasons.shared)));
+    say(&format!("answer    {}\n", program));
+    say(&format!("time      {}\n", time));
+    Ok(accepted)
+}
+
+// ---- The command line
+
+fn hexadecimal(text: &str) -> Option<u64> {
+    u64::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16).ok()
+}
+
+fn task(options: &[String]) -> Option<Task> {
+    match options.len() {
+        0 => Some(Task::Ask),
+        3 if options[0] == "--change" => {
+            let place = hexadecimal(&options[1])?;
+            let byte = hexadecimal(&options[2])?;
+            if byte < 256 { Some(Task::Change(place as usize, byte as u8)) } else { None }
+        }
+        2 if options[0] == "--try" => Some(Task::Try(options[1].parse().ok()?, 1)),
+        3 if options[0] == "--try" => Some(Task::Try(options[1].parse().ok()?, options[2].parse().ok()?)),
+        _ => None,
+    }
+}
+
+const USAGE: &str = "usage: check FILE
+       check FILE --change PLACE BYTE    both hexadecimal, BYTE is 0 to ff
+       check FILE --try COUNT [SEED]     both decimal
+";
+
+#[unconfined]
+fn main() {
+    let mut words: Vec<String> = Vec::new();
+    if let Ok(given) = env::try_args() {
+        for word in given.skip(1) {
+            words.push(word);
+        }
+    }
+    let status = if words.len() == 0 {
+        eprint!("{}", USAGE);
+        2
+    } else if let Some(task) = task(&words[1..]) {
+        match run(&words[0], task) {
+            Ok(true) => 0,
+            Ok(false) => 1,
+            Err(text) => {
+                eprintln!("check: {}", text);
+                2
+            }
+        }
+    } else {
+        eprint!("check: wrong options\n{}", USAGE);
+        2
+    };
+    process::exit(status);
+}

@@ -1,0 +1,534 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the way goes: the jumps of the processor (`jcc_ways`, `jmp_leads`), a stop (`stop_right`), a jump to a stop
+-- (`meter_seen`, `divisor_seen`), and the conditional jump of the program together with that of the processor
+-- (`branches`). The last part says the same of whole walks, as the contracts of the functions want it.
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Claims use Jumps
+from Rattle.checker.specs.Control use Lands, MayLeave, Reaches, Stands
+use Rattle.checker.specs.Guest as guest
+use Rattle.checker.specs.Host as host
+from Rattle.checker.specs.Insts use word_of
+from Rattle.checker.specs.Known use At, Ends, From, Held, Inside, Kept, Known, Leads, Opens, Rising, Settled
+from Rattle.checker.specs.Lemmas.Bound use near
+from Rattle.checker.specs.Lemmas.Ends use Arrives, by_edge, by_stop
+from Rattle.checker.specs.Lemmas.GuestJumps use branch_right
+from Rattle.checker.specs.Lemmas.Homes use elsewhere
+from Rattle.checker.specs.Lemmas.Host use host_right
+from Rattle.checker.specs.Lemmas.HostJumps use
+    branch_says, jcc_runs, jmp_runs, meter_says, opposite, target, zero_missed, zero_says
+from Rattle.checker.specs.Lemmas.Known use by_host, found, held_state, own
+from Rattle.checker.specs.Lemmas.Opens use both_ways, goes_on, grows_same, leads_on, leads_out, needs_more, puts_aside
+from Rattle.checker.specs.Lemmas.TermsRight use promises
+from Rattle.checker.specs.Lemmas.Trace use one_more
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Prepared use Prepared
+from Rattle.checker.specs.Promises use In
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Sides use
+    AllBytes, DivisorIn, FlagsIn, Nonzero, home, host_reg, set_host
+from Rattle.checker.specs.Terms use k
+from Rattle.checker.specs.Theorem use Leave, nowhere, steps
+from Rattle.checker.specs.Walk use Allowed, Job, Right, Root, Run, Tree, Waiting, Walk, count, enter
+from Rattle.checker.specs.Worth use Grows, number
+from Rattle.checker.types use
+    Branch, Compared, Const, Divisor, GuestSide, HostSide, Inst, Jcc, Jmp, Jump, Metered, NotZero, Table, Value
+from Rattle.vm.specs.Spec use low32, taken
+from Rattle.vm.types use State
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use holds
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use executes
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Words use low_part
+from native.Bool use eqb, leb-eq-false_iff, ltb, ltb-eq-false_iff
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some_inj
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The processor jumps
+
+-- what a step leaves of the registers and the memory: the rights of the run stand beside them
+abbrev behind : {job : Job} → Run job → Core → Core
+behind r core = record core { perm = permissions r.image (plain r.map.readable r.map.writable) }
+
+there_is : (way : Bool) (start there next goal : ℕ)
+    → goal ≡ start + there
+    → cond way goal (start + next) ≡ start + cond way there next
+there_is true start there next goal is = is
+there_is false start there next goal is = refl
+
+mod _ {job : Job} {tree : Tree} {table : Table} {h : HostSide} {g : GuestSide} where
+
+  -- Nothing changes but the place.
+  moved : {here : ℕ} (r : Run job) (there : ℕ) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core}
+      {cpu : Cpu Real} (new : Cpu Real)
+      → Known job r tree here table h g place worth early units sp s core cpu
+      → Shows r.host view (behind r core) (r.map.start + there) new
+      → Known job r tree there table h g place worth early units sp s (behind r core) new
+  moved r there {place} {worth} {sp} {s} {cpu} new known shown =
+      let bytes : cpu.bytes ≡ new.bytes = fun_ext (λ a. known.shown.bytes a ∙ sym (shown.bytes a)) in
+      record {
+        shown = shown;
+        held = subst (λ b. Held job r place table h worth sp s b) bytes known.held;
+        host_in = known.host_in;
+        guest_in = known.guest_in;
+        holds = known.holds;
+        follows = known.follows;
+        stack_is = known.stack_is;
+        block_is = known.block_is;
+        reached = known.reached;
+        meter = known.meter;
+        bound = known.bound;
+        tested = known.tested;
+        later = known.later }
+
+  -- with a condition that is known, both ways
+  pub jcc_ways : {p q there : ℕ} {cc : X.Cond} {to : Jump} (r : Run job) (way : Bool) {place worth : ℕ → ℕ}
+      {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+      → Reads (text_in job).code p (Jcc cc to) q
+      → Lands ((text_in job).at + q) to there
+      → r.map.start + there < 2 ^ 47
+      → holds cc core.flags ≡ some way
+      → Known job r tree ((text_in job).at + p) table h g place worth early units sp s core cpu
+      → ((new : Cpu Real)
+          → Known job r tree (cond way there ((text_in job).at + q)) table h g place worth early units sp s (behind r core) new
+          → Right job r place new)
+      → Right job r place cpu
+  jcc_ways {q} {there} {cc} {to} r way {core} reads lands low says known then =
+      let start = r.map.start in
+      let next = start + ((text_in job).at + q) in
+      let is : target next to ≡ start + there = lands.1 start low in
+      let ran =
+          executes (plain r.map.readable r.map.writable) (found r own reads) known.shown tt
+            (jcc_runs cc to next (behind r core) way lands.0 says (λ _. omega (is, low))) in
+      steps ran.0 λ new step.
+        then new
+          (moved r (cond way there ((text_in job).at + q)) new known
+            (subst (λ a. Shows r.host view (behind r core) a new)
+              (there_is way start there ((text_in job).at + q) (target next to) is) (ran.1 new step)))
+
+  pub jmp_leads : {p q there : ℕ} {to : Jump}
+      → Reads (text_in job).code p (Jmp to) q
+      → Lands ((text_in job).at + q) to there
+      → ((r : Run job) → r.map.start + there < 2 ^ 47)
+      → From job tree there table h g
+      → From job tree ((text_in job).at + p) table h g
+  jmp_leads {q} {there} {to} reads lands low then = record {
+    goes = λ r {core} known.
+      let start = r.map.start in
+      let next = start + ((text_in job).at + q) in
+      let is : target next to ≡ start + there = lands.1 start (low r) in
+      let ran =
+          executes (plain r.map.readable r.map.writable) (found r own reads) known.shown tt
+            (jmp_runs to next (behind r core) lands.0 (omega (is, low r))) in
+      steps ran.0 λ new step.
+        then.goes r
+          (moved r there new known (subst (λ a. Shows r.host view (behind r core) a new) is (ran.1 new step))) }
+
+-- ## The places are low
+
+pub low_code : {job : Job} (there : ℕ)
+    → there ≤ (text_in job).at + length (text_in job).code
+    → (r : Run job) → r.map.start + there < 2 ^ 47
+low_code there inside r = omega (inside, r.low.code)
+
+pub low_routine : {job : Job} (there : ℕ)
+    → Prepared job
+    → (there ≡ job.slow) ⊎ (there ≡ job.finish)
+    → (r : Run job) → r.map.start + there < 2 ^ 47
+low_routine there ready (inl slow) r = omega (slow, ready.tested.slow_in, r.low.shared)
+low_routine there ready (inr finish) r = omega (finish, ready.tested.finish_in, r.low.shared)
+
+-- ## A stop
+
+-- Register 11 holds nothing of the program.
+settled_eleven : {h : HostSide} {g : GuestSide} (v : Value) → Settled h g → Settled (set_host h 11 v) g
+settled_eleven {h} v it = record {
+  pushes = it.pushes;
+  frame = get_or-set-ne h.regs 11 15 v (k 0) (λ e. omega e) ∙ it.frame;
+  agree = λ r r_in. get_or-set-ne h.regs 11 (home r) v (k 0) (elsewhere r 11 r_in refl) ∙ it.agree r r_in }
+
+pub stop_right : {job : Job} {tree : Tree} {p : ℕ} {table : Table} {h : HostSide} {g : GuestSide} (n : ℕ)
+    → Prepared job
+    → Stands job p n
+    → MayLeave job (get_or job.stops n nowhere) h g
+    → From job tree ((text_in job).at + p) table h g
+stop_right {job} {tree} {p} {table} {h} {g} n ready it may = record {
+  goes = λ r known.
+    let named = ready.tested.stops_named n it.listed in
+    let eleven : host_reg (set_host h 11 (k n)) 11 ≡ k (get_or job.stops n nowhere).name =
+        get_or-set_same h.regs 11 (k n) (k 0) (omega known.host_in.sixteen) ∙ ap k (sym named) in
+    let left : From job tree it.there table (set_host h 11 (k n)) g =
+        by_stop n it.listed it.routine eleven (omega (named, it.small)) may.pc_is may.owed_small may.paid_is
+          (settled_eleven (k n) may.settled) ready.tested.short may.few in
+    let i = Const 11 n in
+    (by_host own table i (host.step i) (table, set_host h 11 (k n)) (λ far. host_right far (promises far) i) it.number refl
+      (jmp_leads it.leaves it.lands (low_routine it.there ready it.routine) left)).goes r known }
+
+-- ## A jump to a stop
+
+-- The checker has learned something, and nothing has happened.
+learned : {job : Job} {r : Run job} {tree : Tree} {p : ℕ} {table : Table} {h : HostSide} {g : GuestSide} {place worth : ℕ → ℕ}
+    {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real} (tested : Bool) (divisor : Divisor)
+    → (tested ≡ true → early ≤ r.budget)
+    → DivisorIn divisor table
+    → Nonzero worth divisor
+    → Known job r tree p table h g place worth early units sp s core cpu
+    → Known job r tree p table (record h { tested = tested; divisor = divisor }) g place worth early units sp s core cpu
+learned tested divisor early_is divisor_in nonzero known = record {
+  shown = known.shown;
+  held = record {
+    stays = known.held.stays;
+    small = known.held.small;
+    alike = known.held.alike;
+    good = known.held.good;
+    frame = known.held.frame;
+    offset = known.held.offset;
+    heap = known.held.heap;
+    slots = known.held.slots;
+    pushed = known.held.pushed };
+  host_in = record {
+    sixteen = known.host_in.sixteen;
+    regs_in = known.host_in.regs_in;
+    flags_in = known.host_in.flags_in;
+    divisor_in = divisor_in;
+    fifteen = known.host_in.fifteen;
+    slots_in = known.host_in.slots_in;
+    four = known.host_in.four;
+    pushed_in = known.host_in.pushed_in };
+  guest_in = known.guest_in;
+  holds = record {
+    regs = known.holds.regs;
+    flags = known.holds.flags;
+    divisor = nonzero;
+    meter = known.holds.meter };
+  follows = known.follows;
+  stack_is = known.stack_is;
+  block_is = known.block_is;
+  reached = known.reached;
+  meter = known.meter;
+  bound = known.bound;
+  tested = early_is;
+  later = known.later }
+
+mod _ {job : Job} {tree : Tree} {p q there : ℕ} {to : Jump} {table : Table} {h : HostSide} {g : GuestSide}
+    (lands : Lands ((text_in job).at + q) to there) (low : (r : Run job) → r.map.start + there < 2 ^ 47)
+    (stop : From job tree there table h g) where
+
+  -- `js` behind the subtraction from the meter: if it is not taken, the units have lasted so far
+  pub meter_seen : count job ≤ 2 ^ 23
+      → h.flags ≡ Metered
+      → h.paid ≤ 2 ^ 25
+      → Reads (text_in job).code p (Jcc X.Cond.S to) q
+      → From job tree ((text_in job).at + q) table (record h { tested = true }) g
+      → From job tree ((text_in job).at + p) table h g
+  meter_seen short metered paid reads then = record {
+    goes = λ r {early} {s} {core} known.
+      let budget = r.budget in
+      let all = near budget (count job) (length s.frames) tree.root tree.pc early known.bound in
+      let says : holds X.Cond.S core.flags ≡ some (ltb budget (early + h.paid)) =
+          meter_says early budget known.holds metered known.meter r.small (omega (all, short, paid)) in
+      by-bool (ltb budget (early + h.paid))
+        (λ over. jcc_ways r true reads lands (low r) (says ∙ ap some over) known λ new after. stop.goes r after)
+        (λ left.
+          let within : early + h.paid ≤ budget = (ltb-eq-false_iff budget (early + h.paid)).0 left in
+          jcc_ways r false reads lands (low r) (says ∙ ap some left) known λ new after.
+            then.goes r
+              (learned true h.divisor (λ _. omega within) after.host_in.divisor_in after.holds.divisor after)) }
+
+  -- `je` behind the test of a divisor: if it is not taken, the divisor is not 0
+  pub divisor_seen : (wide : Bool) (a : Value)
+      → h.flags ≡ Compared wide a (k 0)
+      → Reads (text_in job).code p (Jcc X.Cond.E to) q
+      → From job tree ((text_in job).at + q) table (record h { divisor = NotZero wide a }) g
+      → From job tree ((text_in job).at + p) table h g
+  divisor_seen wide a seen reads then = record {
+    goes = λ r {worth} {core} known.
+      let zero = known.held.good.zero_is in
+      let nothing : Bool = eqb (low_part (word_of wide) (number worth a)) 0 in
+      let says : holds X.Cond.E core.flags ≡ some nothing = zero_says known.holds wide a seen zero in
+      let a_in : In a table = (subst (λ f. FlagsIn f table) seen known.host_in.flags_in).0 in
+      by-bool nothing
+        (λ is. jcc_ways r true reads lands (low r) (says ∙ ap some is) known λ new after. stop.goes r after)
+        (λ not.
+          let missed : holds X.Cond.E core.flags ≡ some false = says ∙ ap some not in
+          jcc_ways r false reads lands (low r) missed known λ new after.
+            then.goes r
+              (learned h.tested (NotZero wide a) after.tested a_in (zero_missed known.holds wide a seen zero missed)
+                after)) }
+
+-- ## The program jumps with the processor
+
+-- the program behind its jump, which used a unit
+abbrev pub jumped : GuestSide → (pc : ℕ) → GuestSide
+jumped g pc = record g { pc = pc; ran = g.ran + 1 }
+
+-- The program has jumped, and the processor stands where it stood.
+decided : {job : Job} {r : Run job} {tree : Tree} {p : ℕ} {table : Table} {h : HostSide} {g : GuestSide} {b : Branch}
+    {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+    → (it : Jumps (program_in job).v3 (program_in job).bytes g b)
+    → Known job r tree p table h g place worth early units sp s core cpu
+    → let yes =
+          taken it.test (cond it.wide (number worth it.a) (low32 it.test (number worth it.a)))
+            (cond it.wide (number worth it.b) (low32 it.test (number worth it.b))) in
+      Known job r tree p table h (jumped g (cond yes b.there (suc g.pc))) place worth early units sp
+        (record s { pc = cond yes b.there (suc s.pc); used = suc s.used }) core cpu
+decided {job} {g} {b} {worth} {early} {s} it known =
+    let prog = (program_in job) in
+    let yes =
+        taken it.test (cond it.wide (number worth it.a) (low32 it.test (number worth it.a)))
+          (cond it.wide (number worth it.b) (low32 it.test (number worth it.b))) in
+    record {
+      shown = known.shown;
+      held = held_state s.regs (cond yes b.there (suc s.pc)) (suc s.used) refl known.held;
+      host_in = known.host_in;
+      guest_in = record { eleven = known.guest_in.eleven; regs_in = known.guest_in.regs_in };
+      holds = known.holds;
+      follows = record {
+        all = known.follows.all;
+        regs = known.follows.regs;
+        place = ap (λ pc. cond yes b.there (suc pc)) known.follows.place;
+        used = omega known.follows.used };
+      stack_is = known.stack_is;
+      block_is = known.block_is;
+      reached = one_more known.reached (record {
+        runs = λ big room.
+          it.steps prog.text prog.funcs prog.sys big early worth s known.held.good.zero_is known.follows
+            ((leb-eq-false_iff big s.used).1 room);
+        counts = refl });
+      meter = known.meter;
+      bound = known.bound;
+      tested = known.tested;
+      later = known.later }
+
+-- The flags are those that the jump of the program asks for. `same`: the processor jumps when the program does; if not,
+-- it has the opposite condition, and jumps when the program goes on.
+pub branches : {job : Job} {tree : Tree} {p q there : ℕ} {cc : X.Cond} {to : Jump} {table : Table} {h : HostSide}
+    {g : GuestSide} (b : Branch) (same : Bool)
+    → AllBytes (program_in job).bytes
+    → guest.branch (program_in job).v3 (program_in job).bytes g ≡ some b
+    → h.flags ≡ b.want
+    → cc ≡ cond same b.cc (opposite b.cc)
+    → Reads (text_in job).code p (Jcc cc to) q
+    → Lands ((text_in job).at + q) to there
+    → ((r : Run job) → r.map.start + there < 2 ^ 47)
+    → From job tree there table h (jumped g (cond same b.there (suc g.pc)))
+    → From job tree ((text_in job).at + q) table h (jumped g (cond same (suc g.pc) b.there))
+    → From job tree ((text_in job).at + p) table h g
+branches {job} {tree} {p} {q} {there} {cc} {to} {table} {h} {g} b same bytes is want cc_is reads lands low first second =
+    record {
+      goes = λ r {worth} {core} known.
+        let it = branch_right (program_in job).v3 (program_in job).bytes g b bytes is in
+        let says = branch_says it known.holds want known.held.good.zero_is in
+        by same r _ (subst (λ c. holds c core.flags ≡ some _) (sym cc_is) (which same _ says)) (decided it known) first second }
+  where
+    which : {f : _} (same turns : Bool)
+        → (holds b.cc f ≡ some turns) × (holds (opposite b.cc) f ≡ some (not turns))
+        → holds (cond same b.cc (opposite b.cc)) f ≡ some (cond same turns (not turns))
+    which true turns says = says.0
+    which false turns says = says.1
+    by : (same : Bool) (r : Run job) (turns : Bool) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core}
+        {cpu : Cpu Real}
+        → holds cc core.flags ≡ some (cond same turns (not turns))
+        → Known job r tree ((text_in job).at + p) table h (jumped g (cond turns b.there (suc g.pc))) place worth early units sp s core
+            cpu
+        → From job tree there table h (jumped g (cond same b.there (suc g.pc)))
+        → From job tree ((text_in job).at + q) table h (jumped g (cond same (suc g.pc) b.there))
+        → Right job r place cpu
+    by true r true says known one two = jcc_ways r true reads lands (low r) says known λ new after. one.goes r after
+    by true r false says known one two = jcc_ways r false reads lands (low r) says known λ new after. two.goes r after
+    by false r true says known one two = jcc_ways r false reads lands (low r) says known λ new after. two.goes r after
+    by false r false says known one two = jcc_ways r true reads lands (low r) says known λ new after. one.goes r after
+
+-- ## The functions of the walk
+
+-- it goes right at p, and nothing is put aside
+ends_here : {job : Job} {tree : Tree} {p : ℕ} (w : Walk) → At job tree p w → Ends job tree p w w
+ends_here w right kept = goes_on w w (grows_same w.table w.table refl) refl λ _. right
+
+pub stub_ends : {job : Job} {tree : Tree} {p : ℕ} (n : ℕ) (old new : Walk)
+    → Prepared job
+    → Stands job p n
+    → Leads job tree p old p new
+    → MayLeave job (get_or job.stops n nowhere) new.h new.g
+    → Ends job tree p old new
+stub_ends n old new ready stands first may = leads_out first (ends_here new (stop_right n ready stands may))
+
+low_there : {job : Job} {q c : ℕ} {to : Jump} → Reaches job q to c → (r : Run job) → r.map.start + ((text_in job).at + c) < 2 ^ 47
+low_there {job} {c} lands = low_code ((text_in job).at + c) (omega lands.0)
+
+learned_inside : {table : Table} {h : HostSide} {g : GuestSide} (tested : Bool) (divisor : Divisor)
+    → DivisorIn divisor table
+    → Inside table h g
+    → Inside table (record h { tested = tested; divisor = divisor }) g
+learned_inside tested divisor divisor_in it = record {
+  worth = it.worth;
+  good = it.good;
+  host_in = record {
+    sixteen = it.host_in.sixteen;
+    regs_in = it.host_in.regs_in;
+    flags_in = it.host_in.flags_in;
+    divisor_in = divisor_in;
+    fifteen = it.host_in.fifteen;
+    slots_in = it.host_in.slots_in;
+    four = it.host_in.four;
+    pushed_in = it.host_in.pushed_in };
+  guest_in = it.guest_in;
+  tenth = it.tenth }
+
+-- from p to q, over a jump to the stop n; `mid` is the walk where the program stands at this stop
+mod _ {job : Job} {tree : Tree} {p q c : ℕ} {to : Jump} (n : ℕ) (old mid : Walk) (ready : Prepared job)
+    (stands : Stands job c n) (first : Leads job tree p old p mid)
+    (may : MayLeave job (get_or job.stops n nowhere) mid.h mid.g) (lands : Reaches job q to c) where
+
+  pub meter_leads : mid.h.flags ≡ Metered
+      → Reads (text_in job).code p (Jcc X.Cond.S to) q
+      → Leads job tree p old q (record mid { h = record mid.h { tested = true } })
+  meter_leads metered reads =
+      let new = record mid { h = record mid.h { tested = true } } in
+      let paid : mid.h.paid ≤ 2 ^ 25 = omega (may.paid_is, may.few, may.owed_small, ready.tested.short) in
+      leads_on first λ kept.
+        (learned_inside true mid.h.divisor kept.host_in.divisor_in kept,
+          goes_on mid new (grows_same mid.table mid.table refl) refl
+            (meter_seen lands.1 (low_there lands) (stop_right n ready stands may) ready.tested.short metered paid reads))
+
+  pub divisor_leads : (wide : Bool) (a : Value)
+      → mid.h.flags ≡ Compared wide a (k 0)
+      → Reads (text_in job).code p (Jcc X.Cond.E to) q
+      → Leads job tree p old q (record mid { h = record mid.h { divisor = NotZero wide a } })
+  divisor_leads wide a seen reads =
+      let new = record mid { h = record mid.h { divisor = NotZero wide a } } in
+      leads_on first λ kept.
+        (learned_inside mid.h.tested (NotZero wide a) (subst (λ f. FlagsIn f mid.table) seen kept.host_in.flags_in).0 kept,
+          goes_on mid new (grows_same mid.table mid.table refl) refl
+            (divisor_seen lands.1 (low_there lands) (stop_right n ready stands may) wide a seen reads))
+
+pub jump_ends : {job : Job} {tree : Tree} {p q c : ℕ} {to : Jump} (old new : Walk)
+    → Reads (text_in job).code p (Jmp to) q
+    → Reaches job q to c
+    → Ends job tree c old new
+    → Ends job tree p old new
+jump_ends old new reads lands ends kept =
+    needs_more (ends kept) λ right _. jmp_leads reads lands.1 (low_there lands) right
+
+pub entry_ends : {job : Job} {tree : Tree} {p : ℕ} (i : ℕ) (w : Walk)
+    → Arrives job tree ((text_in job).at + p) w.h w.g i
+    → Ends job tree p w w
+entry_ends i w at = ends_here w (by_edge i at)
+
+pub aside_ends : {job : Job} {tree : Tree} {p : ℕ} (w : Walk)
+    → Ends job tree p w
+        (record w {
+          waiting = w.waiting ++ [ record { place = p; count = length w.table.nodes; h = w.h; g = w.g } ] })
+aside_ends {p} w kept =
+    let x : Waiting = record { place = p; count = length w.table.nodes; h = w.h; g = w.g } in
+    puts_aside w (record w { waiting = w.waiting ++ [ x ] }) x (grows_same w.table w.table refl) refl refl kept
+      λ right _. right
+
+-- Of the walk where a way starts only the table and the list of waiting places matter.
+starts_as : {job : Job} {tree : Tree} {Rest Here : Type 0} (one two new : Walk)
+    → one.table ≡ two.table
+    → one.waiting ≡ two.waiting
+    → Opens job tree one new Rest Here
+    → Opens job tree two new Rest Here
+starts_as {job} {tree} {Rest} {Here} one two new tables waits it = record {
+  nodes = subst (λ t. Grows t new.table) tables it.nodes;
+  places = it.places;
+  added = it.added ∙ ap (λ l. l ++ it.places) waits;
+  rising = subst (λ t. Rising (length t.nodes) it.places (length new.table.nodes)) tables it.rising;
+  inside = it.inside;
+  goes = it.goes }
+
+jumped_inside : {table : Table} {h : HostSide} {g : GuestSide} (pc : ℕ) → Inside table h g → Inside table h (jumped g pc)
+jumped_inside pc it = record {
+  worth = it.worth;
+  good = it.good;
+  host_in = it.host_in;
+  guest_in = record { eleven = it.guest_in.eleven; regs_in = it.guest_in.regs_in };
+  tenth = it.tenth }
+
+-- Both ways of a conditional jump: `first` ends the way at its target and leaves the walk but for the places put aside,
+-- and `second` ends the way behind it.
+pub branch_ends : {job : Job} {tree : Tree} {p q c : ℕ} {cc : X.Cond} {to : Jump} (old : Walk) (b : Branch) (same : Bool)
+    (one two : ℕ) (after new : Walk)
+    → Prepared job
+    → guest.branch (program_in job).v3 (program_in job).bytes old.g ≡ some b
+    → old.h.flags ≡ b.want
+    → cc ≡ cond same b.cc (opposite b.cc)
+    → Reads (text_in job).code p (Jcc cc to) q
+    → Reaches job q to c
+    → one ≡ cond same b.there (suc old.g.pc)
+    → two ≡ cond same (suc old.g.pc) b.there
+    → Ends job tree c (record old { g = jumped old.g one }) after
+    → (after.table ≡ old.table) × (after.h ≡ old.h) × (after.g ≡ jumped old.g one)
+    → Ends job tree q (record after { g = record after.g { pc = two } }) new
+    → Ends job tree p old new
+branch_ends {job} {tree} {p} {q} {c} {cc} {to} old b same one two after new ready is want cc_is reads lands one_is two_is first
+  stays second kept =
+    let start = record old { g = jumped old.g one } in
+    let behind_it = record after { g = record after.g { pc = two } } in
+    let place = (text_in job).at + q in
+    let g_is : record after.g { pc = two } ≡ jumped old.g two = ap (λ g. record g { pc = two }) stays.2 in
+    let kept_two : Kept behind_it =
+        subst (λ t. Inside t after.h (record after.g { pc = two })) (sym stays.0)
+          (subst (λ h. Inside old.table h (record after.g { pc = two })) (sym stays.1)
+            (subst (λ g. Inside old.table old.h g) (sym g_is) (jumped_inside two kept))) in
+    let taken : Opens job tree old after Unit (At job tree c start) =
+        starts_as start old after refl refl (first (jumped_inside one kept)) in
+    let other : Opens job tree after new Unit (At job tree q behind_it) =
+        starts_as behind_it after new refl refl (second kept_two) in
+    both_ways taken other λ here there.
+      branches b same ready.tested.bytes is want cc_is reads lands.1 (low_there lands)
+        (subst (λ pc. From job tree ((text_in job).at + c) old.table old.h (jumped old.g pc)) one_is here)
+        (subst (λ pc. From job tree place old.table old.h (jumped old.g pc)) two_is
+          (subst (λ g. From job tree place old.table old.h g) g_is
+            (subst (λ h. From job tree place old.table h (record after.g { pc = two })) stays.1
+              (subst (λ t. From job tree place t after.h (record after.g { pc = two })) stays.0 there))))
+
+-- What a function of the walk has read from a list is what the list holds.
+pub element_is : {A : Type 0} (list seen : List A) (d : A) {n : ℕ} {x : A}
+    → seen ≡ list
+    → n < length list
+    → get_elem? seen n ≡ some x
+    → x ≡ get_or list n d
+element_is list seen d {n} {x} same low is =
+    some_inj.0 (sym (subst (λ l. get_elem? l n ≡ some x) same is) ∙ get_elem?-eq-get_or list d low)
+
+pub read_is : {code seen : List ℕ} {p q : ℕ} {i j : Inst} → seen ≡ code → j ≡ i → Reads seen p j q → Reads code p i q
+read_is {code} {seen} {p} {q} {i} {j} same named reads =
+    subst (λ l. Reads l p i q) same (subst (λ i. Reads seen p i q) named reads)
+
+pub arrives_so : {job : Job} {tree : Tree} {p i : ℕ} {h : HostSide} {g : GuestSide} (x : Leave)
+    → Prepared job
+    → i < length job.enters
+    → x ≡ enter job i
+    → (text_in job).at ≤ x.name
+    → x.name - (text_in job).at ≡ p
+    → x.pc ≡ g.pc
+    → h.paid ≡ g.ran + x.owed
+    → Settled h g
+    → g.ran ≤ count job
+    → Allowed tree h g x.pc
+    → (tree.root ≡ Root.Behind) ⊎ (0 < g.ran)
+    → Arrives job tree ((text_in job).at + p) h g i
+arrives_so {job} {tree} {p} {i} {h} {g} x ready low is above place pc paid settled few way began = record {
+  is_there = low;
+  here = omega (above, place, ap (λ x. x.name) is);
+  pc_is = sym pc ∙ ap (λ x. x.pc) is;
+  paid_is = paid ∙ ap (λ x. g.ran + x.owed) is;
+  settled = settled;
+  few = few;
+  in_text = ready.tested.enters_in i low;
+  way = subst (λ x. Allowed tree h g x.pc) is way;
+  some = began }

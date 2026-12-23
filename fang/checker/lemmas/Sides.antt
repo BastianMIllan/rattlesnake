@@ -1,0 +1,182 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What both sides share: whatever one of them adds to the table does not disturb the other, a register is written,
+-- and where both have the same value the registers are equal.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Promises use In
+from Rattle.checker.specs.Sides use
+    DivisorIn, FlagsIn, Follows, GuestIn, Holds, HostIn, Nonzero, Tells, done, followed, guest_reg, home,
+    host_reg, set_guest, set_host
+from Rattle.checker.specs.Terms use k
+from Rattle.checker.specs.Worth use Grows, Same, number
+from Rattle.checker.types use
+    Compared, Divisor, Flags, GuestSide, HostSide, Lost, Metered, NoneSeen, NotZero, Table, Tested, Value
+from Rattle.vm.specs.Spec use reg
+from Rattle.vm.types use State
+use Rattle.x64.specs.Flags as F
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-append, length-set, set
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The table grew
+
+pub grows_up : (table more : Table) → Grows table more → length table.nodes ≤ length more.nodes
+grows_up table more grows = omega (length-append table.nodes grows.0, ap length grows.1)
+
+pub in_later : (table more : Table) (v : Value) → Grows table more → In v table → In v more
+in_later table more v grows v_in = omega (grows_up table more grows, v_in)
+
+pub number_later : (n : ℕ) (worth new : ℕ → ℕ) (v : Value)
+    → Same n worth new
+    → v.node < n
+    → number new v ≡ number worth v
+number_later n worth new v same v_in = ap (λ m. (m + v.plus) % 2 ^ 64) (same v.node v_in)
+
+pub flags_in_later : (table more : Table) (f : Flags) → Grows table more → FlagsIn f table → FlagsIn f more
+flags_in_later table more Lost grows _ = tt
+flags_in_later table more (Compared _ a b) grows it =
+    (in_later table more a grows it.0, in_later table more b grows it.1)
+flags_in_later table more (Tested _ a b) grows it =
+    (in_later table more a grows it.0, in_later table more b grows it.1)
+flags_in_later table more Metered grows _ = tt
+
+pub divisor_in_later : (table more : Table) (d : Divisor) → Grows table more → DivisorIn d table → DivisorIn d more
+divisor_in_later table more NoneSeen grows _ = tt
+divisor_in_later table more (NotZero _ v) grows it = in_later table more v grows it
+
+pub host_in_later : (table more : Table) (h : HostSide) → Grows table more → HostIn table h → HostIn more h
+host_in_later table more h grows it = record {
+  sixteen = it.sixteen;
+  regs_in = λ r r_is. in_later table more (host_reg h r) grows (it.regs_in r r_is);
+  flags_in = flags_in_later table more h.flags grows it.flags_in;
+  divisor_in = divisor_in_later table more h.divisor grows it.divisor_in;
+  fifteen = it.fifteen;
+  slots_in = λ i i_is. omega (grows_up table more grows, it.slots_in i i_is);
+  four = it.four;
+  pushed_in = λ i i_is. in_later table more (get_or h.pushed i (k 0)) grows (it.pushed_in i i_is) }
+
+pub guest_in_later : (table more : Table) (g : GuestSide) → Grows table more → GuestIn table g → GuestIn more g
+guest_in_later table more g grows it = record {
+  eleven = it.eleven;
+  regs_in = λ r r_is. in_later table more (guest_reg g r) grows (it.regs_in r r_is) }
+
+-- The numbers of the old nodes stay, so what was true of them stays true.
+pub tells_later : (table : Table) (worth new gpr : ℕ → ℕ) (f : F.Flags) (it : Flags)
+    → Same (length table.nodes) worth new
+    → FlagsIn it table
+    → Tells worth gpr f it
+    → Tells new gpr f it
+tells_later table worth new gpr f Lost same _ is = tt
+tells_later table worth new gpr f (Compared wide a b) same ins is =
+    rw (number_later _ worth new a same ins.0) (rw (number_later _ worth new b same ins.1) is)
+tells_later table worth new gpr f (Tested wide a b) same ins is =
+    rw (number_later _ worth new a same ins.0) (rw (number_later _ worth new b same ins.1) is)
+tells_later table worth new gpr f Metered same _ is = is
+
+pub nonzero_later : (table : Table) (worth new : ℕ → ℕ) (d : Divisor)
+    → Same (length table.nodes) worth new
+    → DivisorIn d table
+    → Nonzero worth d
+    → Nonzero new d
+nonzero_later table worth new NoneSeen same _ _ = tt
+nonzero_later table worth new (NotZero wide v) same v_in is = rw (number_later _ worth new v same v_in) is
+
+pub holds_later : (units : ℕ) (table : Table) (h : HostSide) (worth new gpr : ℕ → ℕ) (f : F.Flags)
+    → Same (length table.nodes) worth new
+    → HostIn table h
+    → Holds units h worth gpr f
+    → Holds units h new gpr f
+holds_later units table h worth new gpr f same ins it = record {
+  regs = λ r r_is known.
+    it.regs r r_is known ∙ sym (number_later _ worth new (host_reg h r) same (ins.regs_in r r_is));
+  flags = tells_later table worth new gpr f h.flags same ins.flags_in it.flags;
+  divisor = nonzero_later table worth new h.divisor same ins.divisor_in it.divisor;
+  meter = it.meter }
+
+pub follows_later : (early : ℕ) (table : Table) (g : GuestSide) (worth new : ℕ → ℕ) (s : State)
+    → Same (length table.nodes) worth new
+    → GuestIn table g
+    → Follows early g worth s
+    → Follows early g new s
+follows_later early table g worth new s same ins it = record {
+  all = it.all;
+  regs = λ r r_is. it.regs r r_is ∙ sym (number_later _ worth new (guest_reg g r) same (ins.regs_in r r_is));
+  place = it.place;
+  used = it.used }
+
+-- ## A register is written
+
+pub set_in : (table : Table) (l : List Value) (n d r : ℕ) (v : Value)
+    → length l ≡ n
+    → In v table
+    → ((r : ℕ) → r < n → In (get_or l r (k 0)) table)
+    → r < n
+    → In (get_or (set l d v) r (k 0)) table
+set_in table l n d r v all v_in ins r_is = by (eqb d r) refl
+  where
+    by : (b : Bool) → eqb d r ≡ b → In (get_or (set l d v) r (k 0)) table
+    by true here =
+        let d_is : d ≡ r = (eqb-eq-true_iff d r).0 here in
+        rw d_is (rw (get_or-set_same l r v (k 0) (omega (r_is, all))) v_in)
+    by false away = rw (get_or-set-ne l d r v (k 0) ((eqb-eq-false_iff d r).0 away)) (ins r r_is)
+
+pub set_host_in : (table : Table) (h : HostSide) (d : ℕ) (v : Value)
+    → In v table
+    → HostIn table h
+    → HostIn table (set_host h d v)
+set_host_in table h d v v_in it = record {
+  sixteen = length-set h.regs d v ∙ it.sixteen;
+  regs_in = λ r r_is. set_in table h.regs 16 d r v it.sixteen v_in it.regs_in r_is;
+  flags_in = it.flags_in;
+  divisor_in = it.divisor_in;
+  fifteen = it.fifteen;
+  slots_in = it.slots_in;
+  four = it.four;
+  pushed_in = it.pushed_in }
+
+pub set_guest_in : (table : Table) (g : GuestSide) (d : ℕ) (v : Value)
+    → In v table
+    → GuestIn table g
+    → GuestIn table (set_guest g d v)
+set_guest_in table g d v v_in it = record {
+  eleven = length-set g.regs d v ∙ it.eleven;
+  regs_in = λ r r_is. set_in table g.regs 11 d r v it.eleven v_in it.regs_in r_is }
+
+-- ## Where both meet
+
+pub meets : {worth gpr : ℕ → ℕ} {f : F.Flags} {units early : ℕ} {h : HostSide} {g : GuestSide} {s : State} (m r : ℕ)
+    → m < 16
+    → followed m ≡ true
+    → r < 11
+    → host_reg h m ≡ guest_reg g r
+    → Holds units h worth gpr f
+    → Follows early g worth s
+    → gpr m ≡ reg s r
+meets {worth} m r m_is known r_is same holds follows =
+    holds.regs m m_is known ∙ ap (number worth) same ∙ sym (follows.regs r r_is)
+
+pub homes : (r : ℕ) → r < 10 → (home r < 16) × (followed (home r) ≡ true)
+homes zero _ = (omega, refl)
+homes (suc zero) _ = (omega, refl)
+homes (suc (suc zero)) _ = (omega, refl)
+homes (suc (suc (suc zero))) _ = (omega, refl)
+homes (suc (suc (suc (suc zero)))) _ = (omega, refl)
+homes (suc (suc (suc (suc (suc zero))))) _ = (omega, refl)
+homes (suc (suc (suc (suc (suc (suc zero)))))) _ = (omega, refl)
+homes (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = (omega, refl)
+homes (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = (omega, refl)
+homes (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = (omega, refl)
+homes (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))) never = absurd (omega never)
+
+-- ## What a function did in place
+
+pub was_done : {A B : Type 0} (o : Option (A × B)) (a more : A) (b then : B)
+    → (more, then, true) ≡ done o a b
+    → o ≡ some (more, then)
+was_done (some r) a more b then is = ap (λ m. some (m.0, m.1)) (sym is)
+was_done none a more b then is = grind (ap (λ m. m.2) is)

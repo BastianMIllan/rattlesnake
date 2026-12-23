@@ -1,0 +1,169 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the fixed routines around the code of a program do, one sentence for each. All have the same form: from the
+-- place where the routine is reached a run leads to a goal, if one leads there from every place where the routine can
+-- end. The whole run is put together from these and from the theorem about the code.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Run use AtCall, InRust, Leads, Run, Setting, Tells, counted, resumed, rust_stack
+from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Theorem use Contract, Is, Leave, Stays, World, cell, gpr, is_system, rip, word
+from Rattle.vm.specs.Spec use reg
+from Rattle.vm.types use Running, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.List use get_or, length
+from std.Bool use false
+from std.List use [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## What lasts, and where the thread is
+
+-- What `entry` has saved, and the way back to Rust. `start` is the processor at the call of `entry`.
+pub record Saved (e : Setting) (start : Cpu Real) (bytes : ℕ → ℕ) : Type 0 where
+  pub stack : word bytes (rust_stack e.map) ≡ e.map.top
+  pub registers : (i : ℕ)
+      → i < 6
+      → word bytes (cell e.map.block (12 + i)) ≡ gpr start (get_or [ 3, 5, 12, 13, 14, 15 ] i 0)
+  pub way : word bytes e.map.top ≡ word start.bytes e.map.top
+  pub way_low : word start.bytes e.map.top < 2 ^ 47
+
+-- in front of an entry of the code, or behind a system call, in state s
+pub record AtEntry (e : Setting) (start : Cpu Real) (place : ℕ → ℕ) (s : State) (cpu : Cpu Real) : Type 0 where
+  pub x : Leave
+  pub known : Is x e.tables.enters ⊎ (Is x e.tables.returns × (x.owed ≡ 0))
+  pub pc_is : x.pc ≡ s.pc
+  pub at : rip cpu ≡ e.map.start + x.name
+  pub within : s.used ≤ e.budget
+  pub contract : Contract e.program e.tables e.map e.text place e.budget x.owed (gpr cpu 4) s cpu
+  pub saved : Saved e start cpu.bytes
+  pub notes : e.notes.Fit place s cpu.bytes
+  pub small : (a : ℕ) → cpu.bytes a < 256
+
+-- The code was left in state u, whatever the way was: `owed` units are paid too early, and the frames of the calls
+-- begin at sp.
+pub record AtLeaving (e : Setting) (start : Cpu Real) (place : ℕ → ℕ) (owed sp : ℕ) (u : State) (cpu : Cpu Real)
+    : Type 0 where
+  pub near : u.used + owed ≤ e.budget + 2 ^ 31
+  pub contract : Contract e.program e.tables e.map e.text place e.budget owed sp u cpu
+  pub saved : Saved e start cpu.bytes
+  pub notes : e.notes.Fit place u cpu.bytes
+  pub small : (a : ℕ) → cpu.bytes a < 256
+
+-- In front of the routine for system calls: as the entry contract says, but for r0. x is the place behind the call.
+pub record AtSystem (e : Setting) (start : Cpu Real) (place : ℕ → ℕ) (key : ℕ) (x : Leave) (u : State) (cpu : Cpu Real)
+    : Type 0 where
+  pub is : is_system e.program u.pc key
+  pub known : Is x e.tables.returns
+  pub pc_is : x.pc ≡ suc u.pc
+  pub back : word cpu.bytes (gpr cpu 4) ≡ e.map.start + x.name
+  pub near : u.used < e.budget + 2 ^ 31
+  pub stays : Stays e.program e.tables e.map e.text place (gpr cpu 4 + 8) u cpu.bytes
+  pub eleven : length u.regs ≡ 11
+  pub registers : (i : ℕ) → 0 < i → i < 10 → gpr cpu (home i) ≡ reg u i
+  pub frame : gpr cpu 15 ≡ (reg u 10 + word cpu.bytes (cell e.map.block 33)) % 2 ^ 64
+  pub block_at : gpr cpu 7 ≡ e.map.block
+  pub meter : (gpr cpu 5 + 1 + u.used) % 2 ^ 32 ≡ e.budget
+  pub saved : Saved e start cpu.bytes
+  pub notes : e.notes.Fit place u cpu.bytes
+  pub small : (a : ℕ) → cpu.bytes a < 256
+
+-- ## The routines
+
+abbrev pub Goal : Type 1
+Goal = (place : ℕ → ℕ) → Cpu Real → Type 0
+
+-- `entry`: from the call by Rust to the first entry of the code
+abbrev pub Enters : Setting → Type 1
+Enters e =
+    (goal : Goal) (place : ℕ → ℕ) (s : State) (cpu : Cpu Real)
+    → AtCall e place s cpu
+    → ((after : Cpu Real) → AtEntry e cpu place s after → Run e goal place after)
+    → Run e goal place cpu
+
+-- `slow` and `missed`: to a later entry, or back to Rust
+abbrev pub Interprets : Setting → Type 1
+Interprets e =
+    (goal : Goal) (start : Cpu Real) (place : ℕ → ℕ) (u : State) (x : Leave) (cpu : Cpu Real)
+    → (Is x e.tables.stops × (rip cpu ≡ e.map.start + e.tables.slow) × (gpr cpu 11 ≡ x.name))
+        ⊎ (Is x e.tables.sites
+            × (rip cpu ≡ e.map.start + e.tables.missed)
+            × (gpr cpu 11 ≡ e.map.start + x.name))
+    → x.pc ≡ u.pc
+    → AtLeaving e start place x.owed (gpr cpu 4) u cpu
+    → ((new : ℕ → ℕ) (v : State) (after : Cpu Real)
+        → Leads e.program e.budget e.Does e.Grows u v
+        → u.used < v.used
+        → AtEntry e start new v after
+        → Run e goal new after)
+    → ((after : Cpu Real) → InRust e start after → Tells e u after.bytes → Run e goal place after)
+    → Run e goal place cpu
+
+-- `finish`: back to Rust
+abbrev pub Finishes : Setting → Type 1
+Finishes e =
+    (goal : Goal) (start : Cpu Real) (place : ℕ → ℕ) (u : State) (x : Leave) (cpu : Cpu Real)
+    → Is x e.tables.stops
+    → rip cpu ≡ e.map.start + e.tables.finish
+    → gpr cpu 11 ≡ x.name
+    → x.pc ≡ u.pc
+    → AtLeaving e start place x.owed (gpr cpu 4) u cpu
+    → ((after : Cpu Real) → InRust e start after → Tells e u after.bytes → Run e goal place after)
+    → Run e goal place cpu
+
+-- `undone`: the same from a call that the code does not make itself
+abbrev pub Undone : Setting → Type 1
+Undone e =
+    (goal : Goal) (start : Cpu Real) (place : ℕ → ℕ) (u : State) (x : Leave) (cpu : Cpu Real)
+    → Is x e.tables.returns
+    → rip cpu ≡ e.map.start + e.tables.undone
+    → word cpu.bytes (gpr cpu 4) ≡ e.map.start + x.name
+    → x.pc ≡ suc u.pc
+    → AtLeaving e start place 1 (gpr cpu 4 + 8) u cpu
+    → ((after : Cpu Real) → InRust e start after → Tells e u after.bytes → Run e goal place after)
+    → Run e goal place cpu
+
+-- The way to the handler of system calls, from the piece of code for this key or, with the function in r10 already,
+-- from a native routine: behind the call, or back to Rust
+abbrev pub CallsOut : Setting → Type 1
+CallsOut e =
+    (goal : Goal) (start : Cpu Real) (place : ℕ → ℕ) (key : ℕ) (x : Leave) (u : State) (cpu : Cpu Real)
+    → ((rip cpu ≡ e.map.start + e.tables.system key) × (e.handlers.native key ≡ false))
+        ⊎ ((rip cpu ≡ e.map.start + e.sysr) × (gpr cpu 10 ≡ e.handlers.function key))
+    → AtSystem e start place key x u cpu
+    → ((new : ℕ → ℕ) (next : State) (after : Cpu Real)
+        → e.Does key (counted u) (Running next)
+        → AtEntry e start new (resumed u next) after
+        → Run e goal new after)
+    → ((after : Cpu Real) → InRust e start after → Tells e u after.bytes → Run e goal place after)
+    → Run e goal place cpu
+
+-- `ended`: the program has ended in state u with r in r0
+abbrev pub Leaves : Setting → Type 1
+Leaves e =
+    (goal : Goal) (start : Cpu Real) (place : ℕ → ℕ) (r : ℕ) (u : State) (cpu : Cpu Real)
+    → rip cpu ≡ e.map.start + e.tables.ended
+    → (gpr cpu 4 ≡ e.map.top) × (gpr cpu 7 ≡ e.map.block)
+    → (gpr cpu 0 ≡ r) × ((gpr cpu 5 + u.used) % 2 ^ 32 ≡ e.budget)
+    → World e.program e.map e.text place u.mem cpu.bytes
+    → Saved e start cpu.bytes
+    → e.notes.Fit place u cpu.bytes
+    → ((a : ℕ) → cpu.bytes a < 256)
+    → ((after : Cpu Real)
+        → InRust e start after
+        → word after.bytes (cell e.map.block 0) ≡ r
+        → (word after.bytes (cell e.map.block 11) + u.used) % 2 ^ 32 ≡ e.budget
+        → World e.program e.map e.text place u.mem after.bytes
+        → e.notes.Fit place u after.bytes
+        → Run e goal place after)
+    → Run e goal place cpu
+
+pub record Routines (e : Setting) : Type 1 where
+  pub enters : Enters e
+  pub interprets : Interprets e
+  pub finishes : Finishes e
+  pub undone : Undone e
+  pub calls_out : CallsOut e
+  pub leaves : Leaves e

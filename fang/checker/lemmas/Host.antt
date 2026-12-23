@@ -1,0 +1,821 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each instruction of the machine code does to the values. `writes` serves every form that writes one register,
+-- `sets` every form that sets the flags only. Each form then needs its fact of `HostRuns` and the promise of its
+-- operation of the table. `host_right` is the theorem for the whole step.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Claims use HostDoes, HostRight
+from Rattle.checker.specs.Host use
+    arith_step, byte_mask, div_step, gets, is_known, is_nonzero, is_seen, keeps, pays, signed_k, step, test_mask
+from Rattle.checker.specs.Insts use word_of
+from Rattle.checker.specs.Lemmas.HostNumbers use Small, arith_op, is_small, sext_fits, sext_low
+from Rattle.checker.specs.Lemmas.HostRuns use
+    Sets, Writes, alu_imm_runs, alu_runs, alu_to_runs, cmp_imm_runs, cmp_runs, cmp_to_runs, const_runs, div_runs,
+    imul_imm_runs, imul_runs, lea_runs, less_sign, mov_runs, movsxd_runs, movzx_runs, neg_runs, self_test, shift_runs,
+    shx_runs, sums, swap_runs, test_imm_runs, test_runs, test_zero, tried, tried_zero
+from Rattle.checker.specs.Lemmas.Sides use
+    grows_up, holds_later, host_in_later, in_later, number_later, set_host_in
+from Rattle.checker.specs.Lemmas.Terms use both, chosen, same_value_is
+from Rattle.checker.specs.Numbers use calc, div_op, pick, shift_op, swap_op
+from Rattle.checker.specs.Promises use Binary, In, Promises
+from Rattle.checker.specs.Sides use FlagsIn, Holds, HostIn, Nonzero, Tells, followed, host_reg, set_host
+from Rattle.checker.specs.Terms use
+    add64, and64, div, is_const, k, mul, neg, plus, same_value, sext32, shift, swap, zext32
+from Rattle.checker.specs.Worth use Far, Gives, Grows, number
+from Rattle.checker.types use
+    Add, Add64, Alu, AluImm, AluTo, And, And64, Arith, Call, CallReg, Cmp, Compared, Const, Div, Divisor, Eight,
+    Flags, Four, HostSide, Imul, ImulImm, InMem, InReg, Inst, Jcc, Jmp, JmpReg, Lea, Lost, Metered, Mov, Movsxd,
+    Movzx, Mul32, Mul64, Neg, Neg32, Neg64, NoneSeen, NotZero, One, Or, Pop, Push, Ret, Rorx, Sext32, Shift, Shx,
+    Size, Store, StoreImm, Sub, Swap, Table, Test, TestImm, Tested, Two, Value, Xor
+from Rattle.vm.specs.Spec use sext
+use Rattle.x64.specs.Flags as F
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use undefined
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use at, set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Words use low_part
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
+from native.List use get_or-set-ne, get_or-set_same, length, length-set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use [], append-nil, append_assoc, ◌++◌
+from std.Logic use ◌≢◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Registers and constants
+
+pub known_is : (d : ℕ) → is_known d ≡ true → (d < 16) × (d ≢ 4) × (d ≢ 5) × (d ≢ 7)
+known_is d known =
+    let it = both (ltb d 16) (followed d) known in
+    ((ltb-eq-true_iff d 16).0 it.0,
+      λ e. grind (it.1, e),
+      λ e. grind (it.1, e),
+      λ e. grind (it.1, e))
+
+-- a register that is known holds the number of its value
+pub reg_is : {units : ℕ} {h : HostSide} {worth gpr : ℕ → ℕ} {f : F.Flags}
+    → Holds units h worth gpr f
+    → (r : ℕ)
+    → is_known r ≡ true
+    → gpr r ≡ number worth (host_reg h r)
+reg_is holds r known = holds.regs r (known_is r known).0 (both (ltb r 16) (followed r) known).1
+
+number_fits : (worth : ℕ → ℕ) (v : Value) → number worth v < 2 ^ 64
+number_fits worth v = omega
+
+pub reg_small : {units : ℕ} {h : HostSide} {worth gpr : ℕ → ℕ} {f : F.Flags}
+    → Holds units h worth gpr f
+    → (wide : Bool) (r : ℕ)
+    → is_known r ≡ true
+    → Small wide (gpr r)
+reg_small {units} {h} {worth} {gpr} holds wide r known =
+    is_small wide (gpr r) (subst (λ x. x < 2 ^ 64) (sym (reg_is holds r known)) (number_fits worth (host_reg h r)))
+
+pub reg_in : {table : Table} {h : HostSide} → HostIn table h → (r : ℕ) → is_known r ≡ true → In (host_reg h r) table
+reg_in ins r known = ins.regs_in r (known_is r known).0
+
+pub k_in : {table : Table} {h : HostSide} (c : ℕ) → HostIn table h → In (k c) table
+k_in {table} {h} c ins = let one = ins.regs_in 0 omega in omega
+
+pub k_is : (worth : ℕ → ℕ) (c : ℕ) → worth 0 ≡ 0 → c < 2 ^ 64 → number worth (k c) ≡ c
+k_is worth c zero small = omega
+
+-- ## Writing one register
+
+-- the numbers of the registers when d gets x
+pub regs_after : (h : HostSide) (worth gpr : ℕ → ℕ) (d x : ℕ) (v : Value)
+    → length h.regs ≡ 16
+    → d < 16
+    → number worth v ≡ x
+    → ((r : ℕ) → r < 16 → followed r ≡ true → gpr r ≡ number worth (host_reg h r))
+    → (r : ℕ)
+    → r < 16
+    → followed r ≡ true
+    → update gpr d x r ≡ number worth (host_reg (set_host h d v) r)
+regs_after h worth gpr d x v all d_is is regs r r_is known = by (eqb d r) refl
+  where
+    by : (b : Bool) → eqb d r ≡ b → update gpr d x r ≡ number worth (host_reg (set_host h d v) r)
+    by true here =
+        rw ((eqb-eq-true_iff d r).0 here)
+          (update_same gpr r x
+            ∙ sym is
+            ∙ ap (number worth) (sym (get_or-set_same h.regs r v (k 0) (omega (r_is, all)))))
+    by false away =
+        let other : d ≢ r = (eqb-eq-false_iff d r).0 away in
+        update_other gpr d x r (λ e. other (sym e))
+        ∙ regs r r_is known
+        ∙ ap (number worth) (sym (get_or-set-ne h.regs d r v (k 0) other))
+
+-- What the flags tell depends on nothing but them and the meter.
+pub tells_same : (worth gpr then : ℕ → ℕ) (f g : F.Flags) (flags : Flags)
+    → f ≡ g
+    → then 5 ≡ gpr 5
+    → Tells worth gpr g flags
+    → Tells worth then f flags
+tells_same worth gpr then f g Lost same meter it = tt
+tells_same worth gpr then f g (Compared wide a b) same meter it = same ∙ it
+tells_same worth gpr then f g (Tested wide a b) same meter it = ap (λ (e : F.Flags). e.zf) same ∙ it
+tells_same worth gpr then f g Metered same meter it =
+    ap (λ (e : F.Flags). e.sf) same ∙ it ∙ ap (λ m. some (leb (2 ^ 31) (m % 2 ^ 32))) (sym meter)
+
+-- register d holds v, and the flags are lost or, if `kept`, stay
+abbrev pub written : (kept : Bool) → HostSide → ℕ → Value → HostSide
+written kept h d v = record (set_host h d v) { flags = cond kept h.flags Lost }
+
+still : (kept : Bool) (worth gpr then : ℕ → ℕ) (f g : F.Flags) (flags : Flags)
+    → (kept ≡ true → f ≡ g)
+    → then 5 ≡ gpr 5
+    → Tells worth gpr g flags
+    → Tells worth then f (cond kept flags Lost)
+still true worth gpr then f g flags same meter it = tells_same worth gpr then f g flags (same refl) meter it
+still false worth gpr then f g flags same meter it = tt
+
+written_in : (kept : Bool) (table : Table) (h : HostSide) (d : ℕ) (v : Value)
+    → In v table
+    → HostIn table h
+    → HostIn table (written kept h d v)
+written_in kept table h d v v_in ins =
+    let it = set_host_in table h d v v_in ins in
+    record {
+      sixteen = it.sixteen;
+      regs_in = it.regs_in;
+      flags_in = by kept;
+      divisor_in = it.divisor_in;
+      fifteen = it.fifteen;
+      slots_in = it.slots_in;
+      four = it.four;
+      pushed_in = it.pushed_in }
+  where
+    by : (b : Bool) → FlagsIn (cond b h.flags Lost) table
+    by true = ins.flags_in
+    by false = tt
+
+-- An instruction that writes the number that r promises to register d.
+pub writes : {far : Far} (i : Inst) (kept : Bool) (table : Table) (h : HostSide) (d : ℕ) (r : Table × Value)
+    (x : (ℕ → ℕ) → ℕ)
+    → is_known d ≡ true
+    → HostIn table h
+    → Gives far table r x
+    → ((worth : ℕ → ℕ) (units next : ℕ) (core : Core)
+        → worth 0 ≡ 0
+        → Holds units h worth core.gpr core.flags
+        → (f : F.Flags) × Writes i next core d (x worth) f × (kept ≡ true → f ≡ core.flags))
+    → HostDoes far i table h (r.0, written kept h d r.1)
+writes {far} i kept table h d r x known ins gives runs =
+    (gives.0, refl, λ fresh worth good.
+      let it = gives.1 fresh worth good in
+      record {
+        new = it.new;
+        good = it.good;
+        same = it.same;
+        is_in = written_in kept r.0 h d r.1 it.is_in (host_in_later table r.0 h gives.0 ins);
+        steps = λ units next core holds.
+          let then = holds_later units table h worth it.new core.gpr core.flags it.same ins holds in
+          let one = runs worth units next core good.zero_is holds in
+          let meter = update_other core.gpr d (x worth) 5 (λ e. where_d.2 (sym e)) in
+          record {
+            after = set_gpr (set_flags core one.0) d (x worth);
+            runs = one.1;
+            holds = record {
+              regs = regs_after h it.new core.gpr d (x worth) r.1 ins.sixteen where_d.0 it.is then.regs;
+              flags =
+                still kept it.new core.gpr (update core.gpr d (x worth)) one.0 core.flags h.flags one.2 meter
+                  then.flags;
+              divisor = then.divisor;
+              meter = ap (λ m. (m + h.paid) % 2 ^ 32) meter ∙ then.meter };
+            kept = record {
+              mem = refl;
+              perm = refl;
+              stack = update_other core.gpr d (x worth) 4 (λ e. where_d.1 (sym e));
+              block = update_other core.gpr d (x worth) 7 (λ e. where_d.3 (sym e)) } } })
+  where
+    where_d : (d < 16) × (d ≢ 4) × (d ≢ 5) × (d ≢ 7)
+    where_d = known_is d known
+
+-- the two cases
+loses : {far : Far} (i : Inst) (table : Table) (h : HostSide) (d : ℕ) (r : Table × Value) (x : (ℕ → ℕ) → ℕ)
+    → is_known d ≡ true
+    → HostIn table h
+    → Gives far table r x
+    → ((worth : ℕ → ℕ) (units next : ℕ) (core : Core)
+        → worth 0 ≡ 0
+        → Holds units h worth core.gpr core.flags
+        → (f : F.Flags) × Writes i next core d (x worth) f)
+    → HostDoes far i table h (gets h d r)
+loses i table h d r x known ins gives runs =
+    writes i false table h d r x known ins gives λ worth units next core zero holds.
+      let it = runs worth units next core zero holds in (it.0, it.1, λ e. absurd (false≢true e))
+
+leaves : {far : Far} (i : Inst) (table : Table) (h : HostSide) (d : ℕ) (r : Table × Value) (x : (ℕ → ℕ) → ℕ)
+    → is_known d ≡ true
+    → HostIn table h
+    → Gives far table r x
+    → ((worth : ℕ → ℕ) (units next : ℕ) (core : Core)
+        → worth 0 ≡ 0
+        → Holds units h worth core.gpr core.flags
+        → Writes i next core d (x worth) core.flags)
+    → HostDoes far i table h (keeps h d r)
+leaves i table h d r x known ins gives runs =
+    writes i true table h d r x known ins gives λ worth units next core zero holds.
+      (core.flags, runs worth units next core zero holds, λ _. refl)
+
+-- a value that needs no new node
+no_node : {far : Far} (table : Table) (v : Value) (x : (ℕ → ℕ) → ℕ)
+    → In v table
+    → ((worth : ℕ → ℕ) → worth 0 ≡ 0 → number worth v ≡ x worth)
+    → Gives far table (table, v) x
+no_node table v x v_in is =
+    (([], sym (append-nil table.nodes)), λ fresh worth good. record {
+      new = worth;
+      good = good;
+      same = λ _ _. refl;
+      is_in = v_in;
+      is = is worth good.zero_is })
+
+-- the same step with another name for the number
+moved : (i : Inst) {next d v w : ℕ} {c : Core} {f : F.Flags} → Writes i next c d v f → v ≡ w → Writes i next c d w f
+moved i {next} {d} {v} {w} {c} {f} runs same =
+    runs ∙ ap (λ n. some (at next (set_gpr (set_flags c f) d n))) same
+
+-- ## Setting the flags only
+
+pub sets : {far : Far} (i : Inst) (table : Table) (h : HostSide) (flags : Flags)
+    → HostIn table h
+    → FlagsIn flags table
+    → ((worth : ℕ → ℕ) (units next : ℕ) (core : Core)
+        → worth 0 ≡ 0
+        → Holds units h worth core.gpr core.flags
+        → (f : F.Flags) × Sets i next core f × Tells worth core.gpr f flags)
+    → HostDoes far i table h (table, record h { flags = flags })
+sets i table h flags ins flags_in runs =
+    (([], sym (append-nil table.nodes)), refl, λ fresh worth good. record {
+      new = worth;
+      good = good;
+      same = λ _ _. refl;
+      is_in = record {
+        sixteen = ins.sixteen;
+        regs_in = ins.regs_in;
+        flags_in = flags_in;
+        divisor_in = ins.divisor_in;
+        fifteen = ins.fifteen;
+        slots_in = ins.slots_in;
+        four = ins.four;
+        pushed_in = ins.pushed_in };
+      steps = λ units next core holds.
+        let one = runs worth units next core good.zero_is holds in
+        record {
+          after = set_flags core one.0;
+          runs = one.1;
+          holds = record { regs = holds.regs; flags = one.2; divisor = holds.divisor; meter = holds.meter };
+          kept = record { mem = refl; perm = refl; stack = refl; block = refl } } })
+
+-- ## The forms
+
+-- a form that is allowed under a condition
+allowed : {far : Far} {i : Inst} {table : Table} {h : HostSide} {r : Table × HostSide} (test : Bool)
+    (x : Table × HostSide)
+    → (test ≡ true → HostDoes far i table h x)
+    → cond test (some x) none ≡ some r
+    → HostDoes far i table h r
+allowed {far} {i} {table} {h} {r} test x does is =
+    let it = chosen test x r is in subst (HostDoes far i table h) it.1 (does it.0)
+
+-- a form that is refused
+refused : {far : Far} {i : Inst} {table : Table} {h : HostSide} {r : Table × HostSide}
+    → none ≡ some r
+    → HostDoes far i table h r
+refused is = absurd (grind is)
+
+-- An operation of the ALU on register d and an operand y that b stands for.
+mod _ {far : Far} (i : Inst) (it : Arith) (wide : Bool) (d : ℕ) (b : Value) (y : Core → ℕ) (table : Table)
+    (h : HostSide) (known : is_known d ≡ true) (ins : HostIn table h) (b_in : In b table)
+    (stands : (worth : ℕ → ℕ) (units : ℕ) (core : Core)
+      → worth 0 ≡ 0 → Holds units h worth core.gpr core.flags → y core ≡ number worth b) where
+  abbrev a : Value
+  a = host_reg h d
+
+  result : (it ≢ Cmp)
+      → ((next : ℕ) (core : Core)
+          → Small wide (core.gpr d)
+          → Small wide (y core)
+          → Writes i next core d (calc (arith_op it wide) (core.gpr d) (y core)) (sums it wide (core.gpr d) (y core)))
+      → (r : Table × Value)
+      → Gives far table r (λ worth. calc (arith_op it wide) (number worth a) (number worth b))
+      → HostDoes far i table h (gets h d r)
+  result other runs r gives =
+      loses i table h d r (λ worth. calc (arith_op it wide) (number worth a) (number worth b)) known ins gives
+        λ worth units next core zero holds.
+          let y_is = stands worth units core zero holds in
+          (sums it wide (core.gpr d) (y core),
+            moved i
+              (runs next core (reg_small holds wide d known)
+                (is_small wide (y core) (subst (λ n. n < 2 ^ 64) (sym y_is) (number_fits worth b))))
+              (ap₂ (calc (arith_op it wide)) (reg_is holds d known) y_is))
+
+  compare : ((next : ℕ) (core : Core) → Sets i next core (sums Cmp wide (core.gpr d) (y core)))
+      → HostDoes far i table h (table, record h { flags = Compared wide a b })
+  compare runs =
+      sets i table h (Compared wide a b) ins (reg_in ins d known, b_in) λ worth units next core zero holds.
+        (sums Cmp wide (core.gpr d) (y core), runs next core,
+          ap₂ (sums Cmp wide) (reg_is holds d known) (stands worth units core zero holds))
+
+pub add_right : (far : Far)
+    → Binary far add64 Add64
+    → (d s : ℕ)
+    → HostRight far (Alu Add true d (InReg s)) (step (Alu Add true d (InReg s)))
+add_right far add64_right d s _ table h r ins is =
+    allowed (is_known d && is_known s) (gets h d (add64 table (host_reg h d) (host_reg h s))) (λ test.
+      let known = both (is_known d) (is_known s) test in
+      let b_in = reg_in ins s known.1 in
+      result (Alu Add true d (InReg s)) Add true d (host_reg h s) (λ core. core.gpr s) table h known.0 ins b_in
+        (λ _ _ _ _ holds. reg_is holds s known.1) (λ e. grind e)
+        (λ next core. alu_runs Add true d s next core (λ e. grind e))
+        (add64 table (host_reg h d) (host_reg h s))
+        (add64_right table (host_reg h d) (host_reg h s) (reg_in ins d known.0) b_in)) is
+
+arith_right : {far : Far} (all : Promises far) (i : Inst) (it : Arith) (wide : Bool) (d : ℕ) (b : Value)
+    (y : Core → ℕ) (table : Table) (h : HostSide)
+    → is_known d ≡ true
+    → HostIn table h
+    → In b table
+    → ((worth : ℕ → ℕ) (units : ℕ) (core : Core)
+        → worth 0 ≡ 0 → Holds units h worth core.gpr core.flags → y core ≡ number worth b)
+    → ((next : ℕ) (core : Core)
+        → it ≢ Cmp
+        → Small wide (core.gpr d)
+        → Small wide (y core)
+        → Writes i next core d (calc (arith_op it wide) (core.gpr d) (y core)) (sums it wide (core.gpr d) (y core)))
+    → (it ≡ Cmp → (next : ℕ) (core : Core) → Sets i next core (sums Cmp wide (core.gpr d) (y core)))
+    → HostDoes far i table h (arith_step it wide d b table h)
+arith_right all i Add wide d b y table h known ins b_in stands runs sets_it =
+    result i Add wide d b y table h known ins b_in stands (λ e. grind e) (λ next core. runs next core (λ e. grind e)) _
+      (all.add_right wide table (host_reg h d) b (reg_in ins d known) b_in)
+arith_right all i Or wide d b y table h known ins b_in stands runs sets_it =
+    result i Or wide d b y table h known ins b_in stands (λ e. grind e) (λ next core. runs next core (λ e. grind e)) _
+      (all.or_right wide table (host_reg h d) b (reg_in ins d known) b_in)
+arith_right all i And wide d b y table h known ins b_in stands runs sets_it =
+    result i And wide d b y table h known ins b_in stands (λ e. grind e) (λ next core. runs next core (λ e. grind e)) _
+      (all.and_right wide table (host_reg h d) b (reg_in ins d known) b_in)
+arith_right all i Sub wide d b y table h known ins b_in stands runs sets_it =
+    result i Sub wide d b y table h known ins b_in stands (λ e. grind e) (λ next core. runs next core (λ e. grind e)) _
+      (all.sub_right wide table (host_reg h d) b (reg_in ins d known) b_in)
+arith_right all i Xor wide d b y table h known ins b_in stands runs sets_it =
+    result i Xor wide d b y table h known ins b_in stands (λ e. grind e) (λ next core. runs next core (λ e. grind e)) _
+      (all.xor_right wide table (host_reg h d) b (reg_in ins d known) b_in)
+arith_right all i Cmp wide d b y table h known ins b_in stands runs sets_it =
+    compare i Cmp wide d b y table h known ins b_in stands (sets_it refl)
+
+alu_compares : (it : Arith) (wide : Bool) (d s : ℕ)
+    → it ≡ Cmp → (next : ℕ) (core : Core)
+    → Sets (Alu it wide d (InReg s)) next core (sums Cmp wide (core.gpr d) (core.gpr s))
+alu_compares Cmp wide d s is = cmp_runs wide d s
+alu_compares _ wide d s is = absurd (grind is)
+
+alu_to_compares : (it : Arith) (wide : Bool) (d s : ℕ)
+    → it ≡ Cmp → (next : ℕ) (core : Core)
+    → Sets (AluTo it wide (InReg d) s) next core (sums Cmp wide (core.gpr d) (core.gpr s))
+alu_to_compares Cmp wide d s is = cmp_to_runs wide d s
+alu_to_compares _ wide d s is = absurd (grind is)
+
+alu_imm_compares : (it : Arith) (wide : Bool) (d v : ℕ)
+    → v < 2 ^ 32
+    → it ≡ Cmp → (next : ℕ) (core : Core)
+    → Sets (AluImm it wide (InReg d) v) next core (sums Cmp wide (core.gpr d) (sext 32 v))
+alu_imm_compares Cmp wide d v small is = λ next core. cmp_imm_runs wide d v next core small
+alu_imm_compares _ wide d v small is = absurd (grind is)
+
+-- ## The meter
+
+meter_after : (g paid v s units : ℕ)
+    → v < 2 ^ 24
+    → s % 2 ^ 32 ≡ v
+    → (g + paid) % 2 ^ 32 ≡ units
+    → ((g % 2 ^ 32 + 2 ^ 32 - s % 2 ^ 32) % 2 ^ 32 + (paid + v)) % 2 ^ 32 ≡ units
+meter_after g paid v s units small low before = omega
+
+pays_right : {far : Far} (v : ℕ) (table : Table) (h : HostSide)
+    → HostIn table h
+    → v < 2 ^ 24
+    → HostDoes far (AluImm Sub false (InReg 5) v) table h (table, record h { flags = Metered; paid = h.paid + v })
+pays_right v table h ins small =
+    (([], sym (append-nil table.nodes)), refl, λ fresh worth good. record {
+      new = worth;
+      good = good;
+      same = λ _ _. refl;
+      is_in = record {
+        sixteen = ins.sixteen;
+        regs_in = ins.regs_in;
+        flags_in = tt;
+        divisor_in = ins.divisor_in;
+        fifteen = ins.fifteen;
+        slots_in = ins.slots_in;
+        four = ins.four;
+        pushed_in = ins.pushed_in };
+      steps = λ units next core holds.
+        let g = core.gpr 5 in
+        let left = calc (arith_op Sub false) g (sext 32 v) in
+        record {
+          after = set_gpr (set_flags core (sums Sub false g (sext 32 v))) 5 left;
+          runs = alu_imm_runs Sub false 5 v next core (λ e. grind e) omega omega;
+          holds = record {
+            regs = λ r r_is known.
+              update_other core.gpr 5 left r (λ e. grind (known, e)) ∙ holds.regs r r_is known;
+            flags =
+              less_sign g (sext 32 v)
+              ∙ ap (λ m. some (leb (2 ^ 31) (m % 2 ^ 32))) (sym (update_same core.gpr 5 left));
+            divisor = holds.divisor;
+            meter =
+              ap (λ m. (m + (h.paid + v)) % 2 ^ 32) (update_same core.gpr 5 left)
+              ∙ meter_after g h.paid v (sext 32 v) units small (sext_low v omega) holds.meter };
+          kept = record {
+            mem = refl;
+            perm = refl;
+            stack = update_other core.gpr 5 left 4 omega;
+            block = update_other core.gpr 5 left 7 omega } } })
+
+pay_allowed : {far : Far} (it : Arith) (wide : Bool) (v : ℕ) (table : Table) (h : HostSide) (r : Table × HostSide)
+    → HostIn table h
+    → pays it wide v table h ≡ some r
+    → HostDoes far (AluImm it wide (InReg 5) v) table h r
+pay_allowed Sub false v table h r ins is =
+    allowed (ltb 0 v && (ltb v (2 ^ 24) && ltb h.paid (2 ^ 24))) _ (λ test.
+      let some_v = both (ltb 0 v) (ltb v (2 ^ 24) && ltb h.paid (2 ^ 24)) test in
+      let small = both (ltb v (2 ^ 24)) (ltb h.paid (2 ^ 24)) some_v.1 in
+      pays_right v table h ins ((ltb-eq-true_iff v (2 ^ 24)).0 small.0)) is
+pay_allowed Sub true v table h r ins is = absurd (grind is)
+pay_allowed Add wide v table h r ins is = absurd (grind is)
+pay_allowed Or wide v table h r ins is = absurd (grind is)
+pay_allowed And wide v table h r ins is = absurd (grind is)
+pay_allowed Xor wide v table h r ins is = absurd (grind is)
+pay_allowed Cmp wide v table h r ins is = absurd (grind is)
+
+imm_right : {far : Far} (all : Promises far) (it : Arith) (wide : Bool) (d v : ℕ) (table : Table) (h : HostSide)
+    (r : Table × HostSide)
+    → v < 2 ^ 32
+    → HostIn table h
+    → step (AluImm it wide (InReg d) v) table h ≡ some r
+    → HostDoes far (AluImm it wide (InReg d) v) table h r
+imm_right {far} all it wide d v table h r small ins = by (eqb d 5) refl
+  where
+    by : (b : Bool)
+        → eqb d 5 ≡ b
+        → cond b (pays it wide v table h)
+            (cond (is_known d) (some (arith_step it wide d (signed_k v) table h)) none)
+          ≡ some r
+        → HostDoes far (AluImm it wide (InReg d) v) table h r
+    by true here is =
+        subst (λ n. HostDoes far (AluImm it wide (InReg n) v) table h r) (sym ((eqb-eq-true_iff d 5).0 here))
+          (pay_allowed it wide v table h r ins is)
+    by false _ is =
+        allowed (is_known d) _ (λ known.
+          arith_right all (AluImm it wide (InReg d) v) it wide d (signed_k v) (λ _. sext 32 v) table h known ins
+            (k_in (sext 32 v) ins)
+            (λ worth units core zero _. sym (k_is worth (sext 32 v) zero (sext_fits v small)))
+            (λ next core other a_small _. alu_imm_runs it wide d v next core other small a_small)
+            (alu_imm_compares it wide d v small)) is
+
+-- ## Tests
+
+test_right : {far : Far} (wide : Bool) (a b : ℕ) (table : Table) (h : HostSide)
+    → is_known a ≡ true
+    → is_known b ≡ true
+    → HostIn table h
+    → HostDoes far (Test wide a b) table h
+        (table, record h {
+          flags = cond (same_value (host_reg h a) (host_reg h b)) (Compared wide (host_reg h a) (k 0))
+            (Tested wide (host_reg h a) (host_reg h b)) })
+test_right {far} wide a b table h a_known b_known ins = by (same_value va vb) refl
+  where
+    va : Value
+    va = host_reg h a
+    vb : Value
+    vb = host_reg h b
+    by : (t : Bool)
+        → same_value va vb ≡ t
+        → HostDoes far (Test wide a b) table h
+            (table, record h { flags = cond t (Compared wide va (k 0)) (Tested wide va vb) })
+    by true same =
+        sets (Test wide a b) table h (Compared wide va (k 0)) ins (reg_in ins a a_known, k_in 0 ins)
+          λ worth units next core zero holds.
+            let a_is : core.gpr a ≡ number worth va = reg_is holds a a_known in
+            let b_is : core.gpr b ≡ number worth va =
+                reg_is holds b b_known ∙ ap (number worth) (sym (same_value_is va vb same)) in
+            (sums And wide (core.gpr a) (core.gpr b), test_runs wide a b next core,
+              ap₂ (sums And wide) a_is b_is
+              ∙ self_test wide (number worth va) (is_small wide (number worth va) (number_fits worth va))
+              ∙ ap (sums Cmp wide (number worth va)) (sym (k_is worth 0 zero omega)))
+    by false _ =
+        sets (Test wide a b) table h (Tested wide va vb) ins (reg_in ins a a_known, reg_in ins b b_known)
+          λ worth units next core zero holds.
+            (sums And wide (core.gpr a) (core.gpr b), test_runs wide a b next core,
+              test_zero wide (core.gpr a) (core.gpr b) (reg_small holds wide a a_known) (reg_small holds wide b b_known)
+              ∙ ap₂ (λ x y. some (eqb (low_part (word_of wide) (bit_and x y)) 0)) (reg_is holds a a_known)
+                  (reg_is holds b b_known))
+
+byte_mask_fits : (from : X.Narrow) → byte_mask from < 2 ^ 64
+byte_mask_fits X.Narrow.N8 = omega
+byte_mask_fits X.Narrow.N16 = omega
+
+plus_sum : (n p c : ℕ) → (n + (p + c) % 2 ^ 64) % 2 ^ 64 ≡ ((n + p) % 2 ^ 64 + c) % 2 ^ 64
+plus_sum n p c = omega
+
+mask_fits : (size : Size) (v : ℕ) → v < 2 ^ 32 → test_mask size v < 2 ^ 64
+mask_fits One v small = omega
+mask_fits Two v small = omega
+mask_fits Four v small = omega
+mask_fits Eight v small = sext_fits v small
+
+test_imm_right : {far : Far} (size : Size) (a v : ℕ) (table : Table) (h : HostSide)
+    → is_known a ≡ true
+    → v < 2 ^ 32
+    → HostIn table h
+    → HostDoes far (TestImm size a v) table h
+        (table, record h { flags = Tested true (host_reg h a) (k (test_mask size v)) })
+test_imm_right size a v table h known small ins =
+    sets (TestImm size a v) table h (Tested true (host_reg h a) (k (test_mask size v))) ins
+      (reg_in ins a known, k_in (test_mask size v) ins)
+      λ worth units next core zero holds.
+        (tried size (core.gpr a) v, test_imm_runs size a v next core small,
+          tried_zero size (core.gpr a) v (reg_small holds true a known) small
+          ∙ ap₂ (λ x y. some (eqb (bit_and x y) 0)) (reg_is holds a known)
+              (sym (k_is worth (test_mask size v) zero (mask_fits size v small))))
+
+-- ## Quotients
+
+same_way : (w wide : Bool) → cond wide w (not w) ≡ true → w ≡ wide
+same_way true true is = refl
+same_way false false is = refl
+same_way true false is = absurd (false≢true is)
+same_way false true is = absurd (false≢true is)
+
+seen_is : (d : Divisor) (wide : Bool) (x : Value) (worth : ℕ → ℕ)
+    → is_seen d wide x ≡ true
+    → Nonzero worth d
+    → low_part (word_of wide) (number worth x) ≢ 0
+seen_is NoneSeen wide x worth is nonzero = absurd (false≢true is)
+seen_is (NotZero w v) wide x worth is nonzero =
+    let it = both (cond wide w (not w)) (same_value v x) is in
+    subst (λ y. low_part (word_of wide) (number worth y) ≢ 0) (same_value_is v x it.1)
+      (subst (λ b. low_part (word_of b) (number worth v) ≢ 0) (same_way w wide it.0) nonzero)
+
+constant_nonzero : (wide : Bool) (x : Value) (worth : ℕ → ℕ)
+    → worth 0 ≡ 0
+    → x.node ≡ 0
+    → x.plus % cond wide (2 ^ 64) (2 ^ 32) ≢ 0
+    → low_part (word_of wide) (number worth x) ≢ 0
+constant_nonzero true x worth zero is_k nonzero =
+    let none_there : worth x.node ≡ 0 = rw is_k zero in λ e. nonzero (omega (none_there, e))
+constant_nonzero false x worth zero is_k nonzero =
+    let none_there : worth x.node ≡ 0 = rw is_k zero in λ e. nonzero (omega (none_there, e))
+
+pub nonzero_is : {units : ℕ} {h : HostSide} {worth gpr : ℕ → ℕ} {f : F.Flags}
+    → Holds units h worth gpr f
+    → worth 0 ≡ 0
+    → (wide : Bool) (x : Value)
+    → is_nonzero h wide x ≡ true
+    → low_part (word_of wide) (number worth x) ≢ 0
+nonzero_is {units} {h} {worth} holds zero wide x = by (is_const x && not (eqb rest 0)) refl
+  where
+    rest : ℕ
+    rest = x.plus % cond wide (2 ^ 64) (2 ^ 32)
+    by : (b : Bool)
+        → (is_const x && not (eqb rest 0)) ≡ b
+        → (b || is_seen h.divisor wide x) ≡ true
+        → low_part (word_of wide) (number worth x) ≢ 0
+    by true it _ =
+        let parts = both (is_const x) (not (eqb rest 0)) it in
+        constant_nonzero wide x worth zero ((eqb-eq-true_iff x.node 0).0 parts.0) (λ e. grind (parts.1, e))
+    by false _ it = seen_is h.divisor wide x worth it holds.divisor
+
+grows_twice : (one two three : Table) → Grows one two → Grows two three → Grows one three
+grows_twice one two three first then =
+    (first.0 ++ then.0, then.1 ∙ ap (λ l. l ++ then.0) first.1 ∙ append_assoc one.nodes first.0 then.0)
+
+-- Two operations of the table: the quotient goes to register 0 and the remainder to register 2.
+div_right : {far : Far} (all : Promises far) (wide : Bool) (s : ℕ) (table : Table) (h : HostSide)
+    → is_known s ≡ true
+    → host_reg h 2 ≡ k 0
+    → is_nonzero h wide (host_reg h s) ≡ true
+    → HostIn table h
+    → HostDoes far (Div wide s) table h (div_step wide (host_reg h s) table h)
+div_right {far} all wide s table h known none_high nonzero ins =
+    (grows, refl, λ fresh worth good.
+      let it = one.1 fresh worth good in
+      let last = two.1 fresh it.new it.good in
+      let same = λ (i : ℕ) (old : i < length table.nodes).
+        last.same i (omega (old, grows_up table q.0 one.0)) ∙ it.same i old in
+      record {
+        new = last.new;
+        good = last.good;
+        same = same;
+        is_in =
+          written_in false r.0 (set_host h 0 q.1) 2 r.1 last.is_in
+            (set_host_in r.0 h 0 q.1 (in_later q.0 r.0 q.1 two.0 it.is_in) (host_in_later table r.0 h grows ins));
+        steps = λ units next core holds.
+          let then = holds_later units table h worth last.new core.gpr core.flags same ins holds in
+          let a_is : core.gpr 0 ≡ number worth a = reg_is holds 0 refl in
+          let x_is : core.gpr s ≡ number worth x = reg_is holds s known in
+          let high : core.gpr 2 ≡ 0 =
+              reg_is holds 2 refl ∙ ap (number worth) none_high ∙ k_is worth 0 good.zero_is omega in
+          let quotient = calc (div_op false wide) (core.gpr 0) (core.gpr s) in
+          let rest = calc (div_op true wide) (core.gpr 0) (core.gpr s) in
+          let first = update core.gpr 0 quotient in
+          let q_is : number last.new q.1 ≡ quotient =
+              number_later (length q.0.nodes) it.new last.new q.1 last.same it.is_in
+              ∙ it.is
+              ∙ ap₂ (calc (div_op false wide)) (sym a_is) (sym x_is) in
+          let r_is : number last.new r.1 ≡ rest =
+              last.is
+              ∙ ap₂ (calc (div_op true wide))
+                  (number_later (length table.nodes) worth it.new a it.same a_in ∙ sym a_is)
+                  (number_later (length table.nodes) worth it.new x it.same x_in ∙ sym x_is) in
+          record {
+            after = set_gpr (set_gpr (set_flags core undefined) 0 quotient) 2 rest;
+            runs =
+              div_runs wide s next core high (reg_small holds wide 0 refl) (reg_small holds wide s known)
+                (subst (λ n. low_part (word_of wide) n ≢ 0) (sym x_is)
+                  (nonzero_is holds good.zero_is wide x nonzero));
+            holds = record {
+              regs =
+                regs_after (set_host h 0 q.1) last.new first 2 rest r.1 (length-set h.regs 0 q.1 ∙ ins.sixteen) omega
+                  r_is
+                  (regs_after h last.new core.gpr 0 quotient q.1 ins.sixteen omega q_is then.regs);
+              flags = tt;
+              divisor = then.divisor;
+              meter =
+                ap (λ m. (m + h.paid) % 2 ^ 32)
+                  (update_other first 2 rest 5 omega ∙ update_other core.gpr 0 quotient 5 omega)
+                ∙ then.meter };
+            kept = record {
+              mem = refl;
+              perm = refl;
+              stack = update_other first 2 rest 4 omega ∙ update_other core.gpr 0 quotient 4 omega;
+              block = update_other first 2 rest 7 omega ∙ update_other core.gpr 0 quotient 7 omega } } })
+  where
+    a : Value
+    a = host_reg h 0
+    x : Value
+    x = host_reg h s
+    a_in : In a table
+    a_in = ins.regs_in 0 omega
+    x_in : In x table
+    x_in = reg_in ins s known
+    q : Table × Value
+    q = div table wide false a x
+    r : Table × Value
+    r = div q.0 wide true a x
+    one : Gives far table q (λ worth. calc (div_op false wide) (number worth a) (number worth x))
+    one = all.div_right wide false table a x a_in x_in
+    two : Gives far q.0 r (λ worth. calc (div_op true wide) (number worth a) (number worth x))
+    two = all.div_right wide true q.0 a x (in_later table q.0 a one.0 a_in) (in_later table q.0 x one.0 x_in)
+    grows : Grows table r.0
+    grows = grows_twice table q.0 r.0 one.0 two.0
+
+-- ## The whole step
+
+-- If `step` gives a new state, then the processor runs the instruction from every state that the old one describes,
+-- and the new one describes what it finds then.
+pub host_right : (far : Far) → Promises far → (i : Inst) → HostRight far i (step i)
+host_right far all (Mov true d (InReg s)) _ table h r ins is =
+    allowed (is_known d && is_known s) _ (λ test.
+      let known = both (is_known d) (is_known s) test in
+      leaves (Mov true d (InReg s)) table h d (table, host_reg h s) (λ worth. number worth (host_reg h s)) known.0 ins
+        (no_node table (host_reg h s) _ (reg_in ins s known.1) λ _ _. refl)
+        λ worth units next core _ holds.
+          moved (Mov true d (InReg s)) (mov_runs true d s next core) (reg_is holds s known.1)) is
+host_right far all (Mov false d (InReg s)) _ table h r ins is =
+    allowed (is_known d && is_known s) _ (λ test.
+      let known = both (is_known d) (is_known s) test in
+      leaves (Mov false d (InReg s)) table h d (zext32 table (host_reg h s)) _ known.0 ins
+        (all.zext32_right table (host_reg h s) (reg_in ins s known.1))
+        λ worth units next core _ holds.
+          moved (Mov false d (InReg s)) (mov_runs false d s next core)
+            (ap (λ n. n % 2 ^ 32) (reg_is holds s known.1))) is
+host_right far all (Const d v) _ table h r ins is =
+    allowed (is_known d) _ (λ known.
+      leaves (Const d v) table h d (table, k v) (λ _. v % 2 ^ 64) known ins
+        (no_node table (k v) _ (k_in v ins) λ worth zero. omega)
+        λ worth units next core _ _. const_runs d v next core) is
+host_right far all (Movzx from d (InReg s)) _ table h r ins is =
+    allowed (is_known d && is_known s) _ (λ test.
+      let known = both (is_known d) (is_known s) test in
+      leaves (Movzx from d (InReg s)) table h d (and64 table (host_reg h s) (k (byte_mask from))) _ known.0 ins
+        (all.and64_right table (host_reg h s) (k (byte_mask from)) (reg_in ins s known.1) (k_in (byte_mask from) ins))
+        λ worth units next core zero holds.
+          moved (Movzx from d (InReg s)) (movzx_runs from d s next core)
+            (ap₂ (calc And64) (reg_is holds s known.1)
+              (sym (k_is worth (byte_mask from) zero (byte_mask_fits from))))) is
+host_right far all (Movsxd d (InReg s)) _ table h r ins is =
+    allowed (is_known d && is_known s) _ (λ test.
+      let known = both (is_known d) (is_known s) test in
+      leaves (Movsxd d (InReg s)) table h d (sext32 table (host_reg h s)) _ known.0 ins
+        (all.sext32_right table (host_reg h s) (reg_in ins s known.1))
+        λ worth units next core _ holds.
+          moved (Movsxd d (InReg s)) (movsxd_runs d s next core)
+            (ap (λ n. calc Sext32 n 0) (reg_is holds s known.1))) is
+host_right far all (Lea d m) small table h r ins is =
+    allowed (eqb m.index 16 && (is_known d && is_known m.base)) _ (λ test.
+      let no_index = both (eqb m.index 16) (is_known d && is_known m.base) test in
+      let known = both (is_known d) (is_known m.base) no_index.1 in
+      let a = host_reg h m.base in
+      leaves (Lea d m) table h d (table, plus a (sext 32 m.disp)) (λ worth. (number worth a + sext 32 m.disp) % 2 ^ 64)
+        known.0 ins
+        (no_node table (plus a (sext 32 m.disp)) _ (reg_in ins m.base known.1) λ worth _.
+          plus_sum (worth a.node) a.plus (sext 32 m.disp))
+        λ worth units next core _ holds.
+          moved (Lea d m) (lea_runs d m next core no_index.0 small)
+            (ap (λ n. (n + sext 32 m.disp) % 2 ^ 64) (reg_is holds m.base known.1))) is
+host_right far all (Alu it wide d (InReg s)) _ table h r ins is =
+    allowed (is_known d && is_known s) _ (λ test.
+      let known = both (is_known d) (is_known s) test in
+      arith_right all (Alu it wide d (InReg s)) it wide d (host_reg h s) (λ core. core.gpr s) table h known.0 ins
+        (reg_in ins s known.1) (λ _ _ _ _ holds. reg_is holds s known.1)
+        (λ next core. alu_runs it wide d s next core) (alu_compares it wide d s)) is
+host_right far all (AluTo it wide (InReg d) s) _ table h r ins is =
+    allowed (is_known d && is_known s) _ (λ test.
+      let known = both (is_known d) (is_known s) test in
+      arith_right all (AluTo it wide (InReg d) s) it wide d (host_reg h s) (λ core. core.gpr s) table h known.0 ins
+        (reg_in ins s known.1) (λ _ _ _ _ holds. reg_is holds s known.1)
+        (λ next core. alu_to_runs it wide d s next core) (alu_to_compares it wide d s)) is
+host_right far all (AluImm it wide (InReg d) v) fits table h r ins is =
+    imm_right all it wide d v table h r fits.1 ins is
+host_right far all (Test wide a b) _ table h r ins is =
+    allowed (is_known a && is_known b) _ (λ test.
+      let known = both (is_known a) (is_known b) test in test_right wide a b table h known.0 known.1 ins) is
+host_right far all (TestImm size a v) small table h r ins is =
+    allowed (is_known a) _ (λ known. test_imm_right size a v table h known small ins) is
+host_right far all (Neg wide d) _ table h r ins is =
+    allowed (is_known d) _ (λ known.
+      loses (Neg wide d) table h d (neg table wide (host_reg h d)) _ known ins
+        (all.neg_right wide table (host_reg h d) (reg_in ins d known))
+        λ worth units next core _ holds.
+          (_, moved (Neg wide d) (neg_runs wide d next core (reg_small holds wide d known))
+            (ap (λ n. calc (pick wide Neg64 Neg32) n 0) (reg_is holds d known)))) is
+host_right far all (Swap wide d) _ table h r ins is =
+    allowed (is_known d) _ (λ known.
+      leaves (Swap wide d) table h d (swap table (cond wide Eight Four) (host_reg h d)) _ known ins
+        (all.swap_right (cond wide Eight Four) table (host_reg h d) (reg_in ins d known))
+        λ worth units next core _ holds.
+          moved (Swap wide d) (swap_runs wide d next core (reg_small holds wide d known))
+            (ap (λ n. calc (swap_op (cond wide Eight Four)) n 0) (reg_is holds d known))) is
+host_right far all (Shift it wide d n) small table h r ins is =
+    allowed (is_known d) _ (λ known.
+      loses (Shift it wide d n) table h d (shift table it wide (host_reg h d) (k n)) _ known ins
+        (all.shift_right it wide table (host_reg h d) (k n) (reg_in ins d known) (k_in n ins))
+        λ worth units next core zero holds.
+          (_, moved (Shift it wide d n) (shift_runs it wide d n next core (reg_small holds wide d known))
+            (ap₂ (calc (shift_op it wide)) (reg_is holds d known) (sym (k_is worth n zero (omega small)))))) is
+host_right far all (Shx it wide d s by) _ table h r ins is =
+    allowed (is_known d && (is_known s && is_known by)) _ (λ test.
+      let one = both (is_known d) (is_known s && is_known by) test in
+      let known = both (is_known s) (is_known by) one.1 in
+      leaves (Shx it wide d s by) table h d (shift table it wide (host_reg h s) (host_reg h by)) _ one.0 ins
+        (all.shift_right it wide table (host_reg h s) (host_reg h by) (reg_in ins s known.0) (reg_in ins by known.1))
+        λ worth units next core _ holds.
+          moved (Shx it wide d s by)
+            (shx_runs it wide d s by next core (reg_small holds wide s known.0) (reg_small holds wide by known.1))
+            (ap₂ (calc (shift_op it wide)) (reg_is holds s known.0) (reg_is holds by known.1))) is
+host_right far all (Imul wide d s) _ table h r ins is =
+    allowed (is_known d && is_known s) _ (λ test.
+      let known = both (is_known d) (is_known s) test in
+      loses (Imul wide d s) table h d (mul table wide (host_reg h d) (host_reg h s)) _ known.0 ins
+        (all.mul_right wide table (host_reg h d) (host_reg h s) (reg_in ins d known.0) (reg_in ins s known.1))
+        λ worth units next core _ holds.
+          (_, moved (Imul wide d s) (imul_runs wide d s next core)
+            (ap₂ (calc (pick wide Mul64 Mul32)) (reg_is holds d known.0) (reg_is holds s known.1)))) is
+host_right far all (ImulImm wide d s v) small table h r ins is =
+    allowed (is_known d && is_known s) _ (λ test.
+      let known = both (is_known d) (is_known s) test in
+      loses (ImulImm wide d s v) table h d (mul table wide (host_reg h s) (signed_k v)) _ known.0 ins
+        (all.mul_right wide table (host_reg h s) (signed_k v) (reg_in ins s known.1) (k_in (sext 32 v) ins))
+        λ worth units next core zero holds.
+          (_, moved (ImulImm wide d s v) (imul_imm_runs wide d s v next core small)
+            (ap₂ (calc (pick wide Mul64 Mul32)) (reg_is holds s known.1)
+              (sym (k_is worth (sext 32 v) zero (sext_fits v small)))))) is
+host_right far all (Div wide s) _ table h r ins is =
+    let x = host_reg h s in
+    allowed (is_known s && (same_value (host_reg h 2) (k 0) && is_nonzero h wide x)) _ (λ test.
+      let one = both (is_known s) (same_value (host_reg h 2) (k 0) && is_nonzero h wide x) test in
+      let two = both (same_value (host_reg h 2) (k 0)) (is_nonzero h wide x) one.1 in
+      div_right all wide s table h one.0 (same_value_is (host_reg h 2) (k 0) two.0) two.1 ins) is
+host_right far all (Mov wide d (InMem m)) _ _ _ _ _ is = refused is
+host_right far all (Store size m s) _ _ _ _ _ is = refused is
+host_right far all (StoreImm size m v) _ _ _ _ _ is = refused is
+host_right far all (Movzx from d (InMem m)) _ _ _ _ _ is = refused is
+host_right far all (Movsxd d (InMem m)) _ _ _ _ _ is = refused is
+host_right far all (Alu it wide d (InMem m)) _ _ _ _ _ is = refused is
+host_right far all (AluTo it wide (InMem m) s) _ _ _ _ _ is = refused is
+host_right far all (AluImm it wide (InMem m) v) _ _ _ _ _ is = refused is
+host_right far all (Rorx d s n) _ _ _ _ _ is = refused is
+host_right far all (Push s) _ _ _ _ _ is = refused is
+host_right far all (Pop d) _ _ _ _ _ is = refused is
+host_right far all Ret _ _ _ _ _ is = refused is
+host_right far all (Jcc cc to) _ _ _ _ _ is = refused is
+host_right far all (Jmp to) _ _ _ _ _ is = refused is
+host_right far all (JmpReg s) _ _ _ _ _ is = refused is
+host_right far all (Call to) _ _ _ _ _ is = refused is
+host_right far all (CallReg s) _ _ _ _ _ is = refused is

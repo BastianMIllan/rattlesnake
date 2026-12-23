@@ -1,0 +1,581 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The table of values. Every function returns what its twin in `specs/Terms.antt` returns.
+
+ghost { use Rattle.checker.specs.Numbers as numbers };
+ghost { use Rattle.checker.specs.Terms as terms };
+ghost { use Rattle.vm.specs.Spec as sbpf };
+ghost { from native.List use get_or, set };
+
+use crate::{Node, Op, ShiftKind, Size, Table, Value};
+
+/// A node about which nothing is known.
+const FREE: Node = Node { op: Op::Var, a: Value { node: 0, plus: 0 }, b: Value { node: 0, plus: 0 } };
+
+/// r10 of the program.
+const FRAME: Value = Value { node: 1, plus: 0 };
+
+/// From guest to host addresses of the stack.
+const STACK_DISTANCE: Value = Value { node: 2, plus: 0 };
+
+/// r10 as a host address.
+const HOST_FRAME: Value = Value { node: 3, plus: 0 };
+
+const LOW_HALF: u64 = 0xffff_ffff;
+
+/// The value of a constant.
+#[inline]
+pub fn constant(c: u64) -> Value
+    ensures { result ≡ terms.k c }
+{
+    Value { node: 0, plus: c }
+}
+
+/// The low 32 bits of a number with their sign.
+#[inline]
+fn sext32(x: u64) -> u64
+    requires { x < 2 ^ 32 }
+    ensures { result ≡ sbpf.sext 32 x }
+{
+    if x < 1 << 31 { x } else { x + (u64::MAX << 32) }
+}
+
+/// How often 2 divides c, 64 times for 0.
+fn zeros(c: u64) -> u32
+    ensures { result ≡ terms.zeros 64 c }
+{
+    let mut tries: u32 = 64;
+    let mut n: u32 = 0;
+    let mut left = c;
+    'halves: while tries != 0 && left % 2 == 0 {
+        left /= 2;
+        n += 1;
+        tries -= 1;
+    }
+    n
+}
+
+/// Whether c is a power of two.
+fn is_power(c: u64) -> bool
+    ensures { result ≡ terms.is_power c }
+{
+    let z = zeros(c);
+    z < 64 && c == 1 << z
+}
+
+impl Value {
+    #[inline]
+    pub fn plus(self, c: u64) -> Value
+        ensures { result ≡ terms.plus self c }
+    {
+        Value { node: self.node, plus: self.plus.wrapping_add(c) }
+    }
+
+    #[inline]
+    pub fn less(self, c: u64) -> Value
+        ensures { result ≡ terms.less self c }
+    {
+        Value { node: self.node, plus: self.plus.wrapping_sub(c) }
+    }
+
+    #[inline]
+    pub fn is_const(self) -> bool
+        ensures { result ≡ terms.is_const self }
+    {
+        self.node == 0
+    }
+
+    #[inline]
+    pub fn same(self, other: Value) -> bool
+        ensures { result ≡ terms.same_value self other }
+    {
+        self.node == other.node && self.plus == other.plus
+    }
+
+    /// A value with the same low half.
+    #[inline]
+    pub fn low(self) -> Value
+        ensures { result ≡ terms.low self }
+    {
+        if self.is_const() { constant(self.plus % (1 << 32)) } else { self }
+    }
+}
+
+impl Op {
+    #[inline]
+    pub fn code(self) -> u8
+        ensures { result ≡ terms.code self }
+    {
+        match self {
+            Op::Var => 0,
+            Op::Delta => 1,
+            Op::At => 2,
+            Op::Add64 => 3,
+            Op::Sub64 => 4,
+            Op::Mul64 => 5,
+            Op::And64 => 6,
+            Op::Or64 => 7,
+            Op::Xor64 => 8,
+            Op::Shl64 => 9,
+            Op::Shr64 => 10,
+            Op::Sar64 => 11,
+            Op::Div64 => 12,
+            Op::Rem64 => 13,
+            Op::Neg64 => 14,
+            Op::Swap64 => 15,
+            Op::Add32 => 16,
+            Op::Sub32 => 17,
+            Op::Mul32 => 18,
+            Op::And32 => 19,
+            Op::Or32 => 20,
+            Op::Xor32 => 21,
+            Op::Shl32 => 22,
+            Op::Shr32 => 23,
+            Op::Sar32 => 24,
+            Op::Div32 => 25,
+            Op::Rem32 => 26,
+            Op::Neg32 => 27,
+            Op::Swap32 => 28,
+            Op::Swap16 => 29,
+            Op::Sext32 => 30,
+        }
+    }
+
+    #[inline]
+    pub fn is(self, other: Op) -> bool
+        ensures { result ≡ terms.is_op self other }
+    {
+        self.code() == other.code()
+    }
+
+    /// Whether the results are below 2^32.
+    #[inline]
+    fn is_short(self) -> bool
+        ensures { result ≡ terms.is_short self }
+    {
+        16 <= self.code() && self.code() <= 29
+    }
+
+    #[inline]
+    fn of_shift(s: ShiftKind, wide: bool) -> Op
+        ensures { result ≡ numbers.shift_op s wide }
+    {
+        match s {
+            ShiftKind::Shl => if wide { Op::Shl64 } else { Op::Shl32 },
+            ShiftKind::Shr => if wide { Op::Shr64 } else { Op::Shr32 },
+            ShiftKind::Sar => if wide { Op::Sar64 } else { Op::Sar32 },
+        }
+    }
+
+    #[inline]
+    fn of_div(rest: bool, wide: bool) -> Op
+        ensures { result ≡ numbers.div_op rest wide }
+    {
+        if rest {
+            if wide { Op::Rem64 } else { Op::Rem32 }
+        } else {
+            if wide { Op::Div64 } else { Op::Div32 }
+        }
+    }
+}
+
+impl Node {
+    #[inline]
+    pub fn same(self, other: Node) -> bool
+        ensures { result ≡ terms.same_node self other }
+    {
+        self.op.is(other.op) && (self.a.same(other.a) && self.b.same(other.b))
+    }
+
+    /// Where the search for this node starts.
+    #[inline]
+    fn spot(self) -> usize
+        ensures { result ≡ terms.spot self }
+    {
+        const M: u64 = 0x9e37_79b9_7f4a_7c15;
+        let a = (self.a.node as u64).wrapping_mul(M).wrapping_add(self.a.plus);
+        let b = (self.b.node as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f).wrapping_add(self.b.plus);
+        (a.wrapping_mul(M).wrapping_add(b).wrapping_mul(M) >> 52) as usize
+    }
+
+    #[inline]
+    fn is_mask(self) -> bool
+        ensures { result ≡ terms.is_mask self }
+    {
+        self.op.is(Op::And64) && self.b.is_const()
+    }
+}
+
+impl Table {
+    /// The table with the five fixed nodes.
+    pub fn new() -> Table
+        ensures { result ≡ terms.empty }
+    {
+        Table { nodes: vec![FREE, FREE, FREE, FREE, FREE], heads: vec![0; 4096], links: vec![0; 5] }
+    }
+
+    /// The node n, or a free one if there is none.
+    #[inline]
+    pub fn node(&self, n: usize) -> Node
+        ensures { result ≡ terms.node self.now n }
+    {
+        if n < self.nodes.len() { self.nodes[n] } else { FREE }
+    }
+
+    /// The newest node at this spot, or 0.
+    #[inline]
+    fn head(&self, spot: usize) -> usize
+        ensures { result ≡ get_or self.now.heads spot 0 }
+    {
+        if spot < self.heads.len() { self.heads[spot] } else { 0 }
+    }
+
+    #[inline]
+    fn set_head(&mut self, spot: usize, n: usize)
+        ensures { self.new ≡ record self.old { heads = set self.old.heads spot n } }
+    {
+        if spot < self.heads.len() {
+            self.heads[spot] = n;
+        }
+    }
+
+    /// The node before node i at the same spot, or 0.
+    #[inline]
+    fn link(&self, i: usize) -> usize
+        ensures { result ≡ terms.link self.now i }
+    {
+        if i < self.links.len() { self.links[i] } else { 0 }
+    }
+
+    /// A new node.
+    #[inline]
+    fn push(&mut self, x: Node) -> Value
+        ensures { (self.new, result) ≡ terms.push self.old x }
+    {
+        let spot = x.spot();
+        let head = self.head(spot);
+        let count = self.nodes.len();
+        self.nodes.push(x);
+        self.links.push(head);
+        self.set_head(spot, count);
+        Value { node: count, plus: 0 }
+    }
+
+    /// How many nodes a search looks at. Without a limit a program could choose how long the check takes: the spots of
+    /// its nodes are known to its author.
+    #[inline]
+    fn tries(&self) -> usize
+        ensures { result ≡ terms.tries self.now }
+    {
+        let count = self.nodes.len();
+        if count < 32 { count } else { 32 }
+    }
+
+    /// A node like x, or 0 if none is found.
+    #[inline]
+    fn find(&self, x: Node) -> usize
+        ensures { result ≡ terms.found self.now x }
+    {
+        let mut tries = self.tries();
+        let mut i = self.head(x.spot());
+        'links: while tries != 0 && i != 0 {
+            if i < self.nodes.len() && self.node(i).same(x) {
+                return i;
+            }
+            i = self.link(i);
+            tries -= 1;
+        }
+        0
+    }
+
+    /// A node with this operation and these operands: one that is there, or a new one.
+    #[inline]
+    fn make(&mut self, x: Node) -> Value
+        ensures { (self.new, result) ≡ terms.make self.old x }
+    {
+        let n = self.find(x);
+        if n == 0 { self.push(x) } else { Value { node: n, plus: 0 } }
+    }
+
+    /// A value about which nothing is known, `bytes` were loaded for it, or none.
+    #[inline]
+    pub fn var(&mut self, bytes: u64) -> Value
+        ensures { (self.new, result) ≡ terms.var self.old bytes }
+    {
+        self.push(Node { op: Op::Var, a: constant(bytes), b: constant(0) })
+    }
+
+    /// The distance of the region that holds the bytes from address `base` on.
+    #[inline]
+    pub fn delta(&mut self, base: Value, bytes: u64, stores: bool) -> Value
+        ensures { (self.new, result) ≡ terms.delta self.old base bytes stores }
+    {
+        self.push(Node { op: Op::Delta, a: base, b: Value { node: if stores { 1 } else { 0 }, plus: bytes } })
+    }
+
+    /// A new node for the same bytes as node n.
+    #[inline]
+    pub fn again(&mut self, n: usize) -> Value
+        ensures { (self.new, result) ≡ terms.again self.old n }
+    {
+        let x = self.node(n);
+        self.push(x)
+    }
+
+    /// Back to the first n nodes.
+    #[inline]
+    pub fn back(&mut self, n: usize)
+        ensures { self.new ≡ terms.back self.old n }
+    {
+        let mut i = self.nodes.len();
+        'newest: while n < i {
+            i -= 1;
+            let spot = self.node(i).spot();
+            let link = self.link(i);
+            self.set_head(spot, link);
+        }
+        self.nodes.truncate(n);
+        self.links.truncate(n);
+    }
+
+    #[inline]
+    fn binary(&mut self, op: Op, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.binary self.old op a b }
+    {
+        self.make(Node { op, a, b })
+    }
+
+    #[inline]
+    fn unary(&mut self, op: Op, a: Value) -> Value
+        ensures { (self.new, result) ≡ terms.unary self.old op a }
+    {
+        self.binary(op, a, constant(0))
+    }
+
+    #[inline]
+    fn two(&mut self, wide: bool, eight: Op, four: Op, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.two self.old wide eight four a b }
+    {
+        if wide { self.binary(eight, a, b) } else { self.binary(four, a.low(), b.low()) }
+    }
+
+    /// a + b
+    pub fn add64(&mut self, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.add64 self.old a b }
+    {
+        if b.is_const() {
+            return a.plus(b.plus);
+        }
+        if a.is_const() {
+            return b.plus(a.plus);
+        }
+        if self.node(a.node).op.is(Op::Delta) {
+            let at = self.binary(Op::At, Value { node: a.node, plus: 0 }, Value { node: b.node, plus: 0 });
+            return at.plus(a.plus.wrapping_add(b.plus));
+        }
+        self.binary(Op::Add64, a, b)
+    }
+
+    fn apart(&mut self, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.apart self.old a b }
+    {
+        if a.node == b.node { constant(a.plus.wrapping_sub(b.plus)) } else { self.binary(Op::Sub64, a, b) }
+    }
+
+    /// a - b
+    pub fn sub64(&mut self, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.sub64 self.old a b }
+    {
+        if b.is_const() {
+            return a.less(b.plus);
+        }
+        if b.same(STACK_DISTANCE) {
+            if a.node == 3 {
+                return FRAME.plus(a.plus);
+            }
+            let x = self.node(a.node);
+            if x.op.is(Op::At) && x.b.same(HOST_FRAME) {
+                return self.binary(Op::At, x.a, FRAME).plus(a.plus);
+            }
+        }
+        self.apart(a, b)
+    }
+
+    /// a and the constant c
+    fn mask(&mut self, a: Value, c: u64) -> Value
+        ensures { (self.new, result) ≡ terms.mask self.old a c }
+    {
+        if c == 0 {
+            return constant(0);
+        }
+        if a.is_const() {
+            return constant(a.plus & c);
+        }
+        if a.plus == 0 && (c == LOW_HALF && self.node(a.node).op.is_short()) {
+            return a;
+        }
+        self.binary(Op::And64, a, constant(c))
+    }
+
+    /// a & b
+    pub fn and64(&mut self, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.and64 self.old a b }
+    {
+        if b.is_const() {
+            let x = self.node(a.node);
+            if a.plus == 0 && x.is_mask() {
+                return self.mask(x.a, x.b.plus & b.plus);
+            }
+            return self.mask(a, b.plus);
+        }
+        self.binary(Op::And64, a, b)
+    }
+
+    /// The low half.
+    pub fn zext32(&mut self, a: Value) -> Value
+        ensures { (self.new, result) ≡ terms.zext32 self.old a }
+    {
+        self.and64(a, constant(LOW_HALF))
+    }
+
+    /// The low half with its sign.
+    pub fn sext32(&mut self, a: Value) -> Value
+        ensures { (self.new, result) ≡ terms.sext32 self.old a }
+    {
+        if a.is_const() { constant(sext32(a.plus % (1 << 32))) } else { self.unary(Op::Sext32, a) }
+    }
+
+    pub fn xor(&mut self, wide: bool, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.xor self.old wide a b }
+    {
+        if a.same(b) { constant(0) } else { self.two(wide, Op::Xor64, Op::Xor32, a, b) }
+    }
+
+    pub fn conj(&mut self, wide: bool, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.conj self.old wide a b }
+    {
+        if wide {
+            return self.and64(a, b);
+        }
+        if b.is_const() {
+            return self.and64(a, constant(b.plus % (1 << 32)));
+        }
+        self.binary(Op::And32, a.low(), b)
+    }
+
+    pub fn disj(&mut self, wide: bool, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.disj self.old wide a b }
+    {
+        self.two(wide, Op::Or64, Op::Or32, a, b)
+    }
+
+    pub fn mul(&mut self, wide: bool, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.mul self.old wide a b }
+    {
+        self.two(wide, Op::Mul64, Op::Mul32, a, b)
+    }
+
+    pub fn add(&mut self, wide: bool, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.add self.old wide a b }
+    {
+        if wide { self.add64(a, b) } else { self.binary(Op::Add32, a.low(), b.low()) }
+    }
+
+    pub fn sub(&mut self, wide: bool, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.sub self.old wide a b }
+    {
+        if wide { self.sub64(a, b) } else { self.binary(Op::Sub32, a.low(), b.low()) }
+    }
+
+    pub fn neg(&mut self, wide: bool, a: Value) -> Value
+        ensures { (self.new, result) ≡ terms.neg self.old wide a }
+    {
+        if wide { self.unary(Op::Neg64, a) } else { self.unary(Op::Neg32, a.low()) }
+    }
+
+    /// The low bytes of a in the opposite order.
+    pub fn swap(&mut self, size: Size, a: Value) -> Value
+        ensures { (self.new, result) ≡ terms.swap self.old size a }
+    {
+        let op = match size {
+            Size::One | Size::Two => Op::Swap16,
+            Size::Four => Op::Swap32,
+            Size::Eight => Op::Swap64,
+        };
+        self.unary(op, a)
+    }
+
+    fn plain_shift(&mut self, s: ShiftKind, wide: bool, a: Value, by: Value) -> Value
+        ensures { (self.new, result) ≡ terms.plain_shift self.old s wide a by }
+    {
+        self.binary(Op::of_shift(s, wide), if wide { a } else { a.low() }, by)
+    }
+
+    /// A shift of a by n places, where a is x behind `shl n`.
+    fn after_left(&mut self, s: ShiftKind, x: Value, a: Value, n: u64) -> Value
+        requires { n < 64 }
+        ensures { (self.new, result) ≡ terms.after_left self.old s x a n }
+    {
+        match s {
+            ShiftKind::Shr => self.and64(x, constant(u64::MAX >> n)),
+            ShiftKind::Sar => if n == 32 { self.sext32(x) } else { self.plain_shift(s, true, a, constant(n)) },
+            ShiftKind::Shl => self.plain_shift(s, true, a, constant(n)),
+        }
+    }
+
+    /// A shift by n places.
+    fn shift_by(&mut self, s: ShiftKind, wide: bool, a: Value, n: u64) -> Value
+        requires { n < 64 }
+        ensures { (self.new, result) ≡ terms.shift_by self.old s wide a n }
+    {
+        let x = self.node(a.node);
+        if wide {
+            if a.plus == 0 && (x.op.is(Op::Shl64) && x.b.same(constant(n))) {
+                return self.after_left(s, x.a, a, n);
+            }
+        } else {
+            let right = match s {
+                ShiftKind::Shr => true,
+                _ => false,
+            };
+            if a.plus == 0 && (right && (n == 16 && x.op.is(Op::Swap32))) {
+                return self.unary(Op::Swap16, x.a);
+            }
+        }
+        self.plain_shift(s, wide, a, constant(n))
+    }
+
+    /// A shift. Only the low bits of the count matter.
+    pub fn shift(&mut self, s: ShiftKind, wide: bool, a: Value, by: Value) -> Value
+        ensures { (self.new, result) ≡ terms.shift self.old s wide a by }
+    {
+        if !by.is_const() {
+            return self.plain_shift(s, wide, a, by);
+        }
+        let n = by.plus % if wide { 64 } else { 32 };
+        if n != 0 {
+            return self.shift_by(s, wide, a, n);
+        }
+        if wide { a } else { self.zext32(a) }
+    }
+
+    fn div_low(&mut self, wide: bool, rest: bool, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.div_low self.old wide rest a b }
+    {
+        if b.is_const() && is_power(b.plus) {
+            if rest {
+                return self.and64(a, constant(b.plus - 1));
+            }
+            return self.shift(ShiftKind::Shr, wide, a, constant(zeros(b.plus) as u64));
+        }
+        self.two(wide, Op::of_div(rest, true), Op::of_div(rest, false), a, b)
+    }
+
+    /// The quotient of a and b, or the remainder if `rest`.
+    pub fn div(&mut self, wide: bool, rest: bool, a: Value, b: Value) -> Value
+        ensures { (self.new, result) ≡ terms.div self.old wide rest a b }
+    {
+        self.div_low(wide, rest, a, if wide { b } else { b.low() })
+    }
+}

@@ -1,0 +1,373 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words of the state block that the checker knows. The machine code reads and writes them for itself: the program
+-- makes no step here. `apart` and `code_held` say what stays when the code writes 8 bytes where only its own words lie.
+
+from Rattle.checker.specs.Walk use text_in
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Host use is_known
+from Rattle.checker.specs.Insts use mem
+from Rattle.checker.specs.Known use At, From, Held, Inside, Kept, Known, Leads, Opens, nth
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Lemmas.Accesses use address_is, count_of, may_store, stores_is
+from Rattle.checker.specs.Lemmas.Host use reg_in, reg_is
+from Rattle.checker.specs.Lemmas.Known use found, own
+from Rattle.checker.specs.Lemmas.Memory use read_inside, read_on
+from Rattle.checker.specs.Lemmas.MemoryForms use load_fine
+from Rattle.checker.specs.Lemmas.Opens use goes_on, grows_same
+from Rattle.checker.specs.Lemmas.Own use Free
+from Rattle.checker.specs.Lemmas.Runs use one
+from Rattle.checker.specs.Lemmas.Spaces use
+    cell_address, cell_in, cell_reads, code_may, code_stores, code_stores_open, slot_free, slots_apart, spill_in,
+    spill_is, stack_aside
+from Rattle.checker.specs.Lemmas.Terms use both, chosen
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Memory use is_word, load_of, load_word, node_of, place_of, slot_of, store_word, takes
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Sides use HostIn, host_reg
+from Rattle.checker.specs.Terms use k
+from Rattle.checker.specs.Theorem use Map, Program, Text, World, cell, spill, word
+from Rattle.checker.specs.Walk use Job, Right, Run, Tree, Walk
+from Rattle.checker.specs.Worth use Good, number
+from Rattle.checker.types use Eight, GuestSide, HostSide, Inst, Mem, Store, Table, memory-Load as Load
+from Rattle.vm.specs.Spec use sext
+from Rattle.vm.types use Region, State
+from Rattle.x64.specs.State use Core, address
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes, load_bytes-store_bytes_apart, store_bytes-lt
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use not, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Which word it is
+
+-- the slot of word i is one of the two rows of slots, or 15
+slot_cases : (i : ℕ)
+    → ((40 ≤ i) × (i < 48) × (slot_of i ≡ i - 40)) ⊎ ((56 ≤ i) × (i < 63) × (slot_of i ≡ i - 48)) ⊎ (slot_of i ≡ 15)
+slot_cases i = by-bool (leb 40 i && ltb i 48)
+    (λ low.
+      let tests = both (leb 40 i) (ltb i 48) low in
+      inl ((leb-eq-true_iff 40 i).0 tests.0, (ltb-eq-true_iff i 48).0 tests.1, rw low refl))
+    λ not_low. by-bool (leb 56 i && ltb i 63)
+      (λ high.
+        let tests = both (leb 56 i) (ltb i 63) high in
+        inr (inl ((leb-eq-true_iff 56 i).0 tests.0, (ltb-eq-true_iff i 63).0 tests.1, rw not_low (rw high refl))))
+      λ not_high. inr (inr (rw not_low (rw not_high refl)))
+
+slot_is : (i : ℕ) → slot_of i < 15 → (spill (slot_of i) ≡ i) × (i < 63)
+slot_is i less = elim (slot_cases i) [
+  | inl low ↦ (omega (low, spill_is (slot_of i) less), omega low)
+  | inr (inl high) ↦ (omega (high, spill_is (slot_of i) less), omega high)
+  | inr (inr no_slot) ↦ absurd (omega (no_slot, less)) ]
+
+-- a node that is not 0 belongs to a word of the state block, and the word is worth it
+word_there : {job : Job} {r : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide} {worth : ℕ → ℕ} {sp : ℕ} {s : State}
+    {bytes : ℕ → ℕ} (i : ℕ)
+    → Held job r place t h worth sp s bytes
+    → node_of h i ≢ 0
+    → HostIn t h
+    → (i < 63) × (word bytes (cell r.map.block i) ≡ worth (node_of h i))
+word_there {r} {h} {worth} {bytes} i held some_node ins = by-bool (eqb i 33)
+    (λ first. let at = (eqb-eq-true_iff i 33).0 first in rw at (omega, sym held.offset))
+    λ not_first. by-bool (eqb i 34)
+      (λ second. let at = (eqb-eq-true_iff i 34).0 second in rw at (omega, sym held.heap))
+      λ not_second.
+        let node_is : node_of h i ≡ get_or h.slots (slot_of i) 0 = rw not_first (rw not_second refl) in
+        let some_slot : get_or h.slots (slot_of i) 0 ≢ 0 = λ none. some_node (node_is ∙ none) in
+        let less : slot_of i < 15 = by-bool (ltb (slot_of i) 15) (λ so. (ltb-eq-true_iff (slot_of i) 15).0 so) λ not_so.
+            absurd (some_slot (get_or-eq_default h.slots 0
+              (omega (ins.fifteen, (ltb-eq-false_iff (slot_of i) 15).0 not_so)))) in
+        let it = slot_is i less in
+        (it.1,
+          ap (λ n. word bytes (cell r.map.block n)) (sym it.0) ∙ held.slots (slot_of i) less some_slot
+          ∙ sym (ap worth node_is))
+
+-- the operand is the place of that word
+word_at : {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {regions : List Region} {bytes : ℕ → ℕ} (gpr : ℕ → ℕ)
+    (it : Mem)
+    → World p m text place regions bytes
+    → gpr 7 ≡ m.block
+    → is_word it ≡ true
+    → it.disp < 2 ^ 32
+    → place_of it.disp / 8 < 63
+    → address gpr (mem it) ≡ cell m.block (place_of it.disp / 8)
+word_at {m} gpr it w block_is is small i_in =
+    let one = both (eqb it.base 7) (eqb it.index 16 && eqb (place_of it.disp % 8) 0) is in
+    let two = both (eqb it.index 16) (eqb (place_of it.disp % 8) 0) one.1 in
+    let whole : (it.disp + 384) % 2 ^ 32 ≡ 8 * (place_of it.disp / 8) =
+        omega ((eqb-eq-true_iff (place_of it.disp % 8) 0).0 two.1) in
+    let base_is : gpr it.base ≡ m.block = ap gpr ((eqb-eq-true_iff it.base 7).0 one.0) ∙ block_is in
+    let here : (m.block + sext 32 it.disp) % 2 ^ 64 ≡ cell m.block (place_of it.disp / 8) =
+        cell_address m.block (place_of it.disp / 8) it.disp (omega w.above)
+          (w.block_open m.block (omega w.above) omega).1 i_in small whole in
+    address_is gpr it small ∙ (rw two.0 (ap (λ b. (b + 0 + sext 32 it.disp) % 2 ^ 64) base_is ∙ omega here))
+
+-- ## A word is read
+
+node_in : (t : Table) (h : HostSide) (i : ℕ) → 5 ≤ length t.nodes → HostIn t h → node_of h i < length t.nodes
+node_in t h i five ins = by-bool (eqb i 33) (λ first. rw first (omega five)) λ not_first.
+    by-bool (eqb i 34) (λ second. rw not_first (rw second (omega five))) λ not_second.
+      rw not_first (rw not_second (by-bool (ltb (slot_of i) 15)
+        (λ so. ins.slots_in (slot_of i) ((ltb-eq-true_iff (slot_of i) 15).0 so)) λ not_so.
+          let none : get_or h.slots (slot_of i) 0 ≡ 0 =
+              get_or-eq_default h.slots 0 (omega (ins.fifteen, (ltb-eq-false_iff (slot_of i) 15).0 not_so)) in
+          rw none (omega five)))
+
+mod _ {job : Job} {tree : Tree} {p q : ℕ} {i : Inst} (l : Load) (t : Table) (h : HostSide) (g : GuestSide)
+    (reads : Reads (text_in job).code p i q) (is_load : load_of i ≡ some l) (known_to : is_known l.to ≡ true)
+    (is : is_word l.from ≡ true) (eight : count_of l.size ≡ 8) (some_node : node_of h (place_of l.from.disp / 8) ≢ 0)
+    (then : From job tree ((text_in job).at + q)
+      (takes l.op l.wide l.to (nth (node_of h (place_of l.from.disp / 8))) t h).0
+      (takes l.op l.wide l.to (nth (node_of h (place_of l.from.disp / 8))) t h).1 g) where
+
+  word_on : (run : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+      → Known job run tree ((text_in job).at + p) t h g place worth early units sp s core cpu
+      → Right job run place cpu
+  word_on run {worth} {core} {cpu} known =
+      let world = known.held.stays.world in
+      let index = place_of l.from.disp / 8 in
+      let n = node_of h index in
+      let it = word_there index known.held some_node known.host_in in
+      let there = word_at core.gpr l.from world known.block_is is (load_fine i l is_load reads.fits).1 it.0 in
+      let n_in = node_in t h index known.held.good.five known.host_in in
+      let small : worth n < 2 ^ 64 = (known.held.good.each n n_in).1.0 in
+      read_on l t h g (nth n) reads is_load known_to n_in run known
+        (λ o o_in.
+          ap (λ a. run.map.readable (a + o)) there ∙ (cell_reads world index o it.0 (omega (o_in, eight))).0)
+        (ap (λ c. load_bytes cpu.bytes c (address core.gpr (mem l.from))) eight ∙ ap (word cpu.bytes) there ∙ it.1
+          ∙ omega small)
+        then
+
+pub load_word_leads : {job : Job} {tree : Tree} (p q : ℕ) (i : Inst) (l : Load) (old new : Walk)
+    → Reads (text_in job).code p i q
+    → load_of i ≡ some l
+    → load_word l old ≡ some new
+    → Leads job tree p old q new
+load_word_leads {job} {tree} p q i l old new reads is_load is kept =
+    let index = place_of l.from.disp / 8 in
+    let n = node_of old.h index in
+    let u = takes l.op l.wide l.to (nth n) old.table old.h in
+    let last = eqb (count_of l.size) 8 && not (eqb n 0) in
+    let it = chosen (is_known l.to && (is_word l.from && last)) (record old { table = u.0; h = u.1 }) new is in
+    let one = both (is_known l.to) (is_word l.from && last) it.0 in
+    let two = both (is_word l.from) last one.1 in
+    let three = both (eqb (count_of l.size) 8) (not (eqb n 0)) two.1 in
+    let some_node : n ≢ 0 = λ none. grind (three.1, (eqb-eq-true_iff n 0).1 none) in
+    let two_sides =
+        read_inside {job = job} {tree = tree} l old.table old.h old.g (nth n) reads is_load one.0
+          (node_in old.table old.h index kept.good.five kept.host_in) kept in
+    subst (λ w. Kept w × Opens job tree old w (At job tree q w) (At job tree p old)) it.1
+      (two_sides.1, goes_on old (record old { table = u.0; h = u.1 }) two_sides.0 refl λ then. record {
+        goes = word_on l old.table old.h old.g reads is_load one.0 two.0
+            ((eqb-eq-true_iff (count_of l.size) 8).0 three.0) some_node then })
+
+-- ## The code writes 8 bytes for itself, where nothing of the statement lies
+
+swapped : {A B : Type 0} → A ⊎ B → B ⊎ A
+swapped (inl a) = inr a
+swapped (inr b) = inl b
+
+mod _ {job : Job} {r : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide} {worth : ℕ → ℕ} {sp : ℕ} {s : State}
+    {bytes : ℕ → ℕ} (held : Held job r place t h worth sp s bytes) (at v : ℕ)
+    (free : (o : ℕ) → o < 8 → Free r.map sp (at + o)) where
+
+  pub apart : (b : ℕ) → (b + 8 ≤ at) ⊎ (at + 8 ≤ b) → word (store_bytes bytes 8 at v) b ≡ word bytes b
+  apart b side = load_bytes-store_bytes_apart bytes 8 at v 8 b side
+
+  pub code_held : (u : HostSide)
+      → u.fresh ≡ h.fresh
+      → word (store_bytes bytes 8 at v) (cell r.map.block 33) ≡ word bytes (cell r.map.block 33)
+      → word (store_bytes bytes 8 at v) (cell r.map.block 34) ≡ word bytes (cell r.map.block 34)
+      → ((i : ℕ)
+          → i < 15
+          → get_or u.slots i 0 ≢ 0
+          → word (store_bytes bytes 8 at v) (cell r.map.block (spill i)) ≡ worth (get_or u.slots i 0))
+      → ((i : ℕ)
+          → i < u.pushes
+          → word (store_bytes bytes 8 at v) (sp - 8 * suc i) ≡ number worth (get_or u.pushed i (k 0)))
+      → Held job r place t u worth sp s (store_bytes bytes 8 at v)
+  code_held u fresh stack heap slots pushes = record {
+    stays = code_stores 8 at v held.stays free;
+    small = store_bytes-lt bytes 8 at v held.small;
+    alike = held.alike;
+    good =
+      subst (λ f. Good (Checked place f r.start.mem) u.fresh t.nodes worth)
+        (sym (code_stores_open 8 at v held.stays free))
+        (subst (λ n. Good (Checked place held.stays.world.is_open r.start.mem) n t.nodes worth) (sym fresh) held.good);
+    frame = held.frame;
+    offset = held.offset ∙ sym stack;
+    heap = held.heap ∙ sym heap;
+    slots = slots;
+    pushed = pushes }
+
+-- the pushed values lie in the 8 KB below the end of the stack
+pub pushed_low : {job : Job} {r : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide} {worth : ℕ → ℕ} {sp : ℕ}
+    {s : State} {bytes : ℕ → ℕ} (i : ℕ)
+    → Held job r place t h worth sp s bytes
+    → i < 4
+    → (r.map.top - 8192 ≤ sp - 8 * suc i) × (sp - 8 * suc i + 8 ≤ r.map.top) × (8 * suc i ≤ sp)
+pushed_low {r} i held i_in =
+    let was = held.stays in
+    (omega (was.stack, was.depth, i_in, r.low.stack), omega (was.stack, was.depth, i_in, r.low.stack),
+      omega (was.stack, was.depth, i_in, r.low.stack))
+
+-- a word of the state block and a pushed value
+pub pushed_aside : {job : Job} {r : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide} {worth : ℕ → ℕ} {sp : ℕ}
+    {s : State} {bytes : ℕ → ℕ} (i j : ℕ)
+    → Held job r place t h worth sp s bytes
+    → i < 63
+    → j < 4
+    → (cell r.map.block i + 8 ≤ sp - 8 * suc j) ⊎ (sp - 8 * suc j + 8 ≤ cell r.map.block i)
+pushed_aside {r} {sp} i j held i_in j_in =
+    let world = held.stays.world in
+    let low = pushed_low j held j_in in
+    stack_aside world (cell r.map.block i) (sp - 8 * suc j) (cell_in world i).0 (omega (world.above, i_in)) low.0 low.1
+
+-- ## A value goes into a slot
+
+-- what is known of memory behind it
+slot_held : {job : Job} {r : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide} {worth : ℕ → ℕ} {sp : ℕ} {s : State}
+    {bytes : ℕ → ℕ} (j n v : ℕ) (held : Held job r place t h worth sp s bytes)
+    → HostIn t h
+    → j < 15
+    → h.pushes ≤ 4
+    → v < 2 ^ 64
+    → v ≡ worth n
+    → Held job r place t (record h { slots = set h.slots j n }) worth sp s
+        (store_bytes bytes 8 (cell r.map.block (spill j)) v)
+slot_held {r} {h} {worth} {sp} {bytes} j n v held ins j_in few v_fits v_is =
+    let block = r.map.block in
+    let above : 55488 < block = held.stays.world.above in
+    let at = cell block (spill j) in
+    let after = store_bytes bytes 8 at v in
+    let is_slot = spill_in j j_in in
+    let free : (o : ℕ) → o < 8 → Free r.map sp (at + o) = λ o. slot_free r.map sp j o above j_in in
+    code_held held at v free (record h { slots = set h.slots j n }) refl
+      (apart held at v free (cell block 33) (inl (omega (above, is_slot))))
+      (apart held at v free (cell block 34) (inl (omega (above, is_slot))))
+      (λ i i_in some_node. by-bool (eqb j i)
+        (λ same.
+          let at_i : j ≡ i = (eqb-eq-true_iff j i).0 same in
+          let new_node : get_or (set h.slots j n) i 0 ≡ n =
+              ap (λ m. get_or (set h.slots j n) m 0) (sym at_i)
+              ∙ get_or-set_same h.slots j n 0 (omega (ins.fifteen, j_in)) in
+          ap (λ m. word after (cell block (spill m))) (sym at_i) ∙ load_bytes-store_bytes bytes 8 at v v_fits ∙ v_is
+          ∙ sym (ap worth new_node))
+        λ not_same.
+          let other : j ≢ i = (eqb-eq-false_iff j i).0 not_same in
+          let old_node : get_or (set h.slots j n) i 0 ≡ get_or h.slots i 0 = get_or-set-ne h.slots j i n 0 other in
+          apart held at v free (cell block (spill i)) (swapped (slots_apart r.map j i above j_in i_in other))
+          ∙ held.slots i i_in (λ none. some_node (old_node ∙ none)) ∙ sym (ap worth old_node))
+      λ i i_in.
+        apart held at v free (sp - 8 * suc i) (swapped (pushed_aside (spill j) i held is_slot.1 (omega (i_in, few))))
+        ∙ held.pushed i i_in
+
+slot_in : (t : Table) (h : HostSide) (j n : ℕ)
+    → HostIn t h
+    → n < length t.nodes
+    → HostIn t (record h { slots = set h.slots j n })
+slot_in t h j n ins n_in = record {
+  sixteen = ins.sixteen;
+  regs_in = ins.regs_in;
+  flags_in = ins.flags_in;
+  divisor_in = ins.divisor_in;
+  fifteen = length-set h.slots j n ∙ ins.fifteen;
+  slots_in = λ i i_in. by-bool (eqb j i)
+    (λ same.
+      let at_i : j ≡ i = (eqb-eq-true_iff j i).0 same in
+      rw at_i (rw (get_or-set_same h.slots i n 0 (omega (ins.fifteen, i_in))) n_in))
+    λ not_same. rw (get_or-set-ne h.slots j i n 0 ((eqb-eq-false_iff j i).0 not_same)) (ins.slots_in i i_in);
+  four = ins.four;
+  pushed_in = ins.pushed_in }
+
+mod _ {job : Job} {tree : Tree} {p q : ℕ} (to : Mem) (r : ℕ) (t : Table) (h : HostSide) (g : GuestSide)
+    (reads : Reads (text_in job).code p (Store Eight to r) q) (known_r : is_known r ≡ true) (is : is_word to ≡ true)
+    (slot : slot_of (place_of to.disp / 8) < 15) (few : h.pushes ≤ 4) (plain_node : (host_reg h r).plus ≡ 0)
+    (then : From job tree ((text_in job).at + q) t
+      (record h { slots = set h.slots (slot_of (place_of to.disp / 8)) (host_reg h r).node }) g) where
+
+  slot_on : (run : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+      → Known job run tree ((text_in job).at + p) t h g place worth early units sp s core cpu
+      → Right job run place cpu
+  slot_on run {place} {worth} {early} {units} {sp} {s} {core} {cpu} known =
+      let world = known.held.stays.world in
+      let index = place_of to.disp / 8 in
+      let j = slot_of index in
+      let n = (host_reg h r).node in
+      let it = slot_is index slot in
+      let there = address core.gpr (mem to) in
+      let at = cell run.map.block (spill j) in
+      let at_is : there ≡ at =
+          word_at core.gpr to world known.block_is is reads.fits it.1 ∙ ap (cell run.map.block) (sym it.0) in
+      let rights = permissions run.image (plain run.map.readable run.map.writable) in
+      let free : (o : ℕ) → o < 8 → Free run.map sp (at + o) = λ o. slot_free run.map sp j o world.above slot in
+      let v = core.gpr r in
+      let n_in : n < length t.nodes = reg_in known.host_in r known_r in
+      let v_is : v ≡ worth n =
+          reg_is known.holds r known_r ∙ omega (plain_node, (known.held.good.each n n_in).1.0) in
+      let opens : (o : ℕ) → o < 8 → run.map.writable (there + o) ≡ true =
+          λ o o_in. ap (λ a. run.map.writable (a + o)) at_is ∙ code_may 8 at v known.held.stays free o o_in in
+      let u = record h { slots = set h.slots j n } in
+      one run.map.readable run.map.writable (found run own reads) known.shown
+        (stores_is Eight r (run.map.start + ((text_in job).at + q)) (mem to) (record core { perm = rights })
+          (may_store run.image run.map.readable run.map.writable 8 there opens))
+        λ after shown.
+          let bytes : store_bytes cpu.bytes 8 at v ≡ after.bytes =
+              ap (λ a. store_bytes cpu.bytes 8 a v) (sym at_is)
+              ∙ ap (λ b. store_bytes b 8 there v) (fun_ext known.shown.bytes) ∙ sym (fun_ext shown.bytes) in
+          then.goes run (record {
+            shown = shown;
+            held = subst (λ b. Held job run place t u worth sp s b) bytes
+              (slot_held j n v known.held known.host_in slot few (omega (v_is, (known.held.good.each n n_in).1.0))
+                v_is);
+            host_in = slot_in t h j n known.host_in n_in;
+            guest_in = known.guest_in;
+            holds = record {
+              regs = known.holds.regs;
+              flags = known.holds.flags;
+              divisor = known.holds.divisor;
+              meter = known.holds.meter };
+            follows = known.follows;
+            stack_is = known.stack_is;
+            block_is = known.block_is;
+            reached = known.reached;
+            meter = known.meter;
+            bound = known.bound;
+            tested = known.tested;
+            later = known.later })
+
+pub store_word_leads : {job : Job} {tree : Tree} (p q : ℕ) (to : Mem) (r : ℕ) (old new : Walk)
+    → Reads (text_in job).code p (Store Eight to r) q
+    → store_word to r old ≡ some new
+    → Leads job tree p old q new
+store_word_leads {job} {tree} p q to r old new reads is kept =
+    let h = old.h in
+    let j = slot_of (place_of to.disp / 8) in
+    let v = host_reg h r in
+    let u = record h { slots = set h.slots j v.node } in
+    let it =
+        chosen (is_known r && (is_word to && (ltb j 15 && (leb h.pushes 4 && eqb v.plus 0)))) (record old { h = u }) new
+          is in
+    let one = both (is_known r) (is_word to && (ltb j 15 && (leb h.pushes 4 && eqb v.plus 0))) it.0 in
+    let two = both (is_word to) (ltb j 15 && (leb h.pushes 4 && eqb v.plus 0)) one.1 in
+    let three = both (ltb j 15) (leb h.pushes 4 && eqb v.plus 0) two.1 in
+    let four = both (leb h.pushes 4) (eqb v.plus 0) three.1 in
+    let inside : Inside old.table u old.g = record {
+      worth = kept.worth;
+      good = kept.good;
+      host_in = slot_in old.table h j v.node kept.host_in (reg_in kept.host_in r one.0);
+      guest_in = kept.guest_in;
+      tenth = kept.tenth } in
+    subst (λ w. Kept w × Opens job tree old w (At job tree q w) (At job tree p old)) it.1
+      (inside, goes_on old (record old { h = u }) (grows_same old.table old.table refl) refl λ then. record {
+        goes = slot_on to r old.table h old.g reads one.0 two.0 ((ltb-eq-true_iff j 15).0 three.0)
+            ((leb-eq-true_iff h.pushes 4).0 four.0) ((eqb-eq-true_iff v.plus 0).0 four.1) then })

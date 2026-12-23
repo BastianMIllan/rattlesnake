@@ -1,0 +1,687 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A store that no row allows yet. The routine writes the number of bytes into the state block and calls the routine
+-- of the handler for a first write, which saves the registers that the handler may change, hands it the address and
+-- the number, and puts the registers back. The answer is the distance for this store, or 0: then the code is left.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Insts use mem as operand
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Lemmas.Accesses use address_is, loads_is, may_load, may_store, stores_const_is, stores_is
+from Rattle.checker.specs.Lemmas.HostRuns use alu_imm_runs, const_runs, mov_runs, sums
+from Rattle.checker.specs.Lemmas.RoutinesCode use
+    AsksLies, HandlerLies, Lies, asks, calls_out, comes_back, gives_up, lies_at, loads, own, saved, saves
+from Rattle.checker.specs.Lemmas.RoutinesFirst use Ends, leaves, returns_back
+from Rattle.checker.specs.Lemmas.RoutinesHeld use
+    Found, Held, Here, Keeps, Mine, Regs, block_here, ends_here, free, held_cell, held_on, held_own, held_slot,
+    held_stack
+from Rattle.checker.specs.Lemmas.RoutinesRow use On, block_low, found as stands, here, in_64, leads, may_block
+from Rattle.checker.specs.Lemmas.RoutinesSteps use
+    Down, call_runs, call_to_runs, mov_mem, puts_down, seen, sets, takes_up, tests_and_returns, writes
+from Rattle.checker.specs.Lemmas.Spaces use answer, code_may, pushed_kept, slot_moved, stays_open
+from Rattle.checker.specs.Lemmas.Stack use pops, pushes
+from Rattle.checker.specs.Lemmas.Staying use stays_moved
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Routines use Around, Called, Ended
+from Rattle.checker.specs.Theorem use Moved, asks as asks_handler, cell, gpr, half, rip, spill, word
+from Rattle.checker.types use And, Eight, Four, InMem, Mov, Store
+from Rattle.vm.specs.Spec use sext
+from Rattle.vm.types use State
+from Rattle.x64.specs.State use address
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use core_of
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes, store_bytes
+from RattleLemmas.Processor use at as state_at, set_gpr, set_mem
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes, load_bytes-store_bytes_apart
+from native.Bits use bit_and-bit_not-add, bit_and-two-pow-sub-one, bit_not, bit_not_of_lt
+from native.Bool use eqb, leb, ltb, of_all_below
+from native.List use get_or
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- a word in front of rdi: the number in the instruction is negative, read as 32 bits
+in_front : (block d : ℕ)
+    → block < 2 ^ 47
+    → 2 ^ 31 ≤ d
+    → d < 2 ^ 32
+    → 2 ^ 32 ≤ block + d
+    → (block + sext 32 d) % 2 ^ 64 ≡ block + d - 2 ^ 32
+in_front block d small low high more =
+    let far : ltb d (2 ^ 31) ≡ false = grind_qf (low) in
+    ap (λ b. (block + cond b d (d + (2 ^ 64 - 2 ^ 32))) % 2 ^ 64) far ∙ omega (small, low, high, more)
+
+-- the registers that a C function keeps
+abbrev Lasting : ℕ → Type 0
+Lasting n = ◌≡◌ {A = ℕ} (get_or [ 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 ] n 0) 1
+
+-- the same but rbp, which the routine uses itself
+quiet : ℕ → Bool
+quiet n = eqb n 3 || (leb 12 n && ltb n 16)
+
+abbrev Plain : ℕ → Type 0
+Plain d = (d < 16) × (d ≢ 4) × (d ≢ 10) × (d ≢ 11) × (d ≢ 7)
+
+saved_is : (k : ℕ) → k < 7 → Plain (get_or saved k 0)
+saved_is k k_in =
+    let row = of_all_below 7
+          (λ k. ltb (get_or saved k 0) 10 && not (eqb (get_or saved k 0) 4 || eqb (get_or saved k 0) 7)) refl k k_in in
+    let small : get_or saved k 0 < 10 = grind_qf (row) in
+    (omega small, λ e. grind_qf (row, e), λ e. omega (small, e), λ e. omega (small, e), λ e. grind_qf (row, e))
+
+-- register n is put back from the k-th word of the saved ones, or from one behind it
+abbrev Waits : (k n : ℕ) → Type 0
+Waits k n = (j : ℕ) × (k ≤ j) × (j < 7) × (n ≡ get_or saved j 0)
+
+-- which word that is, for the saved registers
+word_of : List ℕ
+word_of = [ 0, 1, 2, 7, 7, 6, 3, 7, 4, 5, 7, 7, 7, 7, 7, 7 ]
+
+untouched : (n : ℕ)
+    → quiet n ≡ true
+    → (n < 16) × (n ≢ 0) × (n ≢ 2) × (n ≢ 4) × (n ≢ 5) × (n ≢ 6) × (n ≢ 7) × (n ≢ 11) × Lasting n × (n ≢ 10)
+unfolding quiet
+untouched n is =
+    let small : n < 16 = grind_qf (is) in
+    let lasts = of_all_below 16
+          (λ n. not (quiet n) || eqb (get_or [ 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 ] n 0) 1) refl n small in
+    let way : (n ≡ 3) ⊎ (12 ≤ n) =
+          by-bool (eqb n 3) (λ same. inl (grind_qf (same))) (λ other. inr (grind_qf (is, other))) in
+    (small, λ e. omega (way, e), λ e. omega (way, e), λ e. omega (way, e), λ e. omega (way, e), λ e. omega (way, e),
+      λ e. omega (way, e), λ e. omega (way, e), grind_qf (is, lasts), λ e. omega (way, e))
+
+every : (n : ℕ) → n < 16 → n ≢ 4 → n ≢ 10 → n ≢ 11 → (quiet n ≡ true) ⊎ (n ≡ 7) ⊎ Waits 0 n
+unfolding quiet word_of
+every n n_in not_4 not_10 not_11 =
+    let j = get_or word_of n 7 in
+    let row = of_all_below 16
+          (λ n. quiet n || eqb n 7 || eqb n 4 || eqb n 10 || eqb n 11
+            || (ltb (get_or word_of n 7) 7 && eqb n (get_or saved (get_or word_of n 7) 0))) refl n n_in in
+    by-bool (quiet n) inl λ loud.
+    by-bool (eqb n 7) (λ same. inr (inl (grind_qf (same)))) λ other.
+    let waits : (ltb j 7 && eqb n (get_or saved j 0)) ≡ true = grind_qf (row, loud, other, not_4, not_10, not_11) in
+    inr (inr (j, omega, grind_qf (waits), grind_qf (waits)))
+
+mod _ {shared : List ℕ} {far : ℕ} {r : Around shared far} {place : ℕ → ℕ} {sp : ℕ} {s : State} {before : Cpu Real}
+    (was : Called r place sp s before) {missed gate a n : ℕ} where
+
+  abbrev Out : Cpu Real → Type 0
+  Out cpu = Ends was {missed = missed} {gate = gate} {stores = true} {a = a} {n = n} cpu
+
+  above : 55488 < r.map.block
+  above = was.stays.world.above
+
+  low_block : r.map.block < 2 ^ 47
+  low_block = block_low r was.stays.world
+
+  -- the thread in the routine of the handler, which returns to `back`
+  record Inside (back : ℕ) (cpu : Cpu Real) : Type 0 where
+    pub same : Regs was cpu
+    pub ends : gpr cpu 4 ≡ gpr before 4 - 8
+    pub asked : gpr cpu 11 ≡ a
+    pub size : half cpu.bytes (r.map.block - 55464) ≡ n
+    pub goes_back : word cpu.bytes (gpr before 4 - 8) ≡ back
+    pub held : Held was cpu.bytes
+
+  -- where register `get_or saved k 0` lies meanwhile
+  abbrev lies : ℕ → ℕ
+  lies k = r.map.block - 55416 + 8 * k
+
+  -- the first k of the registers lie there
+  abbrev Safe : (k : ℕ) (bytes : ℕ → ℕ) → Type 0
+  Safe k bytes = (j : ℕ) → j < k → word bytes (lies j) ≡ gpr before (get_or saved j 0)
+
+  own_is : (cpu : Cpu Real) (d : ℕ)
+      → gpr cpu 7 ≡ r.map.block
+      → d < 100
+      → address (gpr cpu) (operand (own (4294911832 + d))) ≡ r.map.block - 55464 + d
+  own_is cpu d block_at d_in =
+      address_is (gpr cpu) (own (4294911832 + d)) (omega d_in)
+      ∙ ap (λ x. (x + 0 + sext 32 (4294911832 + d)) % 2 ^ 64) block_at
+      ∙ ap (λ x. (x + sext 32 (4294911832 + d)) % 2 ^ 64) whole
+      ∙ in_front r.map.block (4294911832 + d) low_block omega (omega d_in) (omega above) ∙ omega (above)
+    where
+      whole : r.map.block + 0 ≡ r.map.block
+      whole = omega
+
+  -- a word of the state block, and one of the host stack below the frames
+  stack_apart : (h t : ℕ)
+      → r.map.block - 55488 ≤ h
+      → h + 8 ≤ r.map.block
+      → r.map.top - 8192 ≤ t
+      → t + 8 ≤ gpr before 4 + 8
+      → (t + 8 ≤ h) ⊎ (h + 8 ≤ t)
+  stack_apart h t h_low h_high t_low t_high = elim was.stays.world.aside [
+    | inl under ↦ inl (omega (under, h_low, t_high, was.room, was.stays.stack))
+    | inr over ↦ inr (omega (over, h_high, t_low)) ]
+
+  -- ## The registers go into the state block
+
+  save_one : (k : ℕ) {cpu : Cpu Real} {p q back : ℕ}
+      → k < 7
+      → Inside back cpu
+      → Safe k cpu.bytes
+      → Reads shared p (Store Eight (lies_at k) (get_or saved k 0)) q
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real) → rip now ≡ here r q → Inside back now → Safe (suc k) now.bytes → Out now)
+      → Out cpu
+  save_one k {cpu} {q} {back} k_in it safe code at_p later =
+      let d = get_or saved k 0 in
+      let d_in = saved_is k k_in in
+      let h = lies k in
+      let new = store_bytes cpu.bytes 8 h (gpr cpu d) in
+      let block_at : gpr cpu 7 ≡ r.map.block =
+          it.same 7 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ was.block_at in
+      let number : 4294911880 + 8 * k ≡ 4294911832 + (48 + 8 * k) = omega in
+      let there : address (gpr cpu) (operand (lies_at k)) ≡ h =
+          ap (λ x. address (gpr cpu) (operand (own x))) number ∙ own_is cpu (48 + 8 * k) block_at (omega k_in)
+          ∙ omega above in
+      let mine : (o : ℕ) → o < 8 → Mine r.map (gpr before 4) (h + o) = λ o o_in.
+          inr (inr (omega, omega (above, k_in, o_in))) in
+      let may : allowed can_write (permissions r.image (plain r.map.readable r.map.writable)) 8 h ≡ true =
+          may_store r.image r.map.readable r.map.writable 8 h
+            (code_may 8 h 0 was.stays (λ o o_in. free was (h + o) (mine o o_in))) in
+      writes new (stands r code) at_p
+        (stores_is Eight d (here r q) (operand (lies_at k)) (seen r.image r.map.readable r.map.writable cpu)
+            (ap (λ x. allowed can_write (permissions r.image (plain r.map.readable r.map.writable)) 8 x) there ∙ may)
+          ∙ ap (λ x.
+              some (state_at (here r q)
+                (set_mem (seen r.image r.map.readable r.map.writable cpu) (store_bytes cpu.bytes 8 x (gpr cpu d)))))
+              there)
+        λ now at_now on.
+      let is_new : (count at : ℕ) → load_bytes now.bytes count at ≡ load_bytes new count at = λ count at.
+          ap (λ b. load_bytes b count at) (fun_ext on.held) in
+      later now at_now
+        (record {
+          same = λ n n_in not_4 not_10 not_11. on.same n n_in ∙ it.same n n_in not_4 not_10 not_11;
+          ends = on.same 4 omega ∙ it.ends;
+          asked = on.same 11 omega ∙ it.asked;
+          size =
+            is_new 4 (r.map.block - 55464)
+            ∙ load_bytes-store_bytes_apart cpu.bytes 8 h (gpr cpu d) 4 (r.map.block - 55464) (inl (omega above))
+            ∙ it.size;
+          goes_back =
+            is_new 8 (gpr before 4 - 8)
+            ∙ load_bytes-store_bytes_apart cpu.bytes 8 h (gpr cpu d) 8 (gpr before 4 - 8)
+                (stack_apart h (gpr before 4 - 8) omega (omega (above, k_in)) (omega (was.room)) omega)
+            ∙ it.goes_back;
+          held = held_on was (held_own was 8 h (gpr cpu d) it.held mine) on.held })
+        λ j j_in. is_new 8 (lies j) ∙ by-bool (eqb j k)
+          (λ so.
+            let is : j ≡ k = grind_qf (so) in
+            subst (λ j. word new (lies j) ≡ gpr before (get_or saved j 0)) (sym is)
+              (load_bytes-store_bytes cpu.bytes 8 h (gpr cpu d) (omega (in_64 cpu d))
+                ∙ it.same d d_in.0 d_in.1 d_in.2 d_in.3))
+          (λ not_so.
+            let other : j ≢ k = λ e. grind (e, not_so) in
+            let less : j < k = omega (j_in, other) in
+            load_bytes-store_bytes_apart cpu.bytes 8 h (gpr cpu d) 8 (lies j) (inl (omega less)) ∙ safe j less)
+
+  saves_them : {cpu : Cpu Real} {p q back : ℕ}
+      → Inside back cpu
+      → Lies shared p saves q 0
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real) → rip now ≡ here r q → Inside back now → Safe 7 now.bytes → Out now)
+      → Out cpu
+  saves_them it (p1, i0, (p2, i1, (p3, i2, (p4, i3, (p5, i4, (p6, i5, (p7, i6, ends))))))) at_p later =
+      save_one 0 omega it (λ j never. absurd (omega never)) i0 at_p λ _ at_1 it s1.
+      save_one 1 omega it s1 i1 at_1 λ _ at_2 it s2.
+      save_one 2 omega it s2 i2 at_2 λ _ at_3 it s3.
+      save_one 3 omega it s3 i3 at_3 λ _ at_4 it s4.
+      save_one 4 omega it s4 i4 at_4 λ _ at_5 it s5.
+      save_one 5 omega it s5 i5 at_5 λ _ at_6 it s6.
+      save_one 6 omega it s6 i6 at_6 λ now at_now it s7.
+      later now (at_now ∙ ap (here r) ends) it s7
+
+  -- ## The question: mov dword [rdi - 55464], n; call the routine of the handler
+
+  -- what lies below the return address may be written, and is not the program's
+  below : (t o : ℕ)
+      → r.map.top - 8192 ≤ t
+      → t + 8 ≤ gpr before 4
+      → o < 8
+      → Mine r.map (gpr before 4) (t + o) × (r.map.writable (t + o) ≡ true)
+  below t o low high o_in =
+      (inl (omega low, omega (high, o_in)),
+        (was.stays.world.stack_open (t + o) (omega low) (omega (high, o_in, was.room, was.stays.stack))).1)
+
+  pushes_may : (t : ℕ)
+      → r.map.top - 8192 ≤ t
+      → t + 8 ≤ gpr before 4
+      → allowed can_write (permissions r.image (plain r.map.readable r.map.writable)) 8 t ≡ true
+  pushes_may t low high = may_store r.image r.map.readable r.map.writable 8 t (λ o o_in. (below t o low high o_in).1)
+
+  end_low : gpr before 4 < 2 ^ 47
+  end_low = (was.stays.world.stack_open (gpr before 4) (omega (was.room)) (omega (was.room, was.stays.stack))).2
+
+  asks_for : {cpu : Cpu Real} {p back call : ℕ}
+      → Here was cpu
+      → gpr cpu 11 ≡ a
+      → n < 2 ^ 32
+      → Lies shared p (asks n) back call
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real) → rip now ≡ here r call → Inside (here r back) now → Out now)
+      → Out cpu
+  asks_for {cpu} {back} {call} it is_a n_in (p1, stores, (p2, (d, calls, to), ends)) at_p later =
+      let h = r.map.block - 55464 in
+      let there : address (gpr cpu) (operand (own 4294911832)) ≡ h = own_is cpu 0 (block_here was it) omega ∙ omega in
+      let mine : (o : ℕ) → o < 4 → Mine r.map (gpr before 4) (h + o) = λ o o_in.
+          inr (inl (omega, omega (above, o_in))) in
+      let may : allowed can_write (permissions r.image (plain r.map.readable r.map.writable)) 4 h ≡ true =
+          may_store r.image r.map.readable r.map.writable 4 h
+            (code_may 4 h 0 was.stays (λ o o_in. free was (h + o) (mine o o_in))) in
+      writes (store_bytes cpu.bytes 4 h n) (stands r stores) at_p
+        (stores_const_is Four n (here r p1) (operand (own 4294911832))
+            (seen r.image r.map.readable r.map.writable cpu) n_in
+            (ap (λ x. allowed can_write (permissions r.image (plain r.map.readable r.map.writable)) 4 x) there ∙ may)
+          ∙ ap (λ x.
+              some (state_at (here r p1)
+                (set_mem (seen r.image r.map.readable r.map.writable cpu) (store_bytes cpu.bytes 4 x n))))
+              there)
+        λ c1 at_1 on_1.
+      let held : Held was c1.bytes = held_on was (held_own was 4 h n it.held mine) on_1.held in
+      let t = gpr before 4 - 8 in
+      let t_in : (r.map.top - 8192 ≤ t) × (t + 8 ≡ gpr before 4) = (omega (was.room), omega (was.room)) in
+      let goes = leads r to in
+      puts_down t (here r p2) (stands r calls) at_1
+        (call_runs d (here r p2) t (core_of c1) (permissions r.image (plain r.map.readable r.map.writable))
+          (on_1.same 4 omega ∙ ends_here was it ∙ sym t_in.1) (omega (t_in.1, end_low))
+          (pushes_may t t_in.0 (omega t_in.1)) to.0 (subst (λ x. x < 2 ^ 47) (sym goes.0) goes.1))
+        λ now at_now down.
+      let is_new : (count at : ℕ)
+          → load_bytes now.bytes count at ≡ load_bytes (store_bytes c1.bytes 8 t (here r p2)) count at =
+          λ count at. ap (λ b. load_bytes b count at) (fun_ext down.held) in
+      later now (at_now ∙ goes.0) (record {
+        same = λ n n_in not_4 not_10 not_11.
+          down.same n n_in not_4 ∙ on_1.same n n_in ∙ it.same n n_in not_10 not_11;
+        ends = down.ends;
+        asked = down.same 11 omega (λ e. omega e) ∙ on_1.same 11 omega ∙ is_a;
+        size =
+          is_new 4 h
+          ∙ load_bytes-store_bytes_apart c1.bytes 8 t (here r p2) 4 h (four_apart t t_in)
+          ∙ ap (λ b. half b h) (fun_ext on_1.held) ∙ load_bytes-store_bytes cpu.bytes 4 h n (omega n_in);
+        goes_back =
+          is_new 8 t ∙ load_bytes-store_bytes c1.bytes 8 t (here r p2) (omega (calls.is_in, r.low)) ∙ ap (here r) ends;
+        held =
+          held_on was (held_own was 8 t (here r p2) held (λ o o_in. (below t o t_in.0 (omega t_in.1) o_in).0))
+            down.held })
+    where
+      four_apart : (t : ℕ)
+          → (r.map.top - 8192 ≤ t) × (t + 8 ≡ gpr before 4)
+          → (r.map.block - 55464 + 4 ≤ t) ⊎ (t + 8 ≤ r.map.block - 55464)
+      four_apart t t_in =
+          elim (stack_apart (r.map.block - 55464) t omega (omega above) t_in.0 (omega t_in.1)) [
+            | inl under ↦ inr under
+            | inr over ↦ inl (omega over) ]
+
+  -- ## The call of the handler
+  -- mov rsi, r11; mov edx, [rdi - 55464]; push rdi; mov rbp, rsp; and rsp, -16; mov rax, first_write; call rax
+
+  -- a multiple of 16
+  rounded : (x : ℕ) → x < 2 ^ 64 → bit_and x (2 ^ 64 - 16) ≡ x - x % 16
+  rounded x small =
+      let parts : bit_and x (bit_not 64 15) + bit_and x 15 % 2 ^ 64 ≡ x % 2 ^ 64 = bit_and-bit_not-add 64 x 15 in
+      let low : bit_and x 15 ≡ x % 16 = bit_and-two-pow-sub-one 4 x in
+      let mask : bit_not 64 15 ≡ 2 ^ 64 - 16 = bit_not_of_lt 64 15 omega in
+      omega ((rw (mask, low) at parts), small)
+
+  -- the thread in front of the handler, which returns to `called`
+  record Asking (back called : ℕ) (cpu : Cpu Real) : Type 0 where
+    pub same : (n : ℕ) → quiet n ≡ true → gpr cpu n ≡ gpr before n
+    pub room : (r.map.top - 8192 ≤ gpr cpu 4) × (gpr cpu 4 + 24 ≤ gpr before 4) × (gpr cpu 4 % 16 ≡ 8)
+    pub frame : gpr cpu 5 ≡ gpr before 4 - 16
+    pub block_at : gpr cpu 7 ≡ r.map.block
+    pub asked : gpr cpu 6 ≡ a
+    pub size : gpr cpu 2 ≡ n
+    pub returns_to : word cpu.bytes (gpr cpu 4) ≡ called
+    pub block_kept : word cpu.bytes (gpr before 4 - 16) ≡ r.map.block
+    pub goes_back : word cpu.bytes (gpr before 4 - 8) ≡ back
+    pub safe : Safe 7 cpu.bytes
+    pub held : Held was cpu.bytes
+
+  -- a word is as it was behind a push below it
+  pushed_over : {cpu now : Cpu Real} (t v h : ℕ)
+      → Down t v cpu now
+      → (h + 8 ≤ t) ⊎ (t + 8 ≤ h)
+      → word now.bytes h ≡ word cpu.bytes h
+  pushed_over {cpu} t v h down apart =
+      ap (λ b. word b h) (fun_ext down.held) ∙ load_bytes-store_bytes_apart cpu.bytes 8 t v 8 h apart
+
+  pushed_at : {cpu now : Cpu Real} (t v : ℕ) → Down t v cpu now → v < 2 ^ 64 → word now.bytes t ≡ v
+  pushed_at {cpu} t v down small =
+      ap (λ b. word b t) (fun_ext down.held) ∙ load_bytes-store_bytes cpu.bytes 8 t v (omega small)
+
+  calls_handler : {cpu : Cpu Real} {p q back : ℕ}
+      → gate < 2 ^ 47
+      → Inside back cpu
+      → Safe 7 cpu.bytes
+      → Lies shared p (calls_out gate) q 0
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real) → rip now ≡ gate → Asking back (here r q) now → Out now)
+      → Out cpu
+  calls_handler {cpu} {q} {back} gate_in it safe
+    (p1, i1, (p2, i2, (p3, i3, (p4, i4, (p5, i5, (p6, i6, (p7, i7, ends))))))) at_p later =
+      let end = gpr before 4 in
+      let h = r.map.block - 55464 in
+      let rights = permissions r.image (plain r.map.readable r.map.writable) in
+      sets 6 (gpr cpu 11) (core_of cpu).flags omega (stands r i1) at_p
+        (mov_runs true 6 11 (here r p1) (seen r.image r.map.readable r.map.writable cpu)) λ c1 at_1 on_1 rsi.
+      let there : address (gpr c1) (operand (own 4294911832)) ≡ h =
+          own_is c1 0 (on_1.same 7 omega (λ e. omega e)
+            ∙ it.same 7 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ was.block_at) omega ∙ omega in
+      sets 2 (half c1.bytes h) (core_of c1).flags omega (stands r i2) at_1
+        (loads_is Four 2 (here r p2) (operand (own 4294911832)) (seen r.image r.map.readable r.map.writable c1)
+            (ap (λ x. allowed can_read rights 4 x) there ∙ may_block r was.stays.world 4 h omega (omega above))
+            (λ x. subst (λ b. b < 256) (sym (on_1.held x)) (it.held.small x))
+          ∙ ap (λ x.
+              some (state_at (here r p2) (set_gpr (seen r.image r.map.readable r.map.writable c1) 2 (half c1.bytes x))))
+              there)
+        λ c2 at_2 on_2 rdx.
+      let t = end - 16 in
+      let t_in : (r.map.top - 8192 ≤ t) × (t + 8 ≤ end) × (end ≡ t + 16) =
+          (omega (was.room), omega (was.room), omega (was.room)) in
+      puts_down t (gpr c2 7) (stands r i3) at_2
+        (pushes 7 (here r p3) t (core_of c2) rights
+          (on_2.same 4 omega (λ e. omega e) ∙ on_1.same 4 omega (λ e. omega e) ∙ it.ends ∙ omega t_in.2)
+          (omega (t_in.1, end_low)) (pushes_may t t_in.0 t_in.1))
+        λ c3 at_3 d3.
+      sets 5 (gpr c3 4) (core_of c3).flags omega (stands r i4) at_3
+        (mov_runs true 5 4 (here r p4) (seen r.image r.map.readable r.map.writable c3)) λ c4 at_4 on_4 rbp.
+      sets 4 (bit_and (gpr c4 4) (2 ^ 64 - 16)) (sums And true (gpr c4 4) (2 ^ 64 - 16)) omega (stands r i5) at_4
+        (alu_imm_runs And true 4 4294967280 (here r p5) (seen r.image r.map.readable r.map.writable c4) (λ e. grind (e))
+          omega (in_64 c4 4))
+        λ c5 at_5 on_5 rsp.
+      sets 0 (gate % 2 ^ 64) (core_of c5).flags omega (stands r i6) at_5
+        (const_runs 0 gate (here r p6) (seen r.image r.map.readable r.map.writable c5)) λ c6 at_6 on_6 rax.
+      let u = t - t % 16 - 8 in
+      let r4 : gpr c6 4 ≡ u + 8 =
+          on_6.same 4 omega (λ e. omega e) ∙ rsp
+          ∙ ap (λ x. bit_and x (2 ^ 64 - 16)) (on_4.same 4 omega (λ e. omega e) ∙ d3.ends)
+          ∙ rounded t (omega (t_in.1, end_low)) ∙ omega (was.room) in
+      let u_in : (r.map.top - 8192 ≤ u) × (u + 8 ≤ t) × (u % 16 ≡ 8) =
+          (omega (was.room), omega (was.room), omega (was.room)) in
+      let r0 : gpr c6 0 ≡ gate = rax ∙ omega gate_in in
+      puts_down u (here r p7) (stands r i7) at_6
+        (call_to_runs 0 (here r p7) u (core_of c6) rights r4 (omega (u_in.1, t_in.1, end_low))
+          (pushes_may u u_in.0 (omega (u_in.1, t_in.1))) (omega (r0, gate_in)))
+        λ now at_now d7.
+      let same_bytes : (x : ℕ) → c6.bytes x ≡ c3.bytes x = λ x. on_6.held x ∙ on_5.held x ∙ on_4.held x in
+      let same_word : (x : ℕ) → word c6.bytes x ≡ word c3.bytes x = λ x. ap (λ b. word b x) (fun_ext same_bytes) in
+      let same_start : (x : ℕ) → c2.bytes x ≡ cpu.bytes x = λ x. on_2.held x ∙ on_1.held x in
+      let held_3 : Held was c3.bytes = held_on was
+        (held_own was 8 t (gpr c2 7) (held_on was it.held same_start) (λ o o_in. (below t o t_in.0 t_in.1 o_in).0))
+        d3.held in
+      let held_7 : Held was now.bytes = held_on was
+        (held_own was 8 u (here r p7) (held_on was held_3 same_bytes)
+          (λ o o_in. (below u o u_in.0 (omega (u_in.1, t_in.1)) o_in).0)) d7.held in
+      -- a word above both pushes, and one of the state block
+      let over : (x : ℕ) → end - 8 ≤ x → word now.bytes x ≡ word cpu.bytes x = λ x low.
+        pushed_over u (here r p7) x d7 (inr (omega (u_in.1, t_in.2, low, was.room))) ∙ same_word x
+        ∙ pushed_over t (gpr c2 7) x d3 (inr (omega (t_in.2, low, was.room)))
+        ∙ ap (λ b. word b x) (fun_ext same_start) in
+      let aside : (j : ℕ) → j < 7 → word now.bytes (lies j) ≡ word cpu.bytes (lies j) = λ j j_in.
+        pushed_over u (here r p7) (lies j) d7
+          (swap (stack_apart (lies j) u omega (omega (above, j_in)) u_in.0 (omega (u_in.1, t_in.1))))
+        ∙ same_word (lies j)
+        ∙ pushed_over t (gpr c2 7) (lies j) d3
+            (swap (stack_apart (lies j) t omega (omega (above, j_in)) t_in.0 (omega t_in.1)))
+        ∙ ap (λ b. word b (lies j)) (fun_ext same_start) in
+      let rdi_2 : gpr c2 7 ≡ r.map.block =
+          on_2.same 7 omega (λ e. omega e) ∙ on_1.same 7 omega (λ e. omega e)
+          ∙ it.same 7 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ was.block_at in
+      later now (at_now ∙ r0) (record {
+        same = λ n is.
+          let (n_in, not_0, not_2, not_4, not_5, not_6, _, not_11, _, not_10) = untouched n is in
+          d7.same n n_in not_4 ∙ on_6.same n n_in not_0 ∙ on_5.same n n_in not_4 ∙ on_4.same n n_in not_5
+          ∙ d3.same n n_in not_4 ∙ on_2.same n n_in not_2 ∙ on_1.same n n_in not_6 ∙ it.same n n_in not_4 not_10 not_11;
+        room = (omega (d7.ends, u_in.0), omega (d7.ends, u_in.1, t_in.2), omega (d7.ends, u_in.2));
+        frame =
+          d7.same 5 omega (λ e. omega e) ∙ on_6.same 5 omega (λ e. omega e) ∙ on_5.same 5 omega (λ e. omega e) ∙ rbp
+          ∙ d3.ends;
+        block_at =
+          d7.same 7 omega (λ e. omega e) ∙ on_6.same 7 omega (λ e. omega e) ∙ on_5.same 7 omega (λ e. omega e)
+          ∙ on_4.same 7 omega (λ e. omega e) ∙ d3.same 7 omega (λ e. omega e) ∙ rdi_2;
+        asked =
+          d7.same 6 omega (λ e. omega e) ∙ on_6.same 6 omega (λ e. omega e) ∙ on_5.same 6 omega (λ e. omega e)
+          ∙ on_4.same 6 omega (λ e. omega e) ∙ d3.same 6 omega (λ e. omega e) ∙ on_2.same 6 omega (λ e. omega e) ∙ rsi
+          ∙ it.asked;
+        size =
+          d7.same 2 omega (λ e. omega e) ∙ on_6.same 2 omega (λ e. omega e) ∙ on_5.same 2 omega (λ e. omega e)
+          ∙ on_4.same 2 omega (λ e. omega e) ∙ d3.same 2 omega (λ e. omega e) ∙ rdx
+          ∙ ap (λ b. half b h) (fun_ext on_1.held) ∙ it.size;
+        returns_to =
+          ap (λ x. word now.bytes x) d7.ends ∙ pushed_at u (here r p7) d7 (omega (i7.is_in, r.low)) ∙ ap (here r) ends;
+        block_kept =
+          pushed_over u (here r p7) t d7 (inr u_in.1) ∙ same_word t ∙ pushed_at t (gpr c2 7) d3 (in_64 c2 7) ∙ rdi_2;
+        goes_back = over (end - 8) omega ∙ it.goes_back;
+        safe = λ j j_in. aside j j_in ∙ safe j j_in;
+        held = held_7 })
+    where
+      swap : {A B : Type 0} → A ⊎ B → B ⊎ A
+      swap (inl x) = inr x
+      swap (inr x) = inl x
+
+  -- ## Behind the handler
+
+  mod _ {back called : ℕ} {asker : Cpu Real} (it : Asking back called asker) {new : ℕ → ℕ} {cpu : Cpu Real}
+      (moved : Moved r.program r.map r.text r.first place new asker cpu) where
+
+    ends_in : gpr asker 4 ≤ sp
+    ends_in = omega (it.room.1, was.room)
+
+    abbrev now_open : ℕ → Bool
+    now_open = (stays_moved asker cpu moved was.alike ends_in it.held.stays).world.is_open
+
+    keeps_moved : Keeps was true new cpu.bytes
+    keeps_moved = record {
+      stays = stays_moved asker cpu moved was.alike ends_in it.held.stays;
+      small = moved.small;
+      stack_kept = λ x low high.
+        moved.stack_kept x (omega (it.room.1, low)) high ∙ held_stack was it.held x low high;
+      words_kept = λ i i_in. moved.words_kept i i_in ∙ held_cell was it.held i i_in;
+      slots = λ i {right} {a} {n} i_in c.
+        subst (λ o. Checked new o r.first right a n (word cpu.bytes (cell r.map.block (spill i))))
+          (sym (stays_open asker cpu moved was.alike ends_in it.held.stays))
+          (slot_moved asker cpu moved was.alike ends_in it.held.stays i i_in
+            (subst (λ o. Checked place o r.first right a n (word asker.bytes (cell r.map.block (spill i))))
+              (sym it.held.opened)
+              (subst (λ v. Checked place was.stays.world.is_open r.first right a n v)
+                (sym (held_slot was it.held i i_in)) c)));
+      still = λ never. absurd (false≢true (sym never)) }
+
+    -- no right, or the distance for the store
+    answers_it : (gpr cpu 0 ≡ 0) ⊎ Found was true a n (gpr cpu 0) new cpu.bytes
+    unfolding keeps_moved
+    answers_it = elim (answer asker cpu moved was.alike ends_in it.held.stays) [
+      | inl none ↦ inl none
+      | inr c ↦
+          inr (keeps_moved,
+            subst (λ x. Checked new now_open r.first true x n (gpr cpu 0)) it.asked
+              (subst (λ x. Checked new now_open r.first true (gpr asker 6) x (gpr cpu 0)) it.size
+                (subst (λ o. Checked new o r.first true (gpr asker 6) (gpr asker 2) (gpr cpu 0))
+                  (sym (stays_open asker cpu moved was.alike ends_in it.held.stays)) c))) ]
+
+  -- ## The registers come back
+  -- mov rsp, rbp; pop rdi; mov r11, rax; and the saved registers from the state block
+
+  record Loading (d : ℕ) (mem : ℕ → ℕ) (k : ℕ) (cpu : Cpu Real) : Type 0 where
+    pub regs : (n : ℕ) → n < 16 → n ≢ 4 → n ≢ 10 → n ≢ 11 → (gpr cpu n ≡ gpr before n) ⊎ Waits k n
+    pub block_at : gpr cpu 7 ≡ r.map.block
+    pub ends : gpr cpu 4 ≡ gpr before 4 - 8
+    pub told : gpr cpu 11 ≡ d
+    pub held : (x : ℕ) → cpu.bytes x ≡ mem x
+
+  abbrev Later : (new : ℕ → ℕ) → Cpu Real → Type 0
+  Later new cpu = On r gate (Ended was missed true a n) new cpu
+
+  comes_down : {back called : ℕ} {asker : Cpu Real} {new : ℕ → ℕ} {cpu : Cpu Real} {p q : ℕ}
+      → Asking back called asker
+      → Moved r.program r.map r.text r.first place new asker cpu
+      → Lies shared p comes_back q 0
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real) → rip now ≡ here r q → Loading (gpr cpu 0) cpu.bytes 0 now → Later new now)
+      → Later new cpu
+  comes_down {asker} {cpu} it moved (p1, i1, (p2, i2, (p3, i3, ends))) at_p later =
+      let t = gpr before 4 - 16 in
+      let t_in : (gpr asker 4 ≤ t) × (r.map.top - 8192 ≤ t) × (t + 16 ≡ gpr before 4) × (gpr before 4 + 8 ≤ r.map.top) =
+          (omega (it.room.1), omega (was.room), omega (was.room), omega (was.room, was.stays.stack)) in
+      let rights = permissions r.image (plain r.map.readable r.map.writable) in
+      sets 4 (gpr cpu 5) (core_of cpu).flags omega (stands r i1) at_p
+        (mov_runs true 4 5 (here r p1) (seen r.image r.map.readable r.map.writable cpu)) λ c1 at_1 on_1 rsp.
+      let kept_word : word c1.bytes t ≡ r.map.block =
+          ap (λ b. word b t) (fun_ext on_1.held)
+          ∙ pushed_kept asker cpu moved was.alike (ends_in it moved) it.held.stays t t_in.0 (omega (t_in.2, t_in.3))
+          ∙ it.block_kept in
+      takes_up 7 t omega (λ e. omega e) (stands r i2) at_1
+        (pops 7 (here r p2) t (core_of c1) rights (rsp ∙ moved.kept 5 refl ∙ it.frame) (omega (t_in.2, end_low))
+          (may_load r.image r.map.readable r.map.writable 8 t (λ o o_in.
+            (was.stays.world.stack_open (t + o) (omega (t_in.1)) (omega (t_in.2, t_in.3, o_in))).0)))
+        λ c2 at_2 up.
+      sets 11 (gpr c2 0) (core_of c2).flags omega (stands r i3) at_2
+        (mov_runs true 11 0 (here r p3) (seen r.image r.map.readable r.map.writable c2)) λ now at_now on_3 r11.
+      later now (at_now ∙ ap (here r) ends) (record {
+        regs = λ n n_in not_4 not_10 not_11. elim (every n n_in not_4 not_10 not_11) [
+          | inl is ↦
+            let (_, _, _, _, not_5, _, not_7, _, lasting, _) = untouched n is in
+            inl (on_3.same n n_in not_11 ∙ up.same n n_in not_4 not_7 ∙ on_1.same n n_in not_4 ∙ moved.kept n lasting
+              ∙ it.same n is)
+          | inr (inl is) ↦
+            inl (subst (λ n. gpr now n ≡ gpr before n) (sym is)
+              (on_3.same 7 omega (λ e. omega e) ∙ up.taken ∙ kept_word ∙ sym was.block_at))
+          | inr (inr waits) ↦ inr waits ];
+        block_at = on_3.same 7 omega (λ e. omega e) ∙ up.taken ∙ kept_word;
+        ends = on_3.same 4 omega (λ e. omega e) ∙ up.ends ∙ omega (was.room);
+        told = r11 ∙ up.same 0 omega (λ e. omega e) (λ e. omega e) ∙ on_1.same 0 omega (λ e. omega e);
+        held = λ x. on_3.held x ∙ up.held x ∙ on_1.held x })
+
+  load_one : (k : ℕ) {d : ℕ} {mem new : ℕ → ℕ} {cpu : Cpu Real} {p q : ℕ}
+      → k < 7
+      → Safe 7 mem
+      → Loading d mem k cpu
+      → Reads shared p (Mov true (get_or saved k 0) (InMem (lies_at k))) q
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real) → rip now ≡ here r q → Loading d mem (suc k) now → Later new now)
+      → Later new cpu
+  load_one k {mem} {cpu} {q} k_in safe it code at_p later =
+      let x = get_or saved k 0 in
+      let x_in = saved_is k k_in in
+      let h = lies k in
+      let number : 4294911880 + 8 * k ≡ 4294911832 + (48 + 8 * k) = omega in
+      let there : address (gpr cpu) (operand (lies_at k)) ≡ h =
+          ap (λ x. address (gpr cpu) (operand (own x))) number ∙ own_is cpu (48 + 8 * k) it.block_at (omega k_in)
+          ∙ omega above in
+      sets x (word cpu.bytes h) (core_of cpu).flags x_in.0 (stands r code) at_p
+        (mov_mem x (here r q) h (operand (lies_at k)) (seen r.image r.map.readable r.map.writable cpu) there
+          (may_block r was.stays.world 8 h omega (omega (above, k_in))))
+        λ now at_now on is.
+      let value : gpr now x ≡ gpr before x = is ∙ ap (λ b. word b h) (fun_ext it.held) ∙ safe k k_in in
+      later now at_now (record {
+        regs = λ n n_in not_4 not_10 not_11. by-bool (eqb n x)
+          (λ so.
+            let same : n ≡ x = grind_qf (so) in
+            inl (subst (λ n. gpr now n ≡ gpr before n) (sym same) value))
+          (λ not_so.
+            let other : n ≢ x = λ e. grind (e, not_so) in
+            elim (it.regs n n_in not_4 not_10 not_11) [
+              | inl same ↦ inl (on.same n n_in other ∙ same)
+              | inr waits ↦
+                let (j, low, high, is_j) = waits in
+                let behind : j ≢ k = λ e. other (is_j ∙ ap (λ j. get_or saved j 0) e) in
+                inr (j, omega (low, behind), high, is_j) ]);
+        block_at = on.same 7 omega (λ e. x_in.4 (sym e)) ∙ it.block_at;
+        ends = on.same 4 omega (λ e. x_in.1 (sym e)) ∙ it.ends;
+        told = on.same 11 omega (λ e. x_in.3 (sym e)) ∙ it.told;
+        held = λ y. on.held y ∙ it.held y })
+
+  loads_them : {d : ℕ} {mem new : ℕ → ℕ} {cpu : Cpu Real} {p q : ℕ}
+      → Safe 7 mem
+      → Loading d mem 0 cpu
+      → Lies shared p loads q 0
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real) → rip now ≡ here r q → Loading d mem 7 now → Later new now)
+      → Later new cpu
+  loads_them safe it (p1, i0, (p2, i1, (p3, i2, (p4, i3, (p5, i4, (p6, i5, (p7, i6, ends))))))) at_p later =
+      load_one 0 omega safe it i0 at_p λ _ at_1 it.
+      load_one 1 omega safe it i1 at_1 λ _ at_2 it.
+      load_one 2 omega safe it i2 at_2 λ _ at_3 it.
+      load_one 3 omega safe it i3 at_3 λ _ at_4 it.
+      load_one 4 omega safe it i4 at_4 λ _ at_5 it.
+      load_one 5 omega safe it i5 at_5 λ _ at_6 it.
+      load_one 6 omega safe it i6 at_6 λ now at_now it.
+      later now (at_now ∙ ap (here r) ends) it
+
+  regs_back : {d : ℕ} {mem : ℕ → ℕ} {cpu : Cpu Real} → Loading d mem 7 cpu → Regs was cpu
+  regs_back it n n_in not_4 not_10 not_11 = elim (it.regs n n_in not_4 not_10 not_11) [
+    | inl same ↦ same
+    | inr waits ↦ absurd (omega (waits.1, waits.2)) ]
+
+  -- ## The whole of it: behind the question the routine ends
+
+  pub writes_first : {cpu : Cpu Real} {start call last end out : ℕ}
+      → gate < 2 ^ 47
+      → (0 < n) × (n ≤ 2 ^ 15)
+      → Here was cpu
+      → gpr cpu 11 ≡ a
+      → AsksLies shared n start call last
+      → HandlerLies shared gate call
+      → Lies shared last gives_up end out
+      → missed ≡ far + out
+      → rip cpu ≡ here r start
+      → Out cpu
+  writes_first {last} gate_in n_in it is_a code handler gives out_is at_p =
+      let (_, tests, (_, returns, _)) = handler.tells_it in
+      let (q, (d, jumps, to), (_, over, _)) = code.answered in
+      let t = gpr before 4 - 8 in
+      let t_in : (r.map.top - 8192 ≤ t) × (t + 8 ≡ gpr before 4) × (gpr before 4 + 8 ≤ r.map.top) =
+          (omega (was.room), omega (was.room), omega (was.room, was.stays.stack)) in
+      asks_for it is_a (omega (n_in.1)) code.calls at_p λ c1 at_1 in_1.
+      saves_them in_1 handler.saves_all at_1 λ c2 at_2 in_2 safe_2.
+      calls_handler gate_in in_2 safe_2 handler.calls_it at_2 λ asker at_3 ask.
+      asks_handler at_3
+        (record {
+          block_is = ask.block_at;
+          room = (ask.room.0, omega (ask.room.1, t_in.2), ask.room.2);
+          some = (omega (ask.size, n_in.0), omega (ask.size, n_in.1));
+          now = s.mem;
+          alike = was.alike;
+          world = ask.held.stays.world })
+        λ new after moved.
+      let safe : Safe 7 after.bytes = λ j j_in.
+          let at : lies j ≡ r.map.block - 55440 + 8 * (3 + j) = omega above in
+          ap (λ x. word after.bytes x) at ∙ moved.saved_kept (3 + j) (omega j_in)
+          ∙ ap (λ x. word asker.bytes x) (sym at) ∙ ask.safe j j_in in
+      comes_down ask moved handler.returns_it (moved.back.0 ∙ ask.returns_to) λ c5 at_5 l_0.
+      loads_them safe l_0 handler.loads_all at_5 λ c6 at_6 l_7.
+      let back_is : word c6.bytes t ≡ here r code.back =
+          ap (λ b. word b t) (fun_ext l_7.held)
+          ∙ pushed_kept asker after moved was.alike (ends_in ask moved) ask.held.stays t (omega (ask.room.1))
+              (omega (t_in.1, t_in.2))
+          ∙ ask.goes_back in
+      tests_and_returns 11 t (here r last) (stands r tests) (stands r returns) (stands r jumps) at_6 (in_64 c6 11)
+        l_7.ends (omega (t_in.1, end_low))
+        (may_load r.image r.map.readable r.map.writable 8 t (λ o o_in.
+          (was.stays.world.stack_open (t + o) (omega (t_in.0)) (omega (t_in.1, t_in.2, o_in))).0))
+        back_is (omega (jumps.goes_on, jumps.is_in, r.low)) to.0 (leads r to).0 (leads r to).1
+        λ now at_now on up.
+      let held : (x : ℕ) → now.bytes x ≡ after.bytes x = λ x. on.held x ∙ l_7.held x in
+      let regs : Regs was now = λ n n_in not_4 not_10 not_11.
+          on.same n n_in not_4 ∙ regs_back l_7 n n_in not_4 not_10 not_11 in
+      let ends : gpr now 4 ≡ gpr before 4 = up ∙ t_in.1 in
+      by-bool (eqb (gpr c6 11) 0)
+        (λ zero.
+          leaves was (subst (λ b. Keeps was true new b) (sym (fun_ext held)) (keeps_moved ask moved)) ends gives
+            (at_now ∙ ap (λ b. cond b (here r last) (here r q)) zero) regs out_is)
+        (λ not_zero. elim (answers_it ask moved) [
+          | inl none ↦ absurd (true≢false (sym (ap (λ x. eqb x 0) (l_7.told ∙ none)) ∙ not_zero))
+          | inr ok ↦
+            let found : Found was true a n (gpr now 11) new now.bytes =
+                subst (λ x. Found was true a n x new now.bytes) (sym (on.same 11 omega (λ e. omega e) ∙ l_7.told))
+                  (subst (λ b. Found was true a n (gpr after 0) new b) (sym (fun_ext held)) ok) in
+            returns_back was found.0 ends over (at_now ∙ ap (λ b. cond b (here r last) (here r q)) not_zero) regs
+              found.1 ])

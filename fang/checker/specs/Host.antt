@@ -1,0 +1,116 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the checker does with one instruction of the machine code that touches no memory. It is what src/host.rt
+-- returns.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from Rattle.checker.specs.Sides use followed, host_reg, set_host
+from Rattle.checker.specs.Terms use
+    add, and64, conj, disj, div, is_const, k, mul, neg, plus, same_value, sext32, shift, sub, swap, xor, zext32
+from Rattle.checker.types use
+    Add, Alu, AluImm, AluTo, And, Arith, Cmp, Compared, Const, Div, Divisor, Eight, Four, HostSide, Imul, ImulImm,
+    InReg, Inst, Lea, Lost, Metered, Mov, Movsxd, Movzx, Neg, NoneSeen, NotZero, One, Or, Shift, Shx, Size, Sub, Swap,
+    Table, Test, TestImm, Tested, Two, Value, Xor
+from Rattle.vm.specs.Spec use sext
+from Rattle.x64.types use Narrow
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- a register that is known by a value
+abbrev pub is_known : ℕ → Bool
+is_known r = ltb r 16 && followed r
+
+-- Register d gets the value of r. The flags are lost, or they stay.
+abbrev pub gets : HostSide → ℕ → Table × Value → Table × HostSide
+gets h d r = (r.0, record (set_host h d r.1) { flags = Lost })
+
+abbrev pub keeps : HostSide → ℕ → Table × Value → Table × HostSide
+keeps h d r = (r.0, set_host h d r.1)
+
+-- the constant of an instruction, with its sign
+abbrev pub signed_k : ℕ → Value
+signed_k v = k (sext 32 v)
+
+-- register d and b
+abbrev pub arith_step : Arith → (wide : Bool) → (d : ℕ) → (b : Value) → Table → HostSide → Table × HostSide
+arith_step Add wide d b t h = gets h d (add t wide (host_reg h d) b)
+arith_step Or wide d b t h = gets h d (disj t wide (host_reg h d) b)
+arith_step And wide d b t h = gets h d (conj t wide (host_reg h d) b)
+arith_step Sub wide d b t h = gets h d (sub t wide (host_reg h d) b)
+arith_step Xor wide d b t h = gets h d (xor t wide (host_reg h d) b)
+arith_step Cmp wide d b t h = (t, record h { flags = Compared wide (host_reg h d) b })
+
+-- sub ebp, v takes v units off the meter. Nothing else may touch it.
+abbrev pub pays : Arith → (wide : Bool) → (v : ℕ) → Table → HostSide → Option (Table × HostSide)
+pays Sub false v t h =
+    cond (ltb 0 v && (ltb v (2 ^ 24) && ltb h.paid (2 ^ 24)))
+      (some (t, record h { flags = Metered; paid = h.paid + v })) none
+pays _ _ v t h = none
+
+abbrev pub byte_mask : Narrow → ℕ
+byte_mask Narrow.N8 = 255
+byte_mask Narrow.N16 = 65535
+
+-- the constant of a test, as a number of 64 bits
+abbrev pub test_mask : Size → ℕ → ℕ
+test_mask One v = v % 2 ^ 8
+test_mask Two v = v % 2 ^ 16
+test_mask Four v = v
+test_mask Eight v = sext 32 v
+
+-- x is not 0, in 64 or 32 bits: it is a constant, or it was compared with 0 before
+abbrev pub is_seen : Divisor → (wide : Bool) → Value → Bool
+is_seen NoneSeen wide x = false
+is_seen (NotZero w v) wide x = cond wide w (not w) && same_value v x
+
+abbrev pub is_nonzero : HostSide → (wide : Bool) → Value → Bool
+is_nonzero h wide x =
+    (is_const x && not (eqb (x.plus % cond wide (2 ^ 64) (2 ^ 32)) 0)) || is_seen h.divisor wide x
+
+-- rax and rdx get the quotient and the remainder of rax by x.
+abbrev pub div_step : (wide : Bool) → (x : Value) → Table → HostSide → Table × HostSide
+div_step wide x t h =
+    let q = div t wide false (host_reg h 0) x in
+    let r = div q.0 wide true (host_reg h 0) x in
+    (r.0, record (set_host (set_host h 0 q.1) 2 r.1) { flags = Lost })
+
+abbrev pub step : Inst → Table → HostSide → Option (Table × HostSide)
+step (Mov wide d (InReg s)) t h =
+    cond (is_known d && is_known s)
+      (some (keeps h d (cond wide (t, host_reg h s) (zext32 t (host_reg h s))))) none
+step (Const d v) t h = cond (is_known d) (some (keeps h d (t, k v))) none
+step (Movzx from d (InReg s)) t h =
+    cond (is_known d && is_known s) (some (keeps h d (and64 t (host_reg h s) (k (byte_mask from))))) none
+step (Movsxd d (InReg s)) t h = cond (is_known d && is_known s) (some (keeps h d (sext32 t (host_reg h s)))) none
+step (Lea d m) t h =
+    cond (eqb m.index 16 && (is_known d && is_known m.base))
+      (some (keeps h d (t, plus (host_reg h m.base) (sext 32 m.disp)))) none
+step (Alu it wide d (InReg s)) t h =
+    cond (is_known d && is_known s) (some (arith_step it wide d (host_reg h s) t h)) none
+step (AluTo it wide (InReg d) s) t h =
+    cond (is_known d && is_known s) (some (arith_step it wide d (host_reg h s) t h)) none
+step (AluImm it wide (InReg d) v) t h =
+    cond (eqb d 5) (pays it wide v t h) (cond (is_known d) (some (arith_step it wide d (signed_k v) t h)) none)
+step (Test wide a b) t h =
+    cond (is_known a && is_known b)
+      (some (t, record h {
+        flags = cond (same_value (host_reg h a) (host_reg h b)) (Compared wide (host_reg h a) (k 0))
+          (Tested wide (host_reg h a) (host_reg h b)) })) none
+step (TestImm size a v) t h =
+    cond (is_known a) (some (t, record h { flags = Tested true (host_reg h a) (k (test_mask size v)) })) none
+step (Neg wide d) t h = cond (is_known d) (some (gets h d (neg t wide (host_reg h d)))) none
+step (Swap wide d) t h = cond (is_known d) (some (keeps h d (swap t (cond wide Eight Four) (host_reg h d)))) none
+step (Shift it wide d n) t h = cond (is_known d) (some (gets h d (shift t it wide (host_reg h d) (k n)))) none
+step (Shx it wide d s by) t h =
+    cond (is_known d && (is_known s && is_known by))
+      (some (keeps h d (shift t it wide (host_reg h s) (host_reg h by)))) none
+step (Imul wide d s) t h =
+    cond (is_known d && is_known s) (some (gets h d (mul t wide (host_reg h d) (host_reg h s)))) none
+step (ImulImm wide d s v) t h =
+    cond (is_known d && is_known s) (some (gets h d (mul t wide (host_reg h s) (signed_k v)))) none
+step (Div wide s) t h =
+    cond (is_known s && (same_value (host_reg h 2) (k 0) && is_nonzero h wide (host_reg h s)))
+      (some (div_step wide (host_reg h s) t h)) none
+step _ t h = none

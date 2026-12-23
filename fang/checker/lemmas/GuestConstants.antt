@@ -1,0 +1,163 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Constants: a load of read-only bytes from a known address gives the number that the checker reads there
+-- (`constant_is`). `own_reads` gets what must be known of the memory from the region that holds these bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Guest use constant, distance
+from Rattle.checker.specs.GuestRuns use Reads
+from Rattle.checker.specs.Lemmas.GuestSteps use written
+from Rattle.checker.specs.Lemmas.Terms use both, chosen
+from Rattle.checker.specs.Promises use In
+from Rattle.checker.specs.Sides use AllBytes
+from Rattle.checker.specs.Terms use is_const, k
+from Rattle.checker.specs.Worth use number
+from Rattle.checker.types use Table, Value
+from Rattle.vm.specs.Spec use addr, find, fits, le_bytes, region, sext, width
+from Rattle.vm.types use Insn, Invalid, Load, Region, Val
+from native.Bool use eqb, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_or, length
+from native.Nat use pow-le-pow_right, pow-suc
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## Bytes
+
+pub bytes_small : (l : List ℕ) (at n : ℕ) → AllBytes l → le_bytes l at n < 256 ^ n
+bytes_small l at zero small = omega
+bytes_small l at (suc n) small = omega (small at, bytes_small l (suc at) n small, pow-suc 256 n)
+
+size_is : (a b c : Bool) → (0 < cond a 4 (cond b 2 (cond c 1 8))) × (cond a 4 (cond b 2 (cond c 1 8)) ≤ 8)
+size_is true _ _ = (omega, omega)
+size_is false true _ = (omega, omega)
+size_is false false true = (omega, omega)
+size_is false false false = (omega, omega)
+
+pub width_is : (opc : ℕ) → (0 < width opc) × (width opc ≤ 8)
+width_is opc = size_is (eqb (opc / 8 % 4) 0) (eqb (opc / 8 % 4) 1) (eqb (opc / 8 % 4) 2)
+
+pub loaded_small : (l : List ℕ) (at opc : ℕ) → AllBytes l → le_bytes l at (width opc) < 2 ^ 64
+loaded_small l at opc small =
+    omega (bytes_small l at (width opc) small, pow-le-pow_right {n = 256} omega {j = 8} (width_is opc).1)
+
+-- ## A load from a known address
+
+-- The address is as far behind `start` as the checker says.
+there : (start b off n size : ℕ)
+    → start + size ≤ 2 ^ 64
+    → 0 < n
+    → (b + off + 2 ^ 64 - start % 2 ^ 64) % 2 ^ 64 + n ≤ size
+    → (b % 2 ^ 64 + off) % 2 ^ 64 ≡ start + (b + off + 2 ^ 64 - start % 2 ^ 64) % 2 ^ 64
+there start b off n size ends pos inside = omega
+
+pub constant_in : (table : Table) (start : ℕ) (constants : List ℕ) (b v : Value) (off size : ℕ)
+    → constant start constants b off size ≡ some v
+    → 0 < length table.nodes
+    → In v table
+constant_in table start constants b v off size is zero_in =
+    let o = distance start b off in
+    subst (λ v. In v table)
+      (chosen (is_const b && leb (o + size) (length constants)) (k (le_bytes constants o size)) v is).1 zero_in
+
+pub constant_is : (start : ℕ) (constants prog : List ℕ) (b v : Value) (i : Insn) (worth : ℕ → ℕ) (regs : List ℕ)
+    (pc : ℕ) (mem : List Region)
+    → constant start constants b i.off (width i.opc) ≡ some v
+    → worth 0 ≡ 0
+    → Reads start constants mem
+    → get_or regs i.src 0 ≡ number worth b
+    → written prog Load i regs pc mem ≡ Val (number worth v)
+constant_is start constants prog b v i worth regs pc mem is zero_is reads same =
+    ap (λ a. cond (ltb (find mem a n) (length mem))
+          (Val (le_bytes (region mem (find mem a n)).bytes (a - (region mem (find mem a n)).start) n)) Invalid) a_is
+    ∙ rw ((ltb-eq-true_iff (find mem (start + o) n) (length mem)).1 got.0)
+        (ap Val (got.1 ∙ ap (λ m. le_bytes constants m n) o_is ∙ value_is ∙ ap (number worth) it.1))
+  where
+    n : ℕ
+    n = width i.opc
+    o : ℕ
+    o = distance start b i.off
+    it : ((is_const b && leb (o + n) (length constants)) ≡ true) × (k (le_bytes constants o n) ≡ v)
+    it = chosen (is_const b && leb (o + n) (length constants)) (k (le_bytes constants o n)) v is
+    tests : (is_const b ≡ true) × (leb (o + n) (length constants) ≡ true)
+    tests = both (is_const b) (leb (o + n) (length constants)) it.0
+    inside : o + n ≤ length constants
+    inside = (leb-eq-true_iff (o + n) (length constants)).0 tests.1
+    b_is : get_or regs i.src 0 ≡ b.plus % 2 ^ 64
+    b_is = same ∙ grind (zero_is, tests.0)
+    a_is : addr (get_or regs i.src 0) i.off ≡ start + o
+    a_is =
+        ap (λ m. addr m i.off) b_is
+        ∙ there start b.plus (sext 16 i.off) n (length constants) reads.ends (width_is i.opc).0 inside
+    got : (find mem (start + o) n < length mem)
+        × (le_bytes (region mem (find mem (start + o) n)).bytes
+            (start + o - (region mem (find mem (start + o) n)).start) n
+          ≡ le_bytes constants (start + o - start) n)
+    got = reads.finds (start + o) n omega (width_is i.opc).0 (omega inside)
+    o_is : start + o - start ≡ o
+    o_is = omega
+    value_is : le_bytes constants o n ≡ number worth (k (le_bytes constants o n))
+    value_is = omega (zero_is, loaded_small constants o i.opc reads.bytes)
+
+-- ## The region of the read-only bytes
+
+-- if a region holds the bytes, the specification finds one
+abbrev Finds : (mem : List Region) → (a n : ℕ) → Type 0
+Finds mem a n =
+    (own : ℕ)
+    → own < length mem
+    → fits (region mem own) a n ≡ true
+    → (find mem a n < length mem) × (fits (region mem (find mem a n)) a n ≡ true)
+
+one_more : (r : Region) (mem : List Region) (a n : ℕ) (b : Bool) → fits r a n ≡ b → Finds mem a n → Finds (r ∷ mem) a n
+one_more r mem a n true here _ _ _ _ = rw here (omega, here)
+one_more r mem a n false away _ zero _ it = absurd (grind (away, it))
+one_more r mem a n false away later (suc m) m_is it =
+    let then = later m (omega m_is) it in
+    rw away (omega then.0, then.1)
+
+finds : (mem : List Region) (a n : ℕ) → Finds mem a n
+finds [] a n own own_is it = absurd (omega own_is)
+finds (r ∷ mem) a n own own_is it = one_more r mem a n (fits r a n) refl (finds mem a n) own own_is it
+
+-- No address belongs to two regions, so the region that the specification finds is the one that holds the bytes.
+pub own_reads : (start : ℕ) (constants : List ℕ) (mem : List Region) (own : ℕ)
+    → AllBytes constants
+    → start + length constants ≤ 2 ^ 64
+    → own < length mem
+    → (region mem own).start ≡ start
+    → (region mem own).bytes ≡ constants
+    → ((m l a : ℕ)
+        → m < length mem
+        → l < length mem
+        → (region mem m).start ≤ a
+        → a < (region mem m).start + length (region mem m).bytes
+        → (region mem l).start ≤ a
+        → a < (region mem l).start + length (region mem l).bytes
+        → m ≡ l)
+    → Reads start constants mem
+own_reads start constants mem own small ends own_is start_is bytes_is single = record {
+  bytes = small;
+  ends = ends;
+  finds = λ a n from pos to.
+    let size_is : length (region mem own).bytes ≡ length constants = ap length bytes_is in
+    let first : leb (region mem own).start a ≡ true =
+        (leb-eq-true_iff (region mem own).start a).1 (omega (from, start_is)) in
+    let last : leb (a + n) ((region mem own).start + length (region mem own).bytes) ≡ true =
+        (leb-eq-true_iff (a + n) ((region mem own).start + length (region mem own).bytes)).1
+          (omega (to, start_is, size_is)) in
+    let it = finds mem a n own own_is (rw first last) in
+    let r = region mem (find mem a n) in
+    let ends_is = both (leb r.start a) (leb (a + n) (r.start + length r.bytes)) it.1 in
+    let low : r.start ≤ a = (leb-eq-true_iff r.start a).0 ends_is.0 in
+    let high : a + n ≤ r.start + length r.bytes =
+        (leb-eq-true_iff (a + n) (r.start + length r.bytes)).0 ends_is.1 in
+    let same : find mem a n ≡ own =
+        single (find mem a n) own a it.0 own_is low (omega (high, pos)) (omega (from, start_is))
+          (omega (to, pos, start_is, size_is)) in
+    (it.0,
+      ap (λ m. le_bytes (region mem m).bytes (a - (region mem m).start) n) same
+      ∙ ap (λ l. le_bytes l (a - (region mem own).start) n) bytes_is
+      ∙ ap (λ m. le_bytes constants (a - m) n) start_is) }

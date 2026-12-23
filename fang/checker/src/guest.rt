@@ -1,0 +1,423 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the instructions of the program do to the values. Every function returns what its twin in `specs/Guest.antt`,
+//! `specs/GuestRuns.antt`, `specs/Claims.antt` or `specs/Sides.antt` returns.
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from std.Bool use cond };
+ghost { from std.Option use none, some };
+ghost { use Rattle.checker.specs.Claims as claims };
+ghost { use Rattle.checker.specs.Guest as twin };
+ghost { use Rattle.checker.specs.GuestRuns as runs };
+ghost { use Rattle.checker.specs.Sides as sides };
+ghost { use Rattle.checker.specs.Terms as terms };
+ghost { use Rattle.vm.specs.Spec as sbpf };
+
+use crate::terms::constant;
+use crate::{Branch, Divisor, Flags, GuestSide, HostSide, ShiftKind, Size, Table, Value};
+use vm::{decode, fetch, read, sext16, sext32, target, width, AluOp, Cmp, Insn, Kind};
+
+impl GuestSide {
+    #[inline]
+    pub fn reg(&self, r: u64) -> Value
+        ensures { result ≡ sides.guest_reg self.now r }
+    {
+        if r < 11 { self.regs[r as usize] } else { constant(0) }
+    }
+
+    /// Register r gets v, and the program goes on at `next`.
+    #[inline]
+    fn gets(&mut self, r: u64, next: usize, v: Value)
+        requires { self.old.ran < 2 ^ 32 }
+        ensures { self.new ≡ record (sides.set_guest self.old r v) { pc = next; ran = suc self.old.ran } }
+    {
+        if r < 11 {
+            self.regs[r as usize] = v;
+        }
+        self.pc = next;
+        self.ran += 1;
+    }
+}
+
+/// The second operand: a register, or the immediate with its sign.
+#[inline]
+fn operand(g: &GuestSide, i: Insn, x: bool) -> Value
+    requires { i.imm < 2 ^ 32 }
+    ensures { result ≡ twin.operand g.now i x }
+{
+    if x { g.reg(i.src) } else { constant(sext32(i.imm)) }
+}
+
+// ---- Arithmetic
+
+/// The machine code has seen that v is not 0.
+#[inline]
+fn was_seen(d: Divisor, wide: bool, v: Value) -> bool
+    ensures { result ≡ twin.was_seen d wide v }
+{
+    match d {
+        Divisor::NoneSeen => false,
+        Divisor::NotZero(w, u) => (if w { wide } else { !wide }) && u.same(v),
+    }
+}
+
+/// A divisor must be a constant that is not 0, or a register that was seen not to be 0.
+fn not_zero(d: Divisor, x: bool, wide: bool, b: Value) -> bool
+    ensures { result ≡ twin.not_zero d x wide b }
+{
+    b.is_const() && (if wide { b.plus } else { b.plus % (1 << 32) }) != 0 || x && was_seen(d, wide, b)
+}
+
+#[inline]
+fn has_result(op: AluOp, d: Divisor, x: bool, wide: bool, b: Value) -> bool
+    ensures { result ≡ twin.has_result op d x wide b }
+{
+    match op {
+        AluOp::Div | AluOp::Mod => not_zero(d, x, wide, b),
+        _ => true,
+    }
+}
+
+/// A result of 32 bits gets its sign.
+#[inline]
+fn with_sign(wide: bool, t: &mut Table, v: Value) -> Value
+    ensures { (t.new, result) ≡ twin.with_sign wide (t.old, v) }
+{
+    if wide { v } else { t.sext32(v) }
+}
+
+/// An operation on 64 bits, or on 32.
+fn alu(op: AluOp, wide: bool, t: &mut Table, a: Value, b: Value) -> Value
+    ensures { (t.new, result) ≡ twin.alu op wide t.old a b }
+{
+    match op {
+        AluOp::Add => {
+            let v = t.add(wide, a, b);
+            with_sign(wide, t, v)
+        }
+        AluOp::Sub => {
+            let v = t.sub(wide, a, b);
+            with_sign(wide, t, v)
+        }
+        AluOp::Mul => {
+            let v = t.mul(wide, a, b);
+            with_sign(wide, t, v)
+        }
+        AluOp::Div => t.div(wide, false, a, b),
+        AluOp::Or => t.disj(wide, a, b),
+        AluOp::And => t.conj(wide, a, b),
+        AluOp::Lsh => t.shift(ShiftKind::Shl, wide, a, b),
+        AluOp::Rsh => t.shift(ShiftKind::Shr, wide, a, b),
+        AluOp::Neg => t.neg(wide, a),
+        AluOp::Mod => t.div(wide, true, a, b),
+        AluOp::Xor => t.xor(wide, a, b),
+        AluOp::Mov => if wide { b } else { t.zext32(b) },
+        AluOp::Arsh => t.shift(ShiftKind::Sar, wide, a, b),
+    }
+}
+
+/// The low 16, 32 or 64 bits. They are in this order already.
+fn to_le(t: &mut Table, size: u64, a: Value) -> Option<Value>
+    ensures { (t.new, result) ≡ twin.given (twin.to_le t.old size a) t.old }
+{
+    if size == 16 {
+        Some(t.and64(a, constant(65535)))
+    } else if size == 32 {
+        Some(t.zext32(a))
+    } else if size == 64 {
+        Some(a)
+    } else {
+        None
+    }
+}
+
+/// The low 16, 32 or 64 bits with their bytes in the other order.
+fn to_be(t: &mut Table, size: u64, a: Value) -> Option<Value>
+    ensures { (t.new, result) ≡ twin.given (twin.to_be t.old size a) t.old }
+{
+    if size == 16 {
+        Some(t.swap(Size::Two, a))
+    } else if size == 32 {
+        Some(t.swap(Size::Four, a))
+    } else if size == 64 {
+        Some(t.swap(Size::Eight, a))
+    } else {
+        None
+    }
+}
+
+// ---- One instruction
+
+/// A load of read-only bytes of the program, which lie at `start`.
+fn load(start: u64, constants: &[u8], b: Value, i: Insn) -> Option<Value>
+    requires { i.off < 2 ^ 16 }
+    ensures { result ≡ twin.constant start constants.now b i.off (sbpf.width i.opc) }
+{
+    let at = b.plus.wrapping_add(sext16(i.off)).wrapping_sub(start);
+    if b.is_const() && at as u128 + width(i.opc) as u128 <= constants.len() as u128 {
+        Some(constant(read(constants, at as u128, i.opc)))
+    } else {
+        None
+    }
+}
+
+/// The value that an instruction gives to its register. There is none, and the table stays, if it does something else
+/// or may fail.
+fn value(
+    start: u64,
+    constants: &[u8],
+    prog: &[u8],
+    kind: Kind,
+    i: Insn,
+    d: Divisor,
+    t: &mut Table,
+    g: &GuestSide,
+) -> Option<Value>
+    requires { i.off < 2 ^ 16 × i.imm < 2 ^ 32 × g.now.pc < 2 ^ 62 }
+    ensures { (t.new, result) ≡ twin.given (twin.value start constants.now prog.now kind i d t.old g.now) t.old }
+{
+    match kind {
+        Kind::Alu64(op, x) => {
+            let b = operand(g, i, x);
+            if has_result(op, d, x, true, b) { Some(alu(op, true, t, g.reg(i.dst), b)) } else { None }
+        }
+        Kind::Alu32(op, x) => {
+            let b = operand(g, i, x);
+            if has_result(op, d, x, false, b) { Some(alu(op, false, t, g.reg(i.dst), b)) } else { None }
+        }
+        Kind::ToLe => to_le(t, i.imm, g.reg(i.dst)),
+        Kind::ToBe => to_be(t, i.imm, g.reg(i.dst)),
+        Kind::Lddw => Some(constant(i.imm + (fetch(prog, g.pc as u64 + 1).imm << 32))),
+        Kind::Load => load(start, constants, g.reg(i.src), i),
+        _ => None,
+    }
+}
+
+/// Whether the next instruction is inside the program and can be counted.
+#[inline]
+fn is_here(prog: &[u8], g: &GuestSide) -> bool
+    ensures { result ≡ twin.is_here prog.now g.now }
+{
+    8 * (g.pc as u128) < prog.len() as u128 && g.ran < 1 << 32
+}
+
+/// Does what the instruction at pc does and returns true, or changes nothing if it is not one that only changes
+/// registers. d is a value that the machine code has seen not to be 0. The read-only bytes of the program lie at
+/// `start`.
+pub fn step(
+    start: u64,
+    constants: &[u8],
+    v3: bool,
+    prog: &[u8],
+    d: Divisor,
+    t: &mut Table,
+    g: &mut GuestSide,
+) -> bool
+    ensures {
+        (t.new, g.new, result) ≡ sides.done (twin.step start constants.now v3 prog.now d t.old g.old) t.old g.old
+    }
+{
+    if !is_here(prog, g) {
+        return false;
+    }
+    let i = fetch(prog, g.pc as u64);
+    if !(i.dst <= 9 && i.src <= 10) {
+        return false;
+    }
+    let kind = decode(v3, i.opc);
+    let next = if let Kind::Lddw = kind { g.pc + 2 } else { g.pc + 1 };
+    match value(start, constants, prog, kind, i, d, t, g) {
+        Some(v) => {
+            g.gets(i.dst, next, v);
+            true
+        }
+        None => false,
+    }
+}
+
+// ---- Jumps
+
+/// Follows the jump without a condition at pc and returns true, or changes nothing if there is none.
+pub fn jump(v3: bool, prog: &[u8], g: &mut GuestSide) -> bool
+    ensures {
+        (d : types.Divisor) (t : types.Table)
+        → (t, g.new, result) ≡ sides.done (twin.jump v3 prog.now d t g.old) t g.old
+    }
+{
+    if !is_here(prog, g) {
+        return false;
+    }
+    let i = fetch(prog, g.pc as u64);
+    if let Kind::Jump(Cmp::Ja, false) = decode(v3, i.opc) {
+        g.pc = target(g.pc as u64, i.off) as usize;
+        g.ran += 1;
+        true
+    } else {
+        false
+    }
+}
+
+/// The condition with which the processor jumps.
+fn code(c: Cmp) -> x64::Cond
+    ensures { result ≡ claims.code c }
+{
+    match c {
+        Cmp::Ja => x64::Cond::O,
+        Cmp::Jeq => x64::Cond::E,
+        Cmp::Jgt => x64::Cond::A,
+        Cmp::Jge => x64::Cond::Ae,
+        Cmp::Jset => x64::Cond::Ne,
+        Cmp::Jne => x64::Cond::Ne,
+        Cmp::Jsgt => x64::Cond::G,
+        Cmp::Jsge => x64::Cond::Ge,
+        Cmp::Jlt => x64::Cond::B,
+        Cmp::Jle => x64::Cond::Be,
+        Cmp::Jslt => x64::Cond::L,
+        Cmp::Jsle => x64::Cond::Le,
+    }
+}
+
+/// What must be known of the flags for this condition.
+fn wanted(c: Cmp, wide: bool, imm: bool, a: Value, b: Value) -> Flags
+    ensures { result ≡ claims.wanted c wide imm a b }
+{
+    match c {
+        Cmp::Jset => {
+            if imm {
+                Flags::Tested(true, a, if wide { b } else { constant(b.plus % (1 << 32)) })
+            } else if a.same(b) {
+                Flags::Compared(wide, a, constant(0))
+            } else {
+                Flags::Tested(wide, a, b)
+            }
+        }
+        Cmp::Ja => Flags::Lost,
+        _ => Flags::Compared(wide, a, b),
+    }
+}
+
+/// What the conditional jump at pc asks of the machine code, if there is one.
+pub fn branch(v3: bool, prog: &[u8], g: &GuestSide) -> Option<Branch>
+    ensures { result ≡ twin.branch v3 prog.now g.now }
+{
+    if !is_here(prog, g) {
+        return None;
+    }
+    let i = fetch(prog, g.pc as u64);
+    if !(i.dst <= 10 && i.src <= 10) {
+        return None;
+    }
+    let (c, wide, x) = match decode(v3, i.opc) {
+        Kind::Jump(Cmp::Ja, _) | Kind::Jump32(Cmp::Ja, _) => return None,
+        Kind::Jump(c, x) => (c, true, x),
+        Kind::Jump32(c, x) => (c, false, x),
+        _ => return None,
+    };
+    Some(Branch {
+        want: wanted(c, wide, !x, g.reg(i.dst), operand(g, i, x)),
+        cc: code(c),
+        there: target(g.pc as u64, i.off) as usize,
+    })
+}
+
+// ---- Several instructions
+
+/// r10 of the program as a host address.
+const HOST_FRAME: Value = Value { node: 3, plus: 0 };
+
+/// Register r of the program is in register m of the processor.
+#[inline]
+fn is_at(h: &HostSide, g: &GuestSide, m: u8, r: u64) -> bool
+    ensures { result ≡ terms.same_value (sides.host_reg h.now m) (sides.guest_reg g.now r) }
+{
+    h.reg(m).same(g.reg(r))
+}
+
+/// The code can be left here: nothing was pushed, and the processor holds r0 to r10.
+pub fn agrees(h: &HostSide, g: &GuestSide) -> bool
+    ensures { result ≡ runs.agrees h.now g.now }
+{
+    h.pushes == 0
+        && h.reg(15).same(HOST_FRAME)
+        && is_at(h, g, 12, 9)
+        && is_at(h, g, 14, 8)
+        && is_at(h, g, 13, 7)
+        && is_at(h, g, 3, 6)
+        && is_at(h, g, 9, 5)
+        && is_at(h, g, 8, 4)
+        && is_at(h, g, 1, 3)
+        && is_at(h, g, 2, 2)
+        && is_at(h, g, 6, 1)
+        && is_at(h, g, 0, 0)
+}
+
+/// Runs the program as far as possible: up to `end`, or up to an instruction that `step` does not take.
+pub fn run(
+    start: u64,
+    constants: &[u8],
+    v3: bool,
+    prog: &[u8],
+    d: Divisor,
+    end: usize,
+    t: &mut Table,
+    g: &mut GuestSide,
+)
+    ensures { (t.new, g.new) ≡ runs.run start constants.now v3 prog.now d end t.old g.old }
+{
+    let mut tries = if g.pc < end { end - g.pc } else { 0 };
+    'steps: while tries != 0 && g.pc < end && step(start, constants, v3, prog, d, t, g) {
+        tries -= 1;
+    }
+}
+
+/// The same, but only up to the first place where the code can be left.
+fn meet(
+    h: &HostSide,
+    start: u64,
+    constants: &[u8],
+    v3: bool,
+    prog: &[u8],
+    d: Divisor,
+    end: usize,
+    t: &mut Table,
+    g: &mut GuestSide,
+)
+    ensures {
+        (t.new, g.new)
+        ≡ runs.walk (runs.agrees h.now) (end - g.old.pc) start constants.now v3 prog.now d end t.old g.old
+    }
+{
+    let mut tries = if g.pc < end { end - g.pc } else { 0 };
+    'steps: while tries != 0 && !agrees(h, g) && g.pc < end && step(start, constants, v3, prog, d, t, g) {
+        tries -= 1;
+    }
+}
+
+/// Brings the program to a place where the code can be left: as far as possible, or else to the first one. False: there
+/// is none.
+pub fn sync(
+    h: &HostSide,
+    start: u64,
+    constants: &[u8],
+    v3: bool,
+    prog: &[u8],
+    d: Divisor,
+    end: usize,
+    t: &mut Table,
+    g: &mut GuestSide,
+) -> bool
+    ensures {
+        runs.sync (runs.agrees h.now) start constants.now v3 prog.now d end t.old g.old
+        ≡ cond result (some (t.new, g.new)) none
+    }
+{
+    let from = *g;
+    run(start, constants, v3, prog, d, end, t, g);
+    if agrees(h, g) {
+        return true;
+    }
+    *g = from;
+    meet(h, start, constants, v3, prog, d, end, t, g);
+    agrees(h, g)
+}

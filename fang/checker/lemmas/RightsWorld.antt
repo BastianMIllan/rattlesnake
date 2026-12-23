@@ -1,0 +1,306 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rights that the code of a program needs: all that the run has, but of the state block only the seven parts that
+-- the code writes for itself. `for_code` is the map with these rights. The entry contract with it and the one with all
+-- rights say the same, so `Sound` can be used with `for_code`, and then the code leaves the rest of the state block
+-- alone.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Theorem use
+    Contract, First, Idle, Map, Program, Row, Stays, Tables, Text, Way, World, cell, half, own_place, own_size, size
+from Rattle.vm.types use Frame, Region, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+-- ## The state block
+
+abbrev pub in_part : (block i a : ℕ) → Bool
+in_part block i a = leb (own_place block i) a && ltb a (own_place block i + own_size i)
+
+abbrev pub in_parts : (block a : ℕ) → Bool
+in_parts block a =
+    in_part block 0 a || in_part block 1 a || in_part block 2 a || in_part block 3 a || in_part block 4 a
+    || in_part block 5 a || in_part block 6 a
+
+-- a byte of the state block that the code of a program has no right to write
+abbrev pub reserved : (block a : ℕ) → Bool
+reserved block a = leb (block - 55488) a && ltb a (block + 27263104) && not (in_parts block a)
+
+abbrev pub for_code : Map → Map
+for_code m = record m { writable = λ a. m.writable a && not (reserved m.block a) }
+
+-- the first word, where the entry keeps the stack pointer of its caller, and words 0 to 31, among them the registers of
+-- the caller
+pub first_reserved : (block j : ℕ) → 55488 < block → j < 8 → reserved block (block - 55488 + j) ≡ true
+first_reserved block j above j_in = grind (above, j_in)
+
+pub words_reserved : (block i j : ℕ)
+    → 55488 < block
+    → i < 32
+    → j < 8
+    → reserved block (cell block i + j) ≡ true
+words_reserved block i j above i_in j_in = grind (above, i_in, j_in)
+
+pub not_for_code : (m : Map) (a : ℕ) → reserved m.block a ≡ true → (for_code m).writable a ≡ false
+not_for_code m a is = grind_qf (is)
+
+-- The words that lead back to the caller of the entry: its stack pointer, its six registers in words 12 to 17, and the
+-- return address at the top of the stack
+pub data LeadsBack (m : Map) : ℕ → Type 0 where
+  stack_pointer : LeadsBack m (m.block - 55488)
+  register : (i : ℕ) → 12 ≤ i → i < 18 → LeadsBack m (cell m.block i)
+  return_address : LeadsBack m m.top
+
+pub way_back_closed : {m : Map} (a j : ℕ)
+    → 55488 < m.block
+    → ((i : ℕ) → i < 8 → m.writable (m.top + i) ≡ false)
+    → LeadsBack m a
+    → j < 8
+    → (for_code m).writable (a + j) ≡ false
+way_back_closed {m} _ j above _ stack_pointer j_in =
+    not_for_code m (m.block - 55488 + j) (first_reserved m.block j above j_in)
+way_back_closed {m} _ j above _ (register i _ i_in) j_in =
+    not_for_code m (cell m.block i + j) (words_reserved m.block i j above (omega i_in) j_in)
+way_back_closed _ j _ closed_top return_address j_in = grind_qf (closed_top j j_in)
+
+-- what lies outside of the state block, and its seven parts
+off_block_free : (block a : ℕ)
+    → (a < block - 55488) ⊎ (block + 27263104 ≤ a)
+    → reserved block a ≡ false
+off_block_free block a (inl under) = grind_qf (under)
+off_block_free block a (inr over) = grind_qf (over)
+
+parts_free : (block i j : ℕ) → i < 7 → j < own_size i → reserved block (own_place block i + j) ≡ false
+parts_free block zero j _ j_in = grind_qf (j_in)
+parts_free block (suc zero) j _ j_in = grind_qf (j_in)
+parts_free block (suc (suc zero)) j _ j_in = grind_qf (j_in)
+parts_free block (suc (suc (suc zero))) j _ j_in = grind_qf (j_in)
+parts_free block (suc (suc (suc (suc zero)))) j _ j_in = grind_qf (j_in)
+parts_free block (suc (suc (suc (suc (suc zero))))) j _ j_in = grind_qf (j_in)
+parts_free block (suc (suc (suc (suc (suc (suc zero)))))) j _ j_in = grind_qf (j_in)
+parts_free block (suc (suc (suc (suc (suc (suc (suc _))))))) j never _ = absurd (omega never)
+
+-- ## The table of regions says the same with other rights
+
+mod _ {m : Map} (w : ℕ → Bool) {place : ℕ → ℕ} {is_open : ℕ → Bool} {mem : List Region} {bytes : ℕ → ℕ} where
+  abbrev other : Map
+  other = record m { writable = w }
+
+  row_too : {at : ℕ} → Row m place is_open mem bytes at → Row other place is_open mem bytes at
+  row_too it = record {
+    low = it.low;
+    high = it.high;
+    even = it.even;
+    which = it.which;
+    is_there = it.is_there;
+    skip = it.skip;
+    inside = it.inside;
+    stack_row = it.stack_row;
+    start = it.start;
+    moves = it.moves;
+    loads = it.loads;
+    stores = it.stores }
+
+  idle_too : {at : ℕ} → Idle m bytes at → Idle other bytes at
+  idle_too it = record { low = it.low; high = it.high; free = it.free; zero = it.zero }
+
+  guess_too : {at row : ℕ}
+      → (half bytes at ≡ 0) ⊎ Row m place is_open mem bytes row
+      → (half bytes at ≡ 0) ⊎ Row other place is_open mem bytes row
+  guess_too (inl none) = inl none
+  guess_too (inr it) = inr (row_too it)
+
+  first_too : {at row : ℕ}
+      → (half bytes at ≡ 0) ⊎ First m place is_open mem bytes row
+      → (half bytes at ≡ 0) ⊎ First other place is_open mem bytes row
+  first_too (inl none) = inl none
+  first_too (inr (it, inl next)) = inr (row_too it, inl (row_too next))
+  first_too (inr (it, inr none)) = inr (row_too it, inr (idle_too none))
+
+-- ## The regions, with other rights
+
+-- what may not be written, whoever asks
+pub record Closed (p : Program) (m : Map) (text : Text) : Type 0 where
+  pub code : (j : ℕ) → j < length text.code → m.writable (m.start + text.at + j) ≡ false
+  pub shared : (j : ℕ) → j < length text.shared → m.writable (m.start + text.far + j) ≡ false
+  pub table : (j : ℕ) → j < 4 * (length p.bytes / 8) → m.writable (m.table + j) ≡ false
+
+pub closed : {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ}
+    → World p m text place mem bytes
+    → Closed p m text
+closed was = record {
+  code = was.code_stays;
+  shared = was.shared_stays;
+  table = λ j j_in. (was.table_stays j j_in).1 }
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} (w : ℕ → Bool)
+    (was : World p m text place mem bytes) where
+  world_with :
+      ((k j : ℕ) → k < length mem → j < size mem k → was.is_open k ≡ true → w (place k + j) ≡ true)
+      → ((i j : ℕ) → i < 7 → j < own_size i → w (own_place m.block i + j) ≡ true)
+      → ((a : ℕ) → m.top - 8192 ≤ a → a < m.top → w a ≡ true)
+      → Closed p (record m { writable = w }) text
+      → World p (record m { writable = w }) text place mem bytes
+  world_with regions parts stack never = record {
+    holds = was.holds;
+    apart = was.apart;
+    off_block = was.off_block;
+    off_stack = was.off_stack;
+    reads = was.reads;
+    is_open = was.is_open;
+    writes = regions;
+    above = was.above;
+    aside = was.aside;
+    block_open = was.block_open;
+    own_open = parts;
+    stack_open = λ a low high. ((was.stack_open a low high).0, stack a low high, (was.stack_open a low high).2);
+    code_stays = never.code;
+    shared_stays = never.shared;
+    ends = was.ends;
+    single = was.single;
+    stack = was.stack;
+    stack_is = was.stack_is;
+    stack_writes = was.stack_writes;
+    stack_moves = was.stack_moves;
+    heap = was.heap;
+    heap_is = was.heap_is;
+    heap_writes = was.heap_writes;
+    heap_there = was.heap_there;
+    own = was.own;
+    own_is = was.own_is;
+    own_closed = was.own_closed;
+    never = was.never;
+    guesses = λ g g_in. guess_too w (was.guesses g g_in);
+    paged = was.paged;
+    firsts = λ g g_in. first_too w (was.firsts g g_in);
+    limit = was.limit;
+    deepest = was.deepest;
+    steps = was.steps;
+    grows = was.grows;
+    code_at = was.code_at;
+    text_at = was.text_at;
+    count_at = was.count_at;
+    table_at = was.table_at;
+    table_stays = λ j j_in. ((was.table_stays j j_in).0, never.table j j_in, (was.table_stays j j_in).2) }
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} where
+  -- with all rights, so with those of the code
+  pub world_for_code : World p m text place mem bytes → World p (for_code m) text place mem bytes
+  world_for_code was = world_with (for_code m).writable was regions parts stack never
+    where
+      free : (a : ℕ) → m.writable a ≡ true → reserved m.block a ≡ false → (for_code m).writable a ≡ true
+      free a may is = grind_qf (may, is)
+      regions : (k j : ℕ)
+          → k < length mem
+          → j < size mem k
+          → was.is_open k ≡ true
+          → (for_code m).writable (place k + j) ≡ true
+      regions k j k_in j_in opened =
+          free (place k + j) (was.writes k j k_in j_in opened)
+            (off_block_free m.block (place k + j) (was.off_block k j k_in j_in))
+      parts : (i j : ℕ) → i < 7 → j < own_size i → (for_code m).writable (own_place m.block i + j) ≡ true
+      parts i j i_in j_in =
+          free (own_place m.block i + j) (was.own_open i j i_in j_in) (parts_free m.block i j i_in j_in)
+      stack : (a : ℕ) → m.top - 8192 ≤ a → a < m.top → (for_code m).writable a ≡ true
+      stack a low high = free a (was.stack_open a low high).1 (off_block_free m.block a (elim was.aside [
+        | inl under ↦ inl (omega (under, high))
+        | inr over ↦ inr (omega (over, low))
+      ]))
+      fewer : (a : ℕ) → m.writable a ≡ false → (for_code m).writable a ≡ false
+      fewer a not_so = grind_qf (not_so)
+      never : Closed p (for_code m) text
+      never = record {
+        code = λ j j_in. fewer _ (was.code_stays j j_in);
+        shared = λ j j_in. fewer _ (was.shared_stays j j_in);
+        table = λ j j_in. fewer _ (was.table_stays j j_in).1 }
+
+  -- and back
+  pub world_with_all : Closed p m text → World p (for_code m) text place mem bytes → World p m text place mem bytes
+  world_with_all never was =
+      world_with m.writable was (λ k j k_in j_in opened. more _ (was.writes k j k_in j_in opened))
+        (λ i j i_in j_in. more _ (was.own_open i j i_in j_in)) (λ a low high. more _ (was.stack_open a low high).1)
+        never
+    where
+      more : (a : ℕ) → (for_code m).writable a ≡ true → m.writable a ≡ true
+      more a may = grind_qf (may)
+
+  -- the same regions are open
+  pub open_for_code : (was : World p m text place mem bytes) → (world_for_code was).is_open ≡ was.is_open
+  unfolding world_for_code world_with
+  open_for_code was = refl
+
+  pub open_with_all : (never : Closed p m text) (was : World p (for_code m) text place mem bytes)
+      → (world_with_all never was).is_open ≡ was.is_open
+  unfolding world_with_all world_with
+  open_with_all never was = refl
+
+-- ## The whole entry contract
+
+way_too : {t : Tables} {m : Map} {bytes : ℕ → ℕ} {at : ℕ} {f : Frame} (w : ℕ → Bool)
+    → Way t m bytes at f
+    → Way t (record m { writable = w }) bytes at f
+way_too w it = record {
+  ninth = it.ninth;
+  eighth = it.eighth;
+  seventh = it.seventh;
+  sixth = it.sixth;
+  back = it.back;
+  known = it.known;
+  leads = it.leads;
+  goes_on = it.goes_on }
+
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} where
+  pub stays_for_code : {bytes : ℕ → ℕ}
+      → Stays p t m text place sp s bytes
+      → Stays p t (for_code m) text place sp s bytes
+  stays_for_code was = record {
+    world = world_for_code was.world;
+    depth = was.depth;
+    deep = was.deep;
+    stack = was.stack;
+    last = was.last;
+    frames = λ i i_in. (way_too (for_code m).writable (was.frames i i_in).0, (was.frames i i_in).1);
+    functions = was.functions }
+
+  pub stays_with_all : {bytes : ℕ → ℕ}
+      → Closed p m text
+      → Stays p t (for_code m) text place sp s bytes
+      → Stays p t m text place sp s bytes
+  stays_with_all never was = record {
+    world = world_with_all never was.world;
+    depth = was.depth;
+    deep = was.deep;
+    stack = was.stack;
+    last = was.last;
+    frames = λ i i_in. (way_too m.writable (was.frames i i_in).0, (was.frames i i_in).1);
+    functions = was.functions }
+
+  pub contract_for_code : {budget owed : ℕ} {cpu : Cpu Real}
+      → Contract p t m text place budget owed sp s cpu
+      → Contract p t (for_code m) text place budget owed sp s cpu
+  contract_for_code was = record {
+    stays = stays_for_code was.stays;
+    eleven = was.eleven;
+    registers = was.registers;
+    frame = was.frame;
+    block_at = was.block_at;
+    meter = was.meter }
+
+  pub contract_with_all : {budget owed : ℕ} {cpu : Cpu Real}
+      → Closed p m text
+      → Contract p t (for_code m) text place budget owed sp s cpu
+      → Contract p t m text place budget owed sp s cpu
+  contract_with_all never was = record {
+    stays = stays_with_all never was.stays;
+    eleven = was.eleven;
+    registers = was.registers;
+    frame = was.frame;
+    block_at = was.block_at;
+    meter = was.meter }

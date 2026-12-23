@@ -1,0 +1,207 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lists of the specification's `memcpy`, `memmove` and `memset`, byte by byte: what stands at place i of a region
+-- after `put_all` and `fill_onto`, and at place i of what `bytes_onto` reads. So when the bytes of the host are those
+-- that a copy or a fill leaves, the entry contract holds again, for the memory that the specification computes with
+-- `write`, `read` and `fill`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Copies use Written, brought
+from Rattle.checker.specs.Lemmas.Stores use alike, renewed, replaced, replaced_open
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Theorem use Alike, Map, Program, Text, World, size
+from Rattle.vm.specs.Spec use byte_at, bytes_onto, fill, fill_onto, put_all, read, region, write
+from Rattle.vm.types use Region
+from native.Bool use eqb, leb, ltb
+from native.List use
+    get_or, get_or-append, get_or-append_right, get_or-set-ne, get_or-set_same, length, length-append, length-set, set
+from std.Bool use cond, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## A list written into another one
+
+pub length-put_all : (xs bs : List ℕ) (k : ℕ) → length (put_all bs k xs) ≡ length bs
+length-put_all [] _ _ = refl
+length-put_all (x ∷ xs) bs k = length-put_all xs (set bs k x) (suc k) ∙ length-set bs k x
+
+pub get_or-put_all : (xs bs : List ℕ) (k i : ℕ)
+    → k + length xs ≤ length bs
+    → get_or (put_all bs k xs) i 0 ≡ cond (leb k i && ltb i (k + length xs)) (get_or xs (i - k) 0) (get_or bs i 0)
+get_or-put_all [] bs k i _ = by-bool (leb k i) (λ le. grind (le)) (λ gt. grind (gt))
+get_or-put_all (x ∷ xs) bs k i fits =
+    let same_length : length (set bs k x) ≡ length bs = length-set bs k x in
+    let ih = get_or-put_all xs (set bs k x) (suc k) i (omega (same_length, fits)) in
+    by-bool (ltb k i)
+      (λ lt.
+        let past : k < i = grind (lt) in
+        let other : get_or (set bs k x) i 0 ≡ get_or bs i 0 = get_or-set-ne bs k i x 0 (λ e. omega (e, past)) in
+        let later : i - k ≡ suc (i - suc k) = omega (past) in
+        rw later (grind (ih, other, past)))
+      (λ ge.
+        by-bool (eqb k i)
+          (λ same.
+            let is : k ≡ i = grind (same) in
+            let here : get_or (set bs k x) k 0 ≡ x = get_or-set_same bs k x 0 (omega (fits)) in
+            let first : i - k ≡ 0 = omega (is) in
+            rw first (grind (ih, here, is)))
+          (λ ne.
+            let before : i < k = grind (ge, ne) in
+            let other : get_or (set bs k x) i 0 ≡ get_or bs i 0 = get_or-set-ne bs k i x 0 (λ e. omega (e, before)) in
+            grind (ih, other, before)))
+
+-- ## One byte written over a stretch
+
+pub length-fill_onto : (n : ℕ) (bs : List ℕ) (k c : ℕ) → length (fill_onto bs k n c) ≡ length bs
+length-fill_onto zero _ _ _ = refl
+length-fill_onto (suc n) bs k c = length-fill_onto n (set bs k c) (suc k) c ∙ length-set bs k c
+
+pub get_or-fill_onto : (n : ℕ) (bs : List ℕ) (k c i : ℕ)
+    → k + n ≤ length bs
+    → get_or (fill_onto bs k n c) i 0 ≡ cond (leb k i && ltb i (k + n)) c (get_or bs i 0)
+get_or-fill_onto zero bs k c i _ = by-bool (leb k i) (λ le. grind (le)) (λ gt. grind (gt))
+get_or-fill_onto (suc n) bs k c i fits =
+    let same_length : length (set bs k c) ≡ length bs = length-set bs k c in
+    let ih = get_or-fill_onto n (set bs k c) (suc k) c i (omega (same_length, fits)) in
+    by-bool (eqb k i)
+      (λ same.
+        let is : k ≡ i = grind (same) in
+        let here : get_or (set bs k c) k 0 ≡ c = get_or-set_same bs k c 0 (omega (fits)) in
+        grind (ih, here, is))
+      (λ ne.
+        let away : get_or (set bs k c) i 0 ≡ get_or bs i 0 = get_or-set-ne bs k i c 0 (λ e. grind (e, ne)) in
+        grind (ih, away, ne))
+
+-- ## A stretch read
+
+pub length-bytes_onto : (n : ℕ) (out bs : List ℕ) (k : ℕ) → length (bytes_onto out bs k n) ≡ length out + n
+length-bytes_onto zero out bs k = omega
+length-bytes_onto (suc n) out bs k =
+    omega (length-bytes_onto n (out ++ [ byte_at bs k ]) bs (suc k), length-append out [ byte_at bs k ])
+
+-- what was read before stays, and the place behind it gets the next byte
+pub get_or-bytes_onto_old : (n : ℕ) (out bs : List ℕ) (k i : ℕ)
+    → i < length out
+    → get_or (bytes_onto out bs k n) i 0 ≡ get_or out i 0
+get_or-bytes_onto_old zero _ _ _ _ _ = refl
+get_or-bytes_onto_old (suc n) out bs k i old =
+    get_or-bytes_onto_old n (out ++ [ byte_at bs k ]) bs (suc k) i (omega (old, length-append out [ byte_at bs k ]))
+    ∙ get_or-append out [ byte_at bs k ] 0 i old
+
+pub get_or-bytes_onto : (n : ℕ) (out bs : List ℕ) (k i : ℕ)
+    → i < n
+    → get_or (bytes_onto out bs k n) (length out + i) 0 ≡ byte_at bs (k + i)
+get_or-bytes_onto zero _ _ _ _ never = absurd (omega (never))
+get_or-bytes_onto (suc n) out bs k zero _ =
+    let more : length (out ++ [ byte_at bs k ]) ≡ length out + 1 = length-append out [ byte_at bs k ] in
+    let at_end : length out + 0 - length out ≡ 0 = omega in
+    get_or-bytes_onto_old n (out ++ [ byte_at bs k ]) bs (suc k) (length out + 0) (omega (more))
+    ∙ get_or-append_right out [ byte_at bs k ] 0 (length out + 0) omega
+    ∙ ap (λ j. get_or [ byte_at bs k ] j 0) at_end
+    ∙ ap (byte_at bs) omega
+get_or-bytes_onto (suc n) out bs k (suc i) i_in =
+    let more : length (out ++ [ byte_at bs k ]) ≡ length out + 1 = length-append out [ byte_at bs k ] in
+    let there : length out + suc i ≡ length (out ++ [ byte_at bs k ]) + i = omega (more) in
+    ap (λ j. get_or (bytes_onto (out ++ [ byte_at bs k ]) bs (suc k) n) j 0) there
+    ∙ get_or-bytes_onto n (out ++ [ byte_at bs k ]) bs (suc k) i (omega (i_in))
+    ∙ ap (byte_at bs) omega
+
+-- ## The regions behind it
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes after : ℕ → ℕ}
+    (w : World p m text place mem bytes) where
+
+  -- what holds of the regions `mem` behind it
+  abbrev pub Holds : List Region → Type 0
+  Holds next = (new : World p m text place next after) × (new.is_open ≡ w.is_open) × Alike mem next
+
+  -- n bytes of region k from o on are written, and `new` is the list with them
+  mod _ (k o n : ℕ) (f : ℕ → ℕ) (new : List ℕ) (k_in : k < length mem) (opened : (region mem k).writable ≡ true)
+      (fits : o + n ≤ size mem k) (written : Written bytes after (place k + o) n f) (long : length new ≡ size mem k)
+      (each : (j : ℕ)
+        → get_or new j 0 ≡ cond (leb o j && ltb j (o + n)) (f (place k + j)) (get_or (region mem k).bytes j 0)) where
+
+    here : (j : ℕ) → j < size mem k → after (place k + j) ≡ get_or new j 0
+    here j j_in =
+        by-bool (leb o j && ltb j (o + n))
+          (λ is.
+            written.inside (place k + j) (grind_qf only (is)) (grind_qf only (is))
+            ∙ sym (each j ∙ ap (λ b. cond b (f (place k + j)) (get_or (region mem k).bytes j 0)) is))
+          (λ not.
+            written.outside (place k + j) (grind_qf only (not))
+            ∙ w.holds k j k_in j_in
+            ∙ sym (each j ∙ ap (λ b. cond b (f (place k + j)) (get_or (region mem k).bytes j 0)) not))
+
+    there : (a : ℕ) → ((j : ℕ) → j < size mem k → a ≢ place k + j) → after a ≡ bytes a
+    there a away =
+        by-bool (leb (place k + o) a && ltb a (place k + o + n))
+          (λ is.
+            let low : place k + o ≤ a = grind_qf only (is) in
+            let high : a < place k + o + n = grind_qf only (is) in
+            absurd (away (a - place k) (omega (low, high, fits)) (omega (low))))
+          (λ not. written.outside a (grind_qf only (not)))
+
+    pub renews : Holds (renewed mem k new)
+    renews = (
+      replaced k new after w k_in opened long here there,
+      replaced_open k new after w k_in opened long here there,
+      alike k new after w k_in opened long here there)
+
+  -- `write` of what `read` gives: the bytes from src on in region ks go to dst in region kd
+  pub copied : (kd ks dst src n : ℕ)
+      → kd < length mem
+      → ks < length mem
+      → (region mem kd).writable ≡ true
+      → ((region mem kd).start ≤ dst) × (dst + n ≤ (region mem kd).start + size mem kd)
+      → ((region mem ks).start ≤ src) × (src + n ≤ (region mem ks).start + size mem ks)
+      → Written bytes after (place kd + (dst - (region mem kd).start)) n
+          (brought bytes (place kd + (dst - (region mem kd).start)) (place ks + (src - (region mem ks).start)))
+      → Holds (write mem kd dst (read mem ks src n))
+  copied kd ks dst src n kd_in ks_in opened to_in from_in written =
+      renews kd od n (brought bytes (place kd + od) (place ks + os)) (put_all old od new) kd_in opened (omega (to_in)) written
+        (length-put_all new old od) each
+    where
+      old : List ℕ
+      old = (region mem kd).bytes
+      new : List ℕ
+      new = read mem ks src n
+      od : ℕ
+      od = dst - (region mem kd).start
+      os : ℕ
+      os = src - (region mem ks).start
+      count : length new ≡ n
+      count = length-bytes_onto n [] (region mem ks).bytes os ∙ omega
+      taken : (i : ℕ) → i < n → get_or new i 0 ≡ bytes (place ks + os + i)
+      taken i i_in =
+          let first : length {A = ℕ} [] + i ≡ i = omega in
+          let there : place ks + (os + i) ≡ place ks + os + i = omega in
+          ap (λ x. get_or new x 0) (sym first)
+          ∙ get_or-bytes_onto n [] (region mem ks).bytes os i i_in
+          ∙ sym (w.holds ks (os + i) ks_in (omega (from_in, i_in)))
+          ∙ ap bytes there
+      each : (j : ℕ)
+          → get_or (put_all old od new) j 0
+            ≡ cond (leb od j && ltb j (od + n)) (brought bytes (place kd + od) (place ks + os) (place kd + j)) (get_or old j 0)
+      each j =
+          get_or-put_all new old od j (omega (to_in, count))
+          ∙ ap (λ x. cond (leb od j && ltb j (od + x)) (get_or new (j - od) 0) (get_or old j 0)) count
+          ∙ by-bool (leb od j && ltb j (od + n))
+            (λ is.
+              let far : place kd + j - (place kd + od) ≡ j - od = omega in
+              rw is (taken (j - od) (grind_qf only (is)) ∙ ap (λ d. bytes (place ks + os + d)) (sym far)))
+            (λ not. rw not refl)
+
+  -- `fill`: n bytes from dst on in region k are c
+  pub filled : (k dst n c : ℕ)
+      → k < length mem
+      → (region mem k).writable ≡ true
+      → ((region mem k).start ≤ dst) × (dst + n ≤ (region mem k).start + size mem k)
+      → Written bytes after (place k + (dst - (region mem k).start)) n (λ _. c)
+      → Holds (fill mem k dst n c)
+  filled k dst n c k_in opened to_in written =
+      renews k (dst - (region mem k).start) n (λ _. c) (fill_onto (region mem k).bytes (dst - (region mem k).start) n c)
+        k_in opened (omega (to_in)) written
+        (length-fill_onto n (region mem k).bytes (dst - (region mem k).start) c)
+        λ j. get_or-fill_onto n (region mem k).bytes (dst - (region mem k).start) c j (omega (to_in))

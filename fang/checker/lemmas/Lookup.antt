@@ -1,0 +1,632 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The region check that Fang writes, instruction by instruction on the x86 model. r11 holds an address of the program:
+--   rorx r10, r11, k; and r10d, 2^22 - 1; movsxd r10, [rdi + 4 * r10 + 124]; sub r11, [rdi + r10];
+--   (for a span of 1, 4 or 8 bytes nothing, else)  add r11, n - 1; jb missed;
+--   cmp r11, [rdi + r10 + limit]; jae missed; mov r11, [rdi + r10 + 8]
+-- Behind it r11 holds the distance of a region that has these n bytes, and nothing else has changed but r10 and the
+-- flags. Which row the code looks at does not matter: every row that a guess can name is a right one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Lemmas.Access use Checked, behind, found, passed_load, passed_store, row_of
+from Rattle.checker.specs.Insts use op
+from Rattle.checker.specs.Lemmas.Runs use leaps, not_below, one
+from Rattle.checker.specs.Lemmas.Stack use each_may, readable_too
+from Rattle.checker.specs.Theorem use Goes, Map, Program, Text, World, gpr, half, span, word
+from Rattle.vm.specs.Spec use sext
+from Rattle.vm.types use Region
+from Rattle.x64.specs.Bitwise use rorx_val
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use alu_flags, alu_val, extend_val, holds
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is, alu_flags_is, and_is, sub_is
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from Rattle.x64_theory.specs.Lemmas.Unary use extend_is
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real, is_code
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_for, permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst
+use Rattle.x86_processor.specs.Lemmas.Rows as Rows
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use Permission, allowed, can_read, update
+from RattleLemmas.Processor use at, set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use load_bytes-lt, load_bytes_alike, update_other
+from RattleLemmas.Widths use of_ℤ, w32, w64
+from RattleLemmas.Words use displace, sign_extend
+from native.Bits use bit_and-le_right
+from native.Bool use leb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the instructions do
+
+turns : (d s k next : ℕ) (c : Core)
+    → exec (op (X.Op.Rorx X.Size.S64 (record { n = d }) (X.Rm.Reg (record { n = s })) k)) next c
+      ≡ some (at next (set_gpr c d (rorx_val w64 (c.gpr s) k)))
+unfolding exec meaning perform
+turns d s k next c = refl
+
+cuts : (d v next : ℕ) (c : Core)
+    → exec (op (X.Op.AluImm X.AluOp.And (X.Rm.Reg (record { n = d })) (X.Imm.I32 v))) next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.And 0 w32 (c.gpr d % 2 ^ 32) (v % 2 ^ 32))) d
+            (alu_val X.AluOp.And 0 w32 (c.gpr d % 2 ^ 32) (v % 2 ^ 32))))
+unfolding exec meaning perform
+cuts d v next c = refl
+
+extends : (d next : ℕ) (it : X.Mem) (c : Core)
+    → allowed can_read c.perm 4 (address c.gpr it) ≡ true
+    → exec (op (X.Op.Movsxd (record { n = d }) (X.Rm.Mem it))) next c
+      ≡ some (at next (set_gpr c d (extend_val w32 w64 (half c.mem (address c.gpr it) % 2 ^ 32))))
+unfolding exec meaning perform
+extends d next it c may = rw may refl
+
+subs : (d next : ℕ) (it : X.Mem) (c : Core)
+    → allowed can_read c.perm 8 (address c.gpr it) ≡ true
+    → exec (op (X.Op.Alu X.AluOp.Sub X.Width.W64 (record { n = d }) (X.Rm.Mem it))) next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Sub 0 w64 (c.gpr d) (word c.mem (address c.gpr it)))) d
+            (alu_val X.AluOp.Sub 0 w64 (c.gpr d) (word c.mem (address c.gpr it)))))
+unfolding exec meaning perform
+subs d next it c may = rw may refl
+
+-- add d, k
+widens : (d k next : ℕ) (c : Core)
+    → k < 2 ^ 64
+    → exec (op (X.Op.AluImm X.AluOp.Add (X.Rm.Reg (record { n = d })) (X.Imm.I64 (pos k)))) next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Add 0 w64 (c.gpr d) k)) d (alu_val X.AluOp.Add 0 w64 (c.gpr d) k)))
+unfolding exec meaning perform
+widens d k next c k_in =
+    ap (λ j. some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Add 0 w64 (c.gpr d) j)) d (alu_val X.AluOp.Add 0 w64 (c.gpr d) j))))
+      (mod-eq_of_lt k_in)
+
+compares : (d next : ℕ) (it : X.Mem) (c : Core)
+    → allowed can_read c.perm 8 (address c.gpr it) ≡ true
+    → exec (op (X.Op.Alu X.AluOp.Cmp X.Width.W64 (record { n = d }) (X.Rm.Mem it))) next c
+      ≡ some (at next (set_flags c (alu_flags X.AluOp.Cmp 0 w64 (c.gpr d) (word c.mem (address c.gpr it)))))
+unfolding exec meaning perform
+compares d next it c may = rw may refl
+
+pub moves : (d next : ℕ) (it : X.Mem) (c : Core)
+    → allowed can_read c.perm 8 (address c.gpr it) ≡ true
+    → exec (op (X.Op.Mov X.Size.S64 (record { n = d }) (X.Rm.Mem it))) next c
+      ≡ some (at next (set_gpr c d (word c.mem (address c.gpr it))))
+unfolding exec meaning perform
+moves d next it c may = rw may refl
+
+-- add a, b; jb
+over : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → holds X.Cond.B (alu_flags X.AluOp.Add 0 w64 a b) ≡ some (leb (2 ^ 64) (a + b))
+over a b first second =
+    ap (holds X.Cond.B) (alu_flags_is X.AluOp.Add false w64 a b first second)
+    ∙ holds_is X.Cond.B _
+
+extended : (x : ℕ) → x < 2 ^ 32 → extend_val w32 w64 x ≡ sext 32 x
+extended x x_in =
+    let wide : 32 ≤ 64 = omega in
+    extend_is w32 w64 x wide x_in ∙ by (ltb x (2 ^ 31)) refl
+  where
+    by : (t : Bool) → ltb x (2 ^ 31) ≡ t → sign_extend w32 w64 x ≡ sext 32 x
+    by true is =
+        ap (λ t. of_ℤ w64 (cond t (pos x) (negsuc (2 ^ 32 - suc x)))) is
+        ∙ sym (ap (λ t. cond t x (x + (2 ^ 64 - 2 ^ 32))) is)
+    by false is =
+        let same : 2 ^ 64 - suc (2 ^ 32 - suc x) ≡ x + (2 ^ 64 - 2 ^ 32) = omega x_in in
+        ap (λ t. of_ℤ w64 (cond t (pos x) (negsuc (2 ^ 32 - suc x)))) is ∙ same
+        ∙ sym (ap (λ t. cond t x (x + (2 ^ 64 - 2 ^ 32))) is)
+
+-- ## What stays
+
+-- all registers but r10 and r11, and the memory
+pub record Near (cpu : Cpu Real) (g mem : ℕ → ℕ) : Type 0 where
+  pub same : (n : ℕ) → n < 16 → n ≢ 10 → n ≢ 11 → g n ≡ gpr cpu n
+  pub held : (a : ℕ) → mem a ≡ cpu.bytes a
+
+ten : {cpu : Cpu Real} {g mem : ℕ → ℕ} (v : ℕ) → Near cpu g mem → Near cpu (update g 10 v) mem
+ten {g} v near = record {
+  same = λ n n_in not_10 not_11. update_other g 10 v n not_10 ∙ near.same n n_in not_10 not_11;
+  held = near.held }
+
+eleven : {cpu : Cpu Real} {g mem : ℕ → ℕ} (v : ℕ) → Near cpu g mem → Near cpu (update g 11 v) mem
+eleven {g} v near = record {
+  same = λ n n_in not_10 not_11. update_other g 11 v n not_11 ∙ near.same n n_in not_10 not_11;
+  held = near.held }
+
+-- where the row does not fit: r10 names it, and r11 is what was compared, `more` bytes behind the address
+pub record Unfit (block : ℕ) (bytes : ℕ → ℕ) (a more : ℕ) (g : ℕ → ℕ) : Type 0 where
+  pub row : ℕ
+  pub row_in : (block - 40064 ≤ row) × (row ≤ block)
+  pub named : (block + g 10) % 2 ^ 64 ≡ row
+  pub made : g 11 ≡ (a + 2 ^ 64 - word bytes row + more) % 2 ^ 64
+
+-- ## The row
+
+abbrev pub limit_at : Bool → ℕ → ℕ
+limit_at true i = 40 + 8 * i
+limit_at false i = 16 + 8 * i
+
+limit_in : (stores : Bool) (i : ℕ) → i < 3 → limit_at stores i < 92
+limit_in true i i_in = omega i_in
+limit_in false i i_in = omega i_in
+
+some_span : (i : ℕ) → i < 3 → 0 < span i
+some_span zero _ = omega
+some_span (suc zero) _ = omega
+some_span (suc (suc zero)) _ = omega
+some_span (suc (suc (suc _))) never = absurd (omega never)
+
+passes : {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ}
+    (w : World p m text place mem bytes) (stores : Bool) (g a n i : ℕ)
+    → g < 2 ^ 22
+    → a < 2 ^ 64
+    → i < 3
+    → span i ≤ n
+    → behind bytes (row_of m bytes g) a + (n - span i) < word bytes (row_of m bytes g + limit_at stores i)
+    → Checked place w.is_open mem stores a n (word bytes (row_of m bytes g + 8))
+passes {m} {bytes} w true g a n i g_in a_small i_in n_in pass =
+    let same : row_of m bytes g + (40 + 8 * i) ≡ row_of m bytes g + 40 + 8 * i = omega in
+    passed_store w g a n i g_in a_small i_in (some_span i i_in) n_in
+      (subst (λ x. behind bytes (row_of m bytes g) a + (n - span i) < word bytes x) same pass)
+passes {m} {bytes} w false g a n i g_in a_small i_in n_in pass =
+    let same : row_of m bytes g + (16 + 8 * i) ≡ row_of m bytes g + 16 + 8 * i = omega in
+    passed_load w g a n i g_in a_small i_in (some_span i i_in) n_in
+      (subst (λ x. behind bytes (row_of m bytes g) a + (n - span i) < word bytes x) same pass)
+
+-- small sums, so that the prover does not look into the terms
+below : (x y n : ℕ) → x ≡ y → y < n → x < n
+below x y n is less = omega (is, less)
+
+joined : (x y l k : ℕ) → x < l → x ≡ y → l ≡ k → y < k
+joined x y l k less is same = omega (less, is, same)
+
+last_one : (x y more l : ℕ) → x + more < l → x ≡ y → y + (suc more - 1) < l
+last_one x y more l less is = omega (less, is)
+
+only_one : (y s l : ℕ) → y < l → y + (s - s) < l
+only_one y s l less = omega less
+
+-- r10 is negative, so the sum wraps around once
+onto : (b block e s row k : ℕ)
+    → b ≡ block
+    → e ≡ s
+    → row ≡ (block + s) % 2 ^ 64
+    → row ≤ block
+    → block < 2 ^ 47
+    → k < 100
+    → (b + e * 1 + k) % 2 ^ 64 ≡ row + k
+onto b block e s row k b_is e_is row_is low small k_in = omega (b_is, e_is, row_is, low, small, k_in)
+
+abbrev pub guess_at : X.Mem
+guess_at = X.Mem.Indexed (record { n = 7 }) (record { n = 10 }) X.Scale.X4 (pos 124)
+
+abbrev pub row_at : ℕ → X.Mem
+row_at k = X.Mem.Indexed (record { n = 7 }) (record { n = 10 }) X.Scale.X1 (pos k)
+
+abbrev pub turn : ℕ → X.Inst
+turn k = op (X.Op.Rorx X.Size.S64 (record { n = 10 }) (X.Rm.Reg (record { n = 11 })) k)
+
+abbrev pub cut : X.Inst
+cut = op (X.Op.AluImm X.AluOp.And (X.Rm.Reg (record { n = 10 })) (X.Imm.I32 4194303))
+
+abbrev pub name : X.Inst
+name = op (X.Op.Movsxd (record { n = 10 }) (X.Rm.Mem guess_at))
+
+abbrev pub from_start : X.Inst
+from_start = op (X.Op.Alu X.AluOp.Sub X.Width.W64 (record { n = 11 }) (X.Rm.Mem (row_at 0)))
+
+abbrev pub to_last : ℕ → X.Inst
+to_last k = op (X.Op.AluImm X.AluOp.Add (X.Rm.Reg (record { n = 11 })) (X.Imm.I64 (pos k)))
+
+abbrev pub against : ℕ → X.Inst
+against k = op (X.Op.Alu X.AluOp.Cmp X.Width.W64 (record { n = 11 }) (X.Rm.Mem (row_at k)))
+
+abbrev pub distance : X.Inst
+distance = op (X.Op.Mov X.Size.S64 (record { n = 11 }) (X.Rm.Mem (row_at 8)))
+
+-- ## The check
+
+mod _ {host : Host} (image : Image) {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region}
+    {cpu : Cpu Real} {core : Core} {pc a : ℕ} (stores : Bool) (by : ℕ) (w : World p m text place mem cpu.bytes)
+    (rdi_is : gpr cpu 7 ≡ m.block) (a_is : gpr cpu 11 ≡ a) (a_small : a < 2 ^ 64)
+    (small : (x : ℕ) → cpu.bytes x < 256) (shown : Rows.Shows host view core pc cpu) {gate : ℕ}
+    {Ask : (ℕ → ℕ) → Cpu Real → Type 0} {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0}
+    {Goal : (ℕ → ℕ) → Cpu Real → Type 0} where
+
+  abbrev perm : ℕ → Permission
+  perm = permissions image (plain m.readable m.writable)
+
+  -- the number of the guess, the guess, the row
+  abbrev g : ℕ
+  g = alu_val X.AluOp.And 0 w32 (rorx_val w64 (core.gpr 11) by % 2 ^ 32) 4194303
+
+  abbrev guess : ℕ
+  guess = extend_val w32 w64 (half core.mem ((core.gpr 7 + g * 4 + 124) % 2 ^ 64) % 2 ^ 32)
+
+  abbrev named : ℕ
+  named = sext 32 (half cpu.bytes (m.block + 124 + 4 * g))
+
+  abbrev row : ℕ
+  row = row_of m cpu.bytes g
+
+  low_block : m.block < 2 ^ 47
+  low_block = (w.block_open m.block omega omega).1
+
+  at_block : core.gpr 7 ≡ m.block
+  at_block = sym (shown.gpr 7 omega) ∙ rdi_is
+
+  g_in : g < 2 ^ 22
+  g_in =
+      let fits : 4194303 < 2 ^ 32 = omega in
+      omega (and_is w32 (rorx_val w64 (core.gpr 11) by % 2 ^ 32) 4194303 fits,
+        bit_and-le_right (rorx_val w64 (core.gpr 11) by % 2 ^ 32) 4194303)
+
+  guess_is_at : (core.gpr 7 + g * 4 + 124) % 2 ^ 64 ≡ m.block + 124 + 4 * g
+  guess_is_at = omega (at_block, low_block, g_in)
+
+  guess_is : guess ≡ named
+  guess_is =
+      let there : half core.mem ((core.gpr 7 + g * 4 + 124) % 2 ^ 64) ≡ half cpu.bytes (m.block + 124 + 4 * g) =
+          ap (λ x. half core.mem x) guess_is_at
+          ∙ load_bytes_alike core.mem cpu.bytes 4 (m.block + 124 + 4 * g) (m.block + 124 + 4 * g)
+              λ o _. sym (shown.bytes (m.block + 124 + 4 * g + o)) in
+      let low : half cpu.bytes (m.block + 124 + 4 * g) < 2 ^ 32 =
+          load_bytes-lt cpu.bytes small 4 (m.block + 124 + 4 * g) in
+      ap (λ x. extend_val w32 w64 (x % 2 ^ 32)) there
+      ∙ ap (λ x. extend_val w32 w64 x) (mod-eq_of_lt low)
+      ∙ extended (half cpu.bytes (m.block + 124 + 4 * g)) low
+
+  row_in : (m.block - 40064 ≤ row) × (row ≤ m.block)
+  row_in = elim (found w g a 1 0 g_in a_small omega omega omega) [
+    | inl is ↦ (omega is, omega is)
+    | inr r ↦ (r.low, omega (r.high)) ]
+
+  may : (size x : ℕ)
+      → m.block - 55488 ≤ x
+      → x + size ≤ m.block + 27263104
+      → allowed can_read perm size x ≡ true
+  may size x low high = each_may can_read perm size x λ o o_in.
+      ap (λ r. can_read (permission_for (m.writable (x + o)) (is_code image (x + o)) r))
+        (w.block_open (x + o) (omega low) (omega (high, o_in))).0
+      ∙ readable_too (m.writable (x + o)) (is_code image (x + o))
+
+  may_guess : allowed can_read perm 4 ((core.gpr 7 + g * 4 + 124) % 2 ^ 64) ≡ true
+  may_guess = ap (λ x. allowed can_read perm 4 x) guess_is_at ∙ may 4 (m.block + 124 + 4 * g) omega (omega g_in)
+
+  -- as long as rdi and r10 name the row
+  mod _ (c : Core) (at_7 : c.gpr 7 ≡ m.block) (at_10 : c.gpr 10 ≡ named) where
+
+    led : (k : ℕ) → k < 100 → address c.gpr (row_at k) ≡ row + k
+    led k k_in = onto (c.gpr 7) m.block (c.gpr 10) named row k at_7 at_10 refl row_in.1 low_block k_in
+
+    may_row : (k : ℕ) → k < 92 → allowed can_read perm 8 (address c.gpr (row_at k)) ≡ true
+    may_row k k_in =
+        ap (λ x. allowed can_read perm 8 x) (led k (omega k_in))
+        ∙ may 8 (row + k) (omega (row_in.0)) (omega (row_in.1, k_in))
+
+    worth : (k : ℕ)
+        → k < 100
+        → ((y : ℕ) → c.mem y ≡ cpu.bytes y)
+        → word c.mem (address c.gpr (row_at k)) ≡ word cpu.bytes (row + k)
+    worth k k_in held =
+        ap (λ x. word c.mem x) (led k k_in)
+        ∙ load_bytes_alike c.mem cpu.bytes 8 (row + k) (row + k) λ o _. held (row + k + o)
+
+  behind_in : behind cpu.bytes row a < 2 ^ 64
+  behind_in = omega
+
+  value_in : (k : ℕ) → word cpu.bytes (row + k) < 2 ^ 64
+  value_in k = load_bytes-lt cpu.bytes small 8 (row + k)
+
+  -- ### Up to the distance from the start of the region
+
+  abbrev core_1 : Core
+  core_1 = set_gpr (record core { perm = perm }) 10 (rorx_val w64 (core.gpr 11) by)
+
+  abbrev core_2 : Core
+  core_2 =
+      set_gpr
+        (set_flags (record core_1 { perm = perm })
+          (alu_flags X.AluOp.And 0 w32 (rorx_val w64 (core.gpr 11) by % 2 ^ 32) (4194303 % 2 ^ 32)))
+        10 g
+
+  abbrev core_3 : Core
+  core_3 = set_gpr (record core_2 { perm = perm }) 10 guess
+
+  to_row : {p1 p2 p3 p4 : ℕ}
+      → HasInst host image pc (turn by) p1
+      → HasInst host image p1 cut p2
+      → HasInst host image p2 name p3
+      → HasInst host image p3 from_start p4
+      → ((c : Core) (now : Cpu Real)
+          → Rows.Shows host view c p4 now
+          → c.gpr 7 ≡ m.block
+          → c.gpr 10 ≡ named
+          → c.gpr 11 ≡ behind cpu.bytes row a
+          → Near cpu c.gpr c.mem
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+  unfolding update
+  to_row {p1} {p2} {p3} {p4} i1 i2 i3 i4 later =
+      one m.readable m.writable i1 shown (turns 10 11 by p1 (record core { perm = perm })) λ n1 s1.
+      one m.readable m.writable i2 s1 (cuts 10 4194303 p2 (record core_1 { perm = perm })) λ n2 s2.
+      one m.readable m.writable i3 s2 (extends 10 p3 guess_at (record core_2 { perm = perm }) may_guess) λ n3 s3.
+      one m.readable m.writable i4 s3
+        (subs 11 p4 (row_at 0) (record core_3 { perm = perm }) (may_row core_3 at_block guess_is 0 omega)) λ n4 s4.
+      later
+        (set_gpr
+          (set_flags (record core_3 { perm = perm })
+            (alu_flags X.AluOp.Sub 0 w64 (core.gpr 11) (word core.mem (address core_3.gpr (row_at 0)))))
+          11 (alu_val X.AluOp.Sub 0 w64 (core.gpr 11) (word core.mem (address core_3.gpr (row_at 0)))))
+        n4 s4 at_block guess_is away_is
+        (eleven (alu_val X.AluOp.Sub 0 w64 (core.gpr 11) (word core.mem (address core_3.gpr (row_at 0))))
+          (ten guess (ten g (ten (rorx_val w64 (core.gpr 11) by) (record {
+            same = λ n n_in _ _. sym (shown.gpr n n_in);
+            held = λ x. sym (shown.bytes x) })))))
+    where
+      start_is : word core.mem (address core_3.gpr (row_at 0)) ≡ word cpu.bytes (row + 0)
+      start_is = worth core_3 at_block guess_is 0 omega (λ y. sym (shown.bytes y))
+      away_is : alu_val X.AluOp.Sub 0 w64 (core.gpr 11) (word core.mem (address core_3.gpr (row_at 0)))
+          ≡ behind cpu.bytes row a
+      away_is =
+          let first : row + 0 ≡ row = omega in
+          let low : word core.mem (address core_3.gpr (row_at 0)) < 2 ^ 64 =
+              below (word core.mem (address core_3.gpr (row_at 0))) (word cpu.bytes (row + 0)) (2 ^ 64) start_is
+                (value_in 0) in
+          sub_is w64 (core.gpr 11) (word core.mem (address core_3.gpr (row_at 0))) low
+          ∙ ap (λ v. (core.gpr 11 + 2 ^ 64 - v) % 2 ^ 64) (start_is ∙ ap (λ x. word cpu.bytes x) first)
+          ∙ ap (λ v. (v + 2 ^ 64 - word cpu.bytes row) % 2 ^ 64) (sym (shown.gpr 11 omega) ∙ a_is)
+
+  -- ### The comparison with the limit
+
+  compared : {p1 p2 p3 p4 : ℕ} (far : ℤ) (i v : ℕ) (c : Core) (was : Cpu Real)
+      → i < 3
+      → v < 2 ^ 64
+      → c.gpr 7 ≡ m.block
+      → c.gpr 10 ≡ named
+      → c.gpr 11 ≡ v
+      → Near cpu c.gpr c.mem
+      → HasInst host image p1 (against (limit_at stores i)) p2
+      → HasInst host image p2 (X.Inst.Jcc X.Cond.Ae (X.Rel.Near far)) p3
+      → HasInst host image p3 distance p4
+      → displace p3 far < 2 ^ 47
+      → Rows.Shows host view c p1 was
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after p4 now
+          → Near cpu after.gpr after.mem
+          → v < word cpu.bytes (row + limit_at stores i)
+          → after.gpr 11 ≡ word cpu.bytes (row + 8)
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after (displace p3 far) now
+          → Near cpu after.gpr after.mem
+          → after.gpr 10 ≡ named
+          → after.gpr 11 ≡ v
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place was
+  unfolding update
+  compared {p1} {p2} {p3} {p4} far i v c was i_in v_in at_7 at_10 at_11 near i1 i2 i3 low_jump on passed missed =
+      one m.readable m.writable i1 on
+        (compares 11 p2 (row_at (limit_at stores i)) (record c { perm = perm })
+          (may_row c at_7 at_10 (limit_at stores i) (limit_in stores i i_in))) λ n1 s1.
+      one m.readable m.writable i2 s1
+        (leaps X.Cond.Ae (X.Rel.Near far) p3 (record core_c { perm = perm }) (not (ltb (c.gpr 11) limit))
+          (not_below (c.gpr 11) limit (below (c.gpr 11) v (2 ^ 64) at_11 v_in)
+            (below limit (word cpu.bytes (row + limit_at stores i)) (2 ^ 64) limit_is
+              (value_in (limit_at stores i))))
+          low_jump) λ n2 s2.
+      by_way (ltb (c.gpr 11) limit) refl n2 s2
+    where
+      limit : ℕ
+      limit = word c.mem (address c.gpr (row_at (limit_at stores i)))
+      limit_is : limit ≡ word cpu.bytes (row + limit_at stores i)
+      limit_is = worth c at_7 at_10 (limit_at stores i) (omega (limit_in stores i i_in)) near.held
+      core_c : Core
+      core_c = set_flags (record c { perm = perm }) (alu_flags X.AluOp.Cmp 0 w64 (c.gpr 11) limit)
+      by_way : (t : Bool)
+          → ltb (c.gpr 11) limit ≡ t
+          → (now : Cpu Real)
+          → Rows.Shows host view (record core_c { perm = perm })
+              (cond (not (ltb (c.gpr 11) limit)) (displace p3 far) p3) now
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now
+      by_way true pass now s2 =
+          let less : c.gpr 11 < limit = grind_qf (pass) in
+          one m.readable m.writable i3
+            (subst
+              (λ t. Rows.Shows host view (record core_c { perm = perm }) (cond (not t) (displace p3 far) p3) now)
+              pass s2)
+            (moves 11 p4 (row_at 8) (record core_c { perm = perm }) (may_row c at_7 at_10 8 omega)) λ n3 s3.
+          passed (set_gpr (record core_c { perm = perm }) 11 (word c.mem (address c.gpr (row_at 8)))) n3 s3
+            (eleven (word c.mem (address c.gpr (row_at 8))) near)
+            (joined (c.gpr 11) v limit (word cpu.bytes (row + limit_at stores i)) less at_11 limit_is)
+            (worth c at_7 at_10 8 omega near.held)
+      by_way false fail now s2 =
+          missed (record core_c { perm = perm }) now
+            (subst
+              (λ t. Rows.Shows host view (record core_c { perm = perm }) (cond (not t) (displace p3 far) p3) now)
+              fail s2) near at_10 at_11
+
+  unfit : (more : ℕ) (r : ℕ → ℕ)
+      → r 10 ≡ named
+      → r 11 ≡ (behind cpu.bytes row a + more) % 2 ^ 64
+      → Unfit m.block cpu.bytes a more r
+  unfit more r ten_is eleven_is = record {
+    row = row;
+    row_in = row_in;
+    named = ap (λ n. (m.block + n) % 2 ^ 64) ten_is;
+    made = eleven_is ∙ omega }
+
+  -- ### 1, 4 or 8 bytes
+
+  pub tries : {p1 p2 p3 p4 p5 p6 p7 : ℕ} (i : ℕ) (far : ℤ)
+      → i < 3
+      → HasInst host image pc (turn by) p1
+      → HasInst host image p1 cut p2
+      → HasInst host image p2 name p3
+      → HasInst host image p3 from_start p4
+      → HasInst host image p4 (against (limit_at stores i)) p5
+      → HasInst host image p5 (X.Inst.Jcc X.Cond.Ae (X.Rel.Near far)) p6
+      → HasInst host image p6 distance p7
+      → displace p6 far < 2 ^ 47
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after p7 now
+          → Near cpu after.gpr after.mem
+          → Checked place w.is_open mem stores a (span i) (after.gpr 11)
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after (displace p6 far) now
+          → Near cpu after.gpr after.mem
+          → Unfit m.block cpu.bytes a 0 after.gpr
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+  tries i far i_in i1 i2 i3 i4 i5 i6 i7 low_jump passed missed =
+      to_row i1 i2 i3 i4 λ c was on at_7 at_10 at_11 near.
+        compared far i (behind cpu.bytes row a) c was i_in behind_in at_7 at_10 at_11 near i5 i6 i7 low_jump on
+          (λ after now s close less is.
+            passed after now s close
+              (subst (λ v. Checked place w.is_open mem stores a (span i) v) (sym is)
+                (passes w stores g a (span i) i g_in a_small i_in omega
+                  (only_one (behind cpu.bytes row a) (span i) (word cpu.bytes (row + limit_at stores i)) less))))
+          (λ after now s close ten_is eleven_is.
+            missed after now s close (unfit 0 after.gpr ten_is (eleven_is ∙ omega)))
+
+  -- the same, for whoever only wants to know that nothing has changed
+  pub looks_up : {p1 p2 p3 p4 p5 p6 p7 : ℕ} (i : ℕ) (far : ℤ)
+      → i < 3
+      → HasInst host image pc (turn by) p1
+      → HasInst host image p1 cut p2
+      → HasInst host image p2 name p3
+      → HasInst host image p3 from_start p4
+      → HasInst host image p4 (against (limit_at stores i)) p5
+      → HasInst host image p5 (X.Inst.Jcc X.Cond.Ae (X.Rel.Near far)) p6
+      → HasInst host image p6 distance p7
+      → displace p6 far < 2 ^ 47
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after p7 now
+          → Near cpu after.gpr after.mem
+          → Checked place w.is_open mem stores a (span i) (after.gpr 11)
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after (displace p6 far) now
+          → Near cpu after.gpr after.mem
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+  looks_up i far i_in i1 i2 i3 i4 i5 i6 i7 low_jump passed missed =
+      tries i far i_in i1 i2 i3 i4 i5 i6 i7 low_jump passed (λ after now s close _. missed after now s close)
+
+  -- ### Any other number of bytes: the last one is looked up
+
+  pub tries_wide : {p1 p2 p3 p4 p5 p6 p7 p8 p9 : ℕ} (more : ℕ) (early far : ℤ)
+      → more < 2 ^ 31
+      → HasInst host image pc (turn by) p1
+      → HasInst host image p1 cut p2
+      → HasInst host image p2 name p3
+      → HasInst host image p3 from_start p4
+      → HasInst host image p4 (to_last more) p5
+      → HasInst host image p5 (X.Inst.Jcc X.Cond.B (X.Rel.Near early)) p6
+      → HasInst host image p6 (against (limit_at stores 0)) p7
+      → HasInst host image p7 (X.Inst.Jcc X.Cond.Ae (X.Rel.Near far)) p8
+      → HasInst host image p8 distance p9
+      → displace p6 early ≡ displace p8 far
+      → displace p8 far < 2 ^ 47
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after p9 now
+          → Near cpu after.gpr after.mem
+          → Checked place w.is_open mem stores a (suc more) (after.gpr 11)
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after (displace p8 far) now
+          → Near cpu after.gpr after.mem
+          → Unfit m.block cpu.bytes a more after.gpr
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+  unfolding update
+  tries_wide {p5} {p6} {p8} more early far more_in i1 i2 i3 i4 i5 i6 i7 i8 i9 one_place low_jump passed
+    missed =
+      to_row i1 i2 i3 i4 λ c was on at_7 at_10 at_11 near.
+        let away_in : c.gpr 11 < 2 ^ 64 = below (c.gpr 11) (behind cpu.bytes row a) (2 ^ 64) at_11 behind_in in
+        let sum_is : alu_val X.AluOp.Add 0 w64 (c.gpr 11) more ≡ (c.gpr 11 + more) % 2 ^ 64 =
+            add_is w64 (c.gpr 11) more in
+        one m.readable m.writable i5 on (widens 11 more p5 (record c { perm = perm }) (omega more_in)) λ n5 s5.
+        one m.readable m.writable i6 s5
+          (leaps X.Cond.B (X.Rel.Near early) p6 (record (wider c) { perm = perm }) (leb (2 ^ 64) (c.gpr 11 + more))
+            (over (c.gpr 11) more away_in (omega more_in)) (omega (one_place, low_jump))) λ n6 s6.
+        by_carry c at_7 at_10 at_11 near sum_is (leb (2 ^ 64) (c.gpr 11 + more)) refl n6 s6
+    where
+      wider : Core → Core
+      wider c =
+          set_gpr (set_flags (record c { perm = perm }) (alu_flags X.AluOp.Add 0 w64 (c.gpr 11) more)) 11
+            (alu_val X.AluOp.Add 0 w64 (c.gpr 11) more)
+      by_carry : (c : Core)
+          → c.gpr 7 ≡ m.block
+          → c.gpr 10 ≡ named
+          → c.gpr 11 ≡ behind cpu.bytes row a
+          → Near cpu c.gpr c.mem
+          → alu_val X.AluOp.Add 0 w64 (c.gpr 11) more ≡ (c.gpr 11 + more) % 2 ^ 64
+          → (t : Bool)
+          → leb (2 ^ 64) (c.gpr 11 + more) ≡ t
+          → (now : Cpu Real)
+          → Rows.Shows host view (record (wider c) { perm = perm })
+              (cond (leb (2 ^ 64) (c.gpr 11 + more)) (displace p6 early) p6) now
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now
+      by_carry c at_7 at_10 at_11 near sum_is true is now s =
+          missed (record (wider c) { perm = perm }) now
+            (subst (λ y. Rows.Shows host view (record (wider c) { perm = perm }) y now)
+              (ap (λ t. cond t (displace p6 early) p6) is ∙ one_place) s)
+            (eleven (alu_val X.AluOp.Add 0 w64 (c.gpr 11) more) near)
+            (unfit more (wider c).gpr at_10 (sum_is ∙ ap (λ v. (v + more) % 2 ^ 64) at_11))
+      by_carry c at_7 at_10 at_11 near sum_is false is now s =
+          let fits : c.gpr 11 + more < 2 ^ 64 = grind_qf (is) in
+          compared far 0 (c.gpr 11 + more) (record (wider c) { perm = perm }) now omega fits at_7 at_10
+            (sum_is ∙ mod-eq_of_lt fits)
+            (eleven (alu_val X.AluOp.Add 0 w64 (c.gpr 11) more) near) i7 i8 i9 low_jump
+            (subst (λ t. Rows.Shows host view (record (wider c) { perm = perm }) (cond t (displace p6 early) p6) now) is s)
+            (λ after new s close less is_8.
+              passed after new s close
+                (subst (λ v. Checked place w.is_open mem stores a (suc more) v) (sym is_8)
+                  (passes w stores g a (suc more) 0 g_in a_small omega omega
+                    (last_one (c.gpr 11) (behind cpu.bytes row a) more (word cpu.bytes (row + limit_at stores 0)) less
+                      at_11))))
+            (λ after new s close ten_is eleven_is.
+              missed after new s close
+                (unfit more after.gpr ten_is
+                  (eleven_is ∙ sym (mod-eq_of_lt fits) ∙ ap (λ v. (v + more) % 2 ^ 64) at_11)))
+
+  pub looks_up_wide : {p1 p2 p3 p4 p5 p6 p7 p8 p9 : ℕ} (more : ℕ) (early far : ℤ)
+      → more < 2 ^ 31
+      → HasInst host image pc (turn by) p1
+      → HasInst host image p1 cut p2
+      → HasInst host image p2 name p3
+      → HasInst host image p3 from_start p4
+      → HasInst host image p4 (to_last more) p5
+      → HasInst host image p5 (X.Inst.Jcc X.Cond.B (X.Rel.Near early)) p6
+      → HasInst host image p6 (against (limit_at stores 0)) p7
+      → HasInst host image p7 (X.Inst.Jcc X.Cond.Ae (X.Rel.Near far)) p8
+      → HasInst host image p8 distance p9
+      → displace p6 early ≡ displace p8 far
+      → displace p8 far < 2 ^ 47
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after p9 now
+          → Near cpu after.gpr after.mem
+          → Checked place w.is_open mem stores a (suc more) (after.gpr 11)
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after (displace p8 far) now
+          → Near cpu after.gpr after.mem
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+  looks_up_wide more early far more_in i1 i2 i3 i4 i5 i6 i7 i8 i9 one_place low_jump passed missed =
+      tries_wide more early far more_in i1 i2 i3 i4 i5 i6 i7 i8 i9 one_place low_jump passed
+        (λ after now s close _. missed after now s close)

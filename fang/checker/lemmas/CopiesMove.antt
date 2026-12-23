@@ -1,0 +1,380 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A copy of any length. More than 64 bytes go in blocks of 32, the highest first, if the buffers do not overlap on the
+-- host. Otherwise the routine goes to its way out.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Copies use Buffers, Code, Now, Written, brought, with_one
+from Rattle.checker.specs.Insts use jump, mem, op, real, reg
+from Rattle.checker.specs.Lemmas.ComparesNumbers use near_to
+from Rattle.checker.specs.Lemmas.CopiesCopy use Copied, if_above, last_piece, to_16_goes, wide_goes, zeroupper_goes
+from Rattle.checker.specs.Lemmas.CopiesNumbers use
+    Spells, at_the_end, byte_of_low, in_front, loaded_piece, nothing_yet, still_small
+from Rattle.checker.specs.Lemmas.CopiesSteps use
+    PointsTo, addresses, asks_above, asks_order, at_index, branches, clears, cut, cuts, fetches, goes_on, leads, length_of,
+    moves, negates, other_names, puts, quietly, same_place, stands_low, steps_down, subtracts
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Native use
+    Line, before_reg, before_sum, copies, distant, fetching, full, half, near, pays, putting, short
+from Rattle.checker.specs.Theorem use Goes
+from Rattle.checker.types use AluImm, And, Cmp, InReg, Jcc, Mov, Sub
+from Rattle.x64.specs.Exec use distance
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Words use displace
+from native.Bool use ltb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## The parts of `copies`
+
+-- 16 to 32 bytes? Both ends of the range are asked for at once
+abbrev is_16_to_32 : (q : ℕ) → List Line
+is_16_to_32 q = [
+  (4, op (X.Op.Lea X.Size.S32 (reg 10) (mem (before_reg 1 16)))),
+  (4, real (AluImm Cmp false (InReg 10) 16)),
+  (2, real (Jcc X.Cond.A (short (q + 10) (q + 38)))) ]
+
+-- does one buffer begin inside the other one?
+abbrev overlaps : (q out : ℕ) → List Line
+overlaps q out = (3, real (Mov true 10 (InReg 11))) ∷ distant 10 0 (q + 191) out
+
+-- the last 32 bytes go to ymm1, and r10 is the length of the blocks
+abbrev blocks_first : List Line
+blocks_first = [
+  (7, fetching full 1 (mem (before_sum 11 1 32))),
+  (4, op (X.Op.Lea X.Size.S64 (reg 10) (mem (before_reg 1 1)))),
+  (4, real (AluImm And true (InReg 10) (2 ^ 32 - 32))) ]
+
+-- one block
+abbrev blocks_next : (q : ℕ) → List Line
+blocks_next q = [
+  (7, fetching full 0 (mem (before_sum 11 10 32))),
+  (7, putting full (mem (before_sum 0 10 32)) 0),
+  (4, real (AluImm Sub true (InReg 10) 32)),
+  (2, real (Jcc X.Cond.Ne (short (q + 250) (q + 230)))) ]
+
+abbrev blocks_last : List Line
+blocks_last = [ (6, putting full (mem (before_sum 0 1 32)) 1), (3, X.Inst.Vzeroupper) ]
+
+-- ## The registers
+
+-- g and now differ in r10 at most
+abbrev But10 : (g now : ℕ → ℕ) → Type 0
+But10 g now = (r : ℕ) → r ≢ 10 → now r ≡ g r
+
+still : {readable writable : ℕ → Bool} {g now b : ℕ → ℕ} {to from n : ℕ}
+    → But10 g now
+    → Buffers readable writable g b to from n
+    → Buffers readable writable now b to from n
+still but buf = record {
+  to_is = but 0 omega ∙ buf.to_is;
+  from_is = but 11 omega ∙ buf.from_is;
+  n_is = but 1 omega ∙ buf.n_is;
+  to_in = buf.to_in;
+  from_in = buf.from_in;
+  small = buf.small;
+  reads = buf.reads;
+  writes = buf.writes }
+
+mod _ {host : Host} {image : Image} {readable writable : ℕ → Bool} {gate : ℕ}
+    {Ask : (ℕ → ℕ) → Cpu Real → Type 0} {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0}
+    {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ} where
+
+  abbrev Runs : Cpu Real → Type 0
+  Runs cpu = Goes host image (plain readable writable) gate Ask Back Goal place cpu
+
+  -- It goes on at pc, and only r10 has changed.
+  abbrev Passed : (pc : ℕ) (g x b : ℕ → ℕ) → Type 0
+  Passed pc g x b = (now : Cpu Real) (g' : ℕ → ℕ) → Now now pc g' x b → But10 g g' → Runs now
+
+  range : (n : ℕ) → n < 2 ^ 32 → 16 < (n + (2 ^ 64 - 16)) % 2 ^ 64 % 2 ^ 32 → (n < 16) ⊎ (32 < n)
+  range n small more =
+      by-bool (ltb n 16) (λ is. inl (grind_qf only (is))) λ other.
+        let least : 16 ≤ n = grind_qf only (other) in
+        inr (omega (more, least, small))
+
+  is_16_to_32_goes : (q : ℕ) {pc target n : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc (is_16_to_32 q)
+      → g 1 ≡ n
+      → n < 2 ^ 32
+      → pc + 38 ≡ target
+      → target < 2 ^ 47
+      → Now cpu pc g x b
+      → ((n < 16) ⊎ (32 < n) → Passed target g x b)
+      → (16 ≤ n → n ≤ 32 → Passed (pc + length_of (is_16_to_32 q)) g x b)
+      → Runs cpu
+  unfolding Code
+  is_16_to_32_goes q {pc} {target} {n} {g} code is small there low here outside inside =
+      let h : ℕ = (n + (2 ^ 64 - 16)) % 2 ^ 64 in
+      goes_on code.0 (addresses X.Size.S32 10 (mem (before_reg 1 16)) h (λ f same. omega (same 1 omega, is))) here
+        λ now1 here1.
+      branches (jump (short (q + 10) (q + 38))) code.1.0 code.1.1.0 (asks_above 10 16 omega omega omega)
+        (leads q 10 38 (omega (there)) (omega, omega) low) low here1
+        (λ way now2 here2.
+          let more : 16 < h % 2 ^ 32 = grind_qf only (way) in
+          outside (range n small more) now2 _ here2 (λ r not10. grind_qf only (not10)))
+        (λ way now2 here2.
+          let most : h % 2 ^ 32 ≤ 16 = grind_qf only (way) in
+          inside (omega (most, small)) (omega (most, small)) now2 _ (same_place omega here2) (λ r not10. grind_qf only (not10)))
+
+  overlaps_goes : (origin q out : ℕ) {pc to from n : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc (overlaps q out)
+      → pc ≡ origin + q + 188
+      → (q + 265 < 2 ^ 31) × (out < 2 ^ 31) × (origin + out < 2 ^ 47)
+      → Buffers readable writable g b to from n
+      → Now cpu pc g x b
+      → Passed (origin + out) g x b
+      → ((to + n ≤ from) ⊎ (from + n ≤ to) → Passed (pc + length_of (overlaps q out)) g x b)
+      → Runs cpu
+  unfolding Code
+  overlaps_goes origin q out {to} {from} {n} {g} {x} {b} code pc_is places buf here leave apart =
+      let d : ℕ = (from + 2 ^ 64 - to) % 2 ^ 64 in
+      let e : ℕ = (2 ^ 64 - d) % 2 ^ 64 in
+      let n_low : g 1 < 2 ^ 64 = omega (buf.n_is, buf.to_in) in
+      goes_on code.0 (moves X.Size.S64 10 11 omega (omega (buf.from_is, buf.from_in))) here λ now1 here1.
+      goes_on code.1.0 (subtracts 10 0 omega omega (omega (buf.to_is, buf.to_in))) here1 λ now2 here2.
+      let is_d : (g 11 + 2 ^ 64 - g 0) % 2 ^ 64 ≡ d = omega (buf.to_is, buf.from_is) in
+      let there2 = other_names here2 (with_one g 10 d) λ r. grind_qf only (is_d) in
+      branches (jump (near (q + 191 + 12) out)) code.1.1.0 code.1.1.1.0 (asks_order 10 1 omega omega omega n_low)
+        (goes_out 12 (omega (pc_is)) omega) places.2 there2
+        (λ way now3 here3. leave now3 _ here3 λ r not10. grind_qf only (not10))
+        λ way now3 here3.
+          let not_above : n ≤ d = grind_qf only (way, buf.n_is) in
+          goes_on code.1.1.1.1.0 (negates 10 omega omega) here3 λ now4 here4.
+          let there4 = other_names here4 (with_one g 10 e) λ r. grind_qf in
+          branches (jump (near (q + 191 + 24) out)) code.1.1.1.1.1.0 code.1.1.1.1.1.1.0
+            (asks_order 10 1 omega omega omega n_low) (goes_out 24 (omega (pc_is)) omega) places.2 there4
+            (λ way now5 here5. leave now5 _ here5 λ r not10. grind_qf only (not10))
+            λ way now5 here5.
+              let not_below : n ≤ e = grind_qf only (way, buf.n_is) in
+              apart (far not_above not_below) now5 _ (same_place omega here5) λ r not10. grind_qf only (not10)
+    where
+      goes_out : (k : ℕ) {next : ℕ}
+          → next ≡ origin + (q + 191 + k)
+          → k ≤ 24
+          → displace next (distance (jump (near (q + 191 + k) out))) ≡ origin + out
+      goes_out k next_is k_in =
+          ap (λ p. displace p (distance (jump (near (q + 191 + k) out)))) next_is
+          ∙ near_to origin (q + 191 + k) out (omega (places, k_in)) (omega (places)) (omega (places))
+      far : n ≤ (from + 2 ^ 64 - to) % 2 ^ 64
+          → n ≤ (2 ^ 64 - (from + 2 ^ 64 - to) % 2 ^ 64) % 2 ^ 64
+          → (to + n ≤ from) ⊎ (from + n ≤ to)
+      far not_above not_below =
+          by-bool (ltb from to)
+            (λ is.
+              let less : from < to = grind_qf only (is) in
+              inr (omega (less, not_below, buf.to_in)))
+            (λ other.
+              let least : to ≤ from = grind_qf only (other) in
+              inl (omega (least, not_above, buf.from_in)))
+
+  -- What holds in front of a block and behind it: only r10 and ymm0 have changed, and the m bytes from t on are copied.
+  record Turned (g x b g' x' b' : ℕ → ℕ) (to from t m : ℕ) : Type 0 where
+    others : But10 g g'
+    last : x' 1 ≡ x 1
+    copied : Written b b' t m (brought b to from)
+
+  abbrev Behind : (pc j m : ℕ) (g x b : ℕ → ℕ) (to from : ℕ) → Type 0
+  Behind pc j m g x b to from =
+      (now : Cpu Real) (g' x' b' : ℕ → ℕ)
+      → Now now pc g' x' b'
+      → g' 10 ≡ j
+      → Turned g x b g' x' b' to from (to + j) m
+      → Runs now
+
+  -- The block at distance j. The bytes behind it are there already, and none of them lies where this block comes from.
+  -- For that a target above the source may even overlap it.
+  block_goes : (q j m : ℕ) {pc : ℕ} {to from n : ℕ} {g x b g' x' b' : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc (blocks_next q)
+      → Buffers readable writable g b to from n
+      → (to + n ≤ from) ⊎ (from ≤ to)
+      → j + 32 + m ≤ n
+      → g' 10 ≡ j + 32
+      → Turned g x b g' x' b' to from (to + j + 32) m
+      → Now cpu pc g' x' b'
+      → (j ≡ 0 → Behind (pc + length_of (blocks_next q)) j (32 + m) g x b to from)
+      → (j ≢ 0 → Behind pc j (32 + m) g x b to from)
+      → Runs cpu
+  unfolding Code
+  block_goes q j m {pc} {to} {from} {n} {g} {x} {b} {g'} {x'} {b'} code buf apart room ten was here stop again =
+      let buf' = still was.others buf in
+      let v : ℕ = load_bytes b' 32 (from + j) in
+      goes_on code.0
+        (fetches (mem (before_sum 11 10 32)) (from + j) (at_block 11 omega buf'.from_is (omega (buf.from_in, room))) full
+          (omega (buf.from_in, room)) 0 (still_small was.copied buf.small)
+          λ o o_in. nearer readable from o (buf.reads (j + o) (omega (o_in, room))))
+        here λ now1 here1.
+      goes_on code.1.0
+        (puts (mem (before_sum 0 10 32)) (to + j) (at_block 0 omega buf'.to_is (omega (buf.to_in, room))) full
+          (omega (buf.to_in, room)) 0 omega λ o o_in. nearer writable to o (buf.writes (j + o) (omega (o_in, room))))
+        here1 λ now2 here2.
+      let turned : (now : ℕ → ℕ) → But10 g' now → Turned g x b now (with_one x' 0 v)
+          (store_bytes b' 32 (to + j) (v % 256 ^ 32)) to from (to + j) (32 + m) =
+        λ now but. record {
+          others = λ r not10. but r not10 ∙ was.others r not10;
+          last = was.last;
+          copied = in_front 32 (v % 256 ^ 32) (to + j) was.copied spelled } in
+      let less : g' 10 - 32 ≡ j = omega (ten) in
+      branches (jump (short (q + 250) (q + 230))) code.1.1.0 code.1.1.1.0
+        (steps_down 10 omega (omega (ten, room, buf.to_in)) (omega (ten)))
+        (leads q 250 230 omega (omega, omega) (omega (code.0.ends.1))) (omega (code.0.ends.1)) here2
+        (λ way now3 here3.
+          again (grind_qf only (way, less)) now3 _ _ _ here3 less (turned _ λ r not10. grind_qf only (not10)))
+        (λ way now3 here3.
+          stop (grind_qf only (way, less)) now3 _ _ _ (same_place omega here3) less
+            (turned _ λ r not10. grind_qf only (not10)))
+    where
+      at_block : (base : ℕ) {h : ℕ}
+          → base < 16
+          → g' base ≡ h
+          → h + (j + 32) < 2 ^ 64
+          → PointsTo g' (mem (before_sum base 10 32)) (h + j)
+      at_block base {h} base_in is low =
+          let there : h + (j + 32 - 32) ≡ h + j = omega in
+          subst (PointsTo g' (mem (before_sum base 10 32))) there
+            (at_index base 10 32 base_in omega is ten (omega, omega, omega) low)
+      nearer : (may : ℕ → Bool) (h o : ℕ) → may (h + (j + o)) ≡ true → may (h + j + o) ≡ true
+      nearer may h o is = let there : h + (j + o) ≡ h + j + o = omega in subst (λ a. may a ≡ true) there is
+      spelled : Spells 32 (load_bytes b' 32 (from + j) % 256 ^ 32) (to + j) (brought b to from)
+      spelled o o_in =
+          byte_of_low 32 (load_bytes b' 32 (from + j)) o o_in
+          ∙ loaded_piece 32 to from (from + j) (to + j) (omega, omega) buf.small
+            (λ a low high. was.copied.outside a (grind_qf only (apart, low, high, room))) o o_in
+
+  -- The loop from the block at distance 32 * i on.
+  blocks_go : (q i m : ℕ) {pc : ℕ} {to from n : ℕ} {g x b g' x' b' : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc (blocks_next q)
+      → Buffers readable writable g b to from n
+      → (to + n ≤ from) ⊎ (from ≤ to)
+      → 32 * i + 32 + m ≤ n
+      → g' 10 ≡ 32 * i + 32
+      → Turned g x b g' x' b' to from (to + 32 * i + 32) m
+      → Now cpu pc g' x' b'
+      → Behind (pc + length_of (blocks_next q)) 0 (32 * i + 32 + m) g x b to from
+      → Runs cpu
+  blocks_go q zero m {to} {from} {g} {x} {b} code buf apart room ten was here later =
+      block_goes q 0 m code buf apart room ten was here (λ _. later) (λ more. absurd (more refl))
+  blocks_go q (suc i) m {pc} {to} {from} {g} {x} {b} code buf apart room ten was here later =
+      let up : 32 * suc i ≡ 32 * i + 32 = omega in
+      let there : to + 32 * suc i ≡ to + 32 * i + 32 = omega in
+      let all : 32 * suc i + 32 + m ≡ 32 * i + 32 + (32 + m) = omega in
+      block_goes q (32 * suc i) m code buf apart room ten was here
+        (λ none. absurd (omega (none)))
+        (λ _ now g'' x'' b'' here' ten' was'.
+          blocks_go q i (32 + m) code buf apart (omega (room)) (ten' ∙ up)
+            (subst (λ t. Turned g x b g'' x'' b'' to from t (32 + m)) there was') here'
+            (subst (λ k. Behind (pc + length_of (blocks_next q)) 0 k g x b to from) all later))
+
+  -- More than 32 bytes. The last 32 are read first and written last.
+  large_goes : (q : ℕ) {pc : ℕ} {to from n : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc blocks_first
+      → Code host image (pc + length_of blocks_first) (blocks_next q)
+      → Code host image (pc + length_of blocks_first + length_of (blocks_next q)) blocks_last
+      → Buffers readable writable g b to from n
+      → (to + n ≤ from) ⊎ (from ≤ to)
+      → 32 < n
+      → Now cpu pc g x b
+      → Copied {host = host} {image = image} {readable = readable} {writable = writable} {gate = gate} {Ask = Ask}
+          {Back = Back} {Goal = Goal} {place = place}
+          (pc + length_of blocks_first + length_of (blocks_next q) + length_of blocks_last) g b to from n
+      → Runs cpu
+  unfolding Code
+  large_goes q {pc} {to} {from} {n} {g} {x} {b} first next last buf apart more here later =
+      let i : ℕ = (n - 1) / 32 - 1 in
+      let ten : n - 1 - (n - 1) % 32 ≡ 32 * i + 32 = omega (more) in
+      let end : ℕ = load_bytes b 32 (from + (n - 32)) in
+      let n_in : n < 2 ^ 64 = omega (buf.to_in) in
+      goes_on first.0
+        (fetches (mem (before_sum 11 1 32)) (from + (n - 32))
+          (at_index 11 1 32 omega omega buf.from_is buf.n_is (omega, omega (more), omega) buf.from_in)
+          full (omega (buf.from_in, more)) 1 buf.small λ o o_in. last_piece readable from n 32 o (omega (more)) o_in buf.reads)
+        here λ now1 here1.
+      goes_on first.1.0
+        (addresses X.Size.S64 10 (mem (before_reg 1 1)) (n - 1) (λ f same. omega (same 1 omega, buf.n_is, more, n_in)))
+        here1 λ now2 here2.
+      goes_on first.1.1.0 (quietly (cuts 10 omega (omega (n_in)))) here2 λ now3 here3.
+      blocks_go q i 0 {g = g} {x = with_one x 1 end} next buf apart (omega (ten, more)) ten
+        (record {
+          others = λ r not10. grind_qf only (not10);
+          last = refl;
+          copied = nothing_yet b (to + 32 * i + 32) (brought b to from) })
+        (same_place omega here3) λ now4 g' x' b' here4 _ was.
+      let buf' = still was.others buf in
+      goes_on last.0
+        (puts (mem (before_sum 0 1 32)) (to + (n - 32))
+          (at_index 0 1 32 omega omega buf'.to_is buf'.n_is (omega, omega (more), omega) buf.to_in)
+          full (omega (buf.to_in, more)) 1 omega λ o o_in. last_piece writable to n 32 o (omega (more)) o_in buf.writes)
+        here4 λ now5 here5.
+      goes_on last.1.0 clears here5 λ now6 here6.
+      let f = brought b to from in
+      let start : to + 0 ≡ to = omega in
+      let all : 32 * i + 32 + 0 ≡ 32 * i + 32 = omega in
+      let blocks : Written b b' to (32 * i + 32) f =
+        subst (λ t. Written b b' t (32 * i + 32) f) start (subst (λ m. Written b b' (to + 0) m f) all was.copied) in
+      let spelled : Spells 32 (x' 1 % 256 ^ 32) (to + (n - 32)) f =
+        λ o o_in.
+          ap (λ v. v % 256 ^ 32 / 256 ^ o % 256) was.last
+          ∙ byte_of_low 32 end o o_in
+          ∙ loaded_piece 32 to from (from + (n - 32)) (to + (n - 32)) (omega, omega) buf.small (λ _ _ _. refl) o o_in in
+      later now6 _ _ _ (same_place omega here6) (λ r _ _ not10 _. was.others r not10) (
+        at_the_end 32 (x' 1 % 256 ^ 32) to n blocks (omega (more)) (omega (ten)) (omega (ten)) spelled)
+
+  -- All of `copies`. It ends in front of `pays` with the n bytes copied, or at `out` with no byte changed.
+  pub copies_goes : (origin q out : ℕ) {to from n : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image (origin + q) (copies q out)
+      → (q + 265 < 2 ^ 31) × (out < 2 ^ 31) × (origin + out < 2 ^ 47)
+      → Buffers readable writable g b to from n
+      → (1 ≤ n) × (n < 2 ^ 32)
+      → Now cpu (origin + q) g x b
+      → ((p : ℕ)
+        → Code host image p pays
+        → Copied {host = host} {image = image} {readable = readable} {writable = writable} {gate = gate} {Ask = Ask}
+            {Back = Back} {Goal = Goal} {place = place} p g b to from n)
+      → Passed (origin + out) g x b
+      → Runs cpu
+  copies_goes origin q out {to} {from} {n} {g} {x} {b} code places buf fits here done leave =
+      let ask_half = cut 3 code in
+      let copy_half = cut 4 ask_half.1 in
+      let pay_half = cut 3 copy_half.1 in
+      let ask_16 = cut 2 pay_half.1 in
+      let copy_16 = cut 34 ask_16.1 in
+      let ask_64 = cut 2 copy_16.1 in
+      let copy_full = cut 4 ask_64.1 in
+      let clear_full = cut 1 copy_full.1 in
+      let pay_full = cut 3 clear_full.1 in
+      let ask_apart = cut 7 pay_full.1 in
+      let first = cut 3 ask_apart.1 in
+      let next = cut 4 first.1 in
+      let last = cut 2 next.1 in
+      let later : (g' : ℕ → ℕ) → But10 g g' → (p : ℕ) → Code host image p pays → Copied {host = host} {image = image}
+          {readable = readable} {writable = writable} {gate = gate} {Ask = Ask} {Back = Back} {Goal = Goal} {place = place}
+          p g' b to from n =
+        λ g' but p stands now g'' x'' b'' at_end kept written.
+          done p stands now g'' x'' b'' at_end
+            (λ r r_in not0 not10 not11. kept r r_in not0 not10 not11 ∙ but r not10) written in
+      is_16_to_32_goes q ask_half.0 buf.n_is fits.1 omega (stands_low ask_16.0) here
+        (λ outside now1 g1 here1 but1.
+          let buf1 = still but1 buf in
+          if_above 1 16 q 43 152 ask_16.0 (omega, omega, fits.1) buf1.n_is omega (omega, omega) (stands_low ask_64.0) here1
+            (λ above16 now2 here2.
+              if_above 1 64 q 157 188 ask_64.0 (omega, omega, fits.1) buf1.n_is omega (omega, omega) (stands_low ask_apart.0)
+                here2
+                (λ above64 now3 here3.
+                  overlaps_goes origin q out ask_apart.0 omega places buf1 here3
+                    (λ now4 g4 here4 but4. leave now4 g4 here4 λ r not10. but4 r not10 ∙ but1 r not10)
+                    λ apart now4 g4 here4 but4.
+                      large_goes q first.0 next.0 last.0 (still but4 buf1) (grind_qf only (apart)) (omega (above64)) here4
+                        (later g4 (λ r not10. but4 r not10 ∙ but1 r not10) _ last.1))
+                (λ most now3 here3.
+                  wide_goes full copy_full.0 buf1 (grind_qf only (outside, above16)) most here3
+                    λ now4 g4 x4 b4 here4 kept written. zeroupper_goes clear_full.0 here4
+                      λ now5 x5 here5. later g1 but1 _ pay_full.0 now5 g4 x5 b4 here5 kept written))
+            (λ most now2 here2. to_16_goes q copy_16.0 buf1 fits.0 most here2 (later g1 but1)))
+        (λ least most now1 g1 here1 but1.
+          wide_goes half copy_half.0 (still but1 buf) least (omega (most)) here1 (later g1 but1 _ pay_half.0))

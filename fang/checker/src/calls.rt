@@ -1,0 +1,235 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Calls, system calls and returns of the program. Each ends the way: the place behind a call is an entry.
+
+ghost { from Rattle.checker.specs.Walk use program_in, text_in };
+ghost { from Rattle.checker.specs.Calls use Asks, ExitCode, Meets, Reaches, Stands };
+ghost { from Rattle.checker.specs.Fronts use FrontRight, FrontsRight };
+ghost { from Rattle.checker.specs.Known use Ends };
+ghost { from Rattle.checker.specs.Prepared use Prepared };
+ghost { from Rattle.checker.specs.Reading use Reads };
+ghost { from Rattle.checker.specs.Tested use Tested };
+ghost { use Rattle.checker.specs.Walk as walk };
+ghost { use Rattle.vm.specs.Spec as sbpf };
+ghost { from native.List use length };
+
+use crate::fronts;
+use crate::control::run;
+use crate::read::expect;
+use crate::walk::{allowed, find, find_pc, settled, Handler, Job, Leave, Program, Tree, Walk};
+use crate::{Arith, GuestSide, HostSide, Inst, Place};
+use vm::{fetch, sext32, Func};
+
+/// Where the shared routines for calls lie: the one for a frame that is deeper than all before, and the one for a call
+/// through a register.
+#[derive(Clone, Copy)]
+pub struct Routines {
+    pub deeper: usize,
+    pub through: usize,
+}
+
+/// Whether the entry code of every function in `job.functions` is right, and the two shared routines are. They are read
+/// once, before the walk starts.
+pub fn fronts_right(job: &Job) -> bool
+    requires { Tested job.now }
+    ensures { result ≡ true → FrontsRight job.now }
+{
+    fronts::fronts_right(job)
+}
+
+/// Whether the way may end with the instruction at which the program stands: one unit is paid for it and none for
+/// others, its registers lie in those of the processor, and the units allow the way.
+fn stands(job: &Job, tree: Tree, h: &HostSide, g: &GuestSide) -> bool
+    ensures { result ≡ true → Stands job.now tree h.now g.now }
+{
+    let n = job.program.bytes.len() / 8;
+    settled(h, g) && g.pc < n && g.ran < n as u64 && h.paid == g.ran + 1 && allowed(tree, h, g, g.pc)
+}
+
+// ---- Calls
+
+/// The number of the first function with this key, or the number of functions if none has it.
+fn lookup(funcs: &[Func], key: u64) -> usize
+    ensures { result ≡ sbpf.lookup funcs.now key }
+{
+    let mut k: usize = 0;
+    'scan: while k < funcs.len() {
+        if funcs[k].key == key {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// The position of a key in the list, or its length if the key is not there.
+fn index(keys: &[u64], key: u64) -> usize
+    ensures { result ≡ sbpf.index keys.now key }
+{
+    let mut k: usize = 0;
+    'keys: while k < keys.len() {
+        if keys[k] == key {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// The place in front of the handler of a system call, or 0 if none is listed.
+fn handler(list: &[Handler], key: u64) -> usize
+    ensures { result ≡ walk.handler list.now key }
+{
+    let mut k: usize = 0;
+    'rows: while k < list.len() {
+        if list[k].key == key {
+            return list[k].place;
+        }
+        k += 1;
+    }
+    0
+}
+
+/// The instruction `imm` places behind the next one, with imm a signed 32-bit number, if the program has it.
+fn relative(bytes: &[u8], pc: usize, imm: u64) -> Option<usize>
+    requires { pc < 2 ^ 62 }
+    requires { imm < 2 ^ 32 }
+    ensures { (t : ℕ) → result ≡ Option.some t → (sbpf.rel_ok bytes.now pc imm ≡ true) × (sbpf.rel pc imm ≡ t) }
+{
+    let next = pc as u64 + 1;
+    let target = if imm < 0x8000_0000 {
+        next + imm
+    } else {
+        let back = 0x1_0000_0000 - imm;
+        if back > next {
+            return None;
+        }
+        next - back
+    };
+    if target < bytes.len() as u64 / 8 { Some(target as usize) } else { None }
+}
+
+/// The instruction that the call at pc goes to, if there is a call of a function.
+fn target(x: &Program, pc: usize) -> Option<usize>
+    requires { pc < length x.now.bytes.now / 8 }
+    ensures { (t : ℕ) → result ≡ Option.some t → Reaches (walk.as_program x.now) pc t }
+{
+    let i = fetch(&x.bytes, pc as u64);
+    if i.opc != 133 {
+        return None;
+    }
+    if x.v3 {
+        if i.src != 1 {
+            return None;
+        }
+        return relative(&x.bytes, pc, i.imm);
+    }
+    if index(&x.sys, i.imm) < x.sys.len() {
+        return None;
+    }
+    let k = lookup(&x.funcs, i.imm);
+    if k >= x.funcs.len() {
+        return None;
+    }
+    Some(x.funcs[k].pc as usize)
+}
+
+/// Whether the instruction at pc is a system call, and the code for it starts at `place`.
+fn asks(job: &Job, pc: usize, place: usize) -> bool
+    requires { pc < length (program_in job.now).bytes / 8 }
+    ensures { result ≡ true → Asks job.now pc place }
+{
+    let x = &job.program;
+    let i = fetch(&x.bytes, pc as u64);
+    i.opc == 133
+        && (!x.v3 || i.src == 0)
+        && index(&x.sys, i.imm) < x.sys.len()
+        && (x.v3 || lookup(&x.funcs, i.imm) >= x.funcs.len())
+        && handler(&job.system, i.imm) == place
+}
+
+/// Whether the instruction at which the program stands is a call through a register that r11 has, and `place` the
+/// routine for it.
+fn asks_through(job: &Job, h: &HostSide, g: &GuestSide, place: usize) -> bool
+    ensures { result ≡ true → Meets job.now h.now g.now place }
+{
+    let x = &job.program;
+    let i = fetch(&x.bytes, g.pc as u64);
+    let r = if x.v3 { i.dst } else { i.imm };
+    i.opc == 141 && r < 11 && h.reg(11).same(g.reg(r)) && job.calls.through == place
+}
+
+/// Whether the entry code of the function that the program calls starts at `place`.
+fn asks_function(job: &Job, h: &HostSide, g: &GuestSide, place: usize) -> bool
+    requires { Prepared job.now }
+    requires { g.now.pc < length (program_in job.now).bytes / 8 }
+    ensures { result ≡ true → Meets job.now h.now g.now place }
+{
+    let Some(t) = target(&job.program, g.pc) else { return false };
+    let Some(k) = find_pc(&job.functions, 0, job.functions.len(), t) else { return false };
+    if job.functions[k].name != place {
+        return false;
+    }
+    true
+}
+
+/// Whether `place` is right for the call instruction at which the program stands.
+fn meets(job: &Job, h: &HostSide, g: &GuestSide, place: usize) -> bool
+    requires { Prepared job.now }
+    requires { g.now.pc < length (program_in job.now).bytes / 8 }
+    ensures { result ≡ true → Meets job.now h.now g.now place }
+{
+    asks_function(job, h, g, place) || asks(job, g.pc, place) || asks_through(job, h, g, place)
+}
+
+/// i calls a function of the program, the routine for calls through a register, or the way to a system call.
+pub fn call(job: &Job, tree: Tree, p: usize, i: Inst, q: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    requires { Reads (text_in job.now).code p i q }
+    ensures { result ≡ true → Ends job.now tree p w.old w.new }
+{
+    let Inst::Call(d) = i else { return false };
+    run(job, usize::MAX, w);
+    if !stands(job, tree, &w.h, &w.g) {
+        return false;
+    }
+    let behind = job.text.at + q;
+    let Some(b) = find(&job.returns, behind) else { return false };
+    if job.returns[b].pc != w.g.pc + 1 {
+        return false;
+    }
+    let place = (behind as u64).wrapping_add(sext32(d as u64)) as usize;
+    if !meets(job, &w.h, &w.g, place) {
+        return false;
+    }
+    true
+}
+
+// ---- Exits
+
+/// Where the exit code of a function ends, if it stands at p.
+fn exit_code(code: &[u8], p: usize) -> Option<usize>
+    ensures { (q : ℕ) → result ≡ Option.some q → ExitCode code.now p q }
+{
+    let p1 = expect(code, p, Inst::Pop(12))?;
+    let p2 = expect(code, p1, Inst::Pop(14))?;
+    let p3 = expect(code, p2, Inst::Pop(13))?;
+    let p4 = expect(code, p3, Inst::Pop(3))?;
+    let p5 = expect(code, p4, Inst::AluImm { op: Arith::Sub, wide: true, dst: Place::InReg(15), value: 4096 })?;
+    expect(code, p5, Inst::Ret)
+}
+
+/// i is the first instruction of the exit code, `pop r12` with nothing pushed.
+pub fn exit(job: &Job, tree: Tree, p: usize, i: Inst, q: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    requires { Reads (text_in job.now).code p i q }
+    ensures { result ≡ true → Ends job.now tree p w.old w.new }
+{
+    run(job, usize::MAX, w);
+    if !stands(job, tree, &w.h, &w.g) || fetch(&job.program.bytes, w.g.pc as u64).opc != 149 {
+        return false;
+    }
+    let Some(_) = exit_code(&job.text.code, p) else { return false };
+    true
+}

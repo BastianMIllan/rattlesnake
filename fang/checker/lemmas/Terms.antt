@@ -1,0 +1,399 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The table of values: what is written there stays true in every run that it was true in, and what an operation gives
+-- back is worth what it promises.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.TermsNumbers use
+    apart_plus, calc_fits, calc_short, plus_first, plus_is
+from Rattle.checker.specs.Numbers use calc, is_plain
+from Rattle.checker.specs.Promises use Binary, In
+from Rattle.checker.specs.Terms use
+    add64, binary, code, find, found, free, head, is_const, is_op, is_short, k, link, make, more, node, plus, push,
+    same_node, same_value, tries
+from Rattle.checker.specs.Worth use Far, Gave, Gives, Good, Is, Spans, number
+from Rattle.checker.types use
+    Add32, Add64, And32, And64, At, Delta, Div32, Div64, Mul32, Mul64, Neg32, Neg64, Node, Op, Or32, Or64, Rem32,
+    Rem64, Sar32, Sar64, Sext32, Shl32, Shl64, Shr32, Shr64, Sub32, Sub64, Swap16, Swap32, Swap64, Table, Value, Var,
+    Xor32, Xor64
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_or, get_or-append, get_or-append_right, length, length-append
+from std.Bool use Bool, cond, false, false≢true, true, true≢false, ◌&&◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Equal nodes
+
+abbrev op_of : ℕ → Op
+op_of n =
+    get_or
+      [ Var, Delta, At, Add64, Sub64, Mul64, And64, Or64, Xor64, Shl64, Shr64, Sar64, Div64, Rem64, Neg64, Swap64,
+        Add32, Sub32, Mul32, And32, Or32, Xor32, Shl32, Shr32, Sar32, Div32, Rem32, Neg32, Swap32, Swap16, Sext32 ]
+      n Var
+
+op_back : (x : Op) → op_of (code x) ≡ x
+op_back Var = refl
+op_back Delta = refl
+op_back At = refl
+op_back Add64 = refl
+op_back Sub64 = refl
+op_back Mul64 = refl
+op_back And64 = refl
+op_back Or64 = refl
+op_back Xor64 = refl
+op_back Shl64 = refl
+op_back Shr64 = refl
+op_back Sar64 = refl
+op_back Div64 = refl
+op_back Rem64 = refl
+op_back Neg64 = refl
+op_back Swap64 = refl
+op_back Add32 = refl
+op_back Sub32 = refl
+op_back Mul32 = refl
+op_back And32 = refl
+op_back Or32 = refl
+op_back Xor32 = refl
+op_back Shl32 = refl
+op_back Shr32 = refl
+op_back Sar32 = refl
+op_back Div32 = refl
+op_back Rem32 = refl
+op_back Neg32 = refl
+op_back Swap32 = refl
+op_back Swap16 = refl
+op_back Sext32 = refl
+
+pub is_op_is : (x y : Op) → is_op x y ≡ true → x ≡ y
+is_op_is x y same = sym (op_back x) ∙ ap op_of ((eqb-eq-true_iff (code x) (code y)).0 same) ∙ op_back y
+
+pub both : (p q : Bool) → (p && q) ≡ true → (p ≡ true) × (q ≡ true)
+both p q it = grind it
+
+-- a choice that gave something
+pub passed : {A : Type 0} (b : Bool) (o : Option A) (r : A) → cond b o none ≡ some r → (b ≡ true) × (o ≡ some r)
+passed true o r it = (refl, it)
+passed false o r it = grind it
+
+pub chosen : {A : Type 0} (b : Bool) (x r : A) → cond b (some x) none ≡ some r → (b ≡ true) × (x ≡ r)
+chosen b x r it = let got = passed b (some x) r it in (got.0, some_inj.0 got.1)
+
+pub same_value_is : (v w : Value) → same_value v w ≡ true → v ≡ w
+same_value_is v w same =
+    let it = both (eqb v.node w.node) (eqb v.plus w.plus) same in
+    ap (λ n. record { node = n; plus = v.plus }) ((eqb-eq-true_iff v.node w.node).0 it.0)
+    ∙ ap (λ c. record { node = w.node; plus = c }) ((eqb-eq-true_iff v.plus w.plus).0 it.1)
+
+pub same_node_is : (x y : Node) → same_node x y ≡ true → x ≡ y
+same_node_is x y same =
+    let one = both (is_op x.op y.op) (same_value x.a y.a && same_value x.b y.b) same in
+    let two = both (same_value x.a y.a) (same_value x.b y.b) one.1 in
+    ap (λ o. record { op = o; a = x.a; b = x.b }) (is_op_is x.op y.op one.0)
+    ∙ ap (λ v. record { op = y.op; a = v; b = x.b }) (same_value_is x.a y.a two.0)
+    ∙ ap (λ v. record { op = y.op; a = y.a; b = v }) (same_value_is x.b y.b two.1)
+
+-- ## One node more
+
+abbrev pub put : (worth : ℕ → ℕ) → (n x : ℕ) → ℕ → ℕ
+put worth n x i = cond (eqb i n) x (worth i)
+
+pub put_other : (worth : ℕ → ℕ) (n x i : ℕ) → i < n → put worth n x i ≡ worth i
+put_other worth n x i _less = grind_qf
+
+pub put_here : (worth : ℕ → ℕ) (n x : ℕ) → put worth n x n ≡ x
+put_here worth n x = grind_qf
+
+pub number_other : (worth : ℕ → ℕ) (n x : ℕ) (v : Value) → v.node < n → number (put worth n x) v ≡ number worth v
+number_other worth n x v less = ap (λ w. (w + v.plus) % 2 ^ 64) (put_other worth n x v.node less)
+
+pub is_other : (worth : ℕ → ℕ) (n x : ℕ) (t : Node) (y : ℕ)
+    → t.a.node < n
+    → t.b.node < n
+    → Is worth t y
+    → Is (put worth n x) t y
+is_other worth n x t y a_in b_in it =
+    (it.0, λ plain.
+      it.1 plain
+      ∙ ap (λ m. calc t.op m (number worth t.b)) (sym (number_other worth n x t.a a_in))
+      ∙ ap (λ m. calc t.op (number (put worth n x) t.a) m) (sym (number_other worth n x t.b b_in)))
+
+pub spans_other : {far : Far} (worth : ℕ → ℕ) (n x : ℕ) (t : Node) (y : ℕ)
+    → t.a.node < n
+    → Spans far worth t y
+    → Spans far (put worth n x) t y
+spans_other {far = far} worth n x t y a_in it =
+    subst (λ m. far (eqb t.b.node 1) m t.b.plus y) (sym (number_other worth n x t.a a_in)) it
+
+-- the old nodes and the last one
+split : (nodes : List Node) (t : Node) (i : ℕ)
+    → i < length (nodes ++ [ t ])
+    → ((i < length nodes) × (get_or (nodes ++ [ t ]) i free ≡ get_or nodes i free))
+      ⊎ ((i ≡ length nodes) × (get_or (nodes ++ [ t ]) i free ≡ t))
+split nodes t i is_in =
+    let cases : (i < length nodes) ⊎ (i ≡ length nodes) = omega (length-append nodes [ t ]) in
+    elim cases [
+      | inl early ↦ inl (early, get_or-append nodes [ t ] free i early)
+      | inr last ↦
+          let none : i - length nodes ≡ 0 = omega in
+          inr (last, get_or-append_right nodes [ t ] free i omega ∙ ap (λ m. get_or [ t ] m free) none)
+    ]
+
+pub adds : {far : Far} {fresh : ℕ} (nodes : List Node) (worth : ℕ → ℕ) (t : Node) (x : ℕ)
+    → Good far fresh nodes worth
+    → t.a.node < length nodes
+    → t.b.node < length nodes
+    → Is worth t x
+    → (t.op ≡ Delta → Spans far worth t x)
+    → Good far fresh (nodes ++ [ t ]) (put worth (length nodes) x)
+adds {far} {fresh} nodes worth t x good a_in b_in it spans_it = record {
+  five = omega (good.five, length-append nodes [ t ]);
+  zero_is = put_other worth n x 0 omega ∙ good.zero_is;
+  frame_is =
+    rw (put_other worth n x 3 omega)
+      (rw (put_other worth n x 1 omega) (rw (put_other worth n x 2 omega) good.frame_is));
+  each = λ i is_in. elim (split nodes t i is_in) [
+    | inl old ↦
+        let was = good.each i old.0 in
+        rw old.1 (rw (put_other worth n x i old.0)
+          (was.0,
+            is_other worth n x (get_or nodes i free) (worth i) (omega (was.0.0, old.0)) (omega (was.0.1, old.0)) was.1))
+    | inr last ↦
+        rw last.1 (rw last.0 (rw (put_here worth n x)
+          ((omega a_in, omega b_in), is_other worth n x t x a_in b_in it))) ];
+  spans = λ i late is_in. elim (split nodes t i is_in) [
+    | inl old ↦
+        rw old.1 (rw (put_other worth n x i old.0) λ is_delta.
+          spans_other {far = far} worth n x (get_or nodes i free) (worth i) (omega ((good.each i old.0).0.0, old.0))
+            (good.spans i late old.0 is_delta))
+    | inr last ↦
+        rw last.1 (rw last.0 (rw (put_here worth n x) λ is_delta.
+          spans_other {far = far} worth n x t x a_in (spans_it is_delta))) ] }
+  where
+    n : ℕ
+    n = length nodes
+    some : 5 ≤ n
+    some = good.five
+
+-- ## What an operation gives back
+
+-- what holds in every run in which the table is right
+abbrev pub When : Far → Table → ((worth : ℕ → ℕ) → Type 0) → Type 0
+When far table P = (fresh : ℕ) (worth : ℕ → ℕ) → Good far fresh table.nodes worth → P worth
+
+-- a value of the table. The operands of a node that was looked up are known to be there only when the table is right.
+abbrev pub Inside : Far → Table → Value → Type 0
+Inside far table v = When far table (λ _. In v table)
+
+-- both ways of a choice
+pub either : {far : Far} {table : Table} {x : (ℕ → ℕ) → ℕ} (test : Bool) {one two : Table × Value}
+    → (test ≡ true → Gives far table one x)
+    → (test ≡ false → Gives far table two x)
+    → Gives far table (cond test one two) x
+either true if_so if_not = if_so refl
+either false if_so if_not = if_not refl
+
+-- the same number, said in another way
+pub means : {far : Far} {table : Table} {r : Table × Value} {x y : (ℕ → ℕ) → ℕ}
+    → Gives far table r x
+    → When far table (λ worth. x worth ≡ y worth)
+    → Gives far table r y
+means gives same =
+    (gives.0, λ fresh worth good.
+      let it = gives.1 fresh worth good in
+      record {
+        new = it.new;
+        good = it.good;
+        same = it.same;
+        is_in = it.is_in;
+        is = it.is ∙ same fresh worth good })
+
+-- a value without a new node
+pub stays : {far : Far} (table : Table) (v : Value) (x : (ℕ → ℕ) → ℕ)
+    → Inside far table v
+    → When far table (λ worth. number worth v ≡ x worth)
+    → Gives far table (table, v) x
+stays table v x v_in is =
+    (([], sym (append-nil table.nodes)), λ fresh worth good. record {
+      new = worth;
+      good = good;
+      same = λ _ _. refl;
+      is_in = v_in fresh worth good;
+      is = is fresh worth good })
+
+-- a new node, worth x in this run
+pub pushed : {far : Far} {fresh : ℕ} (table : Table) (worth : ℕ → ℕ) (t : Node) (x : ℕ)
+    → Good far fresh table.nodes worth
+    → In t.a table
+    → In t.b table
+    → Is worth t x
+    → (t.op ≡ Delta → Spans far worth t x)
+    → Gave far fresh table worth (push table t) x
+pushed table worth t x good a_in b_in it spans_it = record {
+  new = put worth (length table.nodes) x;
+  good = adds table.nodes worth t x good a_in b_in it spans_it;
+  same = λ i old. put_other worth (length table.nodes) x i old;
+  is_in = omega (length-append table.nodes [ t ]);
+  is = rw (put_here worth (length table.nodes) x) (omega it.0) }
+
+-- a node that is there already, however it was found
+pub reuse : {far : Far} (table : Table) (i : ℕ) (t : Node)
+    → is_plain t.op ≡ true
+    → i < length table.nodes
+    → node table i ≡ t
+    → Gives far table (table, record { node = i; plus = 0 }) (λ worth. calc t.op (number worth t.a) (number worth t.b))
+reuse {far} table i t plain there is =
+    stays table (record { node = i; plus = 0 }) _ (λ _ _ _. there) λ fresh worth good.
+      let it : Is worth t (worth i) = subst (λ y. Is worth y (worth i)) is (good.each i there).1 in
+      let whole : (worth i + 0) % 2 ^ 64 ≡ worth i = omega it.0 in
+      whole ∙ it.1 plain
+
+pub not_plain : (o : Op) → is_plain o ≡ true → o ≡ Delta → ⊥
+not_plain o plain is_delta = grind (plain, ap is_plain is_delta)
+
+choice : {A : Type 0} (P : A → Type 0) (test : Bool) (x y : A)
+    → (test ≡ true → P x)
+    → (test ≡ false → P y)
+    → P (cond test x y)
+choice P true x y if_so if_not = if_so refl
+choice P false x y if_so if_not = if_not refl
+
+-- a node that was found is the one that was asked for
+abbrev Found : Table → Node → ℕ → Type 0
+Found table t i = eqb i 0 ≡ false → (i < length table.nodes) × (node table i ≡ t)
+
+pub find_is : (n : ℕ) (table : Table) (t : Node) (i : ℕ) → Found table t (find n table t i)
+find_is zero table t i = λ wrong. absurd (true≢false wrong)
+find_is (suc n) table t i =
+    choice (Found table t) (eqb i 0) 0 _ (λ _ wrong. absurd (true≢false wrong)) λ _.
+      choice (Found table t) (ltb i (length table.nodes) && same_node (node table i) t) i _
+        (λ same _.
+          let it = both (ltb i (length table.nodes)) (same_node (node table i) t) same in
+          ((ltb-eq-true_iff i (length table.nodes)).0 it.0, same_node_is (node table i) t it.1))
+        λ _. find_is n table t (link table i)
+
+-- every operation whose number `calc` says
+pub made : {far : Far} (table : Table) (t : Node)
+    → is_plain t.op ≡ true
+    → Inside far table t.a
+    → Inside far table t.b
+    → Gives far table (make table t) (λ worth. calc t.op (number worth t.a) (number worth t.b))
+made {far} table t plain a_in b_in =
+    either (eqb (found table t) 0)
+      (λ _.
+        (([ t ], refl), λ fresh worth good.
+          pushed table worth t (calc t.op (number worth t.a) (number worth t.b)) good (a_in fresh worth good)
+            (b_in fresh worth good)
+            (calc_fits t.op (number worth t.a) (number worth t.b) omega omega, λ _. refl)
+            λ is_delta. absurd (not_plain t.op plain is_delta)))
+      λ hit.
+        let it = find_is (tries table) table t (head table t) hit in
+        reuse table (found table t) t plain it.0 it.1
+
+-- the same, plus a constant
+pub more_right : {far : Far} (table : Table) (r : Table × Value) (c : ℕ) (x y : (ℕ → ℕ) → ℕ)
+    → Gives far table r x
+    → When far table (λ worth. (x worth + c) % 2 ^ 64 ≡ y worth)
+    → Gives far table (more r c) y
+more_right table r c x y gives same =
+    (gives.0, λ fresh worth good.
+      let it = gives.1 fresh worth good in
+      let is : number it.new r.1 ≡ x worth = it.is in
+      record {
+        new = it.new;
+        good = it.good;
+        same = it.same;
+        is_in = it.is_in;
+        is = grind_qf (is, same fresh worth good) })
+
+-- ## What is known about a node
+
+pub fits : {far : Far} {fresh : ℕ} {nodes : List Node} {worth : ℕ → ℕ} (i : ℕ)
+    → Good far fresh nodes worth
+    → i < length nodes
+    → worth i < 2 ^ 64
+fits i good there = (good.each i there).1.0
+
+pub const_is : {far : Far} {fresh : ℕ} {nodes : List Node} {worth : ℕ → ℕ} (v : Value)
+    → Good far fresh nodes worth
+    → is_const v ≡ true
+    → worth v.node ≡ 0
+const_is {worth = worth} v good is = ap worth ((eqb-eq-true_iff v.node 0).0 is) ∙ good.zero_is
+
+pub fixed_in : {far : Far} (table : Table) (i c : ℕ) → i < 5 → Inside far table (record { node = i; plus = c })
+fixed_in table i c early = λ _ _ good. omega (good.five, early)
+
+pub const_in : {far : Far} (table : Table) (c : ℕ) → Inside far table (k c)
+const_in table c = fixed_in table 0 c omega
+
+-- the operands of a node are in the table
+pub operands_in : {far : Far} (table : Table) (a : Value)
+    → Inside far table a
+    → Inside far table (node table a.node).a × Inside far table (node table a.node).b
+operands_in table a a_in =
+    (λ fresh worth good. omega ((good.each a.node (a_in fresh worth good)).0.0, a_in fresh worth good),
+      λ fresh worth good. omega ((good.each a.node (a_in fresh worth good)).0.1, a_in fresh worth good))
+
+-- the number of a node by its operation
+pub node_is : {far : Far} {fresh : ℕ} (table : Table) (worth : ℕ → ℕ) (i : ℕ) (op : Op)
+    → Good far fresh table.nodes worth
+    → i < length table.nodes
+    → is_op (node table i).op op ≡ true
+    → is_plain op ≡ true
+    → worth i ≡ calc op (number worth (node table i).a) (number worth (node table i).b)
+node_is table worth i op good there same plain =
+    let is : (node table i).op ≡ op = is_op_is (node table i).op op same in
+    (good.each i there).1.1 (ap is_plain is ∙ plain)
+    ∙ ap (λ o. calc o (number worth (node table i).a) (number worth (node table i).b)) is
+
+-- the number of a value without a constant part
+pub bare : {far : Far} {fresh : ℕ} {nodes : List Node} {worth : ℕ → ℕ} (a : Value)
+    → Good far fresh nodes worth
+    → a.node < length nodes
+    → eqb a.plus 0 ≡ true
+    → number worth a ≡ worth a.node
+bare a good there nothing = omega (fits a.node good there, (eqb-eq-true_iff a.plus 0).0 nothing)
+
+pub short_plain : (op : Op) → is_short op ≡ true → is_plain op ≡ true
+short_plain Var short = absurd (false≢true short)
+short_plain Delta short = absurd (false≢true short)
+short_plain _ _ = refl
+
+pub short_is : {far : Far} {fresh : ℕ} (table : Table) (worth : ℕ → ℕ) (i : ℕ)
+    → Good far fresh table.nodes worth
+    → i < length table.nodes
+    → is_short (node table i).op ≡ true
+    → worth i < 2 ^ 32
+short_is table worth i good there short =
+    let op : Op = (node table i).op in
+    let is : worth i ≡ calc op (number worth (node table i).a) (number worth (node table i).b) =
+        (good.each i there).1.1 (short_plain op short) in
+    omega (is, calc_short op (number worth (node table i).a) (number worth (node table i).b) short omega omega)
+
+-- ## a + b
+
+pub add64_gives : (far : Far) (table : Table) (a b : Value)
+    → Inside far table a
+    → Inside far table b
+    → Gives far table (add64 table a b) (λ worth. calc Add64 (number worth a) (number worth b))
+add64_gives far table a b a_in b_in =
+    either (is_const b)
+      (λ is. stays table (plus a b.plus) _ a_in λ fresh worth good.
+        plus_is (worth a.node) a.plus (worth b.node) b.plus (const_is b good is))
+      λ _. either (is_const a)
+        (λ is. stays table (plus b a.plus) _ b_in λ fresh worth good.
+          plus_first (worth a.node) a.plus (worth b.node) b.plus (const_is a good is))
+        λ _. either (is_op (node table a.node).op Delta)
+          (λ _.
+            more_right table (binary table At (record { node = a.node; plus = 0 }) (record { node = b.node; plus = 0 }))
+              ((a.plus + b.plus) % 2 ^ 64) _ _
+              (made table
+                (record { op = At; a = record { node = a.node; plus = 0 }; b = record { node = b.node; plus = 0 } })
+                refl a_in b_in)
+              λ fresh worth good. apart_plus (worth a.node) (worth b.node) a.plus b.plus)
+          λ _. made table (record { op = Add64; a = a; b = b }) refl a_in b_in
+
+pub add64_right : (far : Far) → Binary far add64 Add64
+add64_right far table a b a_in b_in = add64_gives far table a b (λ _ _ _. a_in) λ _ _ _. b_in

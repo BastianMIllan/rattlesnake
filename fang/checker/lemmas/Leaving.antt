@@ -1,0 +1,598 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The fixed routines on the processor, one instruction at a time, and runs of stores and loads. The registers and the
+-- bytes of the processor are two functions here. An instruction leads from one pair of functions to the next, so what a
+-- routine does is a computation.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.assembly_theory.specs.Follows use HasBytes, IsVersion3
+from Rattle.checker.specs.Insts use in_reg, mem, op, real, reg
+from Rattle.checker.specs.Lemmas.Accesses use
+    address_is, count_of, loading, loads_is, may_load, may_store, stores_const_is, stores_is, storing, storing_const
+from Rattle.checker.specs.Lemmas.Runs use jumps, jumps_to, leaps, one
+from Rattle.checker.specs.Lemmas.Stack use calls, pops, pushes, returns
+from Rattle.checker.specs.Shared use Follows, Meets, Want, loads, mem_at, saves
+from Rattle.checker.specs.Theorem use Goes, Map, gpr, rip, word
+from Rattle.checker.types use Eight, Four, Size
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.vm.specs.Spec use sext
+from Rattle.x64.specs.Exec use exec, goto
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, State as Machine, address
+from Rattle.x64.specs.Values use alu_flags, alu_val, holds
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x64_theory.specs.Lemmas.Alu use and_is, logic_flags_is, test_flags
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, core_of, shows_its_core
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleIntegers.Integer use negsuc, ℤ
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Processor use at, set_flags, set_gpr, set_mem, store
+from RattleLemmas.Proofs.Bits.Masks use bit_and_field
+from RattleLemmas.Proofs.Memory use
+    load_bytes-store_bytes, load_bytes_alike, store_bytes-lt, store_bytes_outside, update_other, update_same
+from RattleLemmas.Widths use w32, w64
+from RattleLemmas.Words use displace
+use X86.Base.Table
+from X86.State.Regs use Gpr-ofNumber
+from X86.Std.BitVec use toNat_lt
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The processor is about to run the instruction at pc, with these registers and these bytes.
+pub record Sees (f b : ℕ → ℕ) (pc : ℕ) (cpu : Cpu Real) : Type 0 where
+  pub here : rip cpu ≡ pc
+  pub regs : (n : ℕ) → n < 16 → gpr cpu n ≡ f n
+  pub bytes : (a : ℕ) → cpu.bytes a ≡ b a
+
+pub seen : (cpu : Cpu Real) → Sees (gpr cpu) cpu.bytes (rip cpu) cpu
+seen cpu = record { here = refl; regs = λ _ _. refl; bytes = λ _. refl }
+
+-- the same registers by another name
+pub alike : {f g b : ℕ → ℕ} {pc : ℕ} {cpu : Cpu Real}
+    → Sees f b pc cpu
+    → ((n : ℕ) → n < 16 → f n ≡ g n)
+    → Sees g b pc cpu
+alike sees same = record { here = sees.here; regs = λ n n_in. sees.regs n n_in ∙ same n n_in; bytes = sees.bytes }
+
+-- `mov rax, f` and the other forms that the routines use
+abbrev pub copy : (d r : ℕ) → X.Inst
+copy d r = op (X.Op.Mov X.Size.S64 (reg d) (in_reg r))
+
+abbrev pub constant : (d v : ℕ) → X.Inst
+constant d v = op (X.Op.Const (reg d) v)
+
+-- and rsp, -16
+abbrev pub align : X.Inst
+align = op (X.Op.AluImm X.AluOp.And (in_reg 4) (X.Imm.I64 (negsuc 15)))
+
+-- test eax, eax
+abbrev pub test_answer : X.Inst
+test_answer = op (X.Op.Test X.Width.W32 (in_reg 0) (reg 0))
+
+call_register : (r next sp : ℕ) (c : Core)
+    → c.gpr 4 ≡ sp + 8
+    → sp + 8 < 2 ^ 64
+    → allowed can_write c.perm 8 sp ≡ true
+    → r ≢ 4
+    → c.gpr r < 2 ^ 47
+    → exec (X.Inst.CallTo (record { n = r })) next c
+      ≡ some (at (c.gpr r) (set_mem (set_gpr c 4 sp) (store_bytes c.mem 8 sp next)))
+unfolding exec
+call_register r next sp c is small may other low =
+    let lower : (c.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64 ≡ sp = omega (is, small) in
+    let is_low : ltb (c.gpr r) (2 ^ 47) ≡ true = grind_qf (low) in
+    ap (λ t. store (set_gpr c 4 t) 8 t next >>= goto (c.gpr r)) lower
+    ∙ ap (λ b. only_if b (set_mem (set_gpr c 4 sp) (store_bytes c.mem 8 sp next)) >>= goto (c.gpr r)) may
+    ∙ ap (λ b. only_if b (at (c.gpr r) (set_mem (set_gpr c 4 sp) (store_bytes c.mem 8 sp next)))) is_low
+
+aligned : (a : ℕ) → a < 2 ^ 64 → alu_val X.AluOp.And 0 w64 a (2 ^ 64 - 16) ≡ a - a % 16
+aligned a small = and_is w64 a (2 ^ 64 - 16) omega ∙ bit_and_field a 60 4 ∙ omega small
+
+mod _ {host : Host} {image : Image} {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ}
+    (readable writable : ℕ → Bool) {f b : ℕ → ℕ} {pc next : ℕ} {cpu : Cpu Real} (sees : Sees f b pc cpu) where
+
+  abbrev pub Thread : Type 0
+  Thread = Goes host image (plain readable writable) gate Ask Back Goal place cpu
+
+  -- what is left to show behind an instruction: the thread goes on from there with registers g and bytes c
+  abbrev pub Then : (g c : ℕ → ℕ) (to : ℕ) → Type 0
+  Then g c to =
+      (new : Cpu Real) → Sees g c to new → Goes host image (plain readable writable) gate Ask Back Goal place new
+
+  abbrev core : Core
+  core = record (core_of cpu) { gpr = f; mem = b; perm = permissions image (plain readable writable) }
+
+  shown : Shows host view core pc cpu
+  shown =
+      let it = shows_its_core host cpu in
+      record { rip = sees.here; gpr = sees.regs; flags = it.flags; vec = it.vec; mask = it.mask; bytes = sees.bytes }
+
+  step : {i : X.Inst} {after : Machine}
+      → HasInst host image pc i next
+      → exec i next core ≡ some after
+      → Then after.core.gpr after.core.mem after.pc
+      → Thread
+  step code ran later =
+      one readable writable code shown ran λ new it.
+        later new (record { here = it.rip; regs = it.gpr; bytes = it.bytes })
+
+  -- ## Memory
+
+  pub puts : (r h : ℕ) (it : X.Mem)
+      → HasInst host image pc (storing Eight it r) next
+      → address f it ≡ h
+      → ((o : ℕ) → o < 8 → writable (h + o) ≡ true)
+      → Then f (store_bytes b 8 h (f r)) next
+      → Thread
+  puts r h it code at_is opens later =
+      step code
+        (stores_is Eight r next it core
+          (ap (λ y. allowed can_write (permissions image (plain readable writable)) 8 y) at_is
+            ∙ may_store image readable writable 8 h opens)
+          ∙ ap (λ y. some (at next (set_mem core (store_bytes b 8 y (f r))))) at_is)
+        later
+
+  pub puts_const : (v h : ℕ) (it : X.Mem)
+      → HasInst host image pc (storing_const Four it v) next
+      → address f it ≡ h
+      → v < 2 ^ 32
+      → ((o : ℕ) → o < 4 → writable (h + o) ≡ true)
+      → Then f (store_bytes b 4 h v) next
+      → Thread
+  puts_const v h it code at_is small opens later =
+      step code
+        (stores_const_is Four v next it core small
+          (ap (λ y. allowed can_write (permissions image (plain readable writable)) 4 y) at_is
+            ∙ may_store image readable writable 4 h opens)
+          ∙ ap (λ y. some (at next (set_mem core (store_bytes b 4 y v)))) at_is)
+        later
+
+  pub gets : (size : Size) (d h : ℕ) (it : X.Mem)
+      → HasInst host image pc (loading size d it) next
+      → address f it ≡ h
+      → ((a : ℕ) → b a < 256)
+      → ((o : ℕ) → o < count_of size → readable (h + o) ≡ true)
+      → Then (update f d (load_bytes b (count_of size) h)) b next
+      → Thread
+  gets size d h it code at_is small opens later =
+      step code
+        (loads_is size d next it core
+          (ap (λ y. allowed can_read (permissions image (plain readable writable)) (count_of size) y) at_is
+            ∙ may_load image readable writable (count_of size) h opens) small
+          ∙ ap (λ y. some (at next (set_gpr core d (load_bytes b (count_of size) y)))) at_is)
+        later
+
+  -- ## Registers
+
+  copied : (d r : ℕ) → exec (copy d r) next core ≡ some (at next (set_gpr core d (f r)))
+  unfolding exec meaning perform
+  copied d r = refl
+
+  pub copies : (d r : ℕ) → HasInst host image pc (copy d r) next → Then (update f d (f r)) b next → Thread
+  copies d r code later = step code (copied d r) later
+
+  set_to : (d v : ℕ) → exec (constant d v) next core ≡ some (at next (set_gpr core d (v % 2 ^ 64)))
+  unfolding exec meaning perform
+  set_to d v = refl
+
+  pub sets : (d v : ℕ) → HasInst host image pc (constant d v) next → Then (update f d (v % 2 ^ 64)) b next → Thread
+  sets d v code later = step code (set_to d v) later
+
+  and_16 : f 4 < 2 ^ 64
+      → exec align next core
+        ≡ some (at next (
+            set_gpr (set_flags core (alu_flags X.AluOp.And 0 w64 (f 4) (2 ^ 64 - 16))) 4 (f 4 - f 4 % 16)))
+  unfolding exec meaning perform
+  and_16 small =
+      ap (λ v. some (at next (set_gpr (set_flags core (alu_flags X.AluOp.And 0 w64 (f 4) (2 ^ 64 - 16))) 4 v)))
+        (aligned (f 4) small)
+
+  pub aligns : HasInst host image pc align next → f 4 < 2 ^ 64 → Then (update f 4 (f 4 - f 4 % 16)) b next → Thread
+  aligns code small later = step code (and_16 small) later
+
+  -- ## The stack: it ends at sp behind a push or a call, and in front of a pop or a return
+
+  mod _ (sp : ℕ) (small : sp + 8 < 2 ^ 64) where
+
+    pub pushes_at : (r : ℕ)
+        → HasInst host image pc (X.Inst.Push (record { n = r })) next
+        → f 4 ≡ sp + 8
+        → ((o : ℕ) → o < 8 → writable (sp + o) ≡ true)
+        → Then (update f 4 sp) (store_bytes b 8 sp (f r)) next
+        → Thread
+    pushes_at r code ends opens later =
+        step code (pushes r next sp core core.perm ends small (may_store image readable writable 8 sp opens)) later
+
+    pub calls_at : (z : ℤ) (to : ℕ)
+        → HasInst host image pc (X.Inst.Call z) next
+        → displace next z ≡ to
+        → to < 2 ^ 47
+        → f 4 ≡ sp + 8
+        → ((o : ℕ) → o < 8 → writable (sp + o) ≡ true)
+        → Then (update f 4 sp) (store_bytes b 8 sp next) to
+        → Thread
+    calls_at z to code there low ends opens later =
+        step code
+          (calls z next sp core core.perm ends small (may_store image readable writable 8 sp opens) (omega (there, low))
+            ∙ ap (λ t. some (at t (set_mem (set_gpr core 4 sp) (store_bytes b 8 sp next)))) there)
+          later
+
+    pub calls_register : (r to : ℕ)
+        → HasInst host image pc (X.Inst.CallTo (record { n = r })) next
+        → r ≢ 4
+        → f r ≡ to
+        → to < 2 ^ 47
+        → f 4 ≡ sp + 8
+        → ((o : ℕ) → o < 8 → writable (sp + o) ≡ true)
+        → Then (update f 4 sp) (store_bytes b 8 sp next) to
+        → Thread
+    calls_register r to code other there low ends opens later =
+        step code
+          (call_register r next sp core ends small (may_store image readable writable 8 sp opens) other
+            (omega (there, low))
+            ∙ ap (λ t. some (at t (set_mem (set_gpr core 4 sp) (store_bytes b 8 sp next)))) there)
+          later
+
+    pub pops_at : (r : ℕ)
+        → HasInst host image pc (X.Inst.Pop (record { n = r })) next
+        → f 4 ≡ sp
+        → ((o : ℕ) → o < 8 → readable (sp + o) ≡ true)
+        → Then (update (update f 4 (sp + 8)) r (word b sp)) b next
+        → Thread
+    pops_at r code ends opens later =
+        step code (pops r next sp core core.perm ends small (may_load image readable writable 8 sp opens)) later
+
+    pub returns_at : (to : ℕ)
+        → HasInst host image pc X.Inst.Ret next
+        → word b sp ≡ to
+        → to < 2 ^ 47
+        → f 4 ≡ sp
+        → ((o : ℕ) → o < 8 → readable (sp + o) ≡ true)
+        → Then (update f 4 (sp + 8)) b to
+        → Thread
+    returns_at to code there low ends opens later =
+        step code
+          (returns next sp core core.perm ends small (may_load image readable writable 8 sp opens) (omega (there, low))
+            ∙ ap (λ t. some (at t (set_gpr core 4 (sp + 8)))) there)
+          later
+
+  -- ## Jumps
+
+  pub jumps_near : (z : ℤ) (to : ℕ)
+      → HasInst host image pc (X.Inst.Jmp (X.Rel.Near z)) next
+      → displace next z ≡ to
+      → to < 2 ^ 47
+      → Then f b to
+      → Thread
+  jumps_near z to code there low later =
+      step code (jumps (X.Rel.Near z) next core (omega (there, low)) ∙ ap (λ t. some (at t core)) there) later
+
+  pub jumps_register : (r to : ℕ)
+      → HasInst host image pc (X.Inst.JmpTo (record { n = r })) next
+      → f r ≡ to
+      → to < 2 ^ 47
+      → Then f b to
+      → Thread
+  jumps_register r to code there low later =
+      step code (jumps_to r next core (omega (there, low)) ∙ ap (λ t. some (at t core)) there) later
+
+  -- test eax, eax; jne
+  abbrev behind : Core
+  behind = set_flags core (alu_flags X.AluOp.And 0 w32 (f 0 % 2 ^ 32) (f 0 % 2 ^ 32))
+
+  tested : exec test_answer next core ≡ some (at next behind)
+  unfolding exec meaning perform
+  tested = refl
+
+  pub looks : (last to : ℕ) (z : ℤ)
+      → HasInst host image pc test_answer next
+      → HasInst host image next (X.Inst.Jcc X.Cond.Ne (X.Rel.Near z)) last
+      → displace last z ≡ to
+      → to < 2 ^ 47
+      → (f 0 % 2 ^ 32 ≡ 0 → Then f b last)
+      → (f 0 % 2 ^ 32 ≢ 0 → Then f b to)
+      → Thread
+  looks last to z code code_2 there low goes_on leaves =
+      one readable writable code shown tested λ mid it.
+        one readable writable code_2 it (leaps X.Cond.Ne (X.Rel.Near z) last behind (not none) way (omega (there, low)))
+          λ new is. by none refl new is
+    where
+      none : Bool
+      none = eqb (f 0 % 2 ^ 32) 0
+      way : holds X.Cond.Ne behind.flags ≡ some (not none)
+      way =
+          ap (λ g. holds X.Cond.Ne g)
+            (test_flags w32 (f 0 % 2 ^ 32) ∙ logic_flags_is w32 (f 0 % 2 ^ 32) omega)
+          ∙ holds_is X.Cond.Ne _
+      by : (z_is : Bool)
+          → none ≡ z_is
+          → (new : Cpu Real)
+          → Shows host view behind (cond (not none) (displace last z) last) new
+          → Goes host image (plain readable writable) gate Ask Back Goal place new
+      by true is new it =
+          goes_on ((eqb-eq-true_iff (f 0 % 2 ^ 32) 0).0 is) new
+            (record { here = it.rip ∙ rw is refl; regs = it.gpr; bytes = it.bytes })
+      by false is new it =
+          leaves ((eqb-eq-false_iff (f 0 % 2 ^ 32) 0).0 is) new
+            (record { here = it.rip ∙ rw is there; regs = it.gpr; bytes = it.bytes })
+
+-- ## The code in memory
+
+-- What is wanted lies in the image, from a to n. Places of jumps count from `start`.
+abbrev pub Lies : Host → Image → (start a : ℕ) → Want → (n : ℕ) → Type 0
+Lies host image start a (Want.Is i) n = HasInst host image a (real i) n
+Lies host image start a (Want.Goes to) n =
+    (z : ℤ) × HasInst host image a (X.Inst.Jmp (X.Rel.Near z)) n × (displace n z ≡ (start + to) % 2 ^ 64)
+Lies host image start a (Want.Leaves to) n =
+    (z : ℤ) × HasInst host image a (X.Inst.Jcc X.Cond.Ne (X.Rel.Near z)) n × (displace n z ≡ (start + to) % 2 ^ 64)
+Lies host image start a (Want.Calls to) n =
+    (z : ℤ) × HasInst host image a (X.Inst.Call z) n × (displace n z ≡ (start + to) % 2 ^ 64)
+
+abbrev pub Stands : Host → Image → (start a : ℕ) → List Want → (e : ℕ) → Type 0
+Stands host image start a [] e = a ≡ e
+Stands host image start a (w ∷ rest) e = (n : ℕ) × Lies host image start a w n × Stands host image start n rest e
+
+mod _ {host : Host} {image : Image} {code : List ℕ} (start far : ℕ) (is_3 : IsVersion3 host)
+    (there : HasBytes image (start + far) code) where
+
+  leads : (z : ℤ) (q to : ℕ) → displace (far + q) z ≡ to → displace (start + far + q) z ≡ (start + to) % 2 ^ 64
+  leads z q to is = omega is
+
+  lies : (w : Want) (p q : ℕ) → Meets code far p w q → Lies host image start (start + far + p) w (start + far + q)
+  lies (Want.Is i) p q it = it.finds host image (start + far) is_3 there
+  lies (Want.Goes to) p q it =
+      (signed 32 it.0, it.1.finds host image (start + far) is_3 there, leads (signed 32 it.0) q to it.2)
+  lies (Want.Leaves to) p q it =
+      (signed 32 it.0, it.1.finds host image (start + far) is_3 there, leads (signed 32 it.0) q to it.2)
+  lies (Want.Calls to) p q it =
+      (signed 32 it.0, it.1.finds host image (start + far) is_3 there, leads (signed 32 it.0) q to it.2)
+
+  pub stands : (wants : List Want) (p e : ℕ)
+      → Follows code far p wants e
+      → Stands host image start (start + far + p) wants (start + far + e)
+  stands [] p e it = ap (λ x. start + far + x) it
+  stands (w ∷ rest) p e it = (start + far + it.0, lies w p it.0 it.1, stands rest it.0 e it.2)
+
+-- ## The state block and the host stack
+
+abbrev pub slot : (block o : ℕ) → ℕ
+slot block o = block - 55488 + o
+
+-- what the routines write there: the first five words, and words 0 to 17
+abbrev pub Noted : Map → (a : ℕ) → Type 0
+Noted m a =
+    ((m.block - 55488 ≤ a) × (a < m.block - 55448)) ⊎ ((m.block - 384 ≤ a) × (a < m.block - 240))
+
+-- the places of these words
+abbrev pub is_own : (o : ℕ) → Bool
+is_own o = leb o 32 || (leb 55104 o && leb o 55240)
+
+pub record Room (m : Map) : Type 0 where
+  pub above : 55488 < m.block
+  pub block_open : (a : ℕ) → m.block - 55488 ≤ a → a < m.block + 8 → (m.readable a ≡ true) × (a < 2 ^ 47)
+  pub own_open : (a : ℕ) → Noted m a → m.writable a ≡ true
+  pub stack_open : (a : ℕ)
+      → m.top - 8192 ≤ a
+      → a < m.top
+      → (m.readable a ≡ true) × (m.writable a ≡ true) × (a < 2 ^ 47)
+  -- the return address of the caller lies behind the stack of the code
+  pub caller_open : (o : ℕ) → o < 8 → (m.readable (m.top + o) ≡ true) × (m.top + o < 2 ^ 47)
+  pub aside : (m.top + 8 ≤ m.block - 55488) ⊎ (m.block + 8 ≤ m.top - 8192)
+
+own_slot : {m : Map} (room : Room m) (o j : ℕ) → is_own o ≡ true → j < 8 → m.writable (slot m.block o + j) ≡ true
+own_slot {m} room o j own j_in =
+    let which : (o ≤ 32) ⊎ ((55104 ≤ o) × (o ≤ 55240)) = grind_qf (own) in
+    room.own_open (slot m.block o + j) (omega (which, j_in, room.above))
+
+pub names_slot : {m : Map} (room : Room m) (f : ℕ → ℕ) (o : ℕ)
+    → f 7 ≡ m.block
+    → o < 55488
+    → address f (mem (mem_at o)) ≡ slot m.block o
+names_slot {m} room f o is small =
+    address_is f (mem_at o) omega
+    ∙ ap (λ d. (f 7 + 0 + d) % 2 ^ 64) far
+    ∙ omega (is, room.above, small, (room.block_open m.block omega omega).1)
+  where
+    far : sext 32 (4294911808 + o) ≡ 4294911808 + o + (2 ^ 64 - 2 ^ 32)
+    far = grind_qf (small)
+
+-- ## Runs of stores and of loads
+
+-- the bytes behind the stores of these registers
+unfoldable pub stored : (block : ℕ) → List (ℕ × ℕ) → (f b : ℕ → ℕ) → ℕ → ℕ
+stored block [] f b = b
+stored block (x ∷ list) f b = stored block list f (store_bytes b 8 (slot block x.1) (f x.0))
+
+-- the registers behind the loads
+unfoldable pub loaded : (block : ℕ) → List (ℕ × ℕ) → (b f : ℕ → ℕ) → ℕ → ℕ
+loaded block [] b f = f
+loaded block (x ∷ list) b f = loaded block list b (update f x.0 (word b (slot block x.1)))
+
+abbrev pub all_own : List (ℕ × ℕ) → Bool
+all_own [] = true
+all_own (x ∷ list) = is_own x.1 && all_own list
+
+-- no load into rdi, and none from behind the first word of the row at rdi
+abbrev pub all_there : List (ℕ × ℕ) → Bool
+all_there [] = true
+all_there (x ∷ list) = not (eqb x.0 7) && leb x.1 55480 && all_there list
+
+mod _ {host : Host} {image : Image} {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ}
+    {m : Map} (room : Room m) (start : ℕ) where
+
+  -- the thread goes on from there, in front of the rest of the code
+  abbrev pub Rest : (rest : List Want) (e : ℕ) (g c : ℕ → ℕ) → Type 0
+  Rest rest e g c =
+      (mid : ℕ) (new : Cpu Real)
+      → Stands host image start mid rest e
+      → Sees g c mid new
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place new
+
+  pub saves_run : (list : List (ℕ × ℕ)) (rest : List Want) (e : ℕ) {f b : ℕ → ℕ} {pc : ℕ} {cpu : Cpu Real}
+      → all_own list ≡ true
+      → f 7 ≡ m.block
+      → Stands host image start pc (saves list rest) e
+      → Sees f b pc cpu
+      → Rest rest e f (stored m.block list f b)
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+  unfolding stored
+  saves_run [] rest e {pc} {cpu} _ _ code sees later = later pc cpu code sees
+  saves_run (x ∷ list) rest e {f} own is code sees later =
+      let first : is_own x.1 ≡ true = grind_qf (own) in
+      let others : all_own list ≡ true = grind_qf (own) in
+      let small : x.1 < 55488 = grind_qf (first) in
+      puts m.readable m.writable sees x.0 (slot m.block x.1) (mem (mem_at x.1)) code.1 (names_slot room f x.1 is small)
+        (λ o o_in. own_slot room x.1 o first o_in)
+        λ new it. saves_run list rest e others is code.2 it later
+
+  pub loads_run : (list : List (ℕ × ℕ)) (rest : List Want) (e : ℕ) {f b : ℕ → ℕ} {pc : ℕ} {cpu : Cpu Real}
+      → all_there list ≡ true
+      → f 7 ≡ m.block
+      → ((a : ℕ) → b a < 256)
+      → Stands host image start pc (loads list rest) e
+      → Sees f b pc cpu
+      → Rest rest e (loaded m.block list b f) b
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+  unfolding loaded
+  loads_run [] rest e {pc} {cpu} _ _ _ code sees later = later pc cpu code sees
+  loads_run (x ∷ list) rest e {f} {b} there is small code sees later =
+      let other : not (eqb x.0 7) ≡ true = grind_qf (there) in
+      let not_7 : 7 ≢ x.0 = grind_qf (other) in
+      let low : x.1 ≤ 55480 = grind_qf (there) in
+      let others : all_there list ≡ true = grind_qf (there) in
+      gets m.readable m.writable sees Eight x.0 (slot m.block x.1) (mem (mem_at x.1)) code.1
+        (names_slot room f x.1 is (omega low)) small
+        (λ o o_in. (room.block_open (slot m.block x.1 + o) omega (omega (room.above, low, o_in))).0)
+        λ new it.
+          loads_run list rest e others (update_other f x.0 (word b (slot m.block x.1)) 7 not_7 ∙ is) small
+            code.2 it later
+
+-- ## What is there behind a run
+
+-- registers have 64 bits
+pub fits : {f b : ℕ → ℕ} {pc : ℕ} {cpu : Cpu Real} → Sees f b pc cpu → (n : ℕ) → n < 16 → f n < 2 ^ 64
+fits {cpu} sees n n_in = omega (sees.regs n n_in, toNat_lt (Table.get cpu.registers.gpr (Gpr-ofNumber n)))
+
+-- outside of the places that the routines write
+abbrev pub Elsewhere : (block a : ℕ) → Type 0
+Elsewhere block a =
+    (a < block - 55488) ⊎ ((block - 55448 ≤ a) × (a < block - 384)) ⊎ (block - 240 ≤ a)
+
+pub stored_other : (block : ℕ) (list : List (ℕ × ℕ)) (f b : ℕ → ℕ) (a : ℕ)
+    → 55488 < block
+    → all_own list ≡ true
+    → Elsewhere block a
+    → stored block list f b a ≡ b a
+unfolding stored
+stored_other block [] f b a _ _ _ = refl
+stored_other block (x ∷ list) f b a above own away =
+    let others : all_own list ≡ true = grind_qf (own) in
+    let first : (x.1 ≤ 32) ⊎ ((55104 ≤ x.1) × (x.1 ≤ 55240)) = grind_qf (own) in
+    stored_other block list f (store_bytes b 8 (slot block x.1) (f x.0)) a above others away
+    ∙ store_bytes_outside b 8 (slot block x.1) (f x.0) a (omega (first, away, above))
+
+-- no store of the list goes to a place from low to high
+abbrev pub none_in : List (ℕ × ℕ) → (low high : ℕ) → Bool
+none_in [] low high = true
+none_in (x ∷ list) low high = (leb (x.1 + 8) low || leb high x.1) && none_in list low high
+
+pub stored_range : (block : ℕ) (list : List (ℕ × ℕ)) (low high : ℕ) (f b : ℕ → ℕ) (a : ℕ)
+    → none_in list low high ≡ true
+    → slot block low ≤ a
+    → a < slot block high
+    → stored block list f b a ≡ b a
+unfolding stored
+stored_range block [] low high f b a _ _ _ = refl
+stored_range block (x ∷ list) low high f b a none from_low to_high =
+    let others : none_in list low high ≡ true = grind_qf (none) in
+    let first : (x.1 + 8 ≤ low) ⊎ (high ≤ x.1) = grind_qf (none) in
+    stored_range block list low high f (store_bytes b 8 (slot block x.1) (f x.0)) a others from_low to_high
+    ∙ store_bytes_outside b 8 (slot block x.1) (f x.0) a (omega (first, from_low, to_high))
+
+pub stored_small : (block : ℕ) (list : List (ℕ × ℕ)) (f b : ℕ → ℕ)
+    → ((a : ℕ) → b a < 256)
+    → (a : ℕ) → stored block list f b a < 256
+unfolding stored
+stored_small block [] f b small = small
+stored_small block (x ∷ list) f b small =
+    stored_small block list f (store_bytes b 8 (slot block x.1) (f x.0))
+      (store_bytes-lt b 8 (slot block x.1) (f x.0) small)
+
+abbrev pub nothing : ℕ × ℕ
+nothing = (0, 0)
+
+-- no two of the stores touch
+abbrev pub all_apart : List (ℕ × ℕ) → Bool
+all_apart [] = true
+all_apart (x ∷ list) = ltb x.0 16 && none_in list x.1 (x.1 + 8) && all_apart list
+
+-- each store is found again
+pub stored_at : (block : ℕ) (list : List (ℕ × ℕ)) (f b : ℕ → ℕ)
+    → ((n : ℕ) → n < 16 → f n < 2 ^ 64)
+    → all_apart list ≡ true
+    → (i : ℕ)
+    → i < length list
+    → word (stored block list f b) (slot block (get_or list i nothing).1) ≡ f (get_or list i nothing).0
+unfolding stored
+stored_at block [] f b _ _ i never = absurd (omega never)
+stored_at block (x ∷ list) f b small apart zero _ =
+    let none : none_in list x.1 (x.1 + 8) ≡ true = grind_qf (apart) in
+    let first : x.0 < 16 = grind_qf (apart) in
+    let after = store_bytes b 8 (slot block x.1) (f x.0) in
+    load_bytes_alike (stored block list f after) after 8 (slot block x.1) (slot block x.1)
+      (λ o o_in. stored_range block list x.1 (x.1 + 8) f after (slot block x.1 + o) none omega (omega o_in))
+    ∙ load_bytes-store_bytes b 8 (slot block x.1) (f x.0) (omega (small x.0 first))
+stored_at block (x ∷ list) f b small apart (suc i) i_in =
+    let others : all_apart list ≡ true = grind_qf (apart) in
+    stored_at block list f (store_bytes b 8 (slot block x.1) (f x.0)) small others i (omega i_in)
+
+-- no load goes to register r
+abbrev pub absent : List (ℕ × ℕ) → (r : ℕ) → Bool
+absent [] r = true
+absent (x ∷ list) r = not (eqb x.0 r) && absent list r
+
+abbrev pub all_differ : List (ℕ × ℕ) → Bool
+all_differ [] = true
+all_differ (x ∷ list) = absent list x.0 && all_differ list
+
+pub loaded_other : (block : ℕ) (list : List (ℕ × ℕ)) (b f : ℕ → ℕ) (r : ℕ)
+    → absent list r ≡ true
+    → loaded block list b f r ≡ f r
+unfolding loaded
+loaded_other block [] b f r _ = refl
+loaded_other block (x ∷ list) b f r gone =
+    let others : absent list r ≡ true = grind_qf (gone) in
+    let not_first : r ≢ x.0 = grind_qf (gone) in
+    loaded_other block list b (update f x.0 (word b (slot block x.1))) r others
+    ∙ update_other f x.0 (word b (slot block x.1)) r not_first
+
+-- and each load has its word
+pub loaded_at : (block : ℕ) (list : List (ℕ × ℕ)) (b f : ℕ → ℕ)
+    → all_differ list ≡ true
+    → (i : ℕ)
+    → i < length list
+    → loaded block list b f (get_or list i nothing).0 ≡ word b (slot block (get_or list i nothing).1)
+unfolding loaded
+loaded_at block [] b f _ i never = absurd (omega never)
+loaded_at block (x ∷ list) b f differ zero _ =
+    let gone : absent list x.0 ≡ true = grind_qf (differ) in
+    loaded_other block list b (update f x.0 (word b (slot block x.1))) x.0 gone
+    ∙ update_same f x.0 (word b (slot block x.1))
+loaded_at block (x ∷ list) b f differ (suc i) i_in =
+    let others : all_differ list ≡ true = grind_qf (differ) in
+    loaded_at block list b (update f x.0 (word b (slot block x.1))) others i (omega i_in)

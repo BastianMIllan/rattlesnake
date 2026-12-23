@@ -1,0 +1,318 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The table of values as functions, one for each function of src/terms.rt, which returns the same. Every operation
+-- gives back the table, with at most one node more, and a value.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.checker.specs.Numbers use div_op, shift_op, swap_op
+from Rattle.checker.types use
+    Add32, Add64, And32, And64, At, Delta, Div32, Div64, Mul32, Mul64, Neg32, Neg64, Node, Op, Or32, Or64, Rem32,
+    Rem64, Sar, Sar32, Sar64, Sext32, ShiftKind, Shl, Shl32, Shl64, Shr, Shr32, Shr64, Size, Sub32, Sub64, Swap16,
+    Swap32, Swap64, Table, Value, Var, Xor32, Xor64
+from Rattle.vm.specs.Spec use sext
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, replicate, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ## Values
+
+abbrev pub k : ℕ → Value
+k c = record { node = 0; plus = c }
+
+-- The first five nodes mean the same in every tree. Node 0 is worth 0.
+abbrev pub frame : Value          -- r10 of the program
+frame = record { node = 1; plus = 0 }
+
+abbrev pub stack_distance : Value  -- from guest to host addresses of the stack
+stack_distance = record { node = 2; plus = 0 }
+
+abbrev pub host_frame : Value     -- r10 as a host address
+host_frame = record { node = 3; plus = 0 }
+
+abbrev pub host_heap : Value      -- the host address of the heap
+host_heap = record { node = 4; plus = 0 }
+
+abbrev pub is_const : Value → Bool
+is_const v = eqb v.node 0
+
+abbrev pub plus : Value → ℕ → Value
+plus v c = record { node = v.node; plus = (v.plus + c) % 2 ^ 64 }
+
+abbrev pub less : Value → ℕ → Value
+less v c = record { node = v.node; plus = (v.plus + 2 ^ 64 - c % 2 ^ 64) % 2 ^ 64 }
+
+abbrev pub same_value : Value → Value → Bool
+same_value v w = eqb v.node w.node && eqb v.plus w.plus
+
+-- a value whose low half is that of v
+abbrev pub low : Value → Value
+low v = cond (is_const v) (k (v.plus % 2 ^ 32)) v
+
+-- ## Nodes
+
+abbrev pub code : Op → ℕ
+code Var = 0
+code Delta = 1
+code At = 2
+code Add64 = 3
+code Sub64 = 4
+code Mul64 = 5
+code And64 = 6
+code Or64 = 7
+code Xor64 = 8
+code Shl64 = 9
+code Shr64 = 10
+code Sar64 = 11
+code Div64 = 12
+code Rem64 = 13
+code Neg64 = 14
+code Swap64 = 15
+code Add32 = 16
+code Sub32 = 17
+code Mul32 = 18
+code And32 = 19
+code Or32 = 20
+code Xor32 = 21
+code Shl32 = 22
+code Shr32 = 23
+code Sar32 = 24
+code Div32 = 25
+code Rem32 = 26
+code Neg32 = 27
+code Swap32 = 28
+code Swap16 = 29
+code Sext32 = 30
+
+abbrev pub is_op : Op → Op → Bool
+is_op x y = eqb (code x) (code y)
+
+-- the operations whose results are below 2 ^ 32
+abbrev pub is_short : Op → Bool
+is_short x = leb 16 (code x) && leb (code x) 29
+
+abbrev pub free : Node
+free = record { op = Var; a = k 0; b = k 0 }
+
+abbrev pub node : Table → ℕ → Node
+node t n = get_or t.nodes n free
+
+abbrev pub same_node : Node → Node → Bool
+same_node x y = is_op x.op y.op && (same_value x.a y.a && same_value x.b y.b)
+
+-- ## The table
+
+abbrev pub fixed : List Node
+fixed = [ free, free, free, free, free ]
+
+abbrev pub empty : Table
+empty = record { nodes = fixed; heads = replicate 4096 0; links = replicate 5 0 }
+
+-- where the search for a node starts
+abbrev pub spot : Node → ℕ
+spot x =
+    ((x.a.node * 0x9e3779b97f4a7c15 % 2 ^ 64 + x.a.plus) % 2 ^ 64 * 0x9e3779b97f4a7c15 % 2 ^ 64
+        + (x.b.node * 0xc2b2ae3d27d4eb4f % 2 ^ 64 + x.b.plus) % 2 ^ 64) % 2 ^ 64
+      * 0x9e3779b97f4a7c15 % 2 ^ 64 / 2 ^ 52
+
+-- the newest node with the spot of x, or 0
+abbrev pub head : Table → Node → ℕ
+head t x = get_or t.heads (spot x) 0
+
+-- the node before node i at the same spot, or 0
+abbrev pub link : Table → ℕ → ℕ
+link t i = get_or t.links i 0
+
+-- a new node
+abbrev pub push : Table → Node → Table × Value
+push t x =
+    (record {
+       nodes = t.nodes ++ [ x ];
+       heads = set t.heads (spot x) (length t.nodes);
+       links = t.links ++ [ head t x ] },
+     record { node = length t.nodes; plus = 0 })
+
+-- The first node like x from node i on along the links, or 0. Only the comparison makes it right: whatever the links
+-- say, a node that is found is like x.
+abbrev pub find : (tries : ℕ) → Table → Node → (i : ℕ) → ℕ
+find zero t x i = 0
+find (suc n) t x i =
+    cond (eqb i 0) 0 (cond (ltb i (length t.nodes) && same_node (node t i) x) i (find n t x (link t i)))
+
+-- how many nodes a search looks at
+abbrev pub tries : Table → ℕ
+tries t = cond (ltb (length t.nodes) 32) (length t.nodes) 32
+
+abbrev pub found : Table → Node → ℕ
+found t x = find (tries t) t x (head t x)
+
+-- A node with this operation and these operands: one that is there, or a new one.
+abbrev pub make : Table → Node → Table × Value
+make t x = cond (eqb (found t x) 0) (push t x) (t, record { node = found t x; plus = 0 })
+
+abbrev pub more : Table × Value → ℕ → Table × Value
+more r c = (r.0, plus r.1 c)
+
+-- a value about which nothing is known; `bytes` says how many bytes were loaded, or 0
+abbrev pub var : Table → (bytes : ℕ) → Table × Value
+var t bytes = push t (record { op = Var; a = k bytes; b = k 0 })
+
+-- the distance of the region that holds the bytes from address `base` on
+abbrev pub delta : Table → (base : Value) → (bytes : ℕ) → (stores : Bool) → Table × Value
+delta t base bytes stores =
+    push t (record { op = Delta; a = base; b = record { node = cond stores 1 0; plus = bytes } })
+
+-- a new node for the same bytes as node n
+abbrev pub again : Table → (n : ℕ) → Table × Value
+again t n = push t (node t n)
+
+-- the heads as they were before the m nodes from node n on
+abbrev pub unlink : (m : ℕ) → Table → (n : ℕ) → (heads : List ℕ) → List ℕ
+unlink zero t n heads = heads
+unlink (suc m) t n heads = unlink m t n (set heads (spot (node t (n + m))) (link t (n + m)))
+
+-- the first n nodes
+abbrev pub back : Table → (n : ℕ) → Table
+back t n =
+    record {
+      nodes = take n t.nodes;
+      heads = unlink (length t.nodes - n) t n t.heads;
+      links = take n t.links }
+
+-- ## The operations
+
+abbrev pub binary : Table → Op → (a b : Value) → Table × Value
+binary t op a b = make t (record { op = op; a = a; b = b })
+
+abbrev pub unary : Table → Op → Value → Table × Value
+unary t op a = binary t op a (k 0)
+
+abbrev pub two : Table → (wide : Bool) → (eight four : Op) → (a b : Value) → Table × Value
+two t wide eight four a b = cond wide (binary t eight a b) (binary t four (low a) (low b))
+
+abbrev pub add64 : Table → (a b : Value) → Table × Value
+add64 t a b =
+    cond (is_const b) (t, plus a b.plus)
+      (cond (is_const a) (t, plus b a.plus)
+        (cond (is_op (node t a.node).op Delta)
+          (more
+            (binary t At (record { node = a.node; plus = 0 }) (record { node = b.node; plus = 0 }))
+            ((a.plus + b.plus) % 2 ^ 64))
+          (binary t Add64 a b)))
+
+abbrev pub apart : Table → (a b : Value) → Table × Value
+apart t a b = cond (eqb a.node b.node) (t, k ((a.plus + 2 ^ 64 - b.plus % 2 ^ 64) % 2 ^ 64)) (binary t Sub64 a b)
+
+abbrev pub sub64 : Table → (a b : Value) → Table × Value
+sub64 t a b =
+    cond (is_const b) (t, less a b.plus)
+      (cond (same_value b stack_distance)
+        (cond (eqb a.node 3) (t, plus frame a.plus)
+          (cond (is_op (node t a.node).op At && same_value (node t a.node).b host_frame)
+            (more (binary t At (node t a.node).a frame) a.plus)
+            (apart t a b)))
+        (apart t a b))
+
+abbrev pub low_half : ℕ
+low_half = 4294967295
+
+-- a and the constant c
+abbrev pub mask : Table → (a : Value) → (c : ℕ) → Table × Value
+mask t a c =
+    cond (eqb c 0) (t, k 0)
+      (cond (is_const a) (t, k (bit_and a.plus c))
+        (cond (eqb a.plus 0 && (eqb c low_half && is_short (node t a.node).op)) (t, a)
+          (binary t And64 a (k c))))
+
+abbrev pub is_mask : Node → Bool
+is_mask x = is_op x.op And64 && is_const x.b
+
+abbrev pub and64 : Table → (a b : Value) → Table × Value
+and64 t a b =
+    cond (is_const b)
+      (cond (eqb a.plus 0 && is_mask (node t a.node))
+        (mask t (node t a.node).a (bit_and (node t a.node).b.plus b.plus))
+        (mask t a b.plus))
+      (binary t And64 a b)
+
+abbrev pub zext32 : Table → Value → Table × Value
+zext32 t a = and64 t a (k low_half)
+
+abbrev pub sext32 : Table → Value → Table × Value
+sext32 t a = cond (is_const a) (t, k (sext 32 (a.plus % 2 ^ 32))) (unary t Sext32 a)
+
+abbrev pub xor : Table → (wide : Bool) → (a b : Value) → Table × Value
+xor t wide a b = cond (same_value a b) (t, k 0) (two t wide Xor64 Xor32 a b)
+
+abbrev pub conj : Table → (wide : Bool) → (a b : Value) → Table × Value
+conj t wide a b =
+    cond wide (and64 t a b)
+      (cond (is_const b) (and64 t a (k (b.plus % 2 ^ 32))) (binary t And32 (low a) b))
+
+abbrev pub disj : Table → (wide : Bool) → (a b : Value) → Table × Value
+disj t wide a b = two t wide Or64 Or32 a b
+
+abbrev pub mul : Table → (wide : Bool) → (a b : Value) → Table × Value
+mul t wide a b = two t wide Mul64 Mul32 a b
+
+abbrev pub add : Table → (wide : Bool) → (a b : Value) → Table × Value
+add t wide a b = cond wide (add64 t a b) (binary t Add32 (low a) (low b))
+
+abbrev pub sub : Table → (wide : Bool) → (a b : Value) → Table × Value
+sub t wide a b = cond wide (sub64 t a b) (binary t Sub32 (low a) (low b))
+
+abbrev pub neg : Table → (wide : Bool) → Value → Table × Value
+neg t wide a = cond wide (unary t Neg64 a) (unary t Neg32 (low a))
+
+abbrev pub swap : Table → Size → Value → Table × Value
+swap t size a = unary t (swap_op size) a
+
+abbrev pub plain_shift : Table → ShiftKind → (wide : Bool) → (a by : Value) → Table × Value
+plain_shift t s wide a by = binary t (shift_op s wide) (cond wide a (low a)) by
+
+-- a shift by n places behind `shl n` of 64 bits
+abbrev pub after_left : Table → ShiftKind → (x a : Value) → (n : ℕ) → Table × Value
+after_left t Shr x a n = and64 t x (k ((2 ^ 64 - 1) / 2 ^ n))
+after_left t Sar x a n = cond (eqb n 32) (sext32 t x) (plain_shift t Sar true a (k n))
+after_left t Shl x a n = plain_shift t Shl true a (k n)
+
+abbrev pub is_right : ShiftKind → Bool
+is_right Shr = true
+is_right _ = false
+
+-- a shift by n places, where 0 < n
+abbrev pub shift_by : Table → ShiftKind → (wide : Bool) → (a : Value) → (n : ℕ) → Table × Value
+shift_by t s wide a n =
+    cond wide
+      (cond (eqb a.plus 0 && (is_op (node t a.node).op Shl64 && same_value (node t a.node).b (k n)))
+        (after_left t s (node t a.node).a a n)
+        (plain_shift t s true a (k n)))
+      (cond (eqb a.plus 0 && (is_right s && (eqb n 16 && is_op (node t a.node).op Swap32)))
+        (unary t Swap16 (node t a.node).a)
+        (plain_shift t s false a (k n)))
+
+abbrev pub shift : Table → ShiftKind → (wide : Bool) → (a by : Value) → Table × Value
+shift t s wide a by =
+    cond (is_const by)
+      (cond (eqb (by.plus % cond wide 64 32) 0) (cond wide (t, a) (zext32 t a))
+        (shift_by t s wide a (by.plus % cond wide 64 32)))
+      (plain_shift t s wide a by)
+
+-- how often 2 divides c, looking `tries` times
+abbrev pub zeros : (tries : ℕ) → ℕ → ℕ
+zeros zero c = 0
+zeros (suc n) c = cond (eqb (c % 2) 0) (suc (zeros n (c / 2))) 0
+
+abbrev pub is_power : ℕ → Bool
+is_power c = ltb (zeros 64 c) 64 && eqb c (2 ^ zeros 64 c)
+
+-- The quotient, or the remainder if `rest`.
+abbrev pub div_low : Table → (wide rest : Bool) → (a b : Value) → Table × Value
+div_low t wide rest a b =
+    cond (is_const b && is_power b.plus)
+      (cond rest (and64 t a (k (b.plus - 1))) (shift t Shr wide a (k (zeros 64 b.plus))))
+      (two t wide (div_op rest true) (div_op rest false) a b)
+
+abbrev pub div : Table → (wide rest : Bool) → (a b : Value) → Table × Value
+div t wide rest a b = div_low t wide rest a (cond wide b (low b))

@@ -1,0 +1,360 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a region check that was passed is good for: the row that the code found names the region that the specification
+-- finds, the bytes asked for lie in it, the distance leads to them, and a load or a store through it is the
+-- specification's step, with the entry contract as true as before.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Stores use renewed
+from Rattle.checker.specs.Lemmas.Writes use by-bool, loaded, stored
+from Rattle.checker.specs.Theorem use Alike, Map, Program, Row, Text, World, half, size, span, word
+from Rattle.vm.specs.Spec use addr, find, fits, le_bytes, load, put, reg, region, sext, store, width
+from Rattle.vm.types use AccessViolation, Faulted, Insn, Outcome, Region, Running, State
+from RattleLemmas.Memory use load_bytes, store_bytes
+from native.Bool use ltb
+from native.List use length, set
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the row that the code looks at: what it reads in the table of guesses, sign-extended, behind rdi
+abbrev pub row_of : Map → (ℕ → ℕ) → ℕ → ℕ
+row_of m bytes g = (m.block + sext 32 (half bytes (m.block + 124 + 4 * g))) % 2 ^ 64
+
+-- how far the address lies behind the start that the row names
+abbrev pub behind : (ℕ → ℕ) → (row a : ℕ) → ℕ
+behind bytes row a = (a + 2 ^ 64 - word bytes row) % 2 ^ 64
+
+-- What the code knows from then on: n bytes at a lie in one region, and `dist` leads from its guest to its host
+-- addresses.
+pub record Checked (place : ℕ → ℕ) (is_open : ℕ → Bool) (mem : List Region) (stores : Bool) (a n dist : ℕ) : Type 0
+  where
+  pub which : ℕ
+  pub is_there : which < length mem
+  pub low : (region mem which).start ≤ a
+  pub high : a + n ≤ (region mem which).start + size mem which
+  pub leads : (dist + (region mem which).start) % 2 ^ 64 ≡ place which
+  pub opened : stores ≡ true → ((region mem which).writable ≡ true) × (is_open which ≡ true)
+
+-- a part of the bytes
+pub part_of : {place : ℕ → ℕ} {is_open : ℕ → Bool} {mem : List Region} {stores : Bool} {a n dist : ℕ} (o s : ℕ)
+    → o + s ≤ n
+    → Checked place is_open mem stores a n dist
+    → Checked place is_open mem stores (a + o) s dist
+part_of o s inside c = record {
+  which = c.which;
+  is_there = c.is_there;
+  low = omega c.low;
+  high = omega (c.high, inside);
+  leads = c.leads;
+  opened = c.opened }
+
+-- what may be stored to may be loaded from
+pub also_loads : {place : ℕ → ℕ} {is_open : ℕ → Bool} {mem : List Region} {stores : Bool} {a n dist : ℕ}
+    → Checked place is_open mem stores a n dist
+    → Checked place is_open mem false a n dist
+also_loads c = record {
+  which = c.which;
+  is_there = c.is_there;
+  low = c.low;
+  high = c.high;
+  leads = c.leads;
+  opened = λ never. absurd (false≢true never) }
+
+-- Other bytes in the regions change nothing in it.
+pub checked_alike : {place : ℕ → ℕ} {is_open : ℕ → Bool} {old new : List Region} {stores : Bool} {a n dist : ℕ}
+    → Alike old new
+    → Checked place is_open old stores a n dist
+    → Checked place is_open new stores a n dist
+checked_alike {new} {dist} same c =
+    let it = same.1 c.which c.is_there in
+    record {
+      which = c.which;
+      is_there = omega (c.is_there, same.0);
+      low = omega (c.low, it.0);
+      high = omega (c.high, it.0, it.1);
+      leads = ap (λ s. (dist + s) % 2 ^ 64) it.0 ∙ c.leads;
+      opened = λ so. (it.2 ∙ (c.opened so).0, (c.opened so).1) }
+
+pub alike_self : (mem : List Region) → Alike mem mem
+alike_self mem = (refl, λ k k_in. (refl, refl, refl))
+
+pub alike_back : {old new : List Region} → Alike old new → Alike new old
+alike_back same = (sym same.0, λ k k_in.
+    let it = same.1 k (omega (k_in, same.0)) in
+    (sym it.0, sym it.1, sym it.2))
+
+pub alike_join : {first second third : List Region} → Alike first second → Alike second third → Alike first third
+alike_join one two = (two.0 ∙ one.0, λ k k_in.
+    let this = one.1 k k_in in
+    let next = two.1 k (omega (k_in, one.0)) in
+    (next.0 ∙ this.0, next.1 ∙ this.1, next.2 ∙ this.2))
+
+-- The rows lie in front of the state block, so the number in the table of guesses is negative, read as 32 bits.
+guess : (block h : ℕ)
+    → 55488 < block
+    → block < 2 ^ 47
+    → block - 55488 ≤ block + h - 2 ^ 32
+    → block + h - 2 ^ 32 + 64 ≤ block
+    → (block + sext 32 h) % 2 ^ 64 ≡ block + h - 2 ^ 32
+guess block h above small low high = by-bool (ltb h (2 ^ 31))
+    (λ less.
+      let is : h < 2 ^ 31 = grind_qf (less) in
+      absurd (omega (is, above, low)))
+    (λ more.
+      let is : 2 ^ 31 ≤ h = grind_qf (more) in
+      ap (λ b. (block + cond b h (h + (2 ^ 64 - 2 ^ 32))) % 2 ^ 64) more ∙ omega (is, above, small, low, high))
+
+whole : (block : ℕ) → block < 2 ^ 47 → (block + 0) % 2 ^ 64 ≡ block
+whole block small = omega small
+
+-- the address and the n bytes behind it lie between the ends of the region
+between : (start size skip named a n s limit : ℕ)
+    → named ≡ start + skip
+    → start + size ≤ 2 ^ 64
+    → limit ≤ suc size - s - skip
+    → (a + 2 ^ 64 - named) % 2 ^ 64 + (n - s) < limit
+    → 0 < s
+    → s ≤ n
+    → a < 2 ^ 64
+    → (start ≤ a) × (a + n ≤ start + size)
+between start size skip named a n s limit same ends small pass some enough low =
+    (omega (same, ends, small, pass, some, enough, low), omega (same, ends, small, pass, some, enough, low))
+
+onward : (dist start home a o : ℕ)
+    → (dist + start) % 2 ^ 64 ≡ home
+    → start ≤ a
+    → home + (a + o - start) < 2 ^ 47
+    → (dist + (a + o)) % 2 ^ 64 ≡ home + (a + o - start)
+onward dist start home a o leads low small = omega (leads, low, small)
+
+-- ## The check: r11 = address - start; r11 + (n - span) < limit; r11 = distance
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ}
+    (w : World p m text place mem bytes) (g a n i : ℕ) (g_in : g < 2 ^ 22) (a_small : a < 2 ^ 64) (i_in : i < 3)
+    (some : 0 < span i) (enough : span i ≤ n) where
+
+  low_block : m.block < 2 ^ 47
+  low_block = (w.block_open m.block omega omega).1
+
+  pub found : (row_of m bytes g ≡ m.block) ⊎ Row m place w.is_open mem bytes (row_of m bytes g)
+  found = elim (w.guesses g g_in) [
+    | inl none ↦ inl (ap (λ h. (m.block + sext 32 h) % 2 ^ 64) none ∙ whole m.block low_block)
+    | inr r ↦
+        inr (subst (λ row. Row m place w.is_open mem bytes row)
+          (sym (guess m.block (half bytes (m.block + 124 + 4 * g)) w.above low_block (omega (r.low)) (omega (r.high)))) r) ]
+
+  by_row : (stores : Bool) (row limit : ℕ) (r : Row m place w.is_open mem bytes row)
+      → limit ≤ suc (size mem r.which) - span i - r.skip
+      → (stores ≡ true → ((region mem r.which).writable ≡ true) × (w.is_open r.which ≡ true))
+      → behind bytes row a + (n - span i) < limit
+      → Checked place w.is_open mem stores a n (word bytes (row + 8))
+  by_row stores row limit r small opened pass =
+      let both =
+          between (region mem r.which).start (size mem r.which) r.skip (word bytes row) a n (span i) limit r.start
+            (w.ends r.which r.is_there) small pass some enough a_small in
+      record {
+        which = r.which;
+        is_there = r.is_there;
+        low = both.0;
+        high = both.1;
+        leads = r.moves;
+        opened = opened }
+
+  pub passed_load : behind bytes (row_of m bytes g) a + (n - span i) < word bytes (row_of m bytes g + 16 + 8 * i)
+      → Checked place w.is_open mem false a n (word bytes (row_of m bytes g + 8))
+  passed_load pass = elim found [
+    | inl first ↦
+        let none : word bytes (row_of m bytes g + 16 + 8 * i) ≡ 0 =
+            ap (λ row. word bytes (row + 16 + 8 * i)) first ∙ w.never i (omega i_in) in
+        absurd (omega (pass, none))
+    | inr r ↦
+        by_row false (row_of m bytes g) (word bytes (row_of m bytes g + 16 + 8 * i)) r (r.loads i i_in)
+          (λ not_so. absurd (false≢true not_so)) pass ]
+
+  pub passed_store : behind bytes (row_of m bytes g) a + (n - span i) < word bytes (row_of m bytes g + 40 + 8 * i)
+      → Checked place w.is_open mem true a n (word bytes (row_of m bytes g + 8))
+  passed_store pass = elim found [
+    | inl first ↦
+        let same : m.block + 40 + 8 * i ≡ m.block + 16 + 8 * (i + 3) = omega in
+        let none : word bytes (row_of m bytes g + 40 + 8 * i) ≡ 0 =
+            ap (λ row. word bytes (row + 40 + 8 * i)) first ∙ ap (λ at. word bytes at) same
+            ∙ w.never (i + 3) (omega i_in) in
+        absurd (omega (pass, none))
+    | inr r ↦
+        by-bool (w.is_open r.which && (region mem r.which).writable)
+          (λ so.
+            let limit = ap (λ b. cond b (suc (size mem r.which) - span i - r.skip) 0) so in
+            by_row true (row_of m bytes g) (word bytes (row_of m bytes g + 40 + 8 * i)) r
+              (omega (r.stores i i_in, limit)) (λ _. (grind (so), grind (so))) pass)
+          (λ not_so.
+            let limit = ap (λ b. cond b (suc (size mem r.which) - span i - r.skip) 0) not_so in
+            absurd (omega (r.stores i i_in, limit, pass))) ]
+
+-- ## The accesses that it covers
+
+-- `find` picks region j if it fits and none before it does
+pub find-at : (mem : List Region) (a n j : ℕ)
+    → j < length mem
+    → fits (region mem j) a n ≡ true
+    → ((i : ℕ) → i < j → fits (region mem i) a n ≡ false)
+    → find mem a n ≡ j
+find-at [] _ _ _ never _ _ = absurd (grind (never))
+find-at (r ∷ rs) a n zero _ hit _ = ap (λ b. cond b 0 (suc (find rs a n))) hit
+find-at (r ∷ rs) a n (suc j) less hit before =
+    let not_so = before 0 omega in
+    let rest = find-at rs a n j (grind (less)) hit (λ i is_i. before (suc i) (omega is_i)) in
+    ap (λ b. cond b 0 (suc (find rs a n))) not_so ∙ ap suc rest
+
+-- s bytes at a + o
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} {stores : Bool}
+    {a n dist : ℕ} (w : World p m text place mem bytes) (c : Checked place w.is_open mem stores a n dist) (o s : ℕ)
+    (inside : o + s ≤ n) (some : 0 < s) where
+
+  pub finds : find mem (a + o) s ≡ c.which
+  finds = find-at mem (a + o) s c.which c.is_there here before
+    where
+      here : fits (region mem c.which) (a + o) s ≡ true
+      here =
+          let low : (region mem c.which).start ≤ a + o = omega c.low in
+          let high : a + o + s ≤ (region mem c.which).start + size mem c.which = omega (c.high, inside) in
+          grind_qf (low, high)
+      before : (i : ℕ) → i < c.which → fits (region mem i) (a + o) s ≡ false
+      before i less = by-bool (fits (region mem i) (a + o) s)
+        (λ so.
+          let low : (region mem i).start ≤ a + o = grind_qf (so) in
+          let high : a + o + s ≤ (region mem i).start + size mem i = grind_qf (so) in
+          let same : i ≡ c.which =
+              w.single i c.which (a + o) (omega (less, c.is_there)) c.is_there low (omega (high, some)) (omega c.low)
+                (omega (c.high, inside, some)) in
+          absurd (omega (same, less)))
+        (λ not_so. not_so)
+
+  -- where the code goes
+  pub reaches : (dist + (a + o)) % 2 ^ 64 ≡ place c.which + (a + o - (region mem c.which).start)
+  reaches =
+      let is_in : a + o - (region mem c.which).start < size mem c.which = omega (c.low, c.high, inside, some) in
+      onward dist (region mem c.which).start (place c.which) a o c.leads c.low
+        (w.reads c.which (a + o - (region mem c.which).start) c.is_there is_in).1
+
+  -- the processor lets it read and write there
+  pub may_read : (j : ℕ) → j < s → (m.readable ((dist + (a + o)) % 2 ^ 64 + j) ≡ true) × ((dist + (a + o)) % 2 ^ 64 + j < 2 ^ 47)
+  may_read j j_in =
+      let at : (dist + (a + o)) % 2 ^ 64 + j ≡ place c.which + (a + o + j - (region mem c.which).start) =
+          omega (reaches, c.low) in
+      let it = w.reads c.which (a + o + j - (region mem c.which).start) c.is_there (omega (c.low, c.high, inside, j_in)) in
+      (ap (λ h. m.readable h) at ∙ it.0, omega (at, it.1))
+
+  pub may_write : stores ≡ true → (j : ℕ) → j < s → m.writable ((dist + (a + o)) % 2 ^ 64 + j) ≡ true
+  may_write so j j_in =
+      let at : (dist + (a + o)) % 2 ^ 64 + j ≡ place c.which + (a + o + j - (region mem c.which).start) =
+          omega (reaches, c.low) in
+      ap (λ h. m.writable h) at
+      ∙ w.writes c.which (a + o + j - (region mem c.which).start) c.is_there (omega (c.low, c.high, inside, j_in))
+          (c.opened so).1
+
+abbrev loading : Insn → State → (a n k : ℕ) → Outcome
+loading x t a n k =
+    cond (ltb k (length t.mem))
+      (Running (record t {
+        regs = set t.regs x.dst (le_bytes (region t.mem k).bytes (a - (region t.mem k).start) n);
+        pc = suc t.pc }))
+      (Faulted (AccessViolation false a n) t)
+
+-- A load: the register gets the bytes of the region that `find` picks.
+pub loads_bytes : {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {bytes : ℕ → ℕ} {stores : Bool} {a n dist : ℕ}
+    (x : Insn) (t : State) (w : World p m text place t.mem bytes) (c : Checked place w.is_open t.mem stores a n dist)
+    (o s : ℕ)
+    → o + s ≤ n
+    → 0 < s
+    → width x.opc ≡ s
+    → addr (reg t x.src) x.off ≡ a + o
+    → load x t
+      ≡ Running (record t {
+          regs = set t.regs x.dst (le_bytes (region t.mem c.which).bytes (a + o - (region t.mem c.which).start) s);
+          pc = suc t.pc })
+loads_bytes {a} x t w c o s inside some s_is at_is =
+    ap (λ at. loading x t at (width x.opc) (find t.mem at (width x.opc))) at_is
+    ∙ ap (λ z. loading x t (a + o) z (find t.mem (a + o) z)) s_is
+    ∙ ap (λ k. loading x t (a + o) s k) (finds w c o s inside some)
+    ∙ ap (λ b. cond b
+          (Running (record t {
+            regs = set t.regs x.dst
+              (le_bytes (region t.mem c.which).bytes (a + o - (region t.mem c.which).start) s);
+            pc = suc t.pc }))
+          (Faulted (AccessViolation false (a + o) s) t)) there
+  where
+    there : ltb c.which (length t.mem) ≡ true
+    there = let is = c.is_there in grind_qf (is)
+
+-- They are what the processor reads.
+pub same_load : {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {bytes : ℕ → ℕ} {stores : Bool} {a n dist : ℕ}
+    (x : Insn) (t : State) (w : World p m text place t.mem bytes) (c : Checked place w.is_open t.mem stores a n dist)
+    (o s : ℕ)
+    → o + s ≤ n
+    → 0 < s
+    → width x.opc ≡ s
+    → addr (reg t x.src) x.off ≡ a + o
+    → load x t
+      ≡ Running (record t {
+          regs = set t.regs x.dst (load_bytes bytes s ((dist + (a + o)) % 2 ^ 64));
+          pc = suc t.pc })
+same_load {bytes} {a} {dist} x t w c o s inside some s_is at_is =
+    loads_bytes x t w c o s inside some s_is at_is
+    ∙ ap (λ v. Running (record t { regs = set t.regs x.dst v; pc = suc t.pc })) (sym same)
+  where
+    same : load_bytes bytes s ((dist + (a + o)) % 2 ^ 64)
+        ≡ le_bytes (region t.mem c.which).bytes (a + o - (region t.mem c.which).start) s
+    same =
+        loaded c.which s (a + o - (region t.mem c.which).start) ((dist + (a + o)) % 2 ^ 64) w c.is_there
+          (omega (c.low, c.high, inside)) (reaches w c o s inside some)
+
+abbrev storing : Insn → ℕ → State → (a n k : ℕ) → Outcome
+storing x v t a n k =
+    cond (ltb k (length t.mem) && (region t.mem k).writable)
+      (Running (record t {
+        mem = renewed t.mem k (put (region t.mem k).bytes (a - (region t.mem k).start) n v);
+        pc = suc t.pc }))
+      (Faulted (AccessViolation true a n) t)
+
+-- A store: the regions of the new state lie where the processor has written.
+pub same_store : {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {bytes : ℕ → ℕ} {a n dist : ℕ}
+    (x : Insn) (v : ℕ) (t : State) (w : World p m text place t.mem bytes)
+    (c : Checked place w.is_open t.mem true a n dist) (o s : ℕ)
+    → o + s ≤ n
+    → 0 < s
+    → width x.opc ≡ s
+    → addr (reg t x.dst) x.off ≡ a + o
+    → (new : List Region)
+      × (store x v t ≡ Running (record t { mem = new; pc = suc t.pc }))
+      × (after : World p m text place new (store_bytes bytes s ((dist + (a + o)) % 2 ^ 64) v))
+      × (after.is_open ≡ w.is_open)
+      × Alike t.mem new
+same_store {p} {m} {text} {place} {bytes} {a} {dist} x v t w c o s inside some s_is at_is = (
+  renewed t.mem c.which (put (region t.mem c.which).bytes (a + o - (region t.mem c.which).start) s v),
+  ap (λ at. storing x v t at (width x.opc) (find t.mem at (width x.opc))) at_is
+  ∙ ap (λ z. storing x v t (a + o) z (find t.mem (a + o) z)) s_is
+  ∙ ap (λ k. storing x v t (a + o) s k) (finds w c o s inside some)
+  ∙ ap (λ b. cond b
+        (Running (record t {
+          mem = renewed t.mem c.which
+            (put (region t.mem c.which).bytes (a + o - (region t.mem c.which).start) s v);
+          pc = suc t.pc }))
+        (Faulted (AccessViolation true (a + o) s) t)) allowed,
+  done.0, done.1, done.2)
+  where
+    k : ℕ
+    k = c.which
+    from : ℕ
+    from = a + o - (region t.mem k).start
+    done : (after : World p m text place (renewed t.mem k (put (region t.mem k).bytes from s v))
+          (store_bytes bytes s ((dist + (a + o)) % 2 ^ 64) v))
+        × (after.is_open ≡ w.is_open)
+        × Alike t.mem (renewed t.mem k (put (region t.mem k).bytes from s v))
+    done =
+        stored k from s v ((dist + (a + o)) % 2 ^ 64) w c.is_there (c.opened refl).0 (omega (c.low, c.high, inside))
+          (reaches w c o s inside some)
+    allowed : (ltb c.which (length t.mem) && (region t.mem c.which).writable) ≡ true
+    allowed = let is = c.is_there in let opened = (c.opened refl).0 in grind_qf (is, opened)

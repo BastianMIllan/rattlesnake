@@ -1,0 +1,315 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Several instructions of the program in a row: `walk_right` for a run up to any place, `run_right` and `sync_right`
+-- for the two that the checker uses, `walk_ends` for where a run stops, `agrees_is` for the test on the registers,
+-- and `go_on` for the way back to the whole run of the specification.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Claims use GuestRan
+from Rattle.checker.specs.Guest use behind, step
+from Rattle.checker.specs.GuestRuns use Reads, Spends, Walked, Walks, agrees, go, run, sync, walk
+from Rattle.checker.specs.Lemmas.Guest use guest_right, took
+from Rattle.checker.specs.Lemmas.GuestAlu use grows_twice, same_twice
+from Rattle.checker.specs.Lemmas.GuestSteps use is_spent
+from Rattle.checker.specs.Lemmas.Sides use divisor_in_later, follows_later, guest_in_later, nonzero_later
+from Rattle.checker.specs.Lemmas.Terms use both, chosen, same_value_is
+from Rattle.checker.specs.Promises use Promises
+from Rattle.checker.specs.Sides use Agree, AllBytes, DivisorIn, GuestIn, guest_reg, home, host_reg
+from Rattle.checker.specs.Terms use host_frame, k, same_value
+from Rattle.checker.specs.Worth use Far, Good
+from Rattle.checker.types use Divisor, GuestSide, HostSide, Table
+from Rattle.vm.specs.Spec use decode, fetch, run_for
+use Rattle.vm.specs.Spec as Spec
+from Rattle.vm.types use
+    ExceededMaxInstructions, Exited, Faulted, Func, Kind, Lddw, Outcome, Region, Running, State
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, of_all_below
+from native.List use get_or-set-ne
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append-nil
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Two parts
+
+-- nothing was run
+pub rests : {far : Far} {Mem : List Region → Type 0} (fresh : ℕ) (v3 : Bool) (prog : List ℕ) (d : Divisor)
+    (table : Table) (g : GuestSide) (worth : ℕ → ℕ)
+    → GuestIn table g
+    → Good far fresh table.nodes worth
+    → Walked far Mem fresh v3 prog d table g worth (table, g)
+rests fresh v3 prog d table g worth ins good = record {
+  count = 0;
+  ran_is = omega;
+  frame_is = refl;
+  grows = ([], sym (append-nil table.nodes));
+  new = worth;
+  good = good;
+  same = λ _ _. refl;
+  is_in = ins;
+  steps = λ text funcs sys budget early s _ _ follows _.
+    (s, refl, follows, record { mem = refl; frames = refl; log = refl });
+  spent = λ text funcs sys budget early s _ _ _ left short. absurd (omega (left, short)) }
+
+-- A run whose first step goes on and whose rest spends the units.
+pub spends_later : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (s : State)
+    → s.used ≤ budget
+    → (leb budget s.used ≡ false
+        → (t : State)
+          × (Spec.step v3 prog text funcs sys budget s ≡ Running t)
+          × (t.used ≡ suc s.used)
+          × Spends v3 prog text funcs sys budget t)
+    → Spends v3 prog text funcs sys budget s
+spends_later v3 prog text funcs sys budget s left rest zero enough = absurd (omega (left, enough))
+spends_later v3 prog text funcs sys budget s left rest (suc n) enough = by (leb budget s.used) refl
+  where
+    by : (b : Bool)
+        → leb budget s.used ≡ b
+        → (u : State)
+          × (run_for v3 prog text funcs sys budget (suc n) s ≡ Faulted ExceededMaxInstructions u)
+    by true out = (s, rw (is_spent v3 prog text funcs sys budget s out) refl)
+    by false room =
+        let one = rest room in
+        let then = one.3 n (omega (enough, one.2)) in
+        (then.0, rw one.1 then.1)
+
+-- one instruction and what comes behind it
+pub goes_first : {far : Far} {Mem : List Region → Type 0} (fresh : ℕ) (v3 : Bool) (prog : List ℕ) (d : Divisor)
+    (table more : Table) (g u : GuestSide) (worth : ℕ → ℕ) (r : Table × GuestSide)
+    → DivisorIn d table
+    → u.ran ≡ suc g.ran
+    → guest_reg u 10 ≡ guest_reg g 10
+    → (one : GuestRan far Mem fresh v3 prog d table more g u worth)
+    → Walked far Mem fresh v3 prog d more u one.new r
+    → Walked far Mem fresh v3 prog d table g worth r
+goes_first {Mem = Mem} fresh v3 prog d table more g u worth r d_in ran_is frame_is one rest = record {
+  count = suc rest.count;
+  ran_is = omega (ran_is, rest.ran_is);
+  frame_is = rest.frame_is ∙ frame_is;
+  grows = grows_twice table more r.0 one.grows rest.grows;
+  new = rest.new;
+  good = rest.good;
+  same = same_twice table more worth one.new rest.new one.grows one.same rest.same;
+  is_in = rest.is_in;
+  steps = λ text funcs sys budget early s known nonzero follows room.
+    let first =
+        one.steps text funcs sys budget early s known nonzero follows
+          ((leb-eq-false_iff budget s.used).1 (omega room)) in
+    let then =
+        rest.steps text funcs sys budget early first.after (subst Mem (sym first.kept.mem) known)
+          (nonzero_later table worth one.new d one.same d_in nonzero) first.follows
+          (omega (first.follows.used, follows.used, ran_is, room)) in
+    (then.0, rw first.runs then.1, then.2, record {
+      mem = then.3.mem ∙ first.kept.mem;
+      frames = then.3.frames ∙ first.kept.frames;
+      log = then.3.log ∙ first.kept.log });
+  spent = λ text funcs sys budget early s known nonzero follows left short.
+    spends_later v3 prog text funcs sys budget s left λ room.
+      let first = one.steps text funcs sys budget early s known nonzero follows room in
+      let used_is : first.after.used ≡ suc s.used = omega (first.follows.used, follows.used, ran_is) in
+      (first.after, first.runs, used_is,
+        rest.spent text funcs sys budget early first.after (subst Mem (sym first.kept.mem) known)
+          (nonzero_later table worth one.new d one.same d_in nonzero) first.follows
+          (omega (used_is, (leb-eq-false_iff budget s.used).0 room)) (omega (used_is, short))) }
+
+-- a second try, with what the first one has added to the table
+pub once_more : {far : Far} {Mem : List Region → Type 0} (fresh : ℕ) (v3 : Bool) (prog : List ℕ) (d : Divisor)
+    (table : Table) (g : GuestSide) (worth : ℕ → ℕ) (r q : Table × GuestSide)
+    → GuestIn table g
+    → DivisorIn d table
+    → (first : Walked far Mem fresh v3 prog d table g worth r)
+    → Walked far Mem fresh v3 prog d r.0 g first.new q
+    → Walked far Mem fresh v3 prog d table g worth q
+once_more fresh v3 prog d table g worth r q ins d_in first again = record {
+  count = again.count;
+  ran_is = again.ran_is;
+  frame_is = again.frame_is;
+  grows = grows_twice table r.0 q.0 first.grows again.grows;
+  new = again.new;
+  good = again.good;
+  same = same_twice table r.0 worth first.new again.new first.grows first.same again.same;
+  is_in = again.is_in;
+  steps = λ text funcs sys budget early s known nonzero follows.
+    again.steps text funcs sys budget early s known (nonzero_later table worth first.new d first.same d_in nonzero)
+      (follows_later early table g worth first.new s first.same ins follows);
+  spent = λ text funcs sys budget early s known nonzero follows.
+    again.spent text funcs sys budget early s known (nonzero_later table worth first.new d first.same d_in nonzero)
+      (follows_later early table g worth first.new s first.same ins follows) }
+
+-- ## The checker's runs
+
+-- An instruction costs one unit, the program goes on behind it, and r10 is not written.
+pub moves : (start : ℕ) (constants : List ℕ) (v3 : Bool) (prog : List ℕ) (d : Divisor) (table : Table) (g : GuestSide)
+    (r : Table × GuestSide)
+    → step start constants v3 prog d table g ≡ some r
+    → (r.1.ran ≡ suc g.ran) × (g.pc < r.1.pc) × (guest_reg r.1 10 ≡ guest_reg g 10)
+moves start constants v3 prog d table g r is =
+    let it = took start constants v3 prog d table g r is in
+    subst (λ r. (r.1.ran ≡ suc g.ran) × (g.pc < r.1.pc) × (guest_reg r.1 10 ≡ guest_reg g 10)) it.5
+      (refl, on (decode v3 (fetch prog g.pc).opc),
+        get_or-set-ne g.regs (fetch prog g.pc).dst 10 it.3.1 (k 0) λ same. omega (same, it.1))
+  where
+    on : (kind : Kind) → g.pc < behind kind g.pc
+    on Lddw = omega
+    on _ = omega
+
+one_more : (far : Far) → Promises far → (start : ℕ) (constants : List ℕ) (v3 : Bool) (prog : List ℕ) (d : Divisor)
+    (fresh : ℕ) (does : Table → GuestSide → Table × GuestSide)
+    → AllBytes prog
+    → Walks far (Reads start constants) fresh v3 prog d does
+    → (table : Table) (g : GuestSide) (worth : ℕ → ℕ)
+    → GuestIn table g
+    → DivisorIn d table
+    → Good far fresh table.nodes worth
+    → (here : Bool) (o : Option (Table × GuestSide))
+    → step start constants v3 prog d table g ≡ o
+    → Walked far (Reads start constants) fresh v3 prog d table g worth
+        (cond here (table, g) (elim o [ some r ↦ does r.0 r.1 | none ↦ (table, g) ]))
+one_more far p start constants v3 prog d fresh does bytes rest table g worth ins d_in good true o is =
+    rests fresh v3 prog d table g worth ins good
+one_more far p start constants v3 prog d fresh does bytes rest table g worth ins d_in good false none is =
+    rests fresh v3 prog d table g worth ins good
+one_more far p start constants v3 prog d fresh does bytes rest table g worth ins d_in good false (some r) is =
+    let one = guest_right far p start constants v3 prog d table g r bytes ins is fresh worth good in
+    let moved = moves start constants v3 prog d table g r is in
+    goes_first fresh v3 prog d table r.0 g r.1 worth (does r.0 r.1) d_in moved.0 moved.2 one
+      (rest r.0 r.1 one.new one.is_in (divisor_in_later table r.0 d one.grows d_in) one.good)
+
+pub walk_right : (far : Far) → Promises far → (stop : GuestSide → Bool) (tries start : ℕ) (constants : List ℕ)
+    (v3 : Bool) (prog : List ℕ) (d : Divisor) (end fresh : ℕ)
+    → AllBytes prog
+    → Walks far (Reads start constants) fresh v3 prog d (walk stop tries start constants v3 prog d end)
+walk_right far p stop zero start constants v3 prog d end fresh bytes =
+    λ table g worth ins _ good. rests fresh v3 prog d table g worth ins good
+walk_right far p stop (suc n) start constants v3 prog d end fresh bytes = λ table g worth ins d_in good.
+    one_more far p start constants v3 prog d fresh (walk stop n start constants v3 prog d end) bytes
+      (walk_right far p stop n start constants v3 prog d end fresh bytes) table g worth ins d_in good
+      (stop g || leb end g.pc) (step start constants v3 prog d table g) refl
+
+pub run_right : (far : Far) → Promises far → (start : ℕ) (constants : List ℕ) (v3 : Bool) (prog : List ℕ)
+    (d : Divisor) (end fresh : ℕ)
+    → AllBytes prog
+    → Walks far (Reads start constants) fresh v3 prog d (run start constants v3 prog d end)
+run_right far p start constants v3 prog d end fresh bytes table g worth ins d_in good =
+    walk_right far p (λ _. false) (end - g.pc) start constants v3 prog d end fresh bytes table g worth ins d_in good
+
+pub sync_right : (far : Far) → Promises far → (stop : GuestSide → Bool) (start : ℕ) (constants : List ℕ) (v3 : Bool)
+    (prog : List ℕ) (d : Divisor) (end fresh : ℕ) (table : Table) (g : GuestSide) (worth : ℕ → ℕ)
+    (r : Table × GuestSide)
+    → AllBytes prog
+    → GuestIn table g
+    → DivisorIn d table
+    → Good far fresh table.nodes worth
+    → sync stop start constants v3 prog d end table g ≡ some r
+    → (stop r.1 ≡ true) × Walked far (Reads start constants) fresh v3 prog d table g worth r
+sync_right far p stop start constants v3 prog d end fresh table g worth r bytes ins d_in good is =
+    by (stop one.1) refl is
+  where
+    one : Table × GuestSide
+    one = run start constants v3 prog d end table g
+    two : Table × GuestSide
+    two = walk stop (end - g.pc) start constants v3 prog d end one.0 g
+    first : Walked far (Reads start constants) fresh v3 prog d table g worth one
+    first = run_right far p start constants v3 prog d end fresh bytes table g worth ins d_in good
+    again : Walked far (Reads start constants) fresh v3 prog d one.0 g first.new two
+    again =
+        walk_right far p stop (end - g.pc) start constants v3 prog d end fresh bytes one.0 g first.new
+          (guest_in_later table one.0 g first.grows ins) (divisor_in_later table one.0 d first.grows d_in) first.good
+    Right : Table × GuestSide → Type 0
+    Right r = (stop r.1 ≡ true) × Walked far (Reads start constants) fresh v3 prog d table g worth r
+    by : (b : Bool) → stop one.1 ≡ b → cond b (some one) (cond (stop two.1) (some two) none) ≡ some r → Right r
+    by true there given = subst Right (some_inj.0 given) (there, first)
+    by false _ given =
+        let it = chosen (stop two.1) two r given in
+        subst Right it.1 (it.0, once_more fresh v3 prog d table g worth one two ins d_in first again)
+
+-- ## Where a run stops
+
+abbrev pub Stops : (stop : GuestSide → Bool) → (start : ℕ) → (constants : List ℕ)
+    → (v3 : Bool) → (prog : List ℕ) → Divisor → (end : ℕ) → Table × GuestSide → Type 0
+Stops stop start constants v3 prog d end r =
+    (stop r.1 ≡ true) ⊎ (end ≤ r.1.pc) ⊎ (step start constants v3 prog d r.0 r.1 ≡ none)
+
+ends_one : (stop : GuestSide → Bool) (start : ℕ) (constants : List ℕ) (v3 : Bool) (prog : List ℕ) (d : Divisor)
+    (end : ℕ) (does : Table → GuestSide → Table × GuestSide) (n : ℕ)
+    → ((table : Table) (g : GuestSide)
+        → end ≤ g.pc + n
+        → Stops stop start constants v3 prog d end (does table g))
+    → (table : Table) (g : GuestSide)
+    → end ≤ g.pc + suc n
+    → (here there : Bool) (o : Option (Table × GuestSide))
+    → stop g ≡ here
+    → leb end g.pc ≡ there
+    → step start constants v3 prog d table g ≡ o
+    → Stops stop start constants v3 prog d end
+        (cond (here || there) (table, g) (elim o [ some r ↦ does r.0 r.1 | none ↦ (table, g) ]))
+ends_one stop start constants v3 prog d end does n rest table g enough true there o here_is there_is is = inl here_is
+ends_one stop start constants v3 prog d end does n rest table g enough false true o here_is there_is is =
+    inr (inl ((leb-eq-true_iff end g.pc).0 there_is))
+ends_one stop start constants v3 prog d end does n rest table g enough false false none here_is there_is is =
+    inr (inr is)
+ends_one stop start constants v3 prog d end does n rest table g enough false false (some r) here_is there_is is =
+    rest r.0 r.1 (omega (enough, (moves start constants v3 prog d table g r is).1))
+
+-- `tries` is never what ends it.
+pub walk_ends : (stop : GuestSide → Bool) (tries start : ℕ) (constants : List ℕ) (v3 : Bool) (prog : List ℕ)
+    (d : Divisor) (end : ℕ) (table : Table) (g : GuestSide)
+    → end ≤ g.pc + tries
+    → Stops stop start constants v3 prog d end (walk stop tries start constants v3 prog d end table g)
+walk_ends stop zero start constants v3 prog d end table g enough = inr (inl (omega enough))
+walk_ends stop (suc n) start constants v3 prog d end table g enough =
+    ends_one stop start constants v3 prog d end (walk stop n start constants v3 prog d end)
+      n (walk_ends stop n start constants v3 prog d end) table g enough (stop g) (leb end g.pc)
+      (step start constants v3 prog d table g) refl refl refl
+
+-- ## The test on the registers
+
+pub agrees_is : (h : HostSide) (g : GuestSide)
+    → agrees h g ≡ true
+    → (h.pushes ≡ 0) × (host_reg h 15 ≡ host_frame) × Agree h g
+agrees_is h g is =
+    let one = both (eqb h.pushes 0) _ is in
+    let two = both (same_value (host_reg h 15) host_frame) _ one.1 in
+    ((eqb-eq-true_iff h.pushes 0).0 one.0, same_value_is (host_reg h 15) host_frame two.0,
+      λ r r_is.
+        same_value_is (host_reg h (home r)) (guest_reg g r)
+          (of_all_below 10 (λ r. same_value (host_reg h (home r)) (guest_reg g r)) two.1 r r_is))
+
+-- ## The whole run of the specification
+
+abbrev pub Goes : (v3 : Bool) → (prog : List ℕ) → (text : ℕ) → List Func → (sys : List ℕ) → (budget k more : ℕ)
+    → (s t : State) → Type 0
+Goes v3 prog text funcs sys budget k more s t =
+    (go v3 prog text funcs sys budget (more + k) s ≡ go v3 prog text funcs sys budget more t)
+    × (run_for v3 prog text funcs sys budget (more + k) s ≡ run_for v3 prog text funcs sys budget more t)
+
+one_on : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget k more : ℕ) (s t : State)
+    (o : Outcome)
+    → Spec.step v3 prog text funcs sys budget s ≡ o
+    → ((u : State) → go v3 prog text funcs sys budget k u ≡ Running t → Goes v3 prog text funcs sys budget k more u t)
+    → elim o [
+          Running u ↦ go v3 prog text funcs sys budget k u
+        | Exited r u ↦ Exited r u
+        | Faulted f u ↦ Faulted f u ]
+      ≡ Running t
+    → Goes v3 prog text funcs sys budget (suc k) more s t
+one_on v3 prog text funcs sys budget k more s t (Running u) is rest given =
+    let it = rest u given in
+    let count : more + suc k ≡ suc (more + k) = omega in
+    (rw count (rw is it.0), rw count (rw is it.1))
+one_on v3 prog text funcs sys budget k more s t (Exited _ _) is rest given = absurd (grind given)
+one_on v3 prog text funcs sys budget k more s t (Faulted _ _) is rest given = absurd (grind given)
+
+-- k instructions that end in t may be left out in front of `more` others.
+pub go_on : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget k more : ℕ) (s t : State)
+    → go v3 prog text funcs sys budget k s ≡ Running t
+    → Goes v3 prog text funcs sys budget k more s t
+go_on v3 prog text funcs sys budget zero more s t is =
+    let same : s ≡ t = grind is in
+    let count : more + 0 ≡ more = omega in
+    (rw count (ap (go v3 prog text funcs sys budget more) same),
+      rw count (ap (run_for v3 prog text funcs sys budget more) same))
+go_on v3 prog text funcs sys budget (suc k) more s t is =
+    one_on v3 prog text funcs sys budget k more s t (Spec.step v3 prog text funcs sys budget s) refl
+      (λ u. go_on v3 prog text funcs sys budget k more u t) is

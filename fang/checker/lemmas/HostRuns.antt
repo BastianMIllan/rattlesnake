@@ -1,0 +1,396 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the processor does with the forms of the machine code that use registers only, as numbers. A form writes one
+-- register (a division writes two) or sets the flags only, and nothing else changes.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Host use byte_mask, test_mask
+from Rattle.checker.specs.Insts use arith, op, real, reg, scale, shift_by, shift_kind, word_of
+from Rattle.checker.specs.Lemmas.HostNumbers use
+    Small, alu_is, arith_op, div_is, is_small, mul_is, neg_is, rorx_is, sext_fits, sext_low, shift_by_is, shift_is,
+    sign_is, signed_is, signed_low_is, swap_is
+from Rattle.checker.specs.Numbers use calc, cut, div_op, pick, shift_op, swap_op
+from Rattle.checker.types use
+    Add, Alu, AluImm, AluTo, And, And64, Arith, Cmp, Const, Div, Eight, Four, Imul, ImulImm, InReg, Inst, Lea, Mem, Mov,
+    Movsxd, Movzx, Mul32, Mul64, Neg, Neg32, Neg64, One, Or, Rorx, Sext32, Shift, ShiftKind, Shl, Shr, Sar, Shx, Size,
+    Sub, Swap, Test, TestImm, Two, Xor
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.vm.specs.Spec use sext
+from Rattle.x64.specs.Bitwise use shift_flags, three_flags
+from Rattle.x64.specs.Exec use exec
+use Rattle.x64.specs.Flags as F
+from Rattle.x64.specs.Meaning use alu, alu_writes, meaning
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.specs.Values use alu_flags, alu_val, carry, imul_flags, undefined
+from Rattle.x64.specs.Wide use low_half
+from Rattle.x64_theory.specs.Lemmas.Alu use
+    alu_flags_is, by_number, logic_flags_is, logical, taken, test_flags
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use gives, perform, to_gpr, write_back
+from RattleLemmas.Processor use at, set_flags, set_gpr, set_high
+from RattleLemmas.Tests use differ
+from RattleLemmas.Widths use Width, bits, of_ℤ, w16, w32, w64, w8
+from RattleLemmas.Words use low_part, sign_bit, wrapping_sub
+from X86.Syntax.General use Sign
+from native.Bits use bit_and-le_right, bit_and-mod-two-pow, bit_and-two-pow-sub-one, two-pow-pos
+from native.Bool use eqb, leb, ltb, ltb-eq-false_iff
+from native.Nat use lt_of_le_of_lt, mod-eq_of_lt, mod-mod
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- one step of i, whose text ends at `next`: register d gets v, and the flags are f
+abbrev pub Writes : (i : Inst) (next : ℕ) (c : Core) (d v : ℕ) (f : F.Flags) → Type 0
+Writes i next c d v f = exec (real i) next c ≡ some (at next (set_gpr (set_flags c f) d v))
+
+-- the same for a step that writes no register
+abbrev pub Sets : (i : Inst) (next : ℕ) (c : Core) (f : F.Flags) → Type 0
+Sets i next c f = exec (real i) next c ≡ some (at next (set_flags c f))
+
+puts : (next : ℕ) (c : Core) (d : ℕ) (f : F.Flags) {v w : ℕ}
+    → v ≡ w
+    → some (at next (set_gpr (set_flags c f) d v)) ≡ some (at next (set_gpr (set_flags c f) d w))
+puts next c d f = ap (λ v. some (at next (set_gpr (set_flags c f) d v)))
+
+-- ## Moves
+
+pub mov_runs : (wide : Bool) (d s next : ℕ) (c : Core)
+    → Writes (Mov wide d (InReg s)) next c d (cut wide (c.gpr s)) c.flags
+unfolding exec meaning perform
+mov_runs true d s next c = refl
+mov_runs false d s next c = refl
+
+pub const_runs : (d v next : ℕ) (c : Core) → Writes (Const d v) next c d (v % 2 ^ 64) c.flags
+unfolding exec meaning perform
+const_runs d v next c = refl
+
+pub movzx_runs : (from : X.Narrow) (d s next : ℕ) (c : Core)
+    → Writes (Movzx from d (InReg s)) next c d (calc And64 (c.gpr s) (byte_mask from)) c.flags
+unfolding exec meaning perform
+movzx_runs X.Narrow.N8 d s next c = puts next c d c.flags (sym (bit_and-two-pow-sub-one 8 (c.gpr s)))
+movzx_runs X.Narrow.N16 d s next c = puts next c d c.flags (sym (bit_and-two-pow-sub-one 16 (c.gpr s)))
+
+pub movsxd_runs : (d s next : ℕ) (c : Core)
+    → Writes (Movsxd d (InReg s)) next c d (calc Sext32 (c.gpr s) 0) c.flags
+unfolding exec meaning perform
+movsxd_runs d s next c = puts next c d c.flags (sign_is (c.gpr s))
+
+pub lea_runs : (d : ℕ) (m : Mem) (next : ℕ) (c : Core)
+    → eqb m.index 16 ≡ true
+    → m.disp < 2 ^ 32
+    → Writes (Lea d m) next c d ((c.gpr m.base + sext 32 m.disp) % 2 ^ 64) c.flags
+unfolding exec meaning perform
+lea_runs d m next c no_index small =
+    ap (λ b. exec (op (X.Op.Lea X.Size.S64 (reg d) (
+          cond b (X.Mem.Base (reg m.base) (signed 32 m.disp))
+            (X.Mem.Indexed (reg m.base) (reg m.index) (scale m.scale) (signed 32 m.disp))))) next c) no_index
+    ∙ puts next c d c.flags (ap (λ v. (c.gpr m.base + v) % 2 ^ 64) (signed_is m.disp small))
+
+-- ## Operations of the ALU
+
+-- the flags of an operation on the low halves or on whole words
+abbrev pub sums : Arith → (wide : Bool) → (a b : ℕ) → F.Flags
+sums it wide a b = alu_flags (arith it) 0 (word_of wide) (low_part (word_of wide) a) (low_part (word_of wide) b)
+
+abbrev finish : (next : ℕ) → Core → Option Core → Option State
+finish next c o = o >>= λ e. some (at next (set_high e c.high))
+
+one_written : (it : Arith) (wide : Bool) (d a b : ℕ) (c : Core)
+    → it ≢ Cmp
+    → write_back c (alu_writes (arith it) (to_gpr d)) (alu (arith it) (word_of wide) a b c.flags)
+      ≡ some (set_gpr (set_flags c (sums it wide a b)) d (
+          alu_val (arith it) 0 (word_of wide) (low_part (word_of wide) a) (low_part (word_of wide) b)))
+one_written Add true d a b c other = refl
+one_written Add false d a b c other = refl
+one_written Or true d a b c other = refl
+one_written Or false d a b c other = refl
+one_written And true d a b c other = refl
+one_written And false d a b c other = refl
+one_written Sub true d a b c other = refl
+one_written Sub false d a b c other = refl
+one_written Xor true d a b c other = refl
+one_written Xor false d a b c other = refl
+one_written Cmp wide d a b c other = absurd (other refl)
+
+alu_done : (it : Arith) (wide : Bool) (d a b next : ℕ) (c : Core)
+    → it ≢ Cmp
+    → Small wide a
+    → Small wide b
+    → finish next c (write_back c (alu_writes (arith it) (to_gpr d)) (alu (arith it) (word_of wide) a b c.flags))
+      ≡ some (at next (set_gpr (set_flags c (sums it wide a b)) d (calc (arith_op it wide) a b)))
+alu_done it wide d a b next c other a_fits b_fits =
+    ap (finish next c) (one_written it wide d a b c other)
+    ∙ puts next c d (sums it wide a b) (alu_is it wide a b a_fits b_fits)
+
+pub alu_runs : (it : Arith) (wide : Bool) (d s next : ℕ) (c : Core)
+    → it ≢ Cmp
+    → Small wide (c.gpr d)
+    → Small wide (c.gpr s)
+    → Writes (Alu it wide d (InReg s)) next c d (calc (arith_op it wide) (c.gpr d) (c.gpr s))
+        (sums it wide (c.gpr d) (c.gpr s))
+unfolding exec meaning perform
+alu_runs it true d s next c = alu_done it true d (c.gpr d) (c.gpr s) next c
+alu_runs it false d s next c = alu_done it false d (c.gpr d) (c.gpr s) next c
+
+pub alu_to_runs : (it : Arith) (wide : Bool) (d s next : ℕ) (c : Core)
+    → it ≢ Cmp
+    → Small wide (c.gpr d)
+    → Small wide (c.gpr s)
+    → Writes (AluTo it wide (InReg d) s) next c d (calc (arith_op it wide) (c.gpr d) (c.gpr s))
+        (sums it wide (c.gpr d) (c.gpr s))
+unfolding exec meaning perform
+alu_to_runs it true d s next c = alu_done it true d (c.gpr d) (c.gpr s) next c
+alu_to_runs it false d s next c = alu_done it false d (c.gpr d) (c.gpr s) next c
+
+constant_is : (v : ℕ) → v < 2 ^ 32 → of_ℤ w64 (signed 32 v) % 2 ^ 64 ≡ sext 32 v
+constant_is v small = ap (λ n. n % 2 ^ 64) (signed_is v small) ∙ mod-eq_of_lt (sext_fits v small)
+
+low_constant_is : (v : ℕ) → v < 2 ^ 32 → v % 2 ^ 32 ≡ sext 32 v % 2 ^ 32
+low_constant_is v small = mod-eq_of_lt small ∙ sym (sext_low v small)
+
+pub alu_imm_runs : (it : Arith) (wide : Bool) (d v next : ℕ) (c : Core)
+    → it ≢ Cmp
+    → v < 2 ^ 32
+    → Small wide (c.gpr d)
+    → Writes (AluImm it wide (InReg d) v) next c d (calc (arith_op it wide) (c.gpr d) (sext 32 v))
+        (sums it wide (c.gpr d) (sext 32 v))
+unfolding exec meaning perform
+alu_imm_runs it true d v next c other small a_fits =
+    ap (λ b. finish next c (write_back c (alu_writes (arith it) (to_gpr d)) (alu (arith it) w64 (c.gpr d) b c.flags)))
+      (constant_is v small)
+    ∙ alu_done it true d (c.gpr d) (sext 32 v) next c other a_fits (sext_fits v small)
+alu_imm_runs it false d v next c other small a_fits =
+    ap (λ b. finish next c (write_back c (alu_writes (arith it) (to_gpr d)) (
+          carry (arith it) c.flags >>= λ z.
+            gives (alu_val (arith it) z w32 (c.gpr d % 2 ^ 32) b) (alu_flags (arith it) z w32 (c.gpr d % 2 ^ 32) b))))
+      (low_constant_is v small)
+    ∙ alu_done it false d (c.gpr d) (sext 32 v) next c other a_fits (is_small false (sext 32 v) (sext_fits v small))
+
+-- ## Compares and tests
+
+pub cmp_runs : (wide : Bool) (d s next : ℕ) (c : Core)
+    → Sets (Alu Cmp wide d (InReg s)) next c (sums Cmp wide (c.gpr d) (c.gpr s))
+unfolding exec meaning perform
+cmp_runs true d s next c = refl
+cmp_runs false d s next c = refl
+
+pub cmp_to_runs : (wide : Bool) (d s next : ℕ) (c : Core)
+    → Sets (AluTo Cmp wide (InReg d) s) next c (sums Cmp wide (c.gpr d) (c.gpr s))
+unfolding exec meaning perform
+cmp_to_runs true d s next c = refl
+cmp_to_runs false d s next c = refl
+
+pub cmp_imm_runs : (wide : Bool) (d v next : ℕ) (c : Core)
+    → v < 2 ^ 32
+    → Sets (AluImm Cmp wide (InReg d) v) next c (sums Cmp wide (c.gpr d) (sext 32 v))
+unfolding exec meaning perform
+cmp_imm_runs true d v next c small =
+    ap (λ b. some (at next (set_flags c (alu_flags X.AluOp.Cmp 0 w64 (c.gpr d) b)))) (constant_is v small)
+cmp_imm_runs false d v next c small =
+    ap (λ b. some (at next (set_flags c (alu_flags X.AluOp.Cmp 0 w32 (c.gpr d % 2 ^ 32) b)))) (low_constant_is v small)
+
+pub test_runs : (wide : Bool) (a b next : ℕ) (c : Core)
+    → Sets (Test wide a b) next c (sums And wide (c.gpr a) (c.gpr b))
+unfolding exec meaning perform
+test_runs true a b next c = refl
+test_runs false a b next c = refl
+
+pub and_low : (n a b : ℕ) → b < 2 ^ n → bit_and (a % 2 ^ n) b ≡ bit_and a b
+and_low n a b fits =
+    ap (bit_and (a % 2 ^ n)) (sym (mod-eq_of_lt fits))
+    ∙ sym (bit_and-mod-two-pow n a b)
+    ∙ mod-eq_of_lt (lt_of_le_of_lt (bit_and-le_right a b) fits)
+
+zero_low : (wide : Bool) → 0 ≡ low_part (word_of wide) 0
+zero_low true = refl
+zero_low false = refl
+
+-- the sign flag of a subtraction on the low halves
+pub less_sign : (a b : ℕ)
+    → (sums Sub false a b).sf ≡ some (leb (2 ^ 31) (calc (arith_op Sub false) a b % 2 ^ 32))
+less_sign a b =
+    ap (λ (f : F.Flags). f.sf) (alu_flags_is X.AluOp.Sub false w32 (a % 2 ^ 32) (b % 2 ^ 32) omega omega)
+    ∙ ap (λ n. some (leb (2 ^ 31) n)) (sym (mod-mod (a % 2 ^ 32 + 2 ^ 32 - b % 2 ^ 32) (2 ^ 32)))
+
+pub zero_after : (w : Width) (a b : ℕ)
+    → a < 2 ^ bits w
+    → b < 2 ^ bits w
+    → (alu_flags X.AluOp.And 0 w a b).zf ≡ some (eqb (bit_and a b) 0)
+zero_after w a b a_fits b_fits =
+    ap (λ (f : F.Flags). f.zf) (alu_flags_is X.AluOp.And false w a b a_fits b_fits)
+
+-- The zero flag says whether a and b have a common bit.
+pub test_zero : (wide : Bool) (a b : ℕ)
+    → Small wide a
+    → Small wide b
+    → (sums And wide a b).zf ≡ some (eqb (low_part (word_of wide) (bit_and a b)) 0)
+test_zero true a b a_fits b_fits = zero_after w64 a b a_fits b_fits
+test_zero false a b a_fits b_fits =
+    zero_after w32 (a % 2 ^ 32) (b % 2 ^ 32) a_fits b_fits
+    ∙ ap (λ n. some (eqb n 0)) (sym (bit_and-mod-two-pow 32 a b))
+
+no_overflow : (s t : Bool) → (differ s t && differ s s) ≡ false
+no_overflow true true = refl
+no_overflow true false = refl
+no_overflow false true = refl
+no_overflow false false = refl
+
+less_none : (wide : Bool) (x : ℕ)
+    → x < 2 ^ bits (word_of wide)
+    → wrapping_sub (word_of wide) x 0 ≡ x
+less_none true x fits = omega
+less_none false x fits = omega
+
+-- cmp x, 0 has the flags of the number x
+cmp_zero : (wide : Bool) (x : ℕ)
+    → x < 2 ^ bits (word_of wide)
+    → taken (word_of wide) x 0 0 ≡ logical (word_of wide) x
+cmp_zero wide x fits =
+    let w = word_of wide in
+    ap (λ r. by_number w r (some (ltb x 0)) (
+          some (differ (sign_bit w x) (sign_bit w 0) && differ (sign_bit w x) (sign_bit w r)))) (less_none wide x fits)
+    ∙ ap₂ (λ c o. by_number w x (some c) (some o)) ((ltb-eq-false_iff x 0).1 omega)
+        (no_overflow (sign_bit w x) (sign_bit w 0))
+
+-- test a, a is cmp a, 0
+pub self_test : (wide : Bool) (a : ℕ) → Small wide a → sums And wide a a ≡ sums Cmp wide a 0
+self_test wide a a_fits =
+    let w = word_of wide in
+    let low = low_part w a in
+    test_flags w low
+    ∙ logic_flags_is w low a_fits
+    ∙ sym (cmp_zero wide low a_fits)
+    ∙ sym (alu_flags_is X.AluOp.Cmp false w low 0 a_fits (two-pow-pos (bits w)))
+    ∙ ap (alu_flags X.AluOp.Cmp 0 w low) (zero_low wide)
+
+-- the flags of a test against a constant
+abbrev pub tried : Size → (a v : ℕ) → F.Flags
+tried One a v = alu_flags X.AluOp.And 0 w8 (a % 2 ^ 8) (v % 2 ^ 8)
+tried Two a v = alu_flags X.AluOp.And 0 w16 (a % 2 ^ 16) (v % 2 ^ 16)
+tried Four a v = alu_flags X.AluOp.And 0 w32 (a % 2 ^ 32) (v % 2 ^ 32)
+tried Eight a v = alu_flags X.AluOp.And 0 w64 a (sext 32 v)
+
+pub test_imm_runs : (size : Size) (a v next : ℕ) (c : Core)
+    → v < 2 ^ 32
+    → Sets (TestImm size a v) next c (tried size (c.gpr a) v)
+unfolding exec meaning perform
+test_imm_runs One a v next c small = refl
+test_imm_runs Two a v next c small = refl
+test_imm_runs Four a v next c small = refl
+test_imm_runs Eight a v next c small =
+    ap (λ b. some (at next (set_flags c (alu_flags X.AluOp.And 0 w64 (c.gpr a) b)))) (constant_is v small)
+
+-- The zero flag says whether a and the constant have a common bit.
+pub tried_zero : (size : Size) (a v : ℕ)
+    → a < 2 ^ 64
+    → v < 2 ^ 32
+    → (tried size a v).zf ≡ some (eqb (bit_and a (test_mask size v)) 0)
+tried_zero One a v a_fits small =
+    zero_after w8 (a % 2 ^ 8) (v % 2 ^ 8) omega omega
+    ∙ ap (λ n. some (eqb n 0)) (and_low 8 a (v % 2 ^ 8) omega)
+tried_zero Two a v a_fits small =
+    zero_after w16 (a % 2 ^ 16) (v % 2 ^ 16) omega omega
+    ∙ ap (λ n. some (eqb n 0)) (and_low 16 a (v % 2 ^ 16) omega)
+tried_zero Four a v a_fits small =
+    zero_after w32 (a % 2 ^ 32) (v % 2 ^ 32) omega omega
+    ∙ ap (λ n. some (eqb n 0))
+        (and_low 32 a (v % 2 ^ 32) omega ∙ ap (bit_and a) (mod-eq_of_lt small))
+tried_zero Eight a v a_fits small = zero_after w64 a (sext 32 v) a_fits (sext_fits v small)
+
+-- ## One operand, shifts and products
+
+pub neg_runs : (wide : Bool) (d next : ℕ) (c : Core)
+    → Small wide (c.gpr d)
+    → Writes (Neg wide d) next c d (calc (pick wide Neg64 Neg32) (c.gpr d) 0)
+        (alu_flags X.AluOp.Sub 0 (word_of wide) 0 (low_part (word_of wide) (c.gpr d)))
+unfolding exec meaning perform
+neg_runs true d next c a_fits = puts next c d _ (neg_is true (c.gpr d) a_fits)
+neg_runs false d next c a_fits = puts next c d _ (neg_is false (c.gpr d) a_fits)
+
+pub swap_runs : (wide : Bool) (d next : ℕ) (c : Core)
+    → Small wide (c.gpr d)
+    → Writes (Swap wide d) next c d (calc (swap_op (cond wide Eight Four)) (c.gpr d) 0) c.flags
+unfolding exec meaning perform
+swap_runs true d next c a_fits = puts next c d c.flags (swap_is true (c.gpr d) a_fits)
+swap_runs false d next c a_fits = puts next c d c.flags (swap_is false (c.gpr d) a_fits)
+
+pub shift_runs : (it : ShiftKind) (wide : Bool) (d n next : ℕ) (c : Core)
+    → Small wide (c.gpr d)
+    → Writes (Shift it wide d n) next c d (calc (shift_op it wide) (c.gpr d) n)
+        (shift_flags (shift_kind it) (word_of wide) (low_part (word_of wide) (c.gpr d)) (n % bits (word_of wide))
+          c.flags)
+unfolding exec meaning perform
+shift_runs it true d n next c a_fits = puts next c d _ (shift_is it true (c.gpr d) n a_fits)
+shift_runs it false d n next c a_fits = puts next c d _ (shift_is it false (c.gpr d) n a_fits)
+
+flags_stay : (it : ShiftKind) (w : Width) (a b : ℕ) (f : F.Flags) → three_flags (shift_by it) w a b f ≡ f
+unfolding three_flags
+flags_stay Shl w a b f = refl
+flags_stay Shr w a b f = refl
+flags_stay Sar w a b f = refl
+
+-- the first instruction of a region check, which `step` does not know
+pub rorx_runs : (d s n next : ℕ) (c : Core)
+    → c.gpr s < 2 ^ 64
+    → n < 64
+    → Writes (Rorx d s n) next c d ((c.gpr s * 2 ^ (64 - n) + c.gpr s / 2 ^ n) % 2 ^ 64) c.flags
+unfolding exec meaning perform
+rorx_runs d s n next c fits small = puts next c d c.flags (rorx_is (c.gpr s) n fits small)
+
+pub shx_runs : (it : ShiftKind) (wide : Bool) (d s by next : ℕ) (c : Core)
+    → Small wide (c.gpr s)
+    → Small wide (c.gpr by)
+    → Writes (Shx it wide d s by) next c d (calc (shift_op it wide) (c.gpr s) (c.gpr by)) c.flags
+unfolding exec meaning perform
+shx_runs it true d s by next c a_fits b_fits =
+    ap₂ (λ v f. some (at next (set_gpr (set_flags c f) d v))) (shift_by_is it true (c.gpr s) (c.gpr by) a_fits b_fits)
+      (flags_stay it w64 (c.gpr s) (c.gpr by) c.flags)
+shx_runs it false d s by next c a_fits b_fits =
+    ap₂ (λ v f. some (at next (set_gpr (set_flags c f) d v))) (shift_by_is it false (c.gpr s) (c.gpr by) a_fits b_fits)
+      (flags_stay it w32 (c.gpr s % 2 ^ 32) (c.gpr by % 2 ^ 32) c.flags)
+
+pub imul_runs : (wide : Bool) (d s next : ℕ) (c : Core)
+    → Writes (Imul wide d s) next c d (calc (pick wide Mul64 Mul32) (c.gpr d) (c.gpr s))
+        (imul_flags (word_of wide) (low_part (word_of wide) (c.gpr d)) (low_part (word_of wide) (c.gpr s)))
+unfolding exec meaning perform
+imul_runs true d s next c = puts next c d _ (mul_is true (c.gpr d) (c.gpr s))
+imul_runs false d s next c = puts next c d _ (mul_is false (c.gpr d) (c.gpr s))
+
+pub imul_imm_runs : (wide : Bool) (d s v next : ℕ) (c : Core)
+    → v < 2 ^ 32
+    → Writes (ImulImm wide d s v) next c d (calc (pick wide Mul64 Mul32) (c.gpr s) (sext 32 v))
+        (imul_flags (word_of wide) (low_part (word_of wide) (c.gpr s)) (low_part (word_of wide) (sext 32 v)))
+unfolding exec meaning perform
+imul_imm_runs true d s v next c small =
+    ap (λ b. some (at next (set_gpr (set_flags c (imul_flags w64 (c.gpr s) b)) d (
+          low_half Sign.signed 64 (c.gpr s) b)))) (signed_is v small)
+    ∙ puts next c d _ (mul_is true (c.gpr s) (sext 32 v))
+imul_imm_runs false d s v next c small =
+    ap (λ b. some (at next (set_gpr (set_flags c (imul_flags w32 (c.gpr s % 2 ^ 32) b)) d (
+          low_half Sign.signed 32 (c.gpr s % 2 ^ 32) b))))
+      (signed_low_is v small ∙ sym (sext_low v small))
+    ∙ puts next c d _ (mul_is false (c.gpr s) (sext 32 v))
+
+-- ## Quotients
+
+-- rax gets the quotient and rdx the remainder, if rdx was 0.
+pub div_runs : (wide : Bool) (s next : ℕ) (c : Core)
+    → c.gpr 2 ≡ 0
+    → Small wide (c.gpr 0)
+    → Small wide (c.gpr s)
+    → low_part (word_of wide) (c.gpr s) ≢ 0
+    → exec (real (Div wide s)) next c
+      ≡ some (at next (
+          set_gpr (set_gpr (set_flags c undefined) 0 (calc (div_op false wide) (c.gpr 0) (c.gpr s))) 2 (
+            calc (div_op true wide) (c.gpr 0) (c.gpr s))))
+unfolding exec meaning perform
+div_runs true s next c none_high a_fits b_fits nonzero =
+    ap (λ o. finish next c (write_back c [ to_gpr 0, to_gpr 2 ] (o >>= λ r. some ([ r.0, r.1 ], undefined))))
+      (div_is true (c.gpr 2) (c.gpr 0) (c.gpr s) none_high a_fits b_fits nonzero)
+div_runs false s next c none_high a_fits b_fits nonzero =
+    ap (λ o. finish next c (write_back c [ to_gpr 0, to_gpr 2 ] (o >>= λ r. some ([ r.0, r.1 ], undefined))))
+      (div_is false (c.gpr 2) (c.gpr 0) (c.gpr s) none_high a_fits b_fits nonzero)

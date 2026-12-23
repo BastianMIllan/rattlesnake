@@ -1,0 +1,272 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `push` and `pop` of a register above the frames of the open calls. What was pushed is known by its value until it is
+-- taken back.
+
+from Rattle.checker.specs.Walk use text_in
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Host use is_known
+from Rattle.checker.specs.Known use At, From, Held, Inside, Kept, Known, Leads, Opens
+from Rattle.checker.specs.Lemmas.Accesses use pop_at, push_at
+from Rattle.checker.specs.Lemmas.Host use known_is, reg_in, reg_is, regs_after, tells_same
+from Rattle.checker.specs.Lemmas.Known use found, own, pushed_in
+from Rattle.checker.specs.Lemmas.MemoryWords use apart, code_held, pushed_aside, pushed_low
+from Rattle.checker.specs.Lemmas.Opens use goes_on, grows_same
+from Rattle.checker.specs.Lemmas.Own use Free
+from Rattle.checker.specs.Lemmas.Sides use set_host_in, set_in
+from Rattle.checker.specs.Lemmas.Spaces use below_free, code_may, spill_in
+from Rattle.checker.specs.Lemmas.Terms use both, chosen
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Memory use popped, pushed
+from Rattle.checker.specs.Promises use In
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Sides use Holds, HostIn, Nonzero, Tells, followed, host_reg, set_host
+from Rattle.checker.specs.Terms use k
+from Rattle.checker.specs.Theorem use cell, spill, word
+from Rattle.checker.specs.Walk use Job, Right, Run, Tree, Walk
+from Rattle.checker.specs.Worth use number
+from Rattle.checker.types use GuestSide, HostSide, Pop, Push, Table, Value
+from Rattle.vm.types use State
+use Rattle.x64.specs.Flags as F
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use store_bytes, update
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes, update_other, update_same
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length-set, set
+from std.Bool use true, ◌&&◌
+from std.Logic use inr, ◌≢◌
+from std.Option use some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The stack pointer moves and nothing else: what is known of the registers stays.
+moves_stack : {units : ℕ} {h : HostSide} {worth gpr : ℕ → ℕ} {f : F.Flags} (u : HostSide) (t : ℕ)
+    → u.regs ≡ h.regs
+    → u.flags ≡ h.flags
+    → u.divisor ≡ h.divisor
+    → u.paid ≡ h.paid
+    → Holds units h worth gpr f
+    → Holds units u worth (update gpr 4 t) f
+moves_stack {units} {h} {worth} {gpr} {f} u t regs flags divisor paid holds = record {
+  regs = λ r r_in known.
+    update_other gpr 4 t r (λ e. grind (subst (λ n. followed n ≡ true) e known)) ∙ holds.regs r r_in known
+    ∙ ap (λ l. number worth (get_or l r (k 0))) (sym regs);
+  flags =
+    subst (λ x. Tells worth (update gpr 4 t) f x) (sym flags)
+      (tells_same worth gpr (update gpr 4 t) f f h.flags refl (update_other gpr 4 t 5 omega) holds.flags);
+  divisor = subst (Nonzero worth) (sym divisor) holds.divisor;
+  meter = ap₂ (λ m n. (m + n) % 2 ^ 32) (update_other gpr 4 t 5 omega) paid ∙ holds.meter }
+
+-- ## Push
+
+-- one more value above the others
+abbrev above : HostSide → Value → HostSide
+above h v = record h { pushed = set h.pushed h.pushes v; pushes = suc h.pushes }
+
+above_in : (t : Table) (h : HostSide) (v : Value) → HostIn t h → In v t → HostIn t (above h v)
+above_in t h v ins v_in = record {
+  sixteen = ins.sixteen;
+  regs_in = ins.regs_in;
+  flags_in = ins.flags_in;
+  divisor_in = ins.divisor_in;
+  fifteen = ins.fifteen;
+  slots_in = ins.slots_in;
+  four = length-set h.pushed h.pushes v ∙ ins.four;
+  pushed_in = λ i i_in. set_in t h.pushed 4 h.pushes i v ins.four v_in ins.pushed_in i_in }
+
+above_held : {job : Job} {r : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide} {worth : ℕ → ℕ} {sp : ℕ} {s : State}
+    {bytes : ℕ → ℕ} (x : Value) (v : ℕ) (held : Held job r place t h worth sp s bytes)
+    → HostIn t h
+    → h.pushes < 4
+    → v ≡ number worth x
+    → Held job r place t (above h x) worth sp s (store_bytes bytes 8 (sp - 8 * suc h.pushes) v)
+above_held {r} {h} {worth} {sp} {bytes} x v held ins few v_is =
+    let at = sp - 8 * suc h.pushes in
+    let after = store_bytes bytes 8 at v in
+    let low = pushed_low h.pushes held few in
+    let free : (o : ℕ) → o < 8 → Free r.map sp (at + o) =
+        λ o. below_free r.map sp at o low.0 (omega (low.2)) in
+    let words : (i : ℕ) → i < 63 → word after (cell r.map.block i) ≡ word bytes (cell r.map.block i) =
+        λ i i_in. apart held at v free (cell r.map.block i) (pushed_aside i h.pushes held i_in few) in
+    code_held held at v free (above h x) refl (words 33 omega) (words 34 omega)
+      (λ i i_in some_node. words (spill i) (spill_in i i_in).1 ∙ held.slots i i_in some_node)
+      λ i i_in. by-bool (eqb h.pushes i)
+        (λ same.
+          let at_i : h.pushes ≡ i = (eqb-eq-true_iff h.pushes i).0 same in
+          let here : get_or (set h.pushed h.pushes x) i (k 0) ≡ x =
+              ap (λ m. get_or (set h.pushed h.pushes x) m (k 0)) (sym at_i)
+              ∙ get_or-set_same h.pushed h.pushes x (k 0) (omega (ins.four, few)) in
+          ap (λ m. word after (sp - 8 * suc m)) (sym at_i) ∙ load_bytes-store_bytes bytes 8 at v (omega v_is) ∙ v_is
+          ∙ sym (ap (number worth) here))
+        λ not_same.
+          let other : h.pushes ≢ i = (eqb-eq-false_iff h.pushes i).0 not_same in
+          apart held at v free (sp - 8 * suc i) (inr (omega (i_in, other, low.2)))
+          ∙ held.pushed i (omega (i_in, other))
+          ∙ sym (ap (number worth) (get_or-set-ne h.pushed h.pushes i x (k 0) other))
+
+mod _ {job : Job} {tree : Tree} {p q : ℕ} (r : ℕ) (t : Table) (h : HostSide) (g : GuestSide)
+    (reads : Reads (text_in job).code p (Push r) q) (known_r : is_known r ≡ true) (few : h.pushes < 4)
+    (then : From job tree ((text_in job).at + q) t (above h (host_reg h r)) g) where
+
+  push_on : (run : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+      → Known job run tree ((text_in job).at + p) t h g place worth early units sp s core cpu
+      → Right job run place cpu
+  push_on run {place} {worth} {early} {units} {sp} {s} {core} {cpu} known =
+      let world = known.held.stays.world in
+      let at = sp - 8 * suc h.pushes in
+      let v = core.gpr r in
+      let low = pushed_low h.pushes known.held few in
+      let free : (o : ℕ) → o < 8 → Free run.map sp (at + o) =
+          λ o. below_free run.map sp at o low.0 (omega (low.2)) in
+      let small : at + 8 < 2 ^ 64 = omega ((world.stack_open at low.0 (omega low.1)).2) in
+      push_at run.map.readable run.map.writable at small known.shown (omega (known.stack_is, low.2))
+        (λ o o_in. code_may 8 at v known.held.stays free o o_in) r (found run own reads) λ after shown.
+          let bytes : store_bytes cpu.bytes 8 at v ≡ after.bytes =
+              ap (λ b. store_bytes b 8 at v) (fun_ext known.shown.bytes) ∙ sym (fun_ext shown.bytes) in
+          let u = above h (host_reg h r) in
+          then.goes run (record {
+            shown = shown;
+            held = subst (λ b. Held job run place t u worth sp s b) bytes
+              (above_held (host_reg h r) v known.held known.host_in few (reg_is known.holds r known_r));
+            host_in = above_in t h (host_reg h r) known.host_in (reg_in known.host_in r known_r);
+            guest_in = known.guest_in;
+            holds = moves_stack u at refl refl refl refl known.holds;
+            follows = known.follows;
+            stack_is = omega (update_same core.gpr 4 at, low.2);
+            block_is = update_other core.gpr 4 at 7 omega ∙ known.block_is;
+            reached = known.reached;
+            meter = known.meter;
+            bound = known.bound;
+            tested = known.tested;
+            later = known.later })
+
+pub push_leads : {job : Job} {tree : Tree} (p q r : ℕ) (old new : Walk)
+    → Reads (text_in job).code p (Push r) q
+    → pushed r old ≡ some new
+    → Leads job tree p old q new
+push_leads {job} {tree} p q r old new reads is kept =
+    let h = old.h in
+    let u = above h (host_reg h r) in
+    let it = chosen (is_known r && ltb h.pushes 4) (record old { h = u }) new is in
+    let tests = both (is_known r) (ltb h.pushes 4) it.0 in
+    let inside : Inside old.table u old.g = record {
+      worth = kept.worth;
+      good = kept.good;
+      host_in = above_in old.table h (host_reg h r) kept.host_in (reg_in kept.host_in r tests.0);
+      guest_in = kept.guest_in;
+      tenth = kept.tenth } in
+    subst (λ w. Kept w × Opens job tree old w (At job tree q w) (At job tree p old)) it.1
+      (inside, goes_on old (record old { h = u }) (grows_same old.table old.table refl) refl λ then. record {
+        goes = push_on r old.table h old.g reads tests.0 ((ltb-eq-true_iff h.pushes 4).0 tests.1) then })
+
+-- ## Pop
+
+-- the last value goes into register r
+abbrev without : HostSide → HostSide
+without h = record h { pushes = h.pushes - 1 }
+
+abbrev last : HostSide → Value
+last h = get_or h.pushed (h.pushes - 1) (k 0)
+
+without_in : (t : Table) (h : HostSide) (r : ℕ) (v : Value) → In v t → HostIn t h → HostIn t (set_host (without h) r v)
+without_in t h r v v_in ins =
+    let it = set_host_in t h r v v_in ins in
+    record {
+      sixteen = it.sixteen;
+      regs_in = it.regs_in;
+      flags_in = it.flags_in;
+      divisor_in = it.divisor_in;
+      fifteen = it.fifteen;
+      slots_in = it.slots_in;
+      four = it.four;
+      pushed_in = it.pushed_in }
+
+without_held : {job : Job} {run : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide} {worth : ℕ → ℕ} {sp : ℕ}
+    {s : State} {bytes : ℕ → ℕ} (r : ℕ) (v : Value)
+    → Held job run place t h worth sp s bytes
+    → Held job run place t (set_host (without h) r v) worth sp s bytes
+without_held r v held = record {
+  stays = held.stays;
+  small = held.small;
+  alike = held.alike;
+  good = held.good;
+  frame = held.frame;
+  offset = held.offset;
+  heap = held.heap;
+  slots = held.slots;
+  pushed = λ i i_in. held.pushed i (omega i_in) }
+
+mod _ {job : Job} {tree : Tree} {p q : ℕ} (r : ℕ) (t : Table) (h : HostSide) (g : GuestSide)
+    (reads : Reads (text_in job).code p (Pop r) q) (known_r : is_known r ≡ true) (any : 0 < h.pushes) (few : h.pushes ≤ 4)
+    (then : From job tree ((text_in job).at + q) t (set_host (without h) r (last h)) g) where
+
+  pop_on : (run : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+      → Known job run tree ((text_in job).at + p) t h g place worth early units sp s core cpu
+      → Right job run place cpu
+  pop_on run {place} {worth} {early} {units} {sp} {s} {core} {cpu} known =
+      let world = known.held.stays.world in
+      let i = h.pushes - 1 in
+      let at = sp - 8 * suc i in
+      let low = pushed_low i known.held (omega (any, few)) in
+      let where_r = known_is r known_r in
+      let opens : (o : ℕ) → o < 8 → run.map.readable (at + o) ≡ true =
+          λ o o_in. (world.stack_open (at + o) (omega low.0) (omega (low.1, o_in))).0 in
+      let small : at + 8 < 2 ^ 64 = omega ((world.stack_open at low.0 (omega low.1)).2) in
+      pop_at run.map.readable run.map.writable at small known.shown (omega (known.stack_is, any, low.2))
+        opens r (found run own reads) λ after shown.
+          let x = word core.mem at in
+          let x_is : number worth (last h) ≡ x =
+              sym (known.held.pushed i (omega any)) ∙ ap (λ m. word m at) (fun_ext known.shown.bytes) in
+          let bytes : cpu.bytes ≡ after.bytes = fun_ext known.shown.bytes ∙ sym (fun_ext shown.bytes) in
+          let moved = moves_stack h (at + 8) refl refl refl refl known.holds in
+          let up = update core.gpr 4 (at + 8) in
+          let last_in = pushed_in t h i known.held.good.five known.host_in in
+          then.goes run (record {
+            shown = shown;
+            held = subst (λ b. Held job run place t (set_host (without h) r (last h)) worth sp s b) bytes
+              (without_held r (last h) known.held);
+            host_in = without_in t h r (last h) last_in known.host_in;
+            guest_in = known.guest_in;
+            holds = record {
+              regs = regs_after h worth up r x (last h) known.host_in.sixteen where_r.0 x_is moved.regs;
+              flags =
+                tells_same worth up (update up r x) core.flags core.flags h.flags refl
+                  (update_other up r x 5 (λ e. where_r.2 (sym e))) moved.flags;
+              divisor = known.holds.divisor;
+              meter = ap (λ m. (m + h.paid) % 2 ^ 32) (update_other up r x 5 (λ e. where_r.2 (sym e))) ∙ moved.meter };
+            follows = known.follows;
+            stack_is =
+              omega (update_other up r x 4 (λ e. where_r.1 (sym e)), update_same core.gpr 4 (at + 8), any, low.2);
+            block_is =
+              update_other up r x 7 (λ e. where_r.3 (sym e)) ∙ update_other core.gpr 4 (at + 8) 7 omega
+              ∙ known.block_is;
+            reached = known.reached;
+            meter = known.meter;
+            bound = known.bound;
+            tested = known.tested;
+            later = known.later })
+
+pub pop_leads : {job : Job} {tree : Tree} (p q r : ℕ) (old new : Walk)
+    → Reads (text_in job).code p (Pop r) q
+    → popped r old ≡ some new
+    → Leads job tree p old q new
+pop_leads {job} {tree} p q r old new reads is kept =
+    let h = old.h in
+    let u = set_host (without h) r (last h) in
+    let it = chosen (is_known r && (ltb 0 h.pushes && leb h.pushes 4)) (record old { h = u }) new is in
+    let one = both (is_known r) (ltb 0 h.pushes && leb h.pushes 4) it.0 in
+    let two = both (ltb 0 h.pushes) (leb h.pushes 4) one.1 in
+    let inside : Inside old.table u old.g = record {
+      worth = kept.worth;
+      good = kept.good;
+      host_in =
+        without_in old.table h r (last h) (pushed_in old.table h (h.pushes - 1) kept.good.five kept.host_in)
+          kept.host_in;
+      guest_in = kept.guest_in;
+      tenth = kept.tenth } in
+    subst (λ w. Kept w × Opens job tree old w (At job tree q w) (At job tree p old)) it.1
+      (inside, goes_on old (record old { h = u }) (grows_same old.table old.table refl) refl λ then. record {
+        goes = pop_on r old.table h old.g reads one.0 ((ltb-eq-true_iff 0 h.pushes).0 two.0)
+            ((leb-eq-true_iff h.pushes 4).0 two.1) then })

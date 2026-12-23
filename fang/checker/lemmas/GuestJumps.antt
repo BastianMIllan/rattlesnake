@@ -1,0 +1,166 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The jumps of the program: `jump_right` for the one without a condition, `branch_right` for the conditional ones on
+-- 64 and 32 bits. `lands` in GuestEnds says what comes behind a jump: the instruction at the target, or the end of
+-- the program if the target is outside.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌<◌, ◌^◌
+from Rattle.checker.specs.Claims use BranchRight, GuestDoes, GuestRight, Jumps, code, wanted
+from Rattle.checker.specs.Guest use asked, asks, branch, is_here, is_test, jump, jump_from, operand
+from Rattle.checker.specs.Lemmas.Guest use fetched, not_past, operand_is, operand_low
+from Rattle.checker.specs.Lemmas.GuestSteps use decides, goes_on, jump_kind, second
+from Rattle.checker.specs.Lemmas.Terms use both, chosen, passed
+from Rattle.checker.specs.Sides use AllBytes, Follows, guest_reg
+from Rattle.checker.specs.Worth use Far, number
+from Rattle.checker.types use Branch, Divisor, GuestSide, Table
+from Rattle.vm.specs.Spec use decode, fetch, low32, reg, sext, signed, step, taken, target
+from Rattle.vm.types use Cmp, Func, Insn, Ja, Jump, Jump32, Kind, Region, Running, State
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil
+from std.Option use some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the step of the specification, where the checker thinks that it is
+goes_there : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (g : GuestSide)
+    (s : State) (wide : Bool) (c : Cmp) (x : Bool)
+    → s.pc ≡ g.pc
+    → leb budget s.used ≡ false
+    → ltb (8 * g.pc) (length prog) ≡ true
+    → decode v3 (fetch prog g.pc).opc ≡ jump_kind wide c x
+    → step v3 prog text funcs sys budget s
+      ≡ Running (record s {
+          pc = cond (decides wide c (reg s (fetch prog g.pc).dst) (second wide x (fetch prog g.pc) s))
+            (target g.pc (fetch prog g.pc).off) (suc s.pc);
+          used = suc s.used })
+goes_there v3 prog text funcs sys budget g s wide c x here room inside is =
+    subst
+      (λ pc. decode v3 (fetch prog pc).opc ≡ jump_kind wide c x
+          → step v3 prog text funcs sys budget s
+            ≡ Running (record s {
+                pc = cond (decides wide c (reg s (fetch prog pc).dst) (second wide x (fetch prog pc) s))
+                  (target pc (fetch prog pc).off) (suc s.pc);
+                used = suc s.used }))
+      here (goes_on v3 prog text funcs sys budget s wide c x room (not_past prog g s here inside)) is
+
+-- ## Without a condition
+
+pub jump_right : (far : Far) (Mem : List Region → Type 0) → GuestRight far Mem jump
+jump_right far Mem v3 prog d table g r bytes ins is = by (decode v3 i.opc) refl it.1
+  where
+    i : Insn
+    i = fetch prog g.pc
+    it : (is_here prog g ≡ true) × (jump_from (decode v3 i.opc) i table g ≡ some r)
+    it = passed (is_here prog g) (jump_from (decode v3 i.opc) i table g) r is
+    inside : ltb (8 * g.pc) (length prog) ≡ true
+    inside = (both (ltb (8 * g.pc) (length prog)) (ltb g.ran (2 ^ 32)) it.0).0
+    by : (kind : Kind)
+        → decode v3 i.opc ≡ kind
+        → jump_from kind i table g ≡ some r
+        → GuestDoes far Mem v3 prog d table g r
+    by (Jump Ja false) kind_is given =
+        subst (GuestDoes far Mem v3 prog d table g) (some_inj.0 given)
+          (λ fresh worth good. record {
+            grows = ([], sym (append-nil table.nodes));
+            new = worth;
+            good = good;
+            same = λ _ _. refl;
+            is_in = record { eleven = ins.eleven; regs_in = ins.regs_in };
+            steps = λ text funcs sys budget early s _ _ follows room. record {
+              after = record s { pc = target g.pc i.off; used = suc s.used };
+              runs = goes_there v3 prog text funcs sys budget g s true Ja false follows.place room inside kind_is;
+              follows = record { all = follows.all; regs = follows.regs; place = refl; used = omega follows.used };
+              kept = record { mem = refl; frames = refl; log = refl } } })
+    by _ _ given = absurd (grind given)
+
+-- It changes nothing but the place and the units.
+pub jump_moves : (v3 : Bool) (prog : List ℕ) (d : Divisor) (table : Table) (g : GuestSide) (r : Table × GuestSide)
+    → jump v3 prog d table g ≡ some r
+    → (r.0 ≡ table) × (r.1 ≡ record g { pc = target g.pc (fetch prog g.pc).off; ran = suc g.ran })
+jump_moves v3 prog d table g r is = by (decode v3 (fetch prog g.pc).opc) (passed (is_here prog g) _ r is).1
+  where
+    by : (kind : Kind)
+        → jump_from kind (fetch prog g.pc) table g ≡ some r
+        → (r.0 ≡ table) × (r.1 ≡ record g { pc = target g.pc (fetch prog g.pc).off; ran = suc g.ran })
+    by (Jump Ja false) given = let same = some_inj.0 given in (ap (λ q. q.0) (sym same), ap (λ q. q.1) (sym same))
+    by _ given = absurd (grind given)
+
+-- ## With a condition
+
+-- The specification decides by the numbers of the two values.
+same_decision : (wide : Bool) (c : Cmp) (x : Bool) (i : Insn) (g : GuestSide) (worth : ℕ → ℕ) (early : ℕ) (s : State)
+    (m : ℕ)
+    → worth 0 ≡ 0
+    → i.imm < 2 ^ 32
+    → i.src < 11
+    → Follows early g worth s
+    → decides wide c m (second wide x i s) ≡ decides wide c m (number worth (operand g i x))
+same_decision true c x i g worth early s m zero_is small src_is follows =
+    ap (taken c m) (operand_is worth early g s i x zero_is small src_is follows)
+same_decision false c x i g worth early s m zero_is small src_is follows =
+    ap (λ n. taken c (low32 c m) (cond (signed c) (sext 32 n) n))
+      (operand_low worth early g s i x zero_is small src_is follows)
+
+constant_is : (g : GuestSide) (i : Insn) (x : Bool) → not x ≡ true → (operand g i x).node ≡ 0
+constant_is g i true it = absurd (grind it)
+constant_is g i false _ = refl
+
+asked_right : (v3 : Bool) (prog : List ℕ) (g : GuestSide) (q : Branch) (wide : Bool) (c : Cmp) (x : Bool)
+    → AllBytes prog
+    → ltb (8 * g.pc) (length prog) ≡ true
+    → (fetch prog g.pc).dst < 11
+    → (fetch prog g.pc).src < 11
+    → decode v3 (fetch prog g.pc).opc ≡ jump_kind wide c x
+    → asked c wide x (fetch prog g.pc) g ≡ some q
+    → Jumps v3 prog g q
+asked_right v3 prog g q wide c x bytes inside dst_is src_is kind_is given =
+    subst (Jumps v3 prog g) it.1 (record {
+      test = c;
+      wide = wide;
+      imm = not x;
+      a = guest_reg g i.dst;
+      b = operand g i x;
+      is_test = λ is_ja. absurd (grind (ap is_test is_ja, it.0));
+      constant = constant_is g i x;
+      want_is = refl;
+      cc_is = refl;
+      steps = λ text funcs sys budget early worth s zero_is follows room.
+        goes_there v3 prog text funcs sys budget g s wide c x follows.place room inside kind_is
+        ∙ ap (λ b. Running (record s { pc = cond b (target g.pc i.off) (suc s.pc); used = suc s.used }))
+            (ap (λ m. decides wide c m (second wide x i s)) (follows.regs i.dst dst_is)
+              ∙ same_decision wide c x i g worth early s (number worth (guest_reg g i.dst)) zero_is
+                  (fetched prog g.pc bytes).1 src_is follows) })
+  where
+    i : Insn
+    i = fetch prog g.pc
+    asks_for : Branch
+    asks_for = record {
+      want = wanted c wide (not x) (guest_reg g i.dst) (operand g i x);
+      cc = code c;
+      there = target g.pc i.off }
+    it : (is_test c ≡ true) × (asks_for ≡ q)
+    it = chosen (is_test c) asks_for q given
+
+pub branch_right : BranchRight branch
+branch_right v3 prog g q bytes is = by (decode v3 i.opc) refl it.1
+  where
+    i : Insn
+    i = fetch prog g.pc
+    it : ((is_here prog g && (leb i.dst 10 && leb i.src 10)) ≡ true) × (asks (decode v3 i.opc) i g ≡ some q)
+    it = passed (is_here prog g && (leb i.dst 10 && leb i.src 10)) (asks (decode v3 i.opc) i g) q is
+    tests : (is_here prog g ≡ true) × ((leb i.dst 10 && leb i.src 10) ≡ true)
+    tests = both (is_here prog g) (leb i.dst 10 && leb i.src 10) it.0
+    inside : ltb (8 * g.pc) (length prog) ≡ true
+    inside = (both (ltb (8 * g.pc) (length prog)) (ltb g.ran (2 ^ 32)) tests.0).0
+    regs : (leb i.dst 10 ≡ true) × (leb i.src 10 ≡ true)
+    regs = both (leb i.dst 10) (leb i.src 10) tests.1
+    dst_is : i.dst < 11
+    dst_is = grind_qf regs.0
+    src_is : i.src < 11
+    src_is = grind_qf regs.1
+    by : (kind : Kind) → decode v3 i.opc ≡ kind → asks kind i g ≡ some q → Jumps v3 prog g q
+    by (Jump c x) kind_is given = asked_right v3 prog g q true c x bytes inside dst_is src_is kind_is given
+    by (Jump32 c x) kind_is given = asked_right v3 prog g q false c x bytes inside dst_is src_is kind_is given
+    by _ _ given = absurd (grind given)

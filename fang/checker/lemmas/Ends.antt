@@ -1,0 +1,185 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a way through a tree ends: at another entry (`by_edge`), or where the code is left (`hands_over`, `by_stop`).
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Known use From, Known, Settled
+from Rattle.checker.specs.Lemmas.Bound use enters, near
+from Rattle.checker.specs.Lemmas.Sides use homes, meets
+from Rattle.checker.specs.Lemmas.Trace use counted, lasts, ran_out
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Sides use home, host_reg
+from Rattle.checker.specs.Terms use k
+from Rattle.checker.specs.Theorem use
+    Contract, Leave, Left, Stays, arrived, cell, gpr, leaves, nowhere, rip, spent, word
+from Rattle.checker.specs.Walk use
+    Allowed, Bound, Due, Job, Reached, Right, Root, Run, Tree, count, enter, root_of, tables
+from Rattle.checker.specs.Worth use number
+from Rattle.checker.types use GuestSide, HostSide, Table
+from Rattle.vm.specs.Spec use reg
+from Rattle.vm.types use State
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use get_or, get_or_irrel, length
+from std.Bool use false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The contract holds
+
+mod _ {job : Job} {tree : Tree} {p : ℕ} {table : Table} {h : HostSide} {g : GuestSide} (r : Run job) {place worth : ℕ → ℕ}
+    {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real} (settled : Settled h g)
+    (known : Known job r tree p table h g place worth early units sp s core cpu) where
+
+  -- the frames begin at the stack pointer
+  pub at_frames : sp ≡ gpr cpu 4
+  at_frames = omega (known.stack_is, settled.pushes, known.shown.gpr 4 omega)
+
+
+  pub registers : (i : ℕ) → i < 10 → gpr cpu (home i) ≡ reg s i
+  registers i i_in =
+      let there = homes i i_in in
+      known.shown.gpr (home i) there.0
+      ∙ meets (home i) i there.0 there.1 (omega i_in) (settled.agree i i_in) known.holds known.follows
+
+  pub frame_there : gpr cpu 15 ≡ (reg s 10 + word cpu.bytes (cell r.map.block 33)) % 2 ^ 64
+  frame_there =
+      known.shown.gpr 15 omega ∙ known.holds.regs 15 omega refl ∙ ap (number worth) settled.frame
+      ∙ ap (λ n. (n + 0) % 2 ^ 64) known.held.good.frame_is ∙ omega
+      ∙ ap (λ a. (a + worth 2) % 2 ^ 64) known.held.frame ∙ ap (λ b. (reg s 10 + b) % 2 ^ 64) known.held.offset
+
+  pub contract_here : (owed : ℕ)
+      → h.paid ≡ g.ran + owed
+      → Contract (program_in job) (tables job) r.map (text_in job) place r.budget owed (gpr cpu 4) s cpu
+  contract_here owed paid = record {
+    stays =
+      subst (λ a. Stays (program_in job) (tables job) r.map (text_in job) place a s cpu.bytes) at_frames known.held.stays;
+    eleven = known.follows.all;
+    registers = registers;
+    frame = frame_there;
+    block_at = known.shown.gpr 7 omega ∙ known.block_is;
+    meter =
+      omega (known.holds.meter, known.meter, known.follows.used, paid, known.shown.gpr 5 omega) }
+
+-- ## At another entry
+
+-- What the checker has tested where the way goes on at entry i.
+pub record Arrives (job : Job) (tree : Tree) (p : ℕ) (h : HostSide) (g : GuestSide) (i : ℕ) : Type 0 where
+  pub is_there : i < length job.enters
+  pub here : p ≡ (enter job i).name
+  pub pc_is : g.pc ≡ (enter job i).pc
+  pub paid_is : h.paid ≡ g.ran + (enter job i).owed
+  pub settled : Settled h g
+  pub few : g.ran ≤ count job
+  pub in_text : (enter job i).pc ≤ count job
+  pub way : Allowed tree h g (enter job i).pc
+  -- a unit was used, or the tree starts behind a call
+  pub some : (tree.root ≡ Root.Behind) ⊎ (0 < g.ran)
+
+due : (root : Root) (early ran used : ℕ)
+    → used ≡ early + ran
+    → (root ≡ Root.Behind) ⊎ (0 < ran)
+    → Due root early used
+due Root.Front early ran used is (inl other) = absurd cc
+due Root.Front early ran used is (inr some) = omega (is, some)
+due Root.Behind early ran used is some = omega is
+due Root.Other early ran used is (inl other) = absurd cc
+due Root.Other early ran used is (inr some) = omega (is, some)
+
+pub by_edge : {job : Job} {tree : Tree} {p : ℕ} {table : Table} {h : HostSide} {g : GuestSide} (i : ℕ)
+    → Arrives job tree p h g i
+    → From job tree p table h g
+by_edge {job} {tree} {p} {table} {h} {g} i at = record { goes = λ r known. arrives r known }
+  where
+    arrives : (r : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+        → Known job r tree p table h g place worth early units sp s core cpu
+        → Right job r place cpu
+    arrives r {place} {early} {s} {cpu} known =
+        let bound =
+            enters {tree = tree} {h = h} {g = g} known.bound known.tested known.held.stays.depth at.way
+              (get_or job.fronts i false) at.few at.in_text in
+        known.later.enters i place s cpu at.is_there
+          (due tree.root early g.ran s.used known.follows.used at.some)
+          (record {
+            reached = known.reached;
+            alike = known.held.alike;
+            bound =
+              subst (λ u. Bound r.budget (count job) (length s.frames) (root_of job i) (enter job i).pc u)
+                (sym known.follows.used) bound;
+            pc_is = sym at.pc_is ∙ sym known.follows.place;
+            rip_is = known.shown.rip ∙ ap (λ a. r.map.start + a) at.here;
+            contract = contract_here r at.settled known (enter job i).owed at.paid_is;
+            small = known.held.small })
+
+-- ## Where the code is left
+
+-- everything lies ready for the interpreter, whether the units lasted or not
+pub hands_over : {job : Job} (r : Run job) {place : ℕ → ℕ} {s : State} {cpu : Cpu Real} {owed sp : ℕ}
+    → Reached (program_in job) r.start s
+    → s.used + owed ≤ r.budget + 2 ^ 31
+    → Left (program_in job) (tables job) r.map.start s.pc owed sp cpu
+    → Contract (program_in job) (tables job) r.map (text_in job) place r.budget owed sp s cpu
+    → Right job r place cpu
+hands_over {job} r {s} {owed} {sp} reached near left contract = by-bool (leb s.used r.budget)
+    (λ yes.
+      let within : s.used ≤ r.budget = (leb-eq-true_iff s.used r.budget).0 yes in
+      arrived
+        (leaves reached.steps s owed sp (lasts r.budget reached within) (counted reached.trace) near left contract))
+    (λ no.
+      let over : r.budget < s.used = (leb-eq-false_iff s.used r.budget).0 no in
+      let out = ran_out r.budget reached r.within (omega over) in
+      arrived
+        (spent s.used reached.steps s out.0 owed sp out.1 over near (lasts s.used reached omega) (counted reached.trace) left
+          contract))
+
+-- the units at a place of the walk
+pub not_far : {job : Job} {tree : Tree} {p : ℕ} {table : Table} {h : HostSide} {g : GuestSide} (r : Run job)
+    {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real} (owed : ℕ)
+    → count job ≤ 2 ^ 23
+    → g.ran ≤ count job
+    → owed < 2 ^ 24
+    → Known job r tree p table h g place worth early units sp s core cpu
+    → s.used + owed ≤ r.budget + 2 ^ 31
+not_far {job} {tree} r {early} {s} owed short few small known =
+    let all = near r.budget (count job) (length s.frames) tree.root tree.pc early known.bound in
+    omega (short, few, small, all, known.follows.used)
+
+-- a stop: the way to the interpreter, with its number in r11
+pub by_stop : {job : Job} {tree : Tree} {p : ℕ} {table : Table} {h : HostSide} {g : GuestSide} (i : ℕ)
+    → i < length job.stops
+    → let x = get_or job.stops i nowhere in
+      (p ≡ job.slow) ⊎ (p ≡ job.finish)
+    → host_reg h 11 ≡ k x.name
+    → x.name < 2 ^ 64
+    → x.pc ≡ g.pc
+    → x.owed < 2 ^ 24
+    → h.paid ≡ g.ran + x.owed
+    → Settled h g
+    → count job ≤ 2 ^ 23
+    → g.ran ≤ count job
+    → From job tree p table h g
+by_stop {job} {tree} {p} {table} {h} {g} i i_in there named small pc_is owed_small paid settled short few =
+    record { goes = λ r known. stops r known }
+  where
+    x : Leave
+    x = get_or job.stops i nowhere
+    stops : (r : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+        → Known job r tree p table h g place worth early units sp s core cpu
+        → Right job r place cpu
+    stops r {worth} {s} {core} {cpu} known =
+        let start = r.map.start in
+        let eleven : gpr cpu 11 ≡ x.name =
+            known.shown.gpr 11 omega ∙ known.holds.regs 11 omega refl ∙ ap (number worth) named
+            ∙ ap (λ n. (n + x.name) % 2 ^ 64) known.held.good.zero_is ∙ omega small in
+        let at : (rip cpu ≡ start + job.slow) ⊎ (rip cpu ≡ start + job.finish) =
+            elim there [
+              | inl slow ↦ inl (known.shown.rip ∙ ap (λ a. start + a) slow)
+              | inr finish ↦ inr (known.shown.rip ∙ ap (λ a. start + a) finish) ] in
+        hands_over r known.reached (not_far r x.owed short few owed_small known)
+          (inl
+            (x, (i, i_in, get_or_irrel job.stops x nowhere i_in), at, eleven, pc_is ∙ sym known.follows.place, refl, refl))
+          (contract_here r settled known x.owed paid)

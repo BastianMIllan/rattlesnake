@@ -1,0 +1,291 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rest of `memcmp` on the x86 model: rcx and rdx are saved in front of the loops and come back behind them, and the
+-- result goes to its place on the stack of the program. Then the test of this place, which stands in front of
+-- everything.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Compares use Comparing, Testing
+from Rattle.checker.specs.Insts use mem, real
+from Rattle.checker.specs.Lemmas.Accesses use address_is, may_load, pop_at, push_at, stores_at
+from Rattle.checker.specs.Lemmas.ComparesNumbers use other_than, uneven
+from Rattle.checker.specs.Lemmas.ComparesSteps use branch, compares, compares_small
+from Rattle.checker.specs.Lemmas.HostRuns use mov_runs, shift_runs, test_imm_runs
+from Rattle.checker.specs.Lemmas.Runs use not_below, one
+from Rattle.checker.specs.Lemmas.Stack use took, wrote
+from Rattle.checker.specs.Lemmas.Spaces use cell_address
+from Rattle.checker.specs.Native use Line, Stands, at_reg, before_reg
+from Rattle.checker.specs.Theorem use Goes, cell, word
+from Rattle.checker.types use Add, Alu, Four, InMem, InReg, Mem, Mov, Shr
+from Rattle.vm.specs.Spec use sext
+from Rattle.x64.specs.Bitwise use shift_flags
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use alu_flags, alu_val
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst
+use Rattle.x86_processor.specs.Lemmas.Rows as Rows
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use Permission, allowed, can_read, store_bytes, update
+from RattleLemmas.Processor use at, set_flags, set_gpr, set_mem
+from RattleLemmas.Proofs.Memory use update_other
+from RattleLemmas.Widths use w32, w64
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Single lines of a list of instructions
+
+abbrev nothing : Line
+nothing = (0, X.Inst.Ret)
+
+-- the length of the first k instructions
+abbrev pub offset : List Line → ℕ → ℕ
+offset _ zero = 0
+offset [] (suc _) = 0
+offset ((size, _) ∷ rest) (suc k) = size + offset rest k
+
+pub line : {host : Host} {image : Image} (lines : List Line) (k pc : ℕ)
+    → k < length lines
+    → Stands host image pc lines
+    → HasInst host image (pc + offset lines k) (get_or lines k nothing).1 (pc + offset lines (suc k))
+line [] k pc k_in _ = absurd (omega k_in)
+line {host} {image} ((size, i) ∷ rest) zero pc _ (first, _) =
+    let here : pc ≡ pc + 0 = omega in
+    let next : pc + size ≡ pc + (size + 0) = omega in
+    subst (λ a. HasInst host image a i (pc + (size + 0))) here (subst (λ b. HasInst host image pc i b) next first)
+line {host} {image} ((size, i) ∷ rest) (suc k) pc k_in (_, others) =
+    let from : pc + size + offset rest k ≡ pc + (size + offset rest k) = omega in
+    let to : pc + size + offset rest (suc k) ≡ pc + (size + offset rest (suc k)) = omega in
+    subst (λ a. HasInst host image a (get_or rest k nothing).1 (pc + (size + offset rest (suc k)))) from
+      (subst (λ b. HasInst host image (pc + size + offset rest k) (get_or rest k nothing).1 b) to
+        (line rest k (pc + size) (omega k_in) others))
+
+-- ## What the instructions do
+
+-- mov d, s
+moves : (d s next : ℕ) (c : Core)
+    → exec (real (Mov true d (InReg s))) next c ≡ some (at next (set_gpr c d (c.gpr s)))
+unfolding exec meaning perform
+moves d s next c = refl
+
+-- add d, [..]
+adds_word : (d next : ℕ) (it : Mem) (c : Core)
+    → allowed can_read c.perm 8 (address c.gpr (mem it)) ≡ true
+    → exec (real (Alu Add true d (InMem it))) next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Add 0 w64 (c.gpr d) (word c.mem (address c.gpr (mem it))))) d
+            (alu_val X.AluOp.Add 0 w64 (c.gpr d) (word c.mem (address c.gpr (mem it))))))
+unfolding exec meaning perform
+adds_word d next it c may = rw may refl
+
+mod _ {host : Host} {image : Image} {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ}
+    (readable writable : ℕ → Bool) where
+
+  abbrev perm : ℕ → Permission
+  perm = permissions image (plain readable writable)
+
+  abbrev Thread : Cpu Real → Type 0
+  Thread cpu = Goes host image (plain readable writable) gate Ask Back Goal place cpu
+
+  mod _ {at : ℕ → ℕ} (code : Comparing host image at) where
+
+    -- rcx and rdx go below the stack, which ends at b then
+    pub saves : {core : Core} {cpu : Cpu Real} (b : ℕ)
+        → b + 16 < 2 ^ 64
+        → core.gpr 4 ≡ b + 16
+        → ((o : ℕ) → o < 16 → writable (b + o) ≡ true)
+        → Rows.Shows host view core (at 0) cpu
+        → ((now : Cpu Real)
+            → Rows.Shows host view (wrote (wrote core perm (b + 8) (core.gpr 1)) perm b (core.gpr 2)) (at 2) now
+            → Thread now)
+        → Thread cpu
+    unfolding update
+    saves {core} b small ends opens shown later =
+        push_at readable writable (b + 8) omega shown (ends ∙ omega)
+          (λ o o_in.
+            let there : b + 8 + o ≡ b + (8 + o) = omega in
+            ap (λ a. writable a) there ∙ opens (8 + o) (omega o_in))
+          1 code.i0 λ n1 s1.
+        push_at readable writable b omega s1 refl (λ o o_in. opens o (omega o_in)) 2 code.i1 later
+
+    -- They come back, and the four low bytes of r10 go to h, the place of the result: r8 plus the distance of the stack
+    -- of the program.
+    pub puts_down : {core : Core} {cpu : Cpu Real} (b block h : ℕ)
+        → b + 16 < 2 ^ 64
+        → core.gpr 4 ≡ b
+        → ((o : ℕ) → o < 16 → readable (b + o) ≡ true)
+        → core.gpr 7 ≡ block
+        → 384 ≤ block
+        → block < 2 ^ 47
+        → ((o : ℕ) → o < 8 → readable (cell block 33 + o) ≡ true)
+        → (core.gpr 8 + word core.mem (cell block 33)) % 2 ^ 64 ≡ h
+        → ((o : ℕ) → o < 4 → writable (h + o) ≡ true)
+        → Rows.Shows host view core (at 22) cpu
+        → ((after : Core) (front now : Cpu Real)
+            → Rows.Shows host view after (at 27) now
+            → ((a : ℕ) → front.bytes a ≡ core.mem a)
+            → after.mem ≡ store_bytes front.bytes 4 h (core.gpr 10)
+            → (after.gpr 1 ≡ word core.mem (b + 8)) × (after.gpr 2 ≡ word core.mem b) × (after.gpr 4 ≡ b + 16)
+            → ((n : ℕ) → n ≢ 1 → n ≢ 2 → n ≢ 4 → n ≢ 11 → after.gpr n ≡ core.gpr n)
+            → Thread now)
+        → Thread cpu
+    unfolding update
+    puts_down {core} b block h small ends stack_opens block_is above low word_opens h_is opens shown later =
+        pop_at readable writable b omega shown ends (λ o o_in. stack_opens o (omega o_in)) 2 code.i22 λ n1 s1.
+        pop_at readable writable (b + 8) omega s1 refl
+          (λ o o_in.
+            let there : b + 8 + o ≡ b + (8 + o) = omega in
+            ap (λ a. readable a) there ∙ stack_opens (8 + o) (omega o_in))
+          1 code.i23 λ n2 s2.
+        one readable writable code.i24 s2 (moves 11 8 (at 25) (record core_2 { perm = perm })) λ n3 s3.
+        one readable writable code.i25 s3 (adds_word 11 (at 26) (before_reg 7 120) (record core_3 { perm = perm }) may)
+          λ n4 s4.
+        stores_at readable writable Four (mem (at_reg 11)) h s4 at_h 10 code.i26 opens λ n5 s5.
+        later (set_mem (record core_4 { perm = perm }) (store_bytes n4.bytes 4 h (core.gpr 10))) n4 n5 s5
+          s4.bytes refl (refl, refl, omega) others
+      where
+        core_1 : Core
+        core_1 = took core perm 2 b
+        core_2 : Core
+        core_2 = took core_1 perm 1 (b + 8)
+        core_3 : Core
+        core_3 = set_gpr (record core_2 { perm = perm }) 11 (core.gpr 8)
+        there : ℕ
+        there = address core_3.gpr (mem (before_reg 7 120))
+        there_is : there ≡ cell block 33
+        there_is =
+            address_is core_3.gpr (before_reg 7 120) omega
+            ∙ ap (λ x. (x + 0 + sext 32 (2 ^ 32 - 120)) % 2 ^ 64) block_is
+            ∙ ap (λ x. (x + sext 32 (2 ^ 32 - 120)) % 2 ^ 64) omega
+            ∙ cell_address block 33 (2 ^ 32 - 120) above low omega omega omega
+        may : allowed can_read perm 8 there ≡ true
+        may =
+            ap (λ a. allowed can_read perm 8 a) there_is
+            ∙ may_load image readable writable 8 (cell block 33) word_opens
+        core_4 : Core
+        core_4 =
+            set_gpr
+              (set_flags (record core_3 { perm = perm })
+                (alu_flags X.AluOp.Add 0 w64 (core.gpr 8) (word core.mem there)))
+              11 (alu_val X.AluOp.Add 0 w64 (core.gpr 8) (word core.mem there))
+        sum_is : alu_val X.AluOp.Add 0 w64 (core.gpr 8) (word core.mem there) ≡ h
+        sum_is =
+            add_is w64 (core.gpr 8) (word core.mem there)
+            ∙ ap (λ a. (core.gpr 8 + word core.mem a) % 2 ^ 64) there_is
+            ∙ h_is
+        at_h : address core_4.gpr (mem (at_reg 11)) ≡ h
+        at_h = address_is core_4.gpr (at_reg 11) omega ∙ omega (sum_is, h_is)
+        others : (n : ℕ) → n ≢ 1 → n ≢ 2 → n ≢ 4 → n ≢ 11 → core_4.gpr n ≡ core.gpr n
+        others n n1 n2 n4 n11 =
+            update_other core_3.gpr 11 (alu_val X.AluOp.Add 0 w64 (core.gpr 8) (word core.mem there)) n n11
+            ∙ update_other core_2.gpr 11 (core.gpr 8) n n11
+            ∙ update_other (update core_1.gpr 4 (b + 8 + 8)) 1 (word core.mem (b + 8)) n n1
+            ∙ update_other core_1.gpr 4 (b + 8 + 8) n n4
+            ∙ update_other (update core.gpr 4 (b + 8)) 2 (word core.mem b) n n2
+            ∙ update_other core.gpr 4 (b + 8) n n4
+
+  -- The test in front of everything: is there a place for the result at the address a?
+  pub tests_result : {at : ℕ → ℕ} {core : Core} {cpu : Cpu Real} (out block a : ℕ)
+      → Testing host image at out
+      → out < 2 ^ 47
+      → core.gpr 7 ≡ block
+      → 55488 < block
+      → block < 2 ^ 47
+      → core.gpr 8 ≡ a
+      → a < 2 ^ 64
+      → word core.mem (block - 39824) ≤ suc (64 * 4096) - 4
+      → ((o : ℕ) → o < 8 → readable (block - 39824 + o) ≡ true)
+      → Rows.Shows host view core (at 0) cpu
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after out now
+          → after.mem ≡ core.mem
+          → ((n : ℕ) → n ≢ 11 → after.gpr n ≡ core.gpr n)
+          → Thread now)
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after (at 9) now
+          → after.mem ≡ core.mem
+          → ((n : ℕ) → n ≢ 11 → after.gpr n ≡ core.gpr n)
+          → 2 ^ 33 ≤ a
+          → a + 4 ≤ 2 ^ 33 + 64 * 4096
+          → a % 4 ≡ 0
+          → Thread now)
+      → Thread cpu
+  unfolding update
+  tests_result {at} {core} out block a code out_low block_is above low a_is a_in few word_opens shown refused fits =
+      one readable writable code.i0 shown (moves 11 8 (at 1) (record core { perm = perm })) λ n1 s1.
+      one readable writable code.i1 s1 (shift_runs Shr true 11 32 (at 2) (record core_1 { perm = perm }) x_in) λ n2 s2.
+      one readable writable code.i2 s2 (compares_small 11 2 (at 3) (record core_2 { perm = perm })) λ n3 s3.
+      branch readable writable (not (eqb high 2)) code.i3 s3 (other_than high 2 omega omega) out_low
+        (λ _ n4 s4. refused (record core_3 { perm = perm }) n4 s4 refl kept_3)
+        λ same_high n4 s4.
+      one readable writable code.i4 s4 (test_imm_runs Four 8 3 (at 5) (record core_3 { perm = perm }) omega) λ n5 s5.
+      branch readable writable (not (eqb (x_low % 4) 0)) code.i5 s5 (uneven x_low omega) out_low
+        (λ _ n6 s6. refused (record core_4 { perm = perm }) n6 s6 refl kept_3)
+        λ is_even n6 s6.
+      one readable writable code.i6 s6 (mov_runs false 11 8 (at 7) (record core_4 { perm = perm })) λ n7 s7.
+      one readable writable code.i7 s7 (compares 11 (at 8) (before_reg 7 39824) (record core_5 { perm = perm }) may)
+        λ n8 s8.
+      branch readable writable (not (ltb x_low limit)) code.i8 s8 (not_below x_low limit omega limit_in) out_low
+        (λ _ n9 s9. refused (record core_6 { perm = perm }) n9 s9 refl kept_5)
+        λ is_below n9 s9.
+          let second : high ≡ 2 = grind_qf (same_high) in
+          let even : x_low % 4 ≡ 0 = grind_qf (is_even) in
+          let below : x_low < limit = grind_qf (is_below) in
+          fits (record core_6 { perm = perm }) n9 s9 refl kept_5 (omega (second, a_is, a_in))
+            (omega (second, a_is, a_in, below, limit_few)) (omega (even, a_is))
+    where
+      x_in : core.gpr 8 < 2 ^ 64
+      x_in = omega (a_is, a_in)
+      core_1 : Core
+      core_1 = set_gpr (record core { perm = perm }) 11 (core.gpr 8)
+      high : ℕ
+      high = core.gpr 8 / 2 ^ 32 % 2 ^ 32
+      core_2 : Core
+      core_2 =
+          set_gpr
+            (set_flags (record core_1 { perm = perm })
+              (shift_flags X.ShiftOp.Shr w64 (core.gpr 8) 32 core.flags))
+            11 (core.gpr 8 / 2 ^ 32)
+      core_3 : Core
+      core_3 = set_flags (record core_2 { perm = perm }) (alu_flags X.AluOp.Cmp 0 w32 high 2)
+      x_low : ℕ
+      x_low = core.gpr 8 % 2 ^ 32
+      core_4 : Core
+      core_4 = set_flags (record core_3 { perm = perm }) (alu_flags X.AluOp.And 0 w32 x_low 3)
+      core_5 : Core
+      core_5 = set_gpr (record core_4 { perm = perm }) 11 x_low
+      there : ℕ
+      there = address core_5.gpr (mem (before_reg 7 39824))
+      there_is : there ≡ block - 39824
+      there_is =
+          address_is core_5.gpr (before_reg 7 39824) omega
+          ∙ ap (λ x. (x + 0 + sext 32 (2 ^ 32 - 39824)) % 2 ^ 64) block_is
+          ∙ omega (above, low)
+      may : allowed can_read perm 8 there ≡ true
+      may = ap (λ a. allowed can_read perm 8 a) there_is ∙ may_load image readable writable 8 (block - 39824) word_opens
+      limit : ℕ
+      limit = word core.mem there
+      limit_few : limit ≤ suc (64 * 4096) - 4
+      limit_few = subst (λ x. word core.mem x ≤ suc (64 * 4096) - 4) (sym there_is) few
+      limit_in : limit < 2 ^ 64
+      limit_in = omega limit_few
+      core_6 : Core
+      core_6 = set_flags (record core_5 { perm = perm }) (alu_flags X.AluOp.Cmp 0 w64 x_low limit)
+      kept_3 : (n : ℕ) → n ≢ 11 → core_3.gpr n ≡ core.gpr n
+      kept_3 n other =
+          update_other core_1.gpr 11 (core.gpr 8 / 2 ^ 32) n other ∙ update_other core.gpr 11 (core.gpr 8) n other
+      kept_5 : (n : ℕ) → n ≢ 11 → core_6.gpr n ≡ core.gpr n
+      kept_5 n other = update_other core_4.gpr 11 x_low n other ∙ kept_3 n other

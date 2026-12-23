@@ -1,0 +1,225 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The end of a native routine: the work is done, the units are paid, r0 is 0, and the thread goes back to the code of
+-- the program.
+
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Accesses use may_load
+from Rattle.checker.specs.Lemmas.HostNumbers use is_small
+from Rattle.checker.specs.Lemmas.HostRuns use alu_imm_runs, alu_to_runs, sums
+from Rattle.checker.specs.Lemmas.NativeNumbers use in_64
+from Rattle.checker.specs.Lemmas.NativeSteps use Held, On, Placed, above, closed_else, stack_else
+from Rattle.checker.specs.Lemmas.RoutinesSteps use seen, sets
+from Rattle.checker.specs.Lemmas.Stack use returns
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Native use AsksNative, Line, Performs, Stands, pays
+from Rattle.checker.specs.Run use Setting, counted, resumed
+from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Theorem use Alike, Goes, Leave, Stays, cell, gpr, rip, word
+from Rattle.checker.types use Sub, Xor
+from Rattle.vm.specs.Spec use reg, syscall, then
+from Rattle.vm.types use Region, Running, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use core_of
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from native.Bits use bit_xor_self
+from native.Bool use eqb
+from native.List use get_or, get_or-set-ne, get_or-set_same, length-set, set
+from std.Bool use false
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the state behind the work: 10 units are used, and `mem` are the regions
+abbrev pub worked : State → List Region → State
+worked s mem = record s { used = s.used + 10; mem = mem }
+
+mod _ {e : Setting} {place : ℕ → ℕ} {key : ℕ} {x : Leave} {u : State} {cpu : Cpu Real}
+    (asks : AsksNative e place key x u cpu) where
+
+  -- What a routine has to bring to its last three instructions
+  pub record Worked (mem : List Region) (now : Cpu Real) : Type 0 where
+    pub stays : Stays e.program e.tables e.map e.text place (gpr cpu 4 + 8) (worked (counted u) mem) now.bytes
+    pub alike : Alike u.mem mem
+    -- rax, r10 and r11 have other values
+    pub kept : (n : ℕ) → n < 16 → n ≢ 0 → n ≢ 10 → n ≢ 11 → gpr now n ≡ gpr cpu n
+    -- the bytes that nobody may write, the state block up to its guesses, and the stack above rsp are as at the call
+    pub untouched : (a : ℕ) → e.map.writable a ≡ false → now.bytes a ≡ cpu.bytes a
+    pub block_kept : (a : ℕ) → e.map.block - 55488 ≤ a → a < e.map.block → now.bytes a ≡ cpu.bytes a
+    pub stack_kept : (a : ℕ) → gpr cpu 4 ≤ a → a < e.map.top → now.bytes a ≡ cpu.bytes a
+    pub small : (a : ℕ) → now.bytes a < 256
+
+  -- The work begins at `before`, where only r0, r10, r11 and guesses have changed since the call.
+  pub worked_from : {mem : List Region} {before now : Cpu Real}
+      → Held asks before
+      → Stays e.program e.tables e.map e.text place (gpr cpu 4 + 8) (worked (counted u) mem) now.bytes
+      → Alike u.mem mem
+      → ((n : ℕ) → n < 16 → n ≢ 0 → n ≢ 10 → n ≢ 11 → gpr now n ≡ gpr before n)
+      → ((a : ℕ) → e.map.writable a ≡ false → now.bytes a ≡ before.bytes a)
+      → ((a : ℕ) → e.map.block - 55488 ≤ a → a < e.map.block → now.bytes a ≡ before.bytes a)
+      → ((a : ℕ) → gpr cpu 4 ≤ a → a < e.map.top → now.bytes a ≡ before.bytes a)
+      → ((a : ℕ) → now.bytes a < 256)
+      → Worked mem now
+  worked_from it stays alike kept untouched block_kept stack_kept small =
+      let m = it.memory in
+      record {
+        stays = stays;
+        alike = alike;
+        kept = λ n n_in not_0 not_10 not_11. kept n n_in not_0 not_10 not_11 ∙ it.same n n_in not_0 not_10 not_11;
+        untouched = λ a closed. untouched a closed ∙ m.same a (closed_else asks m a closed);
+        block_kept = λ a low high. block_kept a low high ∙ m.same a (inl (omega high));
+        stack_kept = λ a low high. stack_kept a low high ∙ m.same a (stack_else asks m a low high);
+        small = small }
+
+  -- the regions and the frames stay when r0 gets another value
+  other_result : {sp v pc : ℕ} {s : State} {bytes : ℕ → ℕ}
+      → Stays e.program e.tables e.map e.text place sp s bytes
+      → Stays e.program e.tables e.map e.text place sp (record s { regs = set s.regs 0 v; pc = pc }) bytes
+  other_result {v} {s} it =
+      let same : get_or (set s.regs 0 v) 10 0 ≡ reg s 10 = get_or-set-ne s.regs 0 10 v 0 (λ e. omega e) in
+      record {
+        world = it.world;
+        depth = it.depth;
+        deep = same ∙ it.deep;
+        stack = it.stack;
+        last = it.last;
+        frames = λ i i_in. ((it.frames i i_in).0, (it.frames i i_in).1 ∙ sym same);
+        functions = it.functions }
+
+  -- the units last: what the start has tested, and what follows for the meter
+  pub lasts : e.budget < 2 ^ 31
+      → 10 ≤ gpr cpu 5 % 2 ^ 32
+      → gpr cpu 5 % 2 ^ 32 < 2 ^ 31
+      → u.used + 11 + (gpr cpu 5 % 2 ^ 32 - 10) ≡ e.budget
+  lasts small enough low = omega (small, enough, low, asks.near, asks.contract.meter)
+
+  -- registers 1 to 9 of the program lie where the three instructions change nothing
+  place_free : (i : ℕ)
+      → 0 < i
+      → i < 10
+      → (home i < 16) × (home i ≢ 0) × (home i ≢ 4) × (home i ≢ 5) × (home i ≢ 10) × (home i ≢ 11)
+  place_free i above below = grind
+
+  -- the end of the stack that the call found
+  end_in : (gpr cpu 4 + 8 < 2 ^ 64) × (gpr cpu 4 + 8 ≤ e.map.top) × (e.map.top - 8192 ≤ gpr cpu 4)
+  end_in =
+      let was = asks.contract.stays in
+      let near : e.map.top - 8192 ≤ gpr cpu 4 = omega (was.stack, was.depth) in
+      (omega ((was.world.stack_open (gpr cpu 4) near (omega (was.stack))).2), omega (was.stack), near)
+
+  mod _ {mem : List Region} {now : Cpu Real} (it : Worked mem now) where
+
+    returns_there : word now.bytes (gpr cpu 4) ≡ e.map.start + x.name
+    returns_there =
+        load_bytes_alike now.bytes cpu.bytes 8 (gpr cpu 4) (gpr cpu 4)
+          (λ o o_in. it.stack_kept (gpr cpu 4 + o) omega (omega (it.stays.stack, o_in)))
+        ∙ asks.back
+
+    same_cell : (i : ℕ) → i < 40 → word now.bytes (cell e.map.block i) ≡ word cpu.bytes (cell e.map.block i)
+    same_cell i i_in = load_bytes_alike now.bytes cpu.bytes 8 (cell e.map.block i) (cell e.map.block i) λ o o_in.
+        it.block_kept (cell e.map.block i + o) (omega (i_in)) (omega (i_in, o_in, asks.contract.stays.world.above))
+
+    abbrev next : State
+    next = record (worked (counted u) mem) { regs = set u.regs 0 0 }
+
+    -- the three instructions have left everything else
+    performs : {after : Cpu Real}
+        → rip after ≡ e.map.start + x.name
+        → gpr after 4 ≡ gpr cpu 4 + 8
+        → gpr after 0 ≡ 0
+        → gpr after 5 ≡ (gpr cpu 5 % 2 ^ 32 + 2 ^ 32 - 10) % 2 ^ 32
+        → ((n : ℕ) → n < 16 → n ≢ 0 → n ≢ 4 → n ≢ 5 → gpr after n ≡ gpr now n)
+        → ((a : ℕ) → after.bytes a ≡ now.bytes a)
+        → e.budget < 2 ^ 31
+        → (10 ≤ gpr cpu 5 % 2 ^ 32) × (gpr cpu 5 % 2 ^ 32 < 2 ^ 31)
+        → e.Does key (counted u) (Running next)
+        → Performs e place key x u cpu after
+    performs {after} at sp r0 units same held small enough does =
+        let c = asks.contract in
+        let left = lasts small enough.0 enough.1 in
+        let same_as : (n : ℕ) → n < 16 → n ≢ 0 → n ≢ 4 → n ≢ 5 → n ≢ 10 → n ≢ 11 → gpr after n ≡ gpr cpu n =
+            λ n n_in not_0 not_4 not_5 not_10 not_11.
+              same n n_in not_0 not_4 not_5 ∙ it.kept n n_in not_0 not_10 not_11 in
+        let all : after.bytes ≡ now.bytes = fun_ext held in
+        let cell_33 : word after.bytes (cell e.map.block 33) ≡ word cpu.bytes (cell e.map.block 33) =
+            ap (λ b. word b (cell e.map.block 33)) all ∙ same_cell 33 omega in
+        record {
+          back = (at, sp);
+          next = next;
+          does = does;
+          within = omega left;
+          contract = record {
+            stays = subst (λ b. Stays e.program e.tables e.map e.text place (gpr after 4) (resumed u next) b) (sym all)
+              (subst (λ q. Stays e.program e.tables e.map e.text place q (resumed u next) now.bytes) (sym sp)
+                (other_result it.stays));
+            eleven = length-set u.regs 0 0 ∙ c.eleven;
+            registers = λ i i_in. by-bool (eqb i 0)
+              (λ is_0.
+                let is : i ≡ 0 = grind_qf (is_0) in
+                subst (λ i. gpr after (home i) ≡ reg next i) (sym is)
+                  (r0 ∙ sym (get_or-set_same u.regs 0 0 0 (omega (c.eleven)))))
+              (λ not_0.
+                let other : i ≢ 0 = λ is. grind (is, not_0) in
+                let free = place_free i (omega other) i_in in
+                same_as (home i) free.0 free.1 free.2 free.3 free.4 free.5 ∙ c.registers i i_in
+                ∙ sym (get_or-set-ne u.regs 0 i 0 0 (λ is. other (sym is))));
+            frame =
+              same_as 15 omega (λ is. omega is) (λ is. omega is) (λ is. omega is) (λ is. omega is) (λ is. omega is)
+              ∙ c.frame
+              ∙ ap₂ (λ v w. (v + w) % 2 ^ 64) (sym (get_or-set-ne u.regs 0 10 0 0 (λ is. omega is))) (sym cell_33);
+            block_at =
+              same_as 7 omega (λ is. omega is) (λ is. omega is) (λ is. omega is) (λ is. omega is) (λ is. omega is)
+              ∙ c.block_at;
+            meter = omega (left, units, enough.0, enough.1, small) };
+          notes = e.notes.lasts asks.notes it.alike refl (λ a closed. held a ∙ it.untouched a closed);
+          untouched = λ a guarded. held a ∙ elim guarded [
+            | inl closed ↦ it.untouched a closed
+            | inr saves ↦ elim saves [
+              | inl front ↦ it.block_kept a front.0 (omega (front.1, c.stays.world.above))
+              | inr words ↦ it.block_kept a (omega (words.0)) (omega (words.1, c.stays.world.above)) ] ];
+          small = λ a. subst (λ v. v < 256) (sym (held a)) (it.small a) }
+
+    -- sub ebp, 10; xor eax, eax; ret
+    pub ends : {pc first q out : ℕ} {code : List Line}
+        → Placed e key first q out code
+        → (10 ≤ gpr cpu 5 % 2 ^ 32) × (gpr cpu 5 % 2 ^ 32 < 2 ^ 31)
+        → syscall e.budget key (counted u) ≡ Running (worked (counted u) mem)
+        → Stands e.host e.image pc pays
+        → rip now ≡ pc
+        → On asks now
+    ends {pc} at enough does (counts, (zero, (back, _))) here =
+        let low = at.returns_low x asks.known in
+        let core = λ (c : Cpu Real). seen e.image e.map.readable e.map.writable c in
+        let same_5 : gpr now 5 ≡ gpr cpu 5 = it.kept 5 omega (λ is. omega is) (λ is. omega is) (λ is. omega is) in
+        let same_4 : gpr now 4 ≡ gpr cpu 4 = it.kept 4 omega (λ is. omega is) (λ is. omega is) (λ is. omega is) in
+        sets 5 ((gpr now 5 % 2 ^ 32 + 2 ^ 32 - 10) % 2 ^ 32) (sums Sub false (gpr now 5) 10) omega counts here
+          (alu_imm_runs Sub false 5 10 (pc + 3) (core now) (λ is. grind (is)) omega (is_small false (gpr now 5) (in_64 now 5)))
+          λ c1 at_1 on_1 is_1.
+        let r = gpr c1 0 % 2 ^ 32 in
+        sets 0 (bit_xor r r) (sums Xor false (gpr c1 0) (gpr c1 0)) omega zero at_1
+          (alu_to_runs Xor false 0 0 (pc + 3 + 2) (core c1) (λ is. grind (is)) (is_small false (gpr c1 0) (in_64 c1 0))
+            (is_small false (gpr c1 0) (in_64 c1 0)))
+          λ c2 at_2 on_2 is_2.
+        let ends_at : gpr c2 4 ≡ gpr cpu 4 =
+            on_2.same 4 omega (λ is. omega is) ∙ on_1.same 4 omega (λ is. omega is) ∙ same_4 in
+        let held : (a : ℕ) → c2.bytes a ≡ now.bytes a = λ a. on_2.held a ∙ on_1.held a in
+        let goes_back : word c2.bytes (gpr cpu 4) ≡ e.map.start + x.name =
+            ap (λ b. word b (gpr cpu 4)) (fun_ext held) ∙ returns_there in
+        sets 4 (gpr cpu 4 + 8) (core_of c2).flags omega back at_2
+          (returns (pc + 3 + 2 + 1) (gpr cpu 4) (core_of c2)
+            (permissions e.image (plain e.map.readable e.map.writable)) ends_at end_in.0
+            (may_load e.image e.map.readable e.map.writable 8 (gpr cpu 4) (λ o o_in.
+              (asks.contract.stays.world.stack_open (gpr cpu 4 + o) (omega (end_in.2)) (omega (end_in.1, o_in))).0))
+            (subst (λ t. t < 2 ^ 47) (sym goes_back) low))
+          λ c3 at_3 on_3 is_3.
+        Goes.arrived (refl, inl (performs (at_3 ∙ goes_back) is_3
+          (on_3.same 0 omega (λ is. omega is) ∙ is_2 ∙ bit_xor_self r)
+          (on_3.same 5 omega (λ is. omega is) ∙ on_2.same 5 omega (λ is. omega is) ∙ is_1
+            ∙ ap (λ v. (v % 2 ^ 32 + 2 ^ 32 - 10) % 2 ^ 32) same_5)
+          (λ n n_in not_0 not_4 not_5. on_3.same n n_in not_4 ∙ on_2.same n n_in not_0 ∙ on_1.same n n_in not_5)
+          (λ a. on_3.held a ∙ held a) at.budget_small enough
+          (at.allows (counted u) (Running next)
+            (ap (λ o. then o (λ v. Running (record v { regs = set v.regs 0 0 }))) does))))

@@ -1,0 +1,242 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine code makes a call: from what the walk knows in front of the instruction `call` to `Calling` behind it. So
+-- what `FrontsRight` says of the entry code of the functions is enough for every call of the program.
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Fronts use Calling, FrontRight, ThroughRight, aimed
+from Rattle.checker.specs.Known use From, Known, Settled
+from Rattle.checker.specs.Lemmas.Accesses use call_at, signed_word
+from Rattle.checker.specs.Lemmas.Bound use calls
+from Rattle.checker.specs.Lemmas.Calls use called
+from Rattle.checker.specs.Lemmas.Ends use contract_here
+from Rattle.checker.specs.Lemmas.Homes use back_home, elsewhere
+from Rattle.checker.specs.Lemmas.Known use found, own
+from Rattle.checker.specs.Lemmas.Own use Free, Mine, same_word
+from Rattle.checker.specs.Lemmas.Staying use stays_free
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Sides use guest_reg, home, host_reg
+from Rattle.checker.specs.Theorem use Contract, Is, Leave, Map, Program, Tables, Text, cell, gpr, rip, word
+from Rattle.checker.specs.Walk use Allowed, Job, Next, Right, Run, Tree, count, tables
+from Rattle.checker.specs.Worth use number
+from Rattle.checker.types use Call, GuestSide, HostSide, Table
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.vm.specs.Spec use reg, sext
+from Rattle.vm.types use State
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use store_bytes
+from RattleLemmas.Proofs.Memory use
+    load_bytes-store_bytes, load_bytes_alike, store_bytes-lt, store_bytes_outside, update_other, update_same
+from RattleLemmas.Words use displace
+from native.List use length
+from std.Bool use true
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The code writes for itself
+
+-- and r4, r10 and r11 hold nothing of the program, so the contract stays.
+pub contract_kept : {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {budget owed sp : ℕ} {s : State}
+    {cpu : Cpu Real} (now : Cpu Real) (was : Contract p t m text place budget owed sp s cpu)
+    → ((n : ℕ) → n < 16 → n ≢ 4 → n ≢ 10 → n ≢ 11 → gpr now n ≡ gpr cpu n)
+    → ((a : ℕ) → (Free m sp a → ⊥) → now.bytes a ≡ cpu.bytes a)
+    → Contract p t m text place budget owed sp s now
+contract_kept {m} {budget} {owed} {sp} {s} {cpu} now was same there = record {
+  stays = stays_free now.bytes was.stays there;
+  eleven = was.eleven;
+  registers = λ i i_in.
+    same (home i) (back_home i i_in).1 (λ e. elsewhere i 4 i_in refl (sym e)) (λ e. elsewhere i 10 i_in refl (sym e))
+      (λ e. elsewhere i 11 i_in refl (sym e))
+    ∙ was.registers i i_in;
+  frame =
+    same 15 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ was.frame ∙ ap (λ w. (reg s 10 + w) % 2 ^ 64) (sym delta);
+  block_at = same 7 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ was.block_at;
+  meter =
+    ap (λ v. (v + owed + s.used) % 2 ^ 32) (same 5 omega (λ e. omega e) (λ e. omega e) (λ e. omega e)) ∙ was.meter }
+  where
+    wider : (a : ℕ) → Free m sp a → Mine m a
+    wider a (inl on) = inl (on.0, omega (on.1, was.stays.stack))
+    wider a (inr others) = inr others
+    delta : word now.bytes (cell m.block 33) ≡ word cpu.bytes (cell m.block 33)
+    delta =
+        let far : 55488 < m.block = was.stays.world.above in
+        same_word now.bytes was.stays.world (λ a away. there a (λ free. away (wider a free))) (cell m.block 33) (omega far)
+          (omega far)
+
+-- a store on the host stack below the frames
+pub below_only : (m : Map) (sp h v : ℕ) (bytes : ℕ → ℕ)
+    → m.top - 8192 ≤ h
+    → h + 8 ≤ sp
+    → (a : ℕ)
+    → (Free m sp a → ⊥)
+    → store_bytes bytes 8 h v a ≡ bytes a
+below_only m sp h v bytes low high a away =
+    let cases : (a < h) ⊎ (h + 8 ≤ a) ⊎ ((h ≤ a) × (a < h + 8)) = omega in
+    elim cases [
+      | inl under ↦ store_bytes_outside bytes 8 h v a (inl under)
+      | inr (inl over) ↦ store_bytes_outside bytes 8 h v a (inr over)
+      | inr (inr on) ↦ absurd (away (inl (omega (on, low), omega (on, high)))) ]
+
+-- ## The instruction `call`
+
+mod _ {job : Job} {tree : Tree} {pos q d : ℕ} {table : Table} {h : HostSide} {g : GuestSide} (there : ℕ) (back : Leave)
+    (reads : Reads (text_in job).code pos (Call d) q) (d_in : d < 2 ^ 32)
+    (leads : ((text_in job).at + q + sext 32 d) % 2 ^ 64 ≡ there) (is_known : Is back job.returns)
+    (back_is : back.name ≡ (text_in job).at + q) (behind : back.pc ≡ suc g.pc) (settled : Settled h g)
+    (paid : h.paid ≡ g.ran + 1) (few : g.ran < count job) (inside : g.pc < count job) (way : Allowed tree h g g.pc)
+    (r : Run job) (room : 8192 ≤ r.map.top) (low : r.map.start + there < 2 ^ 47) {place worth : ℕ → ℕ}
+    {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+    (known : Known job r tree ((text_in job).at + pos) table h g place worth early units sp s core cpu) where
+
+  -- to a place `there`, where the program goes on at `target`
+  pub calls_there : (target : Cpu Real → ℕ)
+      → ((now : Cpu Real) → gpr now 11 ≡ gpr cpu 11 → target now ≡ target cpu)
+      → (suc (length s.frames) < 64 → target cpu < count job → Next (program_in job) s (called s (target cpu)))
+      → ((now : Cpu Real)
+          → rip now ≡ r.map.start + there
+          → Calling job r early (target now) place s now
+          → Right job r place now)
+      → Right job r place cpu
+  calls_there target same makes then =
+      call_at m.readable m.writable end small known.shown ends opens (signed 32 d) (found r own reads) is_low
+        λ now shown.
+          let eleven : gpr now 11 ≡ gpr cpu 11 =
+              shown.gpr 11 omega ∙ update_other core.gpr 4 end 11 (λ e. omega e) ∙ sym (known.shown.gpr 11 omega) in
+          let to : target now ≡ target cpu = same now eleven in
+          let ends_now : gpr now 4 ≡ end = shown.gpr 4 omega ∙ update_same core.gpr 4 end in
+          let one_up : gpr cpu 4 ≡ gpr now 4 + 8 = omega (ends_now, high) in
+          then now (shown.rip ∙ to_there) (record {
+            reached = known.reached;
+            alike = known.held.alike;
+            small = λ a.
+              subst (λ b. b < 256) (sym (shown.bytes a))
+                (store_bytes-lt core.mem 8 end next (λ b. subst (λ x. x < 256) (known.shown.bytes b) (known.held.small b))
+                  a);
+            contract =
+              subst (λ a. Contract (program_in job) (tables job) m (text_in job) place r.budget 1 a s now) one_up
+                (contract_kept now was
+                  (λ n n_in not_4 _ _.
+                    shown.gpr n n_in ∙ update_other core.gpr 4 end n not_4 ∙ sym (known.shown.gpr n n_in))
+                  (λ a away.
+                    shown.bytes a
+                    ∙ below_only m (gpr cpu 4) end next core.mem on_stack (omega high) a away
+                    ∙ sym (known.shown.bytes a)));
+            back = back;
+            is_known = is_known;
+            behind = behind ∙ ap suc (sym known.follows.place);
+            way =
+              ap (λ a. word now.bytes a) ends_now
+              ∙ load_bytes_alike now.bytes (store_bytes core.mem 8 end next) 8 end end (λ o _. shown.bytes (end + o))
+              ∙ load_bytes-store_bytes core.mem 8 end next (omega next_low)
+              ∙ ap (λ b. m.start + b) (sym back_is);
+            room = omega (ends_now, was.stays.stack, was.stays.depth, room);
+            makes = λ shallow target_in.
+              subst (λ t. Next (program_in job) s (called s t)) (sym to)
+                (makes shallow (subst (λ t. t < count job) to target_in));
+            bound =
+              omega (known.follows.used,
+                calls {tree = tree} {h = h} {g = g} known.bound known.tested known.held.stays.depth way 0 few inside);
+            since = omega known.follows.used })
+    where
+      m : Map
+      m = r.map
+      next : ℕ
+      next = m.start + ((text_in job).at + q)
+      was : Contract (program_in job) (tables job) m (text_in job) place r.budget 1 (gpr cpu 4) s cpu
+      was = contract_here r settled known 1 paid
+      end : ℕ
+      end = gpr cpu 4 - 8
+      high : end + 8 ≡ gpr cpu 4
+      high = omega (was.stays.stack, was.stays.depth, room)
+      on_stack : m.top - 8192 ≤ end
+      on_stack = omega (was.stays.stack, was.stays.depth)
+      reaches : (o : ℕ) → o < 8 → (m.readable (end + o) ≡ true) × (m.writable (end + o) ≡ true) × (end + o < 2 ^ 47)
+      reaches o o_in = was.stays.world.stack_open (end + o) (omega on_stack) (omega (high, was.stays.stack, o_in))
+      small : end + 8 < 2 ^ 64
+      small = omega ((reaches 7 omega).2)
+      ends : core.gpr 4 ≡ end + 8
+      ends = omega (known.shown.gpr 4 omega, high)
+      opens : (o : ℕ) → o < 8 → m.writable (end + o) ≡ true
+      opens o o_in = (reaches o o_in).1
+      next_low : next < 2 ^ 47
+      next_low = omega (reads.is_in, r.low.code)
+      to_there : displace next (signed 32 d) ≡ m.start + there
+      to_there = ap (λ v. (next + v) % 2 ^ 64) (signed_word d d_in) ∙ omega (leads, low)
+      is_low : displace next (signed 32 d) < 2 ^ 47
+      is_low = omega (to_there, low)
+
+-- ## So `FrontsRight` is enough
+
+-- a call of the function whose entry code is x
+pub calls_function : {job : Job} {tree : Tree} {pos q d : ℕ} {table : Table} {h : HostSide} {g : GuestSide} (x back : Leave)
+    → ((r : Run job) → 8192 ≤ r.map.top)
+    → FrontRight job x
+    → Reads (text_in job).code pos (Call d) q
+    → d < 2 ^ 32
+    → ((text_in job).at + q + sext 32 d) % 2 ^ 64 ≡ x.name
+    → Is back job.returns
+    → back.name ≡ (text_in job).at + q
+    → back.pc ≡ suc g.pc
+    → Settled h g
+    → h.paid ≡ g.ran + 1
+    → g.ran < count job
+    → g.pc < count job
+    → Allowed tree h g g.pc
+    → ((s : State)
+        → s.pc ≡ g.pc
+        → suc (length s.frames) < 64
+        → x.pc < count job
+        → Next (program_in job) s (called s x.pc))
+    → From job tree ((text_in job).at + pos) table h g
+calls_function {job} x back room front reads d_in leads is_known back_is behind settled paid few inside way makes = record {
+  goes = λ r known.
+    let low : r.map.start + x.name < 2 ^ 47 = omega (front.in_code, r.low.code) in
+    calls_there x.name back reads d_in leads is_known back_is behind settled paid few inside way r (room r) low known
+      (λ _. x.pc) (λ _ _. refl) (makes _ known.follows.place)
+      λ now at it. front.goes r known.later it at }
+
+-- a call through the register whose value lies in r11
+pub calls_through : {job : Job} {tree : Tree} {pos q d : ℕ} {table : Table} {h : HostSide} {g : GuestSide} (from : ℕ)
+    (back : Leave)
+    → ((r : Run job) → 8192 ≤ r.map.top)
+    → ThroughRight job
+    → Reads (text_in job).code pos (Call d) q
+    → d < 2 ^ 32
+    → ((text_in job).at + q + sext 32 d) % 2 ^ 64 ≡ job.calls.through
+    → Is back job.returns
+    → back.name ≡ (text_in job).at + q
+    → back.pc ≡ suc g.pc
+    → Settled h g
+    → h.paid ≡ g.ran + 1
+    → g.ran < count job
+    → g.pc < count job
+    → Allowed tree h g g.pc
+    → from < 11
+    → host_reg h 11 ≡ guest_reg g from
+    → ((s : State)
+        → s.pc ≡ g.pc
+        → suc (length s.frames) < 64
+        → let target = (reg s from + 2 ^ 64 - (program_in job).text % 2 ^ 64) % 2 ^ 64 / 8 in
+          target < count job
+        → Next (program_in job) s (called s target))
+    → From job tree ((text_in job).at + pos) table h g
+calls_through {job} from back room through reads d_in leads is_known back_is behind settled paid few inside way from_in
+  same makes = record {
+  goes = λ r {worth} {s} {cpu} known.
+    let low : r.map.start + job.calls.through < 2 ^ 47 = omega (through.in_shared, r.low.shared) in
+    let value : gpr cpu 11 ≡ reg s from =
+        known.shown.gpr 11 omega ∙ known.holds.regs 11 omega refl ∙ ap (number worth) same
+        ∙ sym (known.follows.regs from from_in) in
+    let to : aimed job cpu ≡ (reg s from + 2 ^ 64 - (program_in job).text % 2 ^ 64) % 2 ^ 64 / 8 =
+        ap (λ v. (v + 2 ^ 64 - (program_in job).text % 2 ^ 64) % 2 ^ 64 / 8) value in
+    calls_there job.calls.through back reads d_in leads is_known back_is behind settled paid few inside way r (room r) low
+      known (aimed job)
+      (λ now eleven. ap (λ v. (v + 2 ^ 64 - (program_in job).text % 2 ^ 64) % 2 ^ 64 / 8) eleven)
+      (λ shallow target_in.
+        subst (λ t. Next (program_in job) s (called s t)) (sym to)
+          (makes s known.follows.place shallow (subst (λ t. t < count job) to target_in)))
+      λ now at it. through.goes r known.later it at }

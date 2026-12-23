@@ -1,0 +1,696 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The way from the engine to the check. The engine hands over the text of a program, the bytes of its code and its own
+//! tables, as rows of numbers with C's layout: `Shared` and `Program`. `accepts_shared` and `accepts_program` make the
+//! job from them and check it. `specs/Door.antt` says which program and which tables of the statement the rows are.
+
+ghost { from Prim.Native.Nat use ◌<◌, ◌^◌ };
+ghost { from Rattle.checker.specs.Theorem use Is };
+ghost {
+    from Rattle.checker.specs.Door use
+        Accepted, SharedRight, enter_of, front_of, func_of, functions_from, handler_of, hint_of, job_of, key_of, return_of,
+        routine_of, site_of, stops_from
+};
+ghost { from Rattle.checker.specs.Engine use AroundRight, Named, NativesFound, Right, function_of, natives_of, way_of };
+ghost { from Rattle.checker.specs.Shared use no_way };
+ghost { from native.List use get_or };
+ghost { from std.List use map, ◌++◌ };
+ghost { from std.Logic use ◌≢◌ };
+
+use crate::check::{accepts, tested};
+use crate::calls::fronts_right;
+use crate::checks::routines_right;
+use crate::natives::{self, natives};
+use crate::shared::{self, Way};
+use crate::walk::{self, Handler, Hint, Job, Leave, find_pc};
+use crate::{calls, checks};
+use vm::Func;
+
+// ---- What the engine hands over
+
+/// The check of a number of bytes for loads or stores: its place, and the place of its second part.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Check {
+    pub place: u32,
+    pub second: u32,
+}
+
+/// A function in the loader's table.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Function {
+    pub key: u32,
+    pub pc: u32,
+}
+
+/// Where the code can be left, by number: the instruction there, and the units that are paid from it on.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Stop {
+    pub pc: u32,
+    pub units: u32,
+}
+
+/// A region check that is a call: return address, instruction, units that are paid from it on.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Site {
+    pub place: u32,
+    pub pc: u32,
+    pub units: u32,
+}
+
+/// The place behind a call or a system call, and the instruction there.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Return {
+    pub place: u32,
+    pub pc: u32,
+}
+
+/// An instruction, and the place where the code can be entered for it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Enter {
+    pub pc: u32,
+    pub place: u32,
+}
+
+/// A hint: the usual and the rare code of the block that starts at pc.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Block {
+    pub pc: u32,
+    pub start: u32,
+    pub end: u32,
+    pub rare: u32,
+    pub rare_end: u32,
+}
+
+/// A system call: its key, the function that is registered for it, and the address in front of the way to that
+/// function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct System {
+    pub key: u64,
+    pub function: u64,
+    pub place: u64,
+}
+
+/// The routines of the shared part, as places in `code`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Places {
+    pub fail: u32,
+    pub sysr: u32,
+    pub slow_ix: u32,
+    pub slow_ra: u32,
+    pub fin_ix: u32,
+    pub finret: u32,
+    pub deepr: u32,
+    pub callxr: u32,
+    pub firstr: u32,
+    pub entry: u32,
+    pub ended: u32,
+    pub memcpy: u32,
+    pub memcmp: u32,
+    pub memset: u32,
+    pub memmove: u32,
+}
+
+/// The routines that all programs share.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Shared<'a> {
+    pub code: &'a [u8],
+    /// The address of its first byte.
+    pub far: u64,
+    /// The addresses of the engine's handlers.
+    pub sys: u64,
+    pub slow: u64,
+    pub finish: u64,
+    pub first_write: u64,
+    pub places: Places,
+    pub zero: u32,
+    /// By 2 * bytes + 1 for a store, 2 * bytes for a load.
+    pub checks: &'a [Check],
+    /// All system calls of the loader.
+    pub system: &'a [System],
+}
+
+/// A program with its code, the tables of its code, and hints.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Program<'a> {
+    pub text: &'a [u8],
+    pub constants: &'a [u8],
+    pub text_at: u64,
+    pub constants_at: u64,
+    pub version: u32,
+    pub entry: u32,
+    pub functions: &'a [Function],
+    pub code: &'a [u8],
+    /// The address of the first byte of the code.
+    pub at: u64,
+    pub stops: &'a [Stop],
+    pub sites: &'a [Site],
+    pub returns: &'a [Return],
+    pub enters: &'a [Enter],
+    pub leaves: &'a [Enter],
+    /// By instruction: the place of the entry code of the function that starts there, or 0.
+    pub entries: &'a [u32],
+    pub first: u32,
+    pub heap_end: u32,
+    pub blocks: &'a [Block],
+}
+
+/// For logs: why the code is refused, where, and how many blocks were accepted.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Answer {
+    pub reason: u32,
+    pub pc: u32,
+    pub place: u32,
+    pub done: u32,
+}
+
+// ---- The rows of the tables
+
+/// An empty list with room for so many entries. None: the system has no memory for it.
+fn room<T: Copy>(count: usize) -> Option<Vec<T>>
+    ensures { (list : _) → result ≡ Some list → list ≡ [] }
+{
+    let mut list = Vec::new();
+    if list.try_reserve_exact(count).is_err() {
+        return None;
+    }
+    Some(list)
+}
+
+fn stops(rows: &[Stop]) -> Option<Vec<Leave>>
+    ensures { (list : _) → result ≡ Some list → list ≡ stops_from 0 rows.now }
+{
+    let mut list = room(rows.len())?;
+    for &x in rows {
+        list.push(Leave { name: list.len(), pc: x.pc as usize, owed: x.units as u64 });
+    }
+    Some(list)
+}
+
+fn sites(at: usize, rows: &[Site]) -> Option<Vec<Leave>>
+    requires { at < 2 ^ 47 }
+    ensures { (list : _) → result ≡ Some list → list ≡ map (site_of at) rows.now }
+{
+    let mut list = room(rows.len())?;
+    for &x in rows {
+        list.push(Leave { name: at + x.place as usize, pc: x.pc as usize, owed: x.units as u64 });
+    }
+    Some(list)
+}
+
+fn returns(at: usize, rows: &[Return]) -> Option<Vec<Leave>>
+    requires { at < 2 ^ 47 }
+    ensures { (list : _) → result ≡ Some list → list ≡ map (return_of at) rows.now }
+{
+    let mut list = room(rows.len())?;
+    for &x in rows {
+        list.push(Leave { name: at + x.place as usize, pc: x.pc as usize, owed: 0 });
+    }
+    Some(list)
+}
+
+/// Both parts in one list: `enters` owe nothing, `leaves` one unit.
+fn enters(at: usize, enters: &[Enter], leaves: &[Enter]) -> Option<Vec<Leave>>
+    requires { at < 2 ^ 47 }
+    ensures {
+        (list : _) → result ≡ Some list → list ≡ map (enter_of at 0) enters.now ++ map (enter_of at 1) leaves.now
+    }
+{
+    let mut list = room(enters.len().saturating_add(leaves.len()))?;
+    for &x in enters {
+        list.push(Leave { name: at + x.place as usize, pc: x.pc as usize, owed: 0 });
+    }
+    for &y in leaves {
+        list.push(Leave { name: at + y.place as usize, pc: y.pc as usize, owed: 1 });
+    }
+    Some(list)
+}
+
+/// The number of functions, so that the list below needs no second place in memory.
+fn starts(entries: &[u32]) -> usize {
+    let mut count: usize = 0;
+    for &place in entries {
+        if place != 0 {
+            count = count.wrapping_add(1);
+        }
+    }
+    count
+}
+
+fn functions(at: usize, entries: &[u32]) -> Option<Vec<Leave>>
+    requires { at < 2 ^ 47 }
+    ensures { (list : _) → result ≡ Some list → list ≡ functions_from at 0 entries.now }
+{
+    let mut list = room(starts(entries))?;
+    let mut pc: usize = 0;
+    for &place in entries {
+        if place != 0 {
+            list.push(Leave { name: at + place as usize, pc, owed: 0 });
+        }
+        pc += 1;
+    }
+    Some(list)
+}
+
+/// Whether a function starts at the instruction of x.
+fn front(entries: &[u32], x: Enter) -> bool
+    ensures { result ≡ front_of entries.now x }
+{
+    let pc = x.pc as usize;
+    pc < entries.len() && entries[pc] != 0
+}
+
+fn fronts(entries: &[u32], rows: &[Enter]) -> Option<Vec<bool>>
+    ensures { (list : _) → result ≡ Some list → list ≡ map (front_of entries.now) rows.now }
+{
+    let mut list = room(rows.len())?;
+    for &x in rows {
+        list.push(front(entries, x));
+    }
+    Some(list)
+}
+
+fn funcs(rows: &[Function]) -> Option<Vec<Func>>
+    ensures { (list : _) → result ≡ Some list → list ≡ map func_of rows.now }
+{
+    let mut list = room(rows.len())?;
+    for &x in rows {
+        list.push(Func { key: x.key as u64, pc: x.pc as u64 });
+    }
+    Some(list)
+}
+
+fn keys(rows: &[System]) -> Option<Vec<u64>>
+    ensures { (list : _) → result ≡ Some list → list ≡ map key_of rows.now }
+{
+    let mut list = room(rows.len())?;
+    for &x in rows {
+        list.push(x.key);
+    }
+    Some(list)
+}
+
+fn handlers(rows: &[System]) -> Option<Vec<Handler>>
+    ensures { (list : _) → result ≡ Some list → list ≡ map handler_of rows.now }
+{
+    let mut list = room(rows.len())?;
+    for &x in rows {
+        list.push(Handler { key: x.key, place: x.place as usize });
+    }
+    Some(list)
+}
+
+fn ways(rows: &[System]) -> Option<Vec<Way>>
+    ensures { (list : _) → result ≡ Some list → list ≡ map way_of rows.now }
+{
+    let mut list = room(rows.len())?;
+    for &x in rows {
+        list.push(Way { key: x.key, function: x.function, place: x.place });
+    }
+    Some(list)
+}
+
+fn routines(far: usize, rows: &[Check]) -> Option<Vec<checks::Routine>>
+    requires { far < 2 ^ 47 }
+    ensures { (list : _) → result ≡ Some list → list ≡ map (routine_of far) rows.now }
+{
+    let mut list = room(rows.len())?;
+    for &x in rows {
+        list.push(checks::Routine { place: far + x.place as usize, second: far + x.second as usize });
+    }
+    Some(list)
+}
+
+fn hints(at: usize, rows: &[Block]) -> Option<Vec<Hint>>
+    requires { at < 2 ^ 47 }
+    ensures { (list : _) → result ≡ Some list → list ≡ map (hint_of at) rows.now }
+{
+    let mut list = room(rows.len())?;
+    for &x in rows {
+        list.push(Hint {
+            pc: x.pc as usize,
+            start: at + x.start as usize,
+            end: at + x.end as usize,
+            rare: at + x.rare as usize,
+            rare_end: at + x.rare_end as usize,
+        });
+    }
+    Some(list)
+}
+
+// ---- The job
+
+/// All that is checked, made from the rows. None: the system has no memory for it.
+pub fn job<'a>(shared: &Shared<'a>, program: &Program<'a>) -> Option<Job<'a>>
+    requires { (shared.now.far < 2 ^ 47) × (program.now.at < 2 ^ 47) }
+    ensures { (made : _) → result ≡ Some made → made ≡ job_of shared.now program.now }
+{
+    let at = program.at as usize;
+    let far = shared.far as usize;
+    let places = shared.places;
+    let funcs = funcs(program.functions)?;
+    let sys = keys(shared.system)?;
+    let stops = stops(program.stops)?;
+    let sites = sites(at, program.sites)?;
+    let fronts = fronts(program.entries, program.enters)?;
+    let enters = enters(at, program.enters, program.leaves)?;
+    let returns = returns(at, program.returns)?;
+    let functions = functions(at, program.entries)?;
+    let system = handlers(shared.system)?;
+    let all = routines(far, shared.checks)?;
+    let hints = hints(at, program.blocks)?;
+    Some(Job {
+        program: walk::Program {
+            v3: program.version == 3,
+            bytes: program.text,
+            text: program.text_at,
+            funcs,
+            sys,
+            constants: program.constants,
+            ro: program.constants_at,
+        },
+        text: walk::Text { code: program.code, at, shared: shared.code, far },
+        stops,
+        sites,
+        enters,
+        fronts,
+        returns,
+        functions,
+        system,
+        slow: far + places.slow_ix as usize,
+        finish: far + places.fin_ix as usize,
+        missed: far + places.slow_ra as usize,
+        undone: far + places.finret as usize,
+        ended: far + places.ended as usize,
+        first_write: shared.first_write as usize,
+        checks: checks::Routines { all, first: far + places.firstr as usize },
+        calls: calls::Routines { deeper: far + places.deepr as usize, through: far + places.callxr as usize },
+        hints,
+        free: program.enters.len(),
+        heap_end: program.heap_end,
+    })
+}
+
+/// Gives the memory of a job back.
+fn end(job: Job) {
+    let Job {
+        program: walk::Program { v3: _, bytes: _, text: _, funcs: _, sys: _, constants: _, ro: _ },
+        text: walk::Text { code: _, at: _, shared: _, far: _ },
+        stops: _,
+        sites: _,
+        enters: _,
+        fronts: _,
+        returns: _,
+        functions: _,
+        system: _,
+        slow: _,
+        finish: _,
+        missed: _,
+        undone: _,
+        ended: _,
+        first_write: _,
+        checks: checks::Routines { all: _, first: _ },
+        calls: _,
+        hints: _,
+        free: _,
+        heap_end: _,
+    } = job;
+}
+
+// ---- The two functions
+
+// What they return, and the reason in `Answer`. Everything but 0 means that the code is refused.
+pub const ACCEPTED: u32 = 0;
+/// The version is neither 0 nor 3.
+pub const VERSION: u32 = 1;
+/// The code of the program or the shared part lies at 2^47 or above.
+pub const HIGH: u32 = 2;
+/// `entries` does not have one number for each instruction.
+pub const ENTRIES: u32 = 3;
+/// The system has no memory for the tables.
+pub const MEMORY: u32 = 4;
+/// Where the program starts is no entry for its first instruction.
+pub const BEGIN: u32 = 5;
+/// A table is not in order, or a place lies outside of its text.
+pub const TABLES: u32 = 6;
+/// A shared routine for region checks is not right.
+pub const ROUTINES: u32 = 7;
+/// The entry code of a function is not right, or a shared routine for calls.
+pub const FRONTS: u32 = 8;
+/// The code of a block is not right, or a way from it.
+pub const CODE: u32 = 9;
+/// The code of the program or the shared part does not lie at the address that is given for it.
+pub const ELSEWHERE: u32 = 10;
+
+/// A routine that leads into the code of a program or out of it is not right.
+pub const AROUND: u32 = 11;
+/// A system call has no way to its function.
+pub const SYSTEM: u32 = 12;
+/// A native routine is not right, or a system call leads to the native routine of another one.
+pub const NATIVE: u32 = 13;
+
+/// Whether these bytes lie at this address. The proof takes the address for granted, so nothing is proved about this
+/// test.
+fn lies(code: &[u8], at: u64) -> bool {
+    code.as_ptr().addr() as u64 == at
+}
+
+/// Whether this place is an entry for the instruction pc, and nothing is paid there.
+fn begins(enters: &[Leave], free: usize, place: usize, pc: usize) -> bool
+    ensures { result ≡ true → Is (record { name = place; pc = pc; owed = 0 }) enters.now }
+{
+    match find_pc(enters, 0, free, pc) {
+        Some(i) => {
+            let x = enters[i];
+            x.name == place && x.owed == 0
+        }
+        None => false,
+    }
+}
+
+/// Why a job was refused.
+fn why(job: &Job) -> u32
+    ensures { result ≢ 0 }
+{
+    if !tested(job) {
+        TABLES
+    } else if !fronts_right(job) {
+        FRONTS
+    } else {
+        CODE
+    }
+}
+
+// the system calls that have a native routine: `sol_memcpy_`, `sol_memcmp_`, `sol_memset_`, `sol_memmove_`
+const MEMCPY: u64 = 0x717c_c4a3;
+const MEMCMP: u64 = 0x5fdc_de31;
+const MEMSET: u64 = 0x3770_fb22;
+const MEMMOVE: u64 = 0x4343_71f8;
+
+/// The function that is registered for this system call, 0 if there is none.
+fn function_of(rows: &[System], key: u64) -> u64
+    ensures { result ≡ function_of rows.now key }
+{
+    for &x in rows {
+        if x.key == key {
+            return x.function;
+        }
+    }
+    0
+}
+
+/// Whether this way leads to no native routine, or to the one that does the work of its system call.
+fn named(native: shared::Natives, x: Way) -> bool
+    ensures { result ≡ true → Named native x }
+{
+    let place = x.place as usize;
+    (place != native.memcpy || x.key == MEMCPY)
+        && (place != native.memcmp || x.key == MEMCMP)
+        && (place != native.memset || x.key == MEMSET)
+        && (place != native.memmove || x.key == MEMMOVE)
+}
+
+/// The same for all ways.
+fn all_named(native: shared::Natives, list: &[Way]) -> bool
+    ensures { result ≡ true → (i : ℕ) → i < length list.now → Named native (get_or list.now i no_way) }
+{
+    let mut i = 0;
+    'rows: while i < list.len() {
+        if !named(native, list[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether the four native routines stand in the shared part, one behind the other, and only their own system calls
+/// lead to them. `list` has the ways to all system calls.
+fn natives_found(shared: &Shared, native: shared::Natives, list: &[Way]) -> bool
+    requires { (native ≡ natives_of shared.now) × (list.now ≡ map way_of shared.now.system.now) }
+    ensures { result ≡ true → NativesFound shared.now }
+{
+    let places = shared.places;
+    let place = places.memcpy as usize;
+    if place < 64
+        || places.memcmp as usize != place + 704
+        || places.memset as usize != place + 1280
+        || places.memmove as usize != place + 1664
+    {
+        return false;
+    }
+    let to = natives::Functions {
+        memcpy: function_of(shared.system, MEMCPY),
+        memcmp: function_of(shared.system, MEMCMP),
+        memset: function_of(shared.system, MEMSET),
+        memmove: function_of(shared.system, MEMMOVE),
+    };
+    all_named(native, list) && natives(shared.code, place - 64, to, places.sysr as usize)
+}
+
+/// Reads what lies around the code of every program: the routines that lead into it, out of it to a handler, and back,
+/// the way to each system call, and the native routines.
+fn around(shared: &Shared) -> u32
+    requires { shared.now.far < 2 ^ 47 }
+    ensures { result ≡ 0 → AroundRight shared.now }
+{
+    if shared.sys >= 1 << 47 || shared.slow >= 1 << 47 || shared.finish >= 1 << 47 {
+        return HIGH;
+    }
+    let places = shared.places;
+    let at = shared::Routines {
+        entry: places.entry as usize,
+        ended: places.ended as usize,
+        fail: places.fail as usize,
+        slow: places.slow_ix as usize,
+        missed: places.slow_ra as usize,
+        finish: places.fin_ix as usize,
+        undone: places.finret as usize,
+        sysr: places.sysr as usize,
+    };
+    let to = shared::Handlers { sys: shared.sys, slow: shared.slow, finish: shared.finish };
+    if !shared::fixed(shared.code, at, to) {
+        return AROUND;
+    }
+    let far = shared.far as usize;
+    let native = shared::Natives {
+        memcpy: far + places.memcpy as usize,
+        memcmp: far + places.memcmp as usize,
+        memset: far + places.memset as usize,
+        memmove: far + places.memmove as usize,
+    };
+    let Some(list) = ways(shared.system) else { return MEMORY };
+    if !shared::ways(shared.code, far, native, &list, far + places.sysr as usize) {
+        SYSTEM
+    } else if !natives_found(shared, native, &list) {
+        NATIVE
+    } else {
+        ACCEPTED
+    }
+}
+
+fn reason_shared(shared: &Shared) -> u32
+    ensures { result ≡ 0 → SharedRight shared.now × AroundRight shared.now }
+{
+    if !lies(shared.code, shared.far) {
+        return ELSEWHERE;
+    }
+    if shared.far >= 1 << 47 {
+        return HIGH;
+    }
+    // the shared routines are the same for every program, so they are read with an empty one
+    let nothing = Program {
+        text: &[],
+        constants: &[],
+        text_at: 0,
+        constants_at: 0,
+        version: 0,
+        entry: 0,
+        functions: &[],
+        code: &[],
+        at: 0,
+        stops: &[],
+        sites: &[],
+        returns: &[],
+        enters: &[],
+        leaves: &[],
+        entries: &[],
+        first: 0,
+        heap_end: 0,
+        blocks: &[],
+    };
+    let Some(job) = job(shared, &nothing) else { return MEMORY };
+    let reason = if !tested(&job) {
+        TABLES
+    } else if !routines_right(&job) {
+        ROUTINES
+    } else {
+        ACCEPTED
+    };
+    end(job);
+    if reason == ACCEPTED { around(shared) } else { reason }
+}
+
+fn reason(shared: &Shared, program: &Program) -> u32
+    requires { SharedRight shared.now }
+    ensures { result ≡ 0 → Accepted shared.now program.now }
+{
+    if program.version != 0 && program.version != 3 {
+        return VERSION;
+    }
+    if !lies(shared.code, shared.far) || !lies(program.code, program.at) {
+        return ELSEWHERE;
+    }
+    if shared.far >= 1 << 47 || program.at >= 1 << 47 {
+        return HIGH;
+    }
+    if program.entries.len() != program.text.len() / 8 {
+        return ENTRIES;
+    }
+    let Some(job) = job(shared, program) else { return MEMORY };
+    let place = program.at as usize + program.first as usize;
+    let reason = if !begins(&job.enters, job.free, place, program.entry as usize) {
+        BEGIN
+    } else if accepts(&job) {
+        ACCEPTED
+    } else {
+        why(&job)
+    };
+    end(job);
+    reason
+}
+
+/// Reads the part that all programs share, once before any program. 0: its routines are right, whatever program comes
+/// later.
+pub fn accepts_shared(shared: &Shared, answer: &mut Answer) -> u32
+    ensures { result ≡ 0 → SharedRight shared.now × AroundRight shared.now }
+{
+    let reason = reason_shared(shared);
+    *answer = Answer { reason, pc: 0, place: 0, done: 0 };
+    reason
+}
+
+/// Checks the code of a program. 0: every run of it is one of the specification, and the engine may rely on the tables.
+pub fn accepts_program<level l>(shared: &Shared, program: &Program, answer: &mut Answer) -> u32
+where
+    l >= 1,
+    logic l,
+    requires { SharedRight shared.now × AroundRight shared.now }
+    ensures { result ≡ 0 → Accepted shared.now program.now × Right shared.now program.now }
+{
+    let reason = reason(shared, program);
+    *answer = Answer { reason, pc: 0, place: 0, done: 0 };
+    reason
+}

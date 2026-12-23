@@ -1,0 +1,273 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The checker is right about each instruction of the program that only changes registers (`guest_right`). `writes`
+-- serves every instruction that writes one register, whatever gives the number.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.checker.specs.Claims use GuestDoes, GuestRight
+from Rattle.checker.specs.Guest use
+    alu, behind, constant, gets, has_result, is_here, operand, regs_ok, step, value
+from Rattle.checker.specs.GuestRuns use Reads
+from Rattle.checker.specs.Lemmas.GuestAlu use alu_right, already, narrow, right_of, to_be_right, to_le_right
+from Rattle.checker.specs.Lemmas.GuestConstants use constant_in, constant_is
+from Rattle.checker.specs.Lemmas.GuestSteps use after, writes_one, written
+from Rattle.checker.specs.Lemmas.Sides use follows_later, guest_in_later, set_guest_in
+from Rattle.checker.specs.Lemmas.Terms use both, passed
+from Rattle.checker.specs.Promises use In, Promises
+from Rattle.checker.specs.Sides use AllBytes, Follows, GuestIn, Nonzero, guest_reg, set_guest
+from Rattle.checker.specs.Terms use k
+from Rattle.checker.specs.Worth use Far, Gave, Gives, Good, Grows, number
+from Rattle.checker.types use Divisor, GuestSide, Table, Value
+from Rattle.vm.specs.Spec use alu32_op, alu64_op, be_op, decode, fetch, le_op, reg, sext, width
+use Rattle.vm.specs.Spec as Spec
+from Rattle.vm.types use
+    Alu32, Alu64, Func, Insn, Kind, Lddw, Load, Region, Running, State, ToBe, ToLe, Val
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, ltb, ltb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Option use map, map-eq-some_iff, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Writing one register
+
+-- the numbers of the registers when d gets x
+pub regs_after : (g : GuestSide) (worth : ℕ → ℕ) (s : State) (d x : ℕ) (v : Value)
+    → length s.regs ≡ 11
+    → length g.regs ≡ 11
+    → d < 11
+    → number worth v ≡ x
+    → ((r : ℕ) → r < 11 → reg s r ≡ number worth (guest_reg g r))
+    → (r : ℕ)
+    → r < 11
+    → get_or (set s.regs d x) r 0 ≡ number worth (guest_reg (set_guest g d v) r)
+regs_after g worth s d x v all eleven d_is is regs r r_is = by (eqb d r) refl
+  where
+    by : (b : Bool) → eqb d r ≡ b → get_or (set s.regs d x) r 0 ≡ number worth (guest_reg (set_guest g d v) r)
+    by true here =
+        rw ((eqb-eq-true_iff d r).0 here)
+          (get_or-set_same s.regs r x 0 (omega (r_is, all))
+            ∙ sym is
+            ∙ ap (number worth) (sym (get_or-set_same g.regs r v (k 0) (omega (r_is, eleven)))))
+    by false away =
+        let other = (eqb-eq-false_iff d r).0 away in
+        get_or-set-ne s.regs d r x 0 other
+        ∙ regs r r_is
+        ∙ ap (number worth) (sym (get_or-set-ne g.regs d r v (k 0) other))
+
+pub fetched : (prog : List ℕ) (pc : ℕ)
+    → AllBytes prog
+    → ((fetch prog pc).off < 2 ^ 16) × ((fetch prog pc).imm < 2 ^ 32)
+fetched prog pc bytes =
+    let a = 8 * pc + 2 in
+    let b = 8 * pc + 4 in
+    (omega (bytes a, bytes (suc a)), omega (bytes b, bytes (suc b), bytes (suc (suc b)), bytes (suc (suc (suc b)))))
+
+pub not_past : (prog : List ℕ) (g : GuestSide) (s : State)
+    → s.pc ≡ g.pc
+    → ltb (8 * g.pc) (length prog) ≡ true
+    → leb (length prog) (8 * s.pc) ≡ false
+not_past prog g s here inside =
+    (leb-eq-false_iff (length prog) (8 * s.pc)).1
+      (omega (here, (ltb-eq-true_iff (8 * g.pc) (length prog)).0 inside))
+
+-- the step of the specification, where the checker thinks that it is
+writes_there : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (g : GuestSide)
+    (s : State) (x : ℕ)
+    → s.pc ≡ g.pc
+    → leb budget s.used ≡ false
+    → ltb (8 * g.pc) (length prog) ≡ true
+    → written prog (decode v3 (fetch prog g.pc).opc) (fetch prog g.pc) s.regs s.pc s.mem ≡ Val x
+    → Spec.step v3 prog text funcs sys budget s
+      ≡ Running (after s (fetch prog g.pc).dst (behind (decode v3 (fetch prog g.pc).opc) g.pc) x)
+writes_there v3 prog text funcs sys budget g s x here room inside gives =
+    subst
+      (λ pc. written prog (decode v3 (fetch prog pc).opc) (fetch prog pc) s.regs s.pc s.mem ≡ Val x
+          → Spec.step v3 prog text funcs sys budget s
+            ≡ Running (after s (fetch prog pc).dst (behind (decode v3 (fetch prog pc).opc) pc) x))
+      here
+      (writes_one v3 prog text funcs sys budget s x (decode v3 (fetch prog s.pc).opc) room
+        (not_past prog g s here inside) refl) gives
+
+-- In every run the value of r is the number that the instruction i gives to its register.
+abbrev pub Found : Far → (Mem : List Region → Type 0) → (prog : List ℕ) → Kind → Insn → Divisor → Table → GuestSide
+    → Table × Value → Type 0
+Found far Mem prog kind i d table g r =
+    (fresh : ℕ) (worth : ℕ → ℕ)
+    → Good far fresh table.nodes worth
+    → (x : ℕ)
+      × Grows table r.0
+      × Gave far fresh table worth r x
+      × ((early : ℕ) (s : State)
+          → Mem s.mem
+          → Nonzero worth d
+          → Follows early g worth s
+          → written prog kind i s.regs s.pc s.mem ≡ Val x)
+
+pub writes : {far : Far} {Mem : List Region → Type 0} (v3 : Bool) (prog : List ℕ) (d : Divisor) (table : Table)
+    (g : GuestSide) (r : Table × Value)
+    → ltb (8 * g.pc) (length prog) ≡ true
+    → (fetch prog g.pc).dst < 11
+    → GuestIn table g
+    → Found far Mem prog (decode v3 (fetch prog g.pc).opc) (fetch prog g.pc) d table g r
+    → GuestDoes far Mem v3 prog d table g
+        (gets g (fetch prog g.pc).dst (behind (decode v3 (fetch prog g.pc).opc) g.pc) r)
+writes v3 prog d table g r inside small ins found fresh worth good =
+    let t = (fetch prog g.pc).dst in
+    let all = found fresh worth good in
+    let x = all.0 in
+    let it = all.2 in
+    let now = set_guest_in r.0 g t r.1 it.is_in (guest_in_later table r.0 g all.1 ins) in
+    record {
+      grows = all.1;
+      new = it.new;
+      good = it.good;
+      same = it.same;
+      is_in = record { eleven = now.eleven; regs_in = now.regs_in };
+      steps = λ text funcs sys budget early s known nonzero follows room.
+        let then = follows_later early table g worth it.new s it.same ins follows in
+        record {
+          after = after s t (behind (decode v3 (fetch prog g.pc).opc) g.pc) x;
+          runs =
+            writes_there v3 prog text funcs sys budget g s x follows.place room inside
+              (all.3 early s known nonzero follows);
+          follows = record {
+            all = length-set s.regs t x ∙ then.all;
+            regs = regs_after g it.new s t x r.1 then.all ins.eleven small it.is then.regs;
+            place = refl;
+            used = omega then.used };
+          kept = record { mem = refl; frames = refl; log = refl } } }
+
+-- ## The operands
+
+pub operand_in : (table : Table) (g : GuestSide) (i : Insn) (x : Bool)
+    → i.src < 11
+    → GuestIn table g
+    → In (operand g i x) table
+operand_in table g i true src_is ins = ins.regs_in i.src src_is
+operand_in table g i false _ ins = omega (ins.regs_in 0 omega)
+
+pub operand_is : (worth : ℕ → ℕ) (early : ℕ) (g : GuestSide) (s : State) (i : Insn) (x : Bool)
+    → worth 0 ≡ 0
+    → i.imm < 2 ^ 32
+    → i.src < 11
+    → Follows early g worth s
+    → cond x (reg s i.src) (sext 32 i.imm) ≡ number worth (operand g i x)
+operand_is worth early g s i true _ _ src_is follows = follows.regs i.src src_is
+operand_is worth early g s i false zero_is small _ _ = grind_qf (zero_is, small)
+
+-- An instruction on 32 bits takes the immediate without its sign, which has the same lower half.
+pub operand_low : (worth : ℕ → ℕ) (early : ℕ) (g : GuestSide) (s : State) (i : Insn) (x : Bool)
+    → worth 0 ≡ 0
+    → i.imm < 2 ^ 32
+    → i.src < 11
+    → Follows early g worth s
+    → cond x (reg s i.src) i.imm % 2 ^ 32 ≡ number worth (operand g i x) % 2 ^ 32
+operand_low worth early g s i true _ _ src_is follows = ap (λ m. m % 2 ^ 32) (follows.regs i.src src_is)
+operand_low worth early g s i false zero_is small _ _ = grind_qf (zero_is, small)
+
+-- ## The value that an instruction gives to its register
+
+value_right : {far : Far} (p : Promises far) (start : ℕ) (constants prog : List ℕ) (kind : Kind) (d : Divisor)
+    (table : Table) (g : GuestSide) (r : Table × Value)
+    → AllBytes prog
+    → (fetch prog g.pc).dst < 11
+    → (fetch prog g.pc).src < 11
+    → GuestIn table g
+    → value start constants prog kind (fetch prog g.pc) d table g ≡ some r
+    → Found far (Reads start constants) prog kind (fetch prog g.pc) d table g r
+value_right p start constants prog (Alu64 op x) d table g r bytes dst_is src_is ins is fresh worth good =
+    let i = fetch prog g.pc in
+    let a = guest_reg g i.dst in
+    let b = operand g i x in
+    let it = passed (has_result op d x true b) (some (alu op true table a b)) r is in
+    let got =
+        right_of
+          (alu_right p op true x d table a b (ins.regs_in i.dst dst_is) (operand_in table g i x src_is ins) it.0)
+          it.1 fresh worth good in
+    (got.0, got.1, got.2, λ early s _ nonzero follows.
+      ap (λ m. alu64_op op m (cond x (reg s i.src) (sext 32 i.imm))) (follows.regs i.dst dst_is)
+      ∙ ap (alu64_op op (number worth a))
+          (operand_is worth early g s i x good.zero_is (fetched prog g.pc bytes).1 src_is follows)
+      ∙ got.3 nonzero)
+value_right p start constants prog (Alu32 op x) d table g r bytes dst_is src_is ins is fresh worth good =
+    let i = fetch prog g.pc in
+    let a = guest_reg g i.dst in
+    let b = operand g i x in
+    let it = passed (has_result op d x false b) (some (alu op false table a b)) r is in
+    let got =
+        right_of
+          (alu_right p op false x d table a b (ins.regs_in i.dst dst_is) (operand_in table g i x src_is ins) it.0)
+          it.1 fresh worth good in
+    (got.0, got.1, got.2, λ early s _ nonzero follows.
+      ap (λ m. alu32_op op m (cond x (reg s i.src) i.imm)) (follows.regs i.dst dst_is)
+      ∙ narrow op (number worth a) (cond x (reg s i.src) i.imm) (number worth b)
+          (operand_low worth early g s i x good.zero_is (fetched prog g.pc bytes).1 src_is follows)
+      ∙ got.3 nonzero)
+value_right p start constants prog ToLe d table g r bytes dst_is src_is ins is fresh worth good =
+    let i = fetch prog g.pc in
+    let got = to_le_right p d table i.imm (guest_reg g i.dst) r (ins.regs_in i.dst dst_is) is fresh worth good in
+    (got.0, got.1, got.2, λ early s _ nonzero follows.
+      ap (le_op i.imm) (follows.regs i.dst dst_is) ∙ got.3 nonzero)
+value_right p start constants prog ToBe d table g r bytes dst_is src_is ins is fresh worth good =
+    let i = fetch prog g.pc in
+    let got = to_be_right p d table i.imm (guest_reg g i.dst) r (ins.regs_in i.dst dst_is) is fresh worth good in
+    (got.0, got.1, got.2, λ early s _ nonzero follows.
+      ap (be_op i.imm) (follows.regs i.dst dst_is) ∙ got.3 nonzero)
+value_right {far} p start constants prog Lddw d table g r bytes dst_is src_is ins is fresh worth good =
+    let low = (fetch prog g.pc).imm in
+    let c = low + (fetch prog (suc g.pc)).imm * 2 ^ 32 in
+    let small : c < 2 ^ 64 = omega ((fetched prog g.pc bytes).1, (fetched prog (suc g.pc) bytes).1) in
+    let gives : Gives far table r (λ _. c) =
+        subst (λ r. Gives far table r (λ _. c)) (some_inj.0 is)
+          (already table (k c) (λ _. c) (omega (ins.regs_in 0 omega)) λ worth zero_is. omega (zero_is, small)) in
+    (c, gives.0, gives.1 fresh worth good, λ early s _ _ follows.
+      ap (λ pc. Val (low + (fetch prog (suc pc)).imm * 2 ^ 32)) follows.place)
+value_right {far} p start constants prog Load d table g r bytes dst_is src_is ins is fresh worth good =
+    let i = fetch prog g.pc in
+    let b = guest_reg g i.src in
+    let got = (map-eq-some_iff (λ v. (table, v)) (constant start constants b i.off (width i.opc))).0 is in
+    let v = got.0 in
+    let v_in : In v table =
+        constant_in table start constants b v i.off (width i.opc) got.1 (omega (ins.regs_in 0 omega)) in
+    let gives : Gives far table r (λ worth. number worth v) =
+        subst (λ r. Gives far table r (λ worth. number worth v)) got.2
+          (already table v (λ worth. number worth v) v_in λ _ _. refl) in
+    (number worth v, gives.0, gives.1 fresh worth good, λ early s known _ follows.
+      constant_is start constants prog b v i worth s.regs s.pc s.mem got.1 good.zero_is known
+        (follows.regs i.src src_is))
+value_right p start constants prog _ d table g r bytes dst_is src_is ins is fresh worth good = absurd (grind is)
+
+-- ## Instructions that only change registers
+
+-- what `step` has seen when it takes an instruction
+pub took : (start : ℕ) (constants : List ℕ) (v3 : Bool) (prog : List ℕ) (d : Divisor) (table : Table) (g : GuestSide)
+    (r : Table × GuestSide)
+    → step start constants v3 prog d table g ≡ some r
+    → (ltb (8 * g.pc) (length prog) ≡ true)
+      × ((fetch prog g.pc).dst < 10)
+      × ((fetch prog g.pc).src < 11)
+      × (v : Table × Value)
+      × (value start constants prog (decode v3 (fetch prog g.pc).opc) (fetch prog g.pc) d table g ≡ some v)
+      × (gets g (fetch prog g.pc).dst (behind (decode v3 (fetch prog g.pc).opc) g.pc) v ≡ r)
+took start constants v3 prog d table g r is =
+    let i = fetch prog g.pc in
+    let puts = gets g i.dst (behind (decode v3 i.opc) g.pc) in
+    let gives = value start constants prog (decode v3 i.opc) i d table g in
+    let it = passed (is_here prog g && regs_ok i) (map puts gives) r is in
+    let tests = both (is_here prog g) (regs_ok i) it.0 in
+    let regs = both (leb i.dst 9) (leb i.src 10) tests.1 in
+    let got = (map-eq-some_iff puts gives).0 it.1 in
+    ((both (ltb (8 * g.pc) (length prog)) (ltb g.ran (2 ^ 32)) tests.0).0, grind_qf regs.0, grind_qf regs.1, got.0,
+      got.1, got.2)
+
+pub guest_right : (far : Far) → Promises far → (start : ℕ) (constants : List ℕ)
+    → GuestRight far (Reads start constants) (step start constants)
+guest_right far p start constants v3 prog d table g r bytes ins is =
+    let it = took start constants v3 prog d table g r is in
+    let dst_is : (fetch prog g.pc).dst < 11 = omega it.1 in
+    subst (GuestDoes far (Reads start constants) v3 prog d table g) it.5
+      (writes v3 prog d table g it.3 it.0 dst_is ins
+        (value_right p start constants prog (decode v3 (fetch prog g.pc).opc) d table g it.3 bytes dst_is it.2 ins
+          it.4))

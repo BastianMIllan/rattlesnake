@@ -1,0 +1,133 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Ways of a thread are put together. `carries` is the one induction: it takes a way with few rights to whatever is
+-- closed under steps with more rights and under calls of the handler, and carries along what every step and the handler
+-- keep. The rest are uses of it: two ways one after the other, a weaker goal, something that is kept, more rights, no
+-- handler.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.checker.specs.Lemmas.RightsKeep use step_keeps
+from Rattle.checker.specs.Lemmas.RightsLess use Covers, may_run_more, step_less
+from Rattle.checker.specs.Theorem use Goes, arrived, asks, rip, steps, word
+from Rattle.x86_processor.specs.Instruction use Host, MayRun, Registers as Real, Step
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from std.Bool use Bool, false
+from std.Path use ◌≡◌
+
+-- ## The induction
+
+mod _ {host : Host} {image : Image} {r w r' w' : ℕ → Bool} {first : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal Then : (ℕ → ℕ) → Cpu Real → Type 0}
+    (more : Covers r w r' w') (Kept : (ℕ → ℕ) → Cpu Real → Type 0)
+    (step_kept : (place : ℕ → ℕ) (before after : Cpu Real)
+      → Kept place before
+      → Step host image (plain r w) before after
+      → Kept place after)
+    (at_goal : (place : ℕ → ℕ) (cpu : Cpu Real) → Kept place cpu → Goal place cpu → Then place cpu)
+    (by_step : (place : ℕ → ℕ) (cpu : Cpu Real)
+      → MayRun host image (plain r' w') cpu
+      → ((after : Cpu Real) → Step host image (plain r' w') cpu after → Then place after)
+      → Then place cpu)
+    (by_asking : (place : ℕ → ℕ) (cpu : Cpu Real)
+      → Kept place cpu
+      → rip cpu ≡ first
+      → Ask place cpu
+      → ((new : ℕ → ℕ) (after : Cpu Real) → Back place new cpu after → Kept new after → Then new after)
+      → Then place cpu) where
+  pub carries : {place : ℕ → ℕ} {cpu : Cpu Real}
+      → Kept place cpu
+      → Goes host image (plain r w) first Ask Back Goal place cpu
+      → Then place cpu
+  carries here (arrived goal) = at_goal _ _ here goal
+  carries here (steps may later) = by_step _ _ (may_run_more more may) λ after stepped.
+      let fewer = step_less more may stepped in carries (step_kept _ _ _ here fewer) (later after fewer)
+  carries here (asks there asked later) = by_asking _ _ here there asked λ new after back kept.
+      carries kept (later new after back)
+
+pub same_rights : {r w : ℕ → Bool} → Covers r w r w
+same_rights = record { reads = λ _ it. it; writes = λ _ it. it }
+
+-- ## With the same rights
+
+mod _ {host : Host} {image : Image} {r w : ℕ → Bool} {first : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0}
+    {place : ℕ → ℕ} {cpu : Cpu Real} (way : Goes host image (plain r w) first Ask Back Goal place cpu) where
+  -- a way, and from everywhere where it can end another one
+  pub then_goes : {Next : (ℕ → ℕ) → Cpu Real → Type 0}
+      → ((there : ℕ → ℕ) (now : Cpu Real)
+          → Goal there now
+          → Goes host image (plain r w) first Ask Back Next there now)
+      → Goes host image (plain r w) first Ask Back Next place cpu
+  then_goes next =
+      carries same_rights (λ _ _. Unit) (λ _ _ _ _ _. tt) (λ there now _ goal. next there now goal)
+        (λ _ _ may later. steps may later)
+        (λ _ _ _ there asked later. asks there asked λ new after back. later new after back tt) tt way
+
+  -- a weaker goal
+  pub weaker : {Less : (ℕ → ℕ) → Cpu Real → Type 0}
+      → ((there : ℕ → ℕ) (now : Cpu Real) → Goal there now → Less there now)
+      → Goes host image (plain r w) first Ask Back Less place cpu
+  weaker enough = then_goes λ there now goal. arrived (enough there now goal)
+
+  -- What every step and the handler keep holds at the end too.
+  pub along : (Kept : (ℕ → ℕ) → Cpu Real → Type 0)
+      → ((there : ℕ → ℕ) (before after : Cpu Real)
+          → Kept there before
+          → Step host image (plain r w) before after
+          → Kept there after)
+      → ((old new : ℕ → ℕ) (before after : Cpu Real)
+          → Kept old before
+          → Ask old before
+          → Back old new before after
+          → Kept new after)
+      → Kept place cpu
+      → Goes host image (plain r w) first Ask Back (λ there now. Goal there now × Kept there now) place cpu
+  along Kept step_kept back_kept here =
+      carries same_rights Kept step_kept (λ _ _ kept goal. arrived (goal, kept)) (λ _ _ may later. steps may later)
+        (λ _ _ kept there asked later.
+          asks there asked λ new after back. later new after back (back_kept _ _ _ _ kept asked back))
+        here way
+
+-- ## With more rights, and with another handler
+
+-- The other handler may be asked at least as often, and promises at least as much.
+pub with_more : {host : Host} {image : Image} {r w r' w' : ℕ → Bool} {first : ℕ}
+    {Ask Asks : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back Gives : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0}
+    {place : ℕ → ℕ} {cpu : Cpu Real}
+    → Covers r w r' w'
+    → ((there : ℕ → ℕ) (now : Cpu Real) → Ask there now → Asks there now)
+    → ((old new : ℕ → ℕ) (before after : Cpu Real)
+        → Ask old before
+        → Gives old new before after
+        → Back old new before after)
+    → Goes host image (plain r w) first Ask Back Goal place cpu
+    → Goes host image (plain r' w') first Asks Gives Goal place cpu
+with_more more may_ask answers way =
+    carries more (λ _ _. Unit) (λ _ _ _ _ _. tt) (λ _ _ _ goal. arrived goal) (λ _ _ may later. steps may later)
+      (λ _ _ _ there asked later.
+        asks there (may_ask _ _ asked) λ new after back. later new after (answers _ _ _ _ asked back) tt)
+      tt way
+
+-- A way that calls no handler is one whatever the handler is, and wherever.
+pub without_handler : {host : Host} {image : Image} {r w : ℕ → Bool} {none first : ℕ}
+    {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back Gives : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0}
+    {place : ℕ → ℕ} {cpu : Cpu Real}
+    → Goes host image (plain r w) none (λ _ _. ⊥) Back Goal place cpu
+    → Goes host image (plain r w) first Ask Gives Goal place cpu
+without_handler way =
+    carries same_rights (λ _ _. Unit) (λ _ _ _ _ _. tt) (λ _ _ _ goal. arrived goal)
+      (λ _ _ may later. steps may later)
+      (λ _ _ _ _ never _. absurd never) tt way
+
+-- ## Words that nobody writes
+
+pub step_keeps_word : {host : Host} {image : Image} {r w : ℕ → Bool} {before after : Cpu Real} (a : ℕ)
+    → ((j : ℕ) → j < 8 → w (a + j) ≡ false)
+    → Step host image (plain r w) before after
+    → word after.bytes a ≡ word before.bytes a
+step_keeps_word {before} {after} a closed stepped =
+    load_bytes_alike after.bytes before.bytes 8 a a λ j j_in. step_keeps (a + j) (closed j j_in) stepped

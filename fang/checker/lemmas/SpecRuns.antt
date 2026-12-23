@@ -1,0 +1,135 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Runs of the specification with any system calls, put together from pieces. Between two places where the code is left
+-- there is no system call: k instructions cost k units, so each is the same with every budget and every kind of system
+-- calls.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Access use alike_join, alike_self
+from Rattle.checker.specs.Lemmas.SpecStep use Plain, ends_plainly, exceeds, grows_by_one, stepped
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Run use Growth, Leads, Runs, SystemCalls, no_step, one_step, other
+from Rattle.checker.specs.Theorem use Alike, Program, go
+from Rattle.vm.types use ExceededMaxInstructions, Exited, Faulted, Outcome, Running, State
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+-- ## Pieces of runs
+
+mod _ {p : Program} {budget : ℕ} {Does : SystemCalls} {Grows : Growth} where
+  pub leads_on : {s t u : State}
+      → Leads p budget Does Grows s t
+      → Leads p budget Does Grows t u
+      → Leads p budget Does Grows s u
+  leads_on no_step next = next
+  leads_on (one_step once more) next = one_step once (leads_on more next)
+
+  pub runs_from : {s t : State} {o : Outcome}
+      → Leads p budget Does Grows s t
+      → Runs p budget Does Grows t o
+      → Runs p budget Does Grows s o
+  runs_from before it =
+      record { last = it.last; leads = leads_on before it.leads; ends = it.ends; final = it.final }
+
+  -- no unit is left
+  pub used_up : {s : State} → budget ≤ s.used → Runs p budget Does Grows s (Faulted ExceededMaxInstructions s)
+  used_up {s} over = record {
+    last = s;
+    leads = no_step;
+    ends =
+      other (λ room. absurd (omega (room, over)))
+        (exceeds p.v3 p.bytes p.text p.funcs p.sys budget s ((leb-eq-true_iff budget s.used).1 over));
+    final = tt }
+
+  pub exits : {s u : State} {r : ℕ} → stepped p budget s ≡ Exited r u → Runs p budget Does Grows s (Exited r u)
+  exits {s} {u} {r} is = record {
+    last = s;
+    leads = no_step;
+    ends = other (λ room. (ends_plainly p budget s r u is).no_system) is;
+    final = tt }
+
+-- ## Instructions that cost one unit each
+
+pub data Stretch (p : Program) : State → State → Type 0 where
+  still : {s : State} → Stretch p s s
+  onward : {s t u : State} → Plain p s t → Stretch p t u → Stretch p s u
+
+mod _ {p : Program} where
+  pub same_log : {s u : State} → Stretch p s u → u.log ≡ s.log
+  same_log still = refl
+  same_log (onward plain more) = same_log more ∙ plain.log
+
+  pub same_regions : {s u : State} → Stretch p s u → Alike s.mem u.mem
+  same_regions {s} still = alike_self s.mem
+  same_regions (onward plain more) = alike_join plain.alike (same_regions more)
+
+  pub no_less : {s u : State} → Stretch p s u → s.used ≤ u.used
+  no_less still = omega
+  no_less (onward plain more) = omega (plain.counts, no_less more)
+
+  -- With any system calls, as long as the units last.
+  pub leads : {budget : ℕ} {Does : SystemCalls} {Grows : Growth} {s u : State}
+      → Stretch p s u
+      → u.used ≤ budget
+      → Leads p budget Does Grows s u
+  leads still _ = no_step
+  leads {budget} (onward plain more) within =
+      one_step
+        (other (λ _. plain.no_system)
+          (plain.runs budget (omega (plain.counts, no_less more, within))))
+        (leads more within)
+
+  -- where the units were used up exactly
+  pub middle : {budget : ℕ} {s u : State}
+      → Stretch p s u
+      → s.used ≤ budget
+      → budget ≤ u.used
+      → (at : State) × Stretch p s at × (at.used ≡ budget)
+  middle {s} still within over = (s, still, omega (within, over))
+  middle {budget} {s} (onward plain more) within over = by-bool (leb budget s.used)
+      (λ now. (s, still, omega (within, (leb-eq-true_iff budget s.used).0 now)))
+      (λ later.
+        let room : s.used < budget = (leb-eq-false_iff budget s.used).0 later in
+        let it = middle more (omega (plain.counts, room)) over in
+        (it.0, onward plain it.1, it.2))
+
+-- ## From the words of the statement
+
+go_grows : (p : Program) (budget k : ℕ) (s u : State) → go p budget k s ≡ Running u → s.used + k ≤ u.used
+go_grows p budget zero s u is =
+    let same : s ≡ u = cc in
+    subst (λ x. s.used + 0 ≤ x.used) same omega
+go_grows p budget (suc k) s u is =
+    by (stepped p budget s) refl (λ t then. go_grows p budget k t u then) is
+  where
+    by : (o : Outcome)
+        → stepped p budget s ≡ o
+        → ((t : State) → go p budget k t ≡ Running u → t.used + k ≤ u.used)
+        → elim o [ Running t ↦ go p budget k t | Exited r t ↦ Exited r t | Faulted f t ↦ Faulted f t ] ≡ Running u
+        → s.used + suc k ≤ u.used
+    by (Running t) first more then = omega ((grows_by_one p budget s t first).0, more t then)
+    by (Exited r t) first more then = absurd cc
+    by (Faulted f t) first more then = absurd cc
+
+pub go_stretch : (p : Program) (budget k : ℕ) (s u : State)
+    → go p budget k s ≡ Running u
+    → u.used ≡ s.used + k
+    → Stretch p s u
+go_stretch p budget zero s u is counts =
+    let same : s ≡ u = cc in
+    subst (λ x. Stretch p s x) same still
+go_stretch p budget (suc k) s u is counts =
+    by (stepped p budget s) refl (λ t then. go_stretch p budget k t u then) is
+  where
+    by : (o : Outcome)
+        → stepped p budget s ≡ o
+        → ((t : State) → go p budget k t ≡ Running u → u.used ≡ t.used + k → Stretch p t u)
+        → elim o [ Running t ↦ go p budget k t | Exited r t ↦ Exited r t | Faulted f t ↦ Faulted f t ] ≡ Running u
+        → Stretch p s u
+    by (Running t) first more then =
+        let it = grows_by_one p budget s t first in
+        let one : t.used ≡ suc s.used = omega (it.0, go_grows p budget k t u then, counts) in
+        onward (it.1 one) (more t then (omega (one, counts)))
+    by (Exited r t) first more then = absurd cc
+    by (Faulted f t) first more then = absurd cc

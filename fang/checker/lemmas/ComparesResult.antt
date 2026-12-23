@@ -1,0 +1,185 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `memcmp` in the specification, when both stretches lie in regions and the result on the stack of the program: it runs
+-- through, and the four bytes that the processor writes are those of the result.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Compares use Reached, compared
+from Rattle.checker.specs.Lemmas.Access use Checked, finds, may_read, reaches
+from Rattle.checker.specs.Lemmas.ComparesSteps use Open
+from Rattle.checker.specs.Lemmas.Moves use put_there, writes_memory
+from Rattle.checker.specs.Lemmas.Staying use stays_on
+from Rattle.checker.specs.Lemmas.Writes use by-bool, stored
+from Rattle.checker.specs.Theorem use Alike, Map, Program, Stays, Tables, Text, World, cell, size, word
+from Rattle.vm.specs.Spec use
+    byte_at, diff, find, le4, map_load, map_store, mem_cost, read, reg, region, sys_memcmp, write
+from Rattle.vm.types use At, Region, Running, State
+from RattleLemmas.Memory use store_bytes
+from RattleLemmas.Proofs.Memory use store_bytes_outside
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, true
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The two stretches
+
+-- A search has found them (`Reached`): the specification finds the same region, and the n bytes at p are its bytes from
+-- a on.
+pub record Stretch (m : Map) (mem : List Region) (bytes : ℕ → ℕ) (a n p : ℕ) : Type 0 where
+  pub which : ℕ
+  pub mapped : map_load mem a n ≡ At which
+  pub open_there : Open m.readable p n
+  pub same : (o : ℕ) → o < n → bytes (p + o) ≡ byte_at (region mem which).bytes (a - (region mem which).start + o)
+
+pub stretch : {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} (a n h : ℕ)
+    (w : World p m text place mem bytes)
+    → n < 2 ^ 63
+    → Reached place w.is_open mem a n h
+    → Stretch m mem bytes a n h
+stretch {mem} a n h w _ (inl none) = record {
+  which = 0;
+  mapped = ap (λ k. map_load mem a k) none;
+  open_there = record {
+    low = λ o o_in. absurd (omega (none, o_in));
+    may = λ o o_in. absurd (omega (none, o_in)) };
+  same = λ o o_in. absurd (omega (none, o_in)) }
+stretch {m} {place} {mem} {bytes} a n h w n_in (inr (some, dist, c, h_is)) = record {
+  which = c.which;
+  mapped = grind_qf (some, n_in, found, c.is_there);
+  open_there = record {
+    low = λ o o_in. omega (at, (may_read w c 0 n omega some o o_in).1);
+    may = λ o o_in. ap (λ x. m.readable (x + o)) at ∙ (may_read w c 0 n omega some o o_in).0 };
+  same = λ o o_in.
+    let there : h + o ≡ place c.which + (a - (region mem c.which).start + o) = omega (at, reached, c.low) in
+    ap bytes there
+    ∙ w.holds c.which (a - (region mem c.which).start + o) c.is_there (omega (c.low, c.high, o_in)) }
+  where
+    front : a + 0 ≡ a
+    front = omega
+    at : h ≡ (dist + (a + 0)) % 2 ^ 64
+    at = h_is ∙ ap (λ x. (dist + x) % 2 ^ 64) (sym front)
+    reached : (dist + (a + 0)) % 2 ^ 64 ≡ place c.which + (a + 0 - (region mem c.which).start)
+    reached = reaches w c 0 n omega some
+    found : find mem a n ≡ c.which
+    found = ap (λ x. find mem x n) (sym front) ∙ finds w c 0 n omega some
+
+-- ## The result
+
+pub runs_through : (budget : ℕ) (s : State) (k l o : ℕ)
+    → reg s 3 < 2500
+    → s.used + 10 ≤ budget
+    → map_load s.mem (reg s 1) (reg s 3) ≡ At k
+    → map_load s.mem (reg s 2) (reg s 3) ≡ At l
+    → map_store s.mem (reg s 4) 4 ≡ At o
+    → (reg s 4 - (region s.mem o).start) % 4 ≡ 0
+    → sys_memcmp budget s
+      ≡ Running (compared s o (reg s 4)
+          (diff (read s.mem k (reg s 1) (reg s 3)) (read s.mem l (reg s 2) (reg s 3))))
+runs_through budget s k l o short room first second third even =
+    rw (cost, enough, first, second, third, aligned) refl
+  where
+    cost : mem_cost (reg s 3) ≡ 10
+    cost = let few : reg s 3 / 250 < 10 = omega short in grind_qf (few)
+    enough : leb (s.used + 10) budget ≡ true
+    enough = grind_qf (room)
+    aligned : eqb ((reg s 4 - (region s.mem o).start) % 4) 0 ≡ true
+    aligned = grind_qf (even)
+
+-- The result has its place on the stack of the program, and the processor writes the number v there, at h.
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ}
+    (was : Stays p t m text place sp s bytes) (a v h : ℕ) (low : 2 ^ 33 ≤ a) (high : a + 4 ≤ 2 ^ 33 + 64 * 4096)
+    (h_is : h ≡ place was.world.stack + (a - 2 ^ 33)) where
+
+  k_in : was.world.stack < length s.mem
+  k_in = was.world.stack_is.0
+
+  start_is : (region s.mem was.world.stack).start ≡ 2 ^ 33
+  start_is = was.world.stack_is.1
+
+  long : size s.mem was.world.stack ≡ 64 * 4096
+  long = was.world.stack_is.2
+
+  there : Checked place was.world.is_open s.mem true a 4 (word bytes (cell m.block 33))
+  there = record {
+    which = was.world.stack;
+    is_there = k_in;
+    low = omega (start_is, low);
+    high = omega (start_is, long, high);
+    leads = ap (λ x. (word bytes (cell m.block 33) + x) % 2 ^ 64) start_is ∙ was.world.stack_moves;
+    opened = λ _. was.world.stack_writes }
+
+  pub result_mapped : map_store s.mem a 4 ≡ At was.world.stack
+  unfolding there
+  result_mapped =
+      let front : a ≡ a + 0 = omega in
+      let found : find s.mem a 4 ≡ was.world.stack =
+          ap (λ x. find s.mem x 4) front ∙ finds was.world there 0 4 omega omega in
+      grind_qf (found, k_in, was.world.stack_writes.0)
+
+  pub result_even : a % 4 ≡ 0 → (a - (region s.mem was.world.stack).start) % 4 ≡ 0
+  result_even even = omega (even, start_is, low)
+
+  h_from : h ≡ place was.world.stack + (a - (region s.mem was.world.stack).start)
+  h_from = omega (h_is, start_is)
+
+  fits : a - (region s.mem was.world.stack).start + 4 ≤ size s.mem was.world.stack
+  fits = omega (start_is, long, low, high)
+
+  pub result_may : (o : ℕ) → o < 4 → (m.writable (h + o) ≡ true) × (h + o < 2 ^ 47)
+  result_may o o_in =
+      let at : h + o ≡ place was.world.stack + (a - 2 ^ 33 + o) = omega h_is in
+      let inside : a - 2 ^ 33 + o < size s.mem was.world.stack = omega (long, low, high, o_in) in
+      (ap (λ x. m.writable x) at
+         ∙ was.world.writes was.world.stack (a - 2 ^ 33 + o) k_in inside was.world.stack_writes.1,
+       omega (at, (was.world.reads was.world.stack (a - 2 ^ 33 + o) k_in inside).1))
+
+  pub result_only : (y : ℕ)
+      → ((j : ℕ) → j < size s.mem was.world.stack → y ≢ place was.world.stack + j)
+      → store_bytes bytes 4 h v y ≡ bytes y
+  result_only y away =
+      by-bool (ltb y h)
+        (λ so. let less : y < h = grind_qf (so) in store_bytes_outside bytes 4 h v y (inl less))
+        (λ not_so.
+          let from : h ≤ y = grind_qf (not_so) in
+          by-bool (ltb y (h + 4))
+            (λ so.
+              let less : y < h + 4 = grind_qf (so) in
+              absurd
+                (away (y - place was.world.stack) (omega (h_is, long, low, high, from, less)) (omega (h_is, from))))
+            (λ more. let over : h + 4 ≤ y = grind_qf (more) in store_bytes_outside bytes 4 h v y (inr over)))
+
+  written : (new : World p m text place (write s.mem was.world.stack a (le4 v)) (store_bytes bytes 4 h v))
+      × (new.is_open ≡ was.world.is_open)
+      × Alike s.mem (write s.mem was.world.stack a (le4 v))
+  written = stored was.world.stack (a - (region s.mem was.world.stack).start) 4 v h was.world k_in
+      was.world.stack_writes.0 fits h_from
+
+  pub result_stays : Stays p t m text place sp (compared s was.world.stack a v) (store_bytes bytes 4 h v)
+  result_stays =
+      stays_on (put_there s (write s.mem was.world.stack a (le4 v))) (compared s was.world.stack a v) refl refl refl
+        (writes_memory was.world.stack (write s.mem was.world.stack a (le4 v)) (store_bytes bytes 4 h v) was k_in
+          was.world.stack_writes.1 written.0 result_only)
+
+  pub result_alike : Alike s.mem (write s.mem was.world.stack a (le4 v))
+  result_alike = written.2
+
+-- Its place: the address plus the distance of the stack of the program
+pub result_at : {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ}
+    (was : Stays p t m text place sp s bytes) (a : ℕ)
+    → 2 ^ 33 ≤ a
+    → a + 4 ≤ 2 ^ 33 + 64 * 4096
+    → (a + word bytes (cell m.block 33)) % 2 ^ 64 ≡ place was.world.stack + (a - 2 ^ 33)
+result_at {place} {s} was a low high =
+    let w = was.world in
+    let inside : a - 2 ^ 33 < size s.mem w.stack = omega (w.stack_is.2, low, high) in
+    omega (w.stack_moves, (w.reads w.stack (a - 2 ^ 33) w.stack_is.0 inside).1, low, high)
+
+-- what the premises for the two stretches say when the code has written for itself
+pub reached_too : {place : ℕ → ℕ} {before after : ℕ → Bool} {mem : List Region} (a n p : ℕ)
+    → after ≡ before
+    → Reached place before mem a n p
+    → Reached place after mem a n p
+reached_too {place} {mem} a n p same it = subst (λ f. Reached place f mem a n p) (sym same) it

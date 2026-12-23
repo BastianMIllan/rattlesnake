@@ -1,0 +1,198 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The theorem in the words of the engine. The engine hands over rows of numbers: `Shared` once, `Program` for each
+-- program. Two functions of src/door.rt read them, `accepts_shared` and `accepts_program`. If both answer 0, every run
+-- of this machine code is one of the specification: `Right`. Here stands which run is meant (`Of`), what Rust has to do
+-- for it (`Loaded` when it loads the code, `Ready` when it calls the code), and what is known of the shared part
+-- (`AroundRight`). What a run is, and what the handlers may do, stands in Run.antt. Definitions only, there is no proof
+-- here.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌, ◌%◌
+from Rattle.assembly_theory.specs.Follows use HasBytes, IsVersion3
+from Rattle.checker.specs.Door use Program, Shared, System, place_of, program_of, tables_of, text_of
+from Rattle.checker.specs.Native use Allows, NativesLie
+from Rattle.checker.specs.Run use Done, Handlers, Run, Setting, rust_stack
+from Rattle.checker.specs.Shared use Fixed, HasWay, no_way, small_text
+from Rattle.checker.specs.Theorem use World, cell, gpr, half, rip, word
+from Rattle.checker.types use
+    natives-Functions as Functions, shared-Handlers as Addresses, shared-Natives as Natives,
+    shared-Routines as Routines, shared-Way as Way
+from Rattle.vm.specs.Spec use k_memcmp, k_memcpy, k_memmove, k_memset, reg
+from Rattle.vm.types use State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## Which run is meant
+
+-- the function beside the first row with this key, 0 if there is none
+abbrev pub function_of : List System → (key : ℕ) → ℕ
+function_of [] key = 0
+function_of (x ∷ xs) key = cond (eqb x.key key) x.function (function_of xs key)
+
+-- whether one of the four native routines begins there
+abbrev pub is_native : Shared → (place : ℕ) → Bool
+is_native s place =
+    eqb place (s.far + s.places.memcpy) || eqb place (s.far + s.places.memcmp) || eqb place (s.far + s.places.memset)
+    || eqb place (s.far + s.places.memmove)
+
+-- The three handlers that the fixed routines call, by their addresses. The code calls the place beside a key for a
+-- system call: a native routine, or a piece of the shared code that leads to the function beside the key.
+abbrev pub handlers_of : Shared → Handlers
+handlers_of s = record {
+  sys = s.sys;
+  slow = s.slow;
+  finish = s.finish;
+  function = function_of s.system.now;
+  native = λ key. is_native s (place_of s.system.now key);
+  piece = λ key. small_text s.code.now (place_of s.system.now key - s.far) }
+
+-- The run is one of these rows. All places are addresses. What is left open: the processor and its memory, the budget,
+-- what system calls may do, where a region may get longer, and how Rust keeps its notes.
+pub record Of (s : Shared) (p : Program) (e : Setting) : Type 0 where
+  pub program_is : e.program ≡ program_of s p
+  pub text_is : e.text ≡ text_of s p
+  pub tables_are : e.tables ≡ tables_of s p
+  pub entry_is : e.entry ≡ s.far + s.places.entry
+  pub sysr_is : e.sysr ≡ s.far + s.places.sysr
+  pub handlers_are : e.handlers ≡ handlers_of s
+  pub from_zero : e.map.start ≡ 0
+
+-- ## What Rust has to do
+
+abbrev pub IsMemoryCall : (key : ℕ) → Type 0
+IsMemoryCall key = (key ≡ k_memcpy) ⊎ (key ≡ k_memcmp) ⊎ (key ≡ k_memset) ⊎ (key ≡ k_memmove)
+
+-- When it loads the code
+pub record Loaded (e : Setting) : Type 0 where
+  -- the processor has the instructions of x86-64-v3, and the system has turned them on
+  pub version : IsVersion3 e.host
+  -- the bytes that were checked lie at their addresses, and may be executed
+  pub code : HasBytes e.image e.text.at e.text.code
+  pub shared : HasBytes e.image e.text.far e.text.shared
+  pub budget_small : e.budget < 2 ^ 31
+  -- the 8 KB of stack below the call do not begin below address 0
+  pub deep : 8192 ≤ e.map.top
+  -- the fixed routines may write the first five words of the state block, and words 0 to 17
+  pub front_open : (a : ℕ) → rust_stack e.map ≤ a → a < rust_stack e.map + 40 → e.map.writable a ≡ true
+  pub words_open : (a : ℕ) → cell e.map.block 0 ≤ a → a < cell e.map.block 18 → e.map.writable a ≡ true
+  -- the machine code may read the address of the return, on top of the stack, and may not write it
+  pub way_back : (i : ℕ)
+      → i < 8
+      → (e.map.readable (e.map.top + i) ≡ true)
+        × (e.map.writable (e.map.top + i) ≡ false)
+        × (e.map.top + i < 2 ^ 47)
+  -- Four system calls copy, compare and fill memory. The shared code does them itself, as the specification says. All
+  -- others may do whatever `Does` says
+  pub memory_calls : (key : ℕ) → IsMemoryCall key → Allows e key
+
+-- When it calls the code, for a program in state u whose regions lie at `place`
+pub record Ready (p : Program) (e : Setting) (place : ℕ → ℕ) (u : State) (cpu : Cpu Real) : Type 0 where
+  -- It is the call of a function in C at `entry`: the state block is its argument, the address of the return lies on
+  -- the stack
+  pub at : rip cpu ≡ e.entry
+  pub block_is : gpr cpu 7 ≡ e.map.block
+  pub stack_is : gpr cpu 4 ≡ e.map.top
+  pub way_low : word cpu.bytes e.map.top < 2 ^ 47
+  -- u is the start of a program: at the instruction that the loader has named, r10 at the end of the first frame, no
+  -- call open
+  pub begins : u.pc ≡ p.entry
+  pub eleven : length u.regs ≡ 11
+  pub tenth : reg u 10 ≡ 2 ^ 33 + 4096
+  pub no_calls : u.frames ≡ []
+  -- Words of the state block: 0 to 9 are the registers, 10 is r10 as a host address, 11 the units that are left, and 29
+  -- the place where the code of the program starts
+  pub registers : (i : ℕ) → i < 10 → word cpu.bytes (cell e.map.block i) ≡ reg u i
+  pub frame : word cpu.bytes (cell e.map.block 10) ≡ (reg u 10 + word cpu.bytes (cell e.map.block 33)) % 2 ^ 64
+  pub units : word cpu.bytes (cell e.map.block 11) + u.used ≡ e.budget
+  pub first : word cpu.bytes (cell e.map.block 29) ≡ p.at + p.first
+  -- the table that a call through a register reads is the list `entries`
+  pub functions : (i : ℕ)
+      → i < length p.entries.now
+      → half cpu.bytes (e.map.table + 4 * i) ≡ get_or p.entries.now i 0
+  -- memory: the regions of the program, the state block with the tables that find them, the stack
+  pub world : World e.program e.map e.text place u.mem cpu.bytes
+  pub notes : e.notes.Fit place u cpu.bytes
+  pub small : (a : ℕ) → cpu.bytes a < 256
+
+-- ## The theorem
+
+-- Called for a program in state u, the thread comes back to Rust as from a function in C, and Rust learns an outcome
+-- that the specification has for u (`Done`), whatever the processor model leaves open and whatever the handlers do
+-- within their contracts.
+abbrev pub Whole : Program → Setting → Type 0
+Whole p e = (place : ℕ → ℕ) (u : State) (cpu : Cpu Real) → Ready p e place u cpu → Run e (Done e u cpu) place cpu
+
+-- **What the answer 0 of `accepts_program` means**, if `accepts_shared` has answered 0 before
+abbrev pub Right : Shared → Program → Type 1
+Right s p = (e : Setting) → Of s p e → Loaded e → Whole p e
+
+-- ## What is known of the shared part
+
+abbrev pub routines_of : Shared → Routines
+routines_of s = record {
+  entry = s.places.entry;
+  ended = s.places.ended;
+  fail = s.places.fail;
+  slow = s.places.slow_ix;
+  missed = s.places.slow_ra;
+  finish = s.places.fin_ix;
+  undone = s.places.finret;
+  sysr = s.places.sysr }
+
+abbrev pub addresses_of : Shared → Addresses
+addresses_of s = record { sys = s.sys; slow = s.slow; finish = s.finish }
+
+abbrev pub natives_of : Shared → Natives
+natives_of s = record {
+  memcpy = s.far + s.places.memcpy;
+  memcmp = s.far + s.places.memcmp;
+  memset = s.far + s.places.memset;
+  memmove = s.far + s.places.memmove }
+
+abbrev pub way_of : System → Way
+way_of x = record { key = x.key; function = x.function; place = x.place }
+
+abbrev pub functions_of : Shared → Functions
+functions_of s = record {
+  memcpy = function_of s.system.now k_memcpy;
+  memcmp = function_of s.system.now k_memcmp;
+  memset = function_of s.system.now k_memset;
+  memmove = function_of s.system.now k_memmove }
+
+-- A way that leads to a native routine is that of the system call whose work the routine does.
+abbrev pub Named : Natives → Way → Type 0
+Named native x =
+    (x.place ≡ native.memcpy → x.key ≡ k_memcpy)
+    × (x.place ≡ native.memcmp → x.key ≡ k_memcmp)
+    × (x.place ≡ native.memset → x.key ≡ k_memset)
+    × (x.place ≡ native.memmove → x.key ≡ k_memmove)
+
+-- The four native routines stand in the shared part, at these distances, and only their own system calls lead to them.
+pub record NativesFound (s : Shared) : Type 0 where
+  pub lie : NativesLie s.code.now (s.places.memcpy - 64) (functions_of s) s.places.sysr
+  pub places :
+      (64 ≤ s.places.memcpy)
+      × (s.places.memcmp ≡ s.places.memcpy + 704)
+      × (s.places.memset ≡ s.places.memcpy + 1280)
+      × (s.places.memmove ≡ s.places.memcpy + 1664)
+  pub named : (i : ℕ)
+      → i < length (map way_of s.system.now)
+      → Named (natives_of s) (get_or (map way_of s.system.now) i no_way)
+
+-- What the answer 0 of `accepts_shared` means, besides `SharedRight`
+pub record AroundRight (s : Shared) : Type 0 where
+  -- the routines that lead from Rust into the code, from there to a handler, and back
+  pub fixed : Fixed s.code.now (routines_of s) (addresses_of s)
+  -- for each system call a native routine, or a piece of code that leads to its function
+  pub ways : (i : ℕ)
+      → i < length (map way_of s.system.now)
+      → HasWay s.code.now s.far (natives_of s) (s.far + s.places.sysr) (get_or (map way_of s.system.now) i no_way)
+  pub natives : NativesFound s
+  pub handlers_low : (s.sys < 2 ^ 47) × (s.slow < 2 ^ 47) × (s.finish < 2 ^ 47)

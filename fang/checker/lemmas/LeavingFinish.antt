@@ -1,0 +1,129 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code is left for the interpreter, which runs the program to its end: `finish` with the number of a stop, `undone`
+-- with the place behind a call that the code does not make itself. The handler tells the outcome, and the thread goes
+-- back to Rust.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Around use Finishes, Undone
+from Rattle.checker.specs.Lemmas.Leaving use Room, Sees, pops_at, slot
+from Rattle.checker.specs.Lemmas.LeavingCalls use Placed, Way, jump_run, returns_run, room_of, runs
+from Rattle.checker.specs.Lemmas.LeavingEnds use tells_run
+from Rattle.checker.specs.Lemmas.LeavingSlow use Handed, Left, inside, leaves_run, notes_run
+from Rattle.checker.specs.Run use InPlace, InRust, Run, Setting, Tells, finish, left_at, left_how
+from Rattle.checker.specs.Shared use Want, kind
+from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Theorem use Contract, Is, Leave, gpr, half, word
+from Rattle.vm.types use State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use store_bytes, update
+from native.Bool use eqb, of_all_below
+from std.Bool use not, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- how the handler finds the place: a number, or the place behind a call
+abbrev Known : (e : Setting) (x : Leave) (owed : ℕ) (u : State) (at : Cpu Real) → Type 0
+Known e x owed u at =
+    ((half at.bytes (left_how e.map) ≡ 2)
+      × Is x e.tables.stops
+      × (word at.bytes (left_at e.map) ≡ x.name)
+      × (x.pc ≡ u.pc)
+      × (x.owed ≡ owed))
+    ⊎ ((half at.bytes (left_how e.map) ≡ 3)
+        × Is x e.tables.returns
+        × (word at.bytes (left_at e.map) ≡ e.map.start + x.name)
+        × (x.pc ≡ suc u.pc)
+        × (owed ≡ 1))
+
+-- from the place where the two ways meet
+ends_run : (e : Setting) (goal : (ℕ → ℕ) → Cpu Real → Type 0) (start : Cpu Real) (place : ℕ → ℕ) (u : State) (x : Leave)
+    (owed v : ℕ) (f b : ℕ → ℕ) (cpu : Cpu Real) (loaded_1 : InPlace e) (placed : Placed e)
+    → v < 2 ^ 32
+    → u.used + owed ≤ e.budget + 2 ^ 31
+    → Left e start place owed u f b
+    → Sees f (store_bytes b 4 (slot e.map.block kind) v) (placed.origin + placed.finish_join) cpu
+    → ((at : Cpu Real) → Handed e start place owed v e.handlers.finish u f at → Known e x owed u at)
+    → ((after : Cpu Real) → InRust e start after → Tells e u after.bytes → Run e goal place after)
+    → Way e goal place cpu
+unfolding update
+ends_run e goal start place u x owed v f b cpu loaded_1 placed v_small near left sees known told =
+    leaves_run room placed.origin loaded_1 v e.handlers.finish [ Want.Goes placed.fail ] placed.finish_rest_is.0 v_small
+      loaded_1.handlers_low.2 placed.finish_rest_is.1 left sees λ next at code entered hands.
+      finish u
+        (record { called = hands.called; x = x; owed = owed; how = known at hands; near = near; holds = hands.holds })
+        λ after over.
+          runs (returns_run room placed.origin e.handlers.finish next [ Want.Goes placed.fail ] placed.finish_rest_is.0
+            (inside loaded_1 left) code entered over.returned λ _ _ jump it.
+            jump_run room placed.origin placed.fail jump (omega (placed.fail_is.1.1.ends)) it λ _ it2.
+            tells_run room placed.origin placed.fail_is.0 u placed.fail_is.1 left.block_at
+              (omega (entered.stack, inside loaded_1 left)) hands.saved over it2 told)
+  where
+    room : Room e.map
+    room = room_of e loaded_1 left.stays.world
+
+pub finishes : (e : Setting) → InPlace e → Placed e → Finishes e
+finishes e loaded_1 placed goal start place u x cpu known at number_is pc_is at_leaving told =
+    runs (notes_run room placed.origin 2 [ Want.Goes placed.finish_join ] placed.finish_is.0 omega placed.finish_is.1
+      contract.block_at (record { here = at; regs = λ _ _. refl; bytes = λ _. refl }) λ _ _ jump it.
+      jump_run room placed.origin placed.finish_join jump (omega (placed.finish_rest_is.1.1.ends)) it λ now it2.
+      ends_run e goal start place u x x.owed 2 (gpr cpu) cpu.bytes now loaded_1 placed omega at_leaving.near
+        (record {
+          stays = contract.stays;
+          eleven = contract.eleven;
+          registers = contract.registers;
+          frame = contract.frame;
+          block_at = contract.block_at;
+          meter = contract.meter;
+          saved = at_leaving.saved;
+          notes = at_leaving.notes;
+          small = at_leaving.small })
+        it2 (λ _ hands. inl (hands.kind_is, known, hands.number_is ∙ number_is, pc_is, refl)) told)
+  where
+    contract : Contract e.program e.tables e.map e.text place e.budget x.owed (gpr cpu 4) u cpu
+    contract = at_leaving.contract
+    room : Room e.map
+    room = room_of e loaded_1 contract.stays.world
+
+pub undone : (e : Setting) → InPlace e → Placed e → Undone e
+unfolding update
+undone e loaded_1 placed goal start place u x cpu known at back_is pc_is at_leaving told =
+    runs (pops_at e.map.readable e.map.writable (record { here = at; regs = λ _ _. refl; bytes = λ _.
+      refl }) (gpr cpu 4)
+      (omega (within, (room.caller_open 0 omega).1)) 11 placed.undone_is.1 refl
+      (λ o o_in. (room.stack_open (gpr cpu 4 + o) (omega (within)) (omega (within, o_in))).0) λ _ it.
+      notes_run room placed.origin 3 [] (placed.origin + placed.finish_join) omega placed.undone_is.2
+        contract.block_at it
+        λ _ now there it2.
+      ends_run e goal start place u x 1 3 popped cpu.bytes now loaded_1 placed omega at_leaving.near
+        (record {
+          stays = contract.stays;
+          eleven = contract.eleven;
+          registers = λ i i_in. others i i_in ∙ contract.registers i i_in;
+          frame = contract.frame;
+          block_at = contract.block_at;
+          meter = contract.meter;
+          saved = at_leaving.saved;
+          notes = at_leaving.notes;
+          small = at_leaving.small })
+        (record { here = it2.here ∙ there; regs = it2.regs; bytes = it2.bytes })
+        (λ _ hands. inr (hands.kind_is, known, hands.number_is ∙ back_is, pc_is, refl)) told)
+  where
+    contract : Contract e.program e.tables e.map e.text place e.budget 1 (gpr cpu 4 + 8) u cpu
+    contract = at_leaving.contract
+    room : Room e.map
+    room = room_of e loaded_1 contract.stays.world
+    popped : ℕ → ℕ
+    popped = update (update (gpr cpu) 4 (gpr cpu 4 + 8)) 11 (word cpu.bytes (gpr cpu 4))
+    within : (e.map.top - 8192 ≤ gpr cpu 4) × (gpr cpu 4 + 8 ≤ e.map.top)
+    within =
+        let low = loaded_1.low.stack in
+        (omega (low, contract.stays.stack, contract.stays.depth), omega (contract.stays.stack))
+    -- no register of the program is touched
+    others : (i : ℕ) → i < 10 → popped (home i) ≡ gpr cpu (home i)
+    others i i_in =
+        let it = of_all_below 10 (λ i. not (eqb (home i) 11) && not (eqb (home i) 4)) refl i i_in in
+        grind_qf (it)

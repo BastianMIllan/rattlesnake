@@ -1,0 +1,340 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The entry contract can be met. For every program of at most 2^32 bytes without read-only bytes whose text begins at
+-- the guest address 2^32, all tables, and all code whose two parts end below 2^32 there are a memory and registers that
+-- satisfy `World` and `Contract` at the first instruction: their clauses do not contradict each other. This is not a
+-- state in which the processor model can run the code: everything is readable here, also address 0, and the code is not
+-- in memory. Region k lies at the host address 2^32 * (k + 1). The two limits of the depth are 0: this start leaves
+-- every call to the interpreter.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Theorem use
+    Contract, Map, Program, Stays, Tables, Text, World, cell, gpr, own_place, size, span, word
+from Rattle.vm.specs.Spec use reg, region
+from Rattle.vm.types use Func, Region, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use
+    load_bytes-store_bytes, load_bytes-store_bytes_apart, store_bytes-lt, store_bytes_outside
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use get_or, get_or-replicate, length, length-replicate, replicate
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Memory
+
+-- All bytes are 0 but those of five words: where the code lies, the address of the text, the number of instructions,
+-- where the heap lies, and the return address of the first call.
+abbrev one : (at : ℕ) → ℕ → ℕ
+one at = store_bytes (λ _. 0) 8 (2 ^ 40 - 232) at
+
+abbrev two : (at : ℕ) → ℕ → ℕ
+two at = store_bytes (one at) 8 (2 ^ 40 - 224) (2 ^ 32)
+
+abbrev three : (at count : ℕ) → ℕ → ℕ
+three at count = store_bytes (two at) 8 (2 ^ 40 - 160) count
+
+abbrev four : (at count : ℕ) → ℕ → ℕ
+four at count = store_bytes (three at count) 8 (2 ^ 40 - 112) (2 ^ 32)
+
+abbrev pub flat : (at count ended : ℕ) → ℕ → ℕ
+flat at count ended = store_bytes (four at count) 8 (2 ^ 41 - 8) ended
+
+pub bounded : (at count ended a : ℕ) → flat at count ended a < 256
+bounded at count ended =
+    store_bytes-lt (four at count) 8 (2 ^ 41 - 8) ended
+      (store_bytes-lt (three at count) 8 (2 ^ 40 - 112) (2 ^ 32)
+        (store_bytes-lt (two at) 8 (2 ^ 40 - 160) count
+          (store_bytes-lt (one at) 8 (2 ^ 40 - 224) (2 ^ 32)
+            (store_bytes-lt (λ _. 0) 8 (2 ^ 40 - 232) at (λ _. omega)))))
+
+mod _ (at count ended : ℕ) where
+
+  -- outside of the five words
+  abbrev pub Quiet : (a n : ℕ) → Type 0
+  Quiet a n =
+      (a + n ≤ 2 ^ 40 - 232)
+      ⊎ ((2 ^ 40 - 216 ≤ a) × (a + n ≤ 2 ^ 40 - 160))
+      ⊎ ((2 ^ 40 - 152 ≤ a) × (a + n ≤ 2 ^ 40 - 112))
+      ⊎ ((2 ^ 40 - 104 ≤ a) × (a + n ≤ 2 ^ 41 - 8))
+
+  apart : (a n h : ℕ)
+      → Quiet a n
+      → (h ≡ 2 ^ 40 - 232) ⊎ (h ≡ 2 ^ 40 - 224) ⊎ (h ≡ 2 ^ 40 - 160) ⊎ (h ≡ 2 ^ 40 - 112) ⊎ (h ≡ 2 ^ 41 - 8)
+      → (a + n ≤ h) ⊎ (h + 8 ≤ a)
+  apart a n h quiet is = grind_qf (quiet, is)
+
+  nothing : (n a : ℕ) → load_bytes (λ _. 0) n a ≡ 0
+  unfolding load_bytes
+  nothing zero a = refl
+  nothing (suc n) a = ap (λ r. 0 + 256 * r) (nothing n (suc a))
+
+  zeros : (n a : ℕ) → Quiet a n → load_bytes (flat at count ended) n a ≡ 0
+  zeros n a quiet =
+      load_bytes-store_bytes_apart (four at count) 8 (2 ^ 41 - 8) ended n a
+        (apart a n (2 ^ 41 - 8) quiet (inr (inr (inr (inr refl)))))
+      ∙ load_bytes-store_bytes_apart (three at count) 8 (2 ^ 40 - 112) (2 ^ 32) n a
+          (apart a n (2 ^ 40 - 112) quiet (inr (inr (inr (inl refl)))))
+      ∙ load_bytes-store_bytes_apart (two at) 8 (2 ^ 40 - 160) count n a
+          (apart a n (2 ^ 40 - 160) quiet (inr (inr (inl refl))))
+      ∙ load_bytes-store_bytes_apart (one at) 8 (2 ^ 40 - 224) (2 ^ 32) n a
+          (apart a n (2 ^ 40 - 224) quiet (inr (inl refl)))
+      ∙ load_bytes-store_bytes_apart (λ _. 0) 8 (2 ^ 40 - 232) at n a (apart a n (2 ^ 40 - 232) quiet (inl refl))
+      ∙ nothing n a
+
+  way_back : ended < 2 ^ 64 → load_bytes (flat at count ended) 8 (2 ^ 41 - 8) ≡ ended
+  way_back small = load_bytes-store_bytes (four at count) 8 (2 ^ 41 - 8) ended small
+
+  heap_word : load_bytes (flat at count ended) 8 (2 ^ 40 - 112) ≡ 2 ^ 32
+  heap_word =
+      load_bytes-store_bytes_apart (four at count) 8 (2 ^ 41 - 8) ended 8 (2 ^ 40 - 112) (inl omega)
+      ∙ load_bytes-store_bytes (three at count) 8 (2 ^ 40 - 112) (2 ^ 32) omega
+
+  count_word : count < 2 ^ 64 → load_bytes (flat at count ended) 8 (2 ^ 40 - 160) ≡ count
+  count_word small =
+      load_bytes-store_bytes_apart (four at count) 8 (2 ^ 41 - 8) ended 8 (2 ^ 40 - 160) (inl omega)
+      ∙ load_bytes-store_bytes_apart (three at count) 8 (2 ^ 40 - 112) (2 ^ 32) 8 (2 ^ 40 - 160) (inl omega)
+      ∙ load_bytes-store_bytes (two at) 8 (2 ^ 40 - 160) count small
+
+  text_word : load_bytes (flat at count ended) 8 (2 ^ 40 - 224) ≡ 2 ^ 32
+  text_word =
+      load_bytes-store_bytes_apart (four at count) 8 (2 ^ 41 - 8) ended 8 (2 ^ 40 - 224) (inl omega)
+      ∙ load_bytes-store_bytes_apart (three at count) 8 (2 ^ 40 - 112) (2 ^ 32) 8 (2 ^ 40 - 224) (inl omega)
+      ∙ load_bytes-store_bytes_apart (two at) 8 (2 ^ 40 - 160) count 8 (2 ^ 40 - 224) (inl omega)
+      ∙ load_bytes-store_bytes (one at) 8 (2 ^ 40 - 224) (2 ^ 32) omega
+
+  code_word : at < 2 ^ 64 → load_bytes (flat at count ended) 8 (2 ^ 40 - 232) ≡ at
+  code_word small =
+      load_bytes-store_bytes_apart (four at count) 8 (2 ^ 41 - 8) ended 8 (2 ^ 40 - 232) (inl omega)
+      ∙ load_bytes-store_bytes_apart (three at count) 8 (2 ^ 40 - 112) (2 ^ 32) 8 (2 ^ 40 - 232) (inl omega)
+      ∙ load_bytes-store_bytes_apart (two at) 8 (2 ^ 40 - 160) count 8 (2 ^ 40 - 232) (inl omega)
+      ∙ load_bytes-store_bytes_apart (one at) 8 (2 ^ 40 - 224) (2 ^ 32) 8 (2 ^ 40 - 232) (inl omega)
+      ∙ load_bytes-store_bytes (λ _. 0) 8 (2 ^ 40 - 232) at small
+
+  low_byte : (a : ℕ) → a < 2 ^ 40 - 232 → flat at count ended a ≡ 0
+  low_byte a low =
+      store_bytes_outside (four at count) 8 (2 ^ 41 - 8) ended a (inl (omega low))
+      ∙ store_bytes_outside (three at count) 8 (2 ^ 40 - 112) (2 ^ 32) a (inl (omega low))
+      ∙ store_bytes_outside (two at) 8 (2 ^ 40 - 160) count a (inl (omega low))
+      ∙ store_bytes_outside (one at) 8 (2 ^ 40 - 224) (2 ^ 32) a (inl (omega low))
+      ∙ store_bytes_outside (λ _. 0) 8 (2 ^ 40 - 232) at a (inl low)
+
+-- ## Regions: the heap, the stack, and the bytes of the program, of which there are none
+
+pub record Blank (wide deep : List ℕ) : Type 0 where
+  pub wide_is : length wide ≡ 32768
+  pub deep_is : length deep ≡ 64 * 4096
+  pub wide_zero : (j : ℕ) → j < 32768 → get_or wide j 0 ≡ 0
+  pub deep_zero : (j : ℕ) → j < 64 * 4096 → get_or deep j 0 ≡ 0
+
+pub blank : Blank (replicate 32768 0) (replicate (64 * 4096) 0)
+blank = record {
+  wide_is = length-replicate 32768 0;
+  deep_is = length-replicate (64 * 4096) 0;
+  wide_zero = λ j j_in. get_or-replicate 0 0 32768 j_in;
+  deep_zero = λ j j_in. get_or-replicate 0 0 (64 * 4096) j_in }
+
+abbrev pub regions : (wide deep : List ℕ) → List Region
+regions wide deep = [
+  record { start = 3 * 2 ^ 32; bytes = wide; writable = true },
+  record { start = 2 ^ 33; bytes = deep; writable = true },
+  record { start = 2 ^ 32; bytes = []; writable = false } ]
+
+abbrev pub place : ℕ → ℕ
+place k = 2 ^ 32 * suc k
+
+abbrev pub map : Map
+map = record {
+  start = 0;
+  block = 2 ^ 40;
+  top = 2 ^ 41;
+  table = 0;
+  readable = λ _. true;
+  writable = λ a. leb (2 ^ 32) a }
+
+abbrev pub program : (v3 : Bool) (bytes : List ℕ) (funcs : List Func) (sys : List ℕ) → Program
+program v3 bytes funcs sys = record {
+  v3 = v3;
+  bytes = bytes;
+  text = 2 ^ 32;
+  funcs = funcs;
+  sys = sys;
+  constants = [];
+  ro = 2 ^ 32 }
+
+-- both parts of the code end below 2^32
+abbrev pub Short : Text → Type 0
+Short text = (text.at + length text.code ≤ 2 ^ 32) × (text.far + length text.shared ≤ 2 ^ 32)
+
+pub small : (wide deep : List ℕ) → Blank wide deep → (k : ℕ) → size (regions wide deep) k ≤ 2 ^ 18
+small wide deep it zero = omega it.wide_is
+small wide deep it (suc zero) = omega it.deep_is
+small wide deep it (suc (suc zero)) = omega
+small wide deep it (suc (suc (suc _))) = omega
+
+pub starts : (wide deep : List ℕ) (k : ℕ) → k < 3 → (region (regions wide deep) k).start ≡ 2 ^ 32 * (3 - k)
+starts wide deep zero _ = refl
+starts wide deep (suc zero) _ = refl
+starts wide deep (suc (suc zero)) _ = refl
+starts wide deep (suc (suc (suc _))) never = absurd (omega never)
+
+pub empty : (wide deep : List ℕ) → Blank wide deep → (k j : ℕ) → j < size (regions wide deep) k
+    → get_or (region (regions wide deep) k).bytes j 0 ≡ 0
+empty wide deep it zero j j_in = it.wide_zero j (omega (j_in, it.wide_is))
+empty wide deep it (suc zero) j j_in = it.deep_zero j (omega (j_in, it.deep_is))
+empty wide deep it (suc (suc zero)) j _ = refl
+empty wide deep it (suc (suc (suc _))) j _ = refl
+
+pub widest : (i : ℕ) → i < 3 → span i ≤ 8
+widest zero _ = omega
+widest (suc zero) _ = omega
+widest (suc (suc zero)) _ = omega
+widest (suc (suc (suc _))) never = absurd (omega never)
+
+pub world :
+    (v3 : Bool) (bytes : List ℕ) (funcs : List Func) (sys : List ℕ) (text : Text) (ended : ℕ) (wide deep : List ℕ)
+    → Blank wide deep
+    → Short text
+    → length bytes ≤ 2 ^ 32
+    → World (program v3 bytes funcs sys) map text place (regions wide deep) (flat text.at (length bytes / 8) ended)
+world v3 bytes funcs sys text ended wide deep it short few = record {
+  holds = λ k j k_in j_in.
+    low_byte text.at count ended (2 ^ 32 * suc k + j) (omega (k_in, j_in, small wide deep it k))
+    ∙ sym (empty wide deep it k j j_in);
+  apart = λ k l j i k_in l_in j_in i_in same.
+    (omega (j_in, i_in, small wide deep it k, small wide deep it l, same),
+     omega (j_in, i_in, small wide deep it k, small wide deep it l, same));
+  off_block = λ k j k_in j_in. inl (omega (k_in, j_in, small wide deep it k));
+  off_stack = λ k j k_in j_in. inl (omega (k_in, j_in, small wide deep it k));
+  reads = λ k j k_in j_in. (refl, omega (k_in, j_in, small wide deep it k));
+  is_open = λ _. true;
+  writes = λ k j k_in j_in _. (leb-eq-true_iff (2 ^ 32) (2 ^ 32 * suc k + j)).1 omega;
+  above = omega;
+  aside = inr omega;
+  block_open = λ a low high. (refl, omega high);
+  own_open = λ i j _ _. (leb-eq-true_iff (2 ^ 32) (own_place (2 ^ 40) i + j)).1 omega;
+  stack_open = λ a low high. (refl, (leb-eq-true_iff (2 ^ 32) a).1 (omega low), omega high);
+  code_stays = λ j j_in. (leb-eq-false_iff (2 ^ 32) (0 + text.at + j)).1 (omega (j_in, short.0));
+  shared_stays = λ j j_in. (leb-eq-false_iff (2 ^ 32) (0 + text.far + j)).1 (omega (j_in, short.1));
+  ends = λ k k_in. omega (k_in, starts wide deep k k_in, small wide deep it k);
+  single = λ k l a k_in l_in k_low k_high l_low l_high.
+    omega (k_in, l_in, k_low, k_high, l_low, l_high, starts wide deep k k_in, starts wide deep l l_in,
+      small wide deep it k, small wide deep it l);
+  stack = 1;
+  stack_is = (omega, refl, it.deep_is);
+  stack_writes = (refl, refl);
+  stack_moves = ap (λ w. (w + 2 ^ 33) % 2 ^ 64) (none (2 ^ 40 - 120) (inr (inr (inl (omega, omega)))));
+  heap = 0;
+  heap_is = (omega, refl, omega it.wide_is);
+  heap_writes = (refl, refl);
+  heap_there = heap_word text.at count ended;
+  own = 2;
+  own_is = (omega, refl, refl);
+  own_closed = refl;
+  never = λ i i_in. none (2 ^ 40 + 16 + 8 * i) (inr (inr (inr (omega, omega i_in))));
+  guesses = λ g g_in.
+    inl (zeros text.at count ended 4 (2 ^ 40 + 124 + 4 * g) (inr (inr (inr (omega, omega g_in)))));
+  paged = omega (none (2 ^ 40 - 216) (inr (inl (omega, omega))));
+  firsts = λ g g_in.
+    inl (zeros text.at count ended 4 (2 ^ 40 + 16777344 + 4 * g) (inr (inr (inr (omega, omega g_in)))));
+  limit = omega last;
+  deepest = omega deepest;
+  steps = ap (λ v. v % 4096) deepest;
+  grows = λ i i_in.
+    let row : word bytes_there (map.block - 39832 + 8 * i) ≡ 0 = none (2 ^ 40 - 39832 + 8 * i) (inl (omega i_in)) in
+    let most : span i ≤ 8 = widest i i_in in
+    omega (row, last, most);
+  code_at = code_word text.at count ended (omega short.0) ∙ omega;
+  text_at = text_word text.at count ended;
+  count_at = count_word text.at count ended (omega few);
+  table_at = none (2 ^ 40 - 240) (inl omega);
+  table_stays = λ j j_in.
+    let less : j < 4 * (length bytes / 8) = j_in in
+    (refl, (leb-eq-false_iff (2 ^ 32) (0 + j)).1 (omega (less, few)), omega (less, few)) }
+  where
+    count : ℕ
+    count = length bytes / 8
+    bytes_there : ℕ → ℕ
+    bytes_there = flat text.at count ended
+    none : (a : ℕ) → Quiet text.at count ended a 8 → word bytes_there a ≡ 0
+    none a quiet = zeros text.at count ended 8 a quiet
+    last : word bytes_there (cell (2 ^ 40) 22) ≡ 0
+    last = none (2 ^ 40 - 208) (inr (inl (omega, omega)))
+    deepest : word bytes_there (cell (2 ^ 40) 32) ≡ 0
+    deepest = none (2 ^ 40 - 128) (inr (inr (inl (omega, omega))))
+
+-- ## Registers
+
+-- the state in front of the first instruction
+abbrev pub first : (wide deep : List ℕ) → State
+first wide deep = record {
+  regs = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 ^ 33 + 4096 ];
+  pc = 0;
+  used = 0;
+  mem = regions wide deep;
+  frames = [];
+  log = [] }
+
+-- the processor's registers: rsp, the meter, the state block, and r10 as a host address
+abbrev pub outside : (budget n : ℕ) → ℕ
+outside budget n = get_or [ 0, 0, 0, 0, 2 ^ 41 - 40, budget, 0, 2 ^ 40, 0, 0, 0, 0, 0, 0, 0, 2 ^ 33 + 4096 ] n 0
+
+alike : (budget : ℕ) (wide deep : List ℕ) (i : ℕ)
+    → i < 10
+    → (home i < 16) × (outside budget (home i) ≡ reg (first wide deep) i)
+alike _ _ _ zero _ = (omega, refl)
+alike _ _ _ (suc zero) _ = (omega, refl)
+alike _ _ _ (suc (suc zero)) _ = (omega, refl)
+alike _ _ _ (suc (suc (suc zero))) _ = (omega, refl)
+alike _ _ _ (suc (suc (suc (suc zero)))) _ = (omega, refl)
+alike _ _ _ (suc (suc (suc (suc (suc zero))))) _ = (omega, refl)
+alike _ _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ = (omega, refl)
+alike _ _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = (omega, refl)
+alike _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = (omega, refl)
+alike _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = (omega, refl)
+alike _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))) never = absurd (omega never)
+
+pub entry :
+    (v3 : Bool) (bytes : List ℕ) (funcs : List Func) (sys : List ℕ) (text : Text) (t : Tables) (wide deep : List ℕ)
+    (budget : ℕ) (cpu : Cpu Real)
+    → Blank wide deep
+    → Short text
+    → length bytes ≤ 2 ^ 32
+    → t.ended < 2 ^ 64
+    → budget < 2 ^ 31
+    → cpu.bytes ≡ flat text.at (length bytes / 8) t.ended
+    → ((n : ℕ) → n < 16 → gpr cpu n ≡ outside budget n)
+    → Contract (program v3 bytes funcs sys) t map text place budget 0 (2 ^ 41 - 40) (first wide deep) cpu
+entry v3 bytes funcs sys text t wide deep budget cpu it short few ends less bytes_is regs_is = record {
+  stays = subst (λ b. Stays (program v3 bytes funcs sys) t map text place (2 ^ 41 - 40) (first wide deep) b) (sym bytes_is)
+    stays;
+  eleven = refl;
+  registers = λ i i_in.
+    regs_is (home i) (alike budget wide deep i i_in).0 ∙ (alike budget wide deep i i_in).1;
+  frame =
+    regs_is 15 omega
+    ∙ sym (ap (λ w. (2 ^ 33 + 4096 + w) % 2 ^ 64)
+        (ap (λ b. load_bytes b 8 (2 ^ 40 - 120)) bytes_is
+          ∙ zeros text.at count t.ended 8 (2 ^ 40 - 120) (inr (inr (inl (omega, omega))))));
+  block_at = regs_is 7 omega;
+  meter = let paid : gpr cpu 5 ≡ budget = regs_is 5 omega in omega (paid, less) }
+  where
+    count : ℕ
+    count = length bytes / 8
+    stays : Stays (program v3 bytes funcs sys) t map text place (2 ^ 41 - 40) (first wide deep)
+        (flat text.at (length bytes / 8) t.ended)
+    stays = record {
+      world = world v3 bytes funcs sys text t.ended wide deep it short few;
+      depth = omega;
+      deep = refl;
+      stack = refl;
+      last = way_back text.at count t.ended ends ∙ omega;
+      frames = λ i i_in. absurd (omega i_in);
+      functions = λ i i_in.
+        let less_so : i < length bytes / 8 = i_in in
+        inl (zeros text.at count t.ended 4 (0 + 4 * i) (inl (omega (less_so, few)))) }

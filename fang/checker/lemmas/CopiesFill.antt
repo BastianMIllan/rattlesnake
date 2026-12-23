@@ -1,0 +1,359 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A fill of any length: 32 bytes and more in blocks of 32, the highest first, and the last 32 bytes behind them; less
+-- than 32 as the first and the last 16, 8 or 4 bytes; and one to three bytes one by one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Copies use Code, Kept, Now, Target, Written, bytes_in
+from Rattle.checker.specs.Insts use jump, mem, op, real, reg
+from Rattle.checker.specs.Lemmas.CopiesCopy use if_below, last_piece, zeroupper_goes
+from Rattle.checker.specs.Lemmas.CopiesNumbers use
+    Spells, at_the_end, both_ends, few_bytes, filled_piece, in_front, nothing_yet, repeated
+from Rattle.checker.specs.Lemmas.CopiesSteps use
+    PointsTo, addresses, at_base, at_index, branches, cut, cuts, goes_on, goes_to, halves, leads, length_of, moves, puts,
+    same_place, spreads, stands_low, steps_down, stores_small, word_to_vector
+from Rattle.checker.specs.Native use
+    Line, Piece, at_reg, at_sum, before_reg, before_sum, double, fills, full, half, pays, putting, short, single, spreading,
+    to_vector
+from Rattle.checker.specs.Theorem use Goes
+from Rattle.checker.types use AluImm, And, InReg, Jcc, Jmp, Mov, One, Shift, Shr, Store, Sub
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLemmas.Memory use store_bytes
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The parts of `fills`
+
+-- the length of the blocks goes to r10; `je` if there is none
+abbrev blocks_first : (q : ℕ) → List Line
+blocks_first q = [
+  (4, op (X.Op.Lea X.Size.S64 (reg 10) (mem (before_reg 1 1)))),
+  (4, real (AluImm And true (InReg 10) (2 ^ 32 - 32))),
+  (2, real (Jcc X.Cond.E (short (q + 24) (q + 37)))) ]
+
+-- one block
+abbrev blocks_next : (q : ℕ) → List Line
+blocks_next q = [
+  (7, putting full (mem (before_sum 11 10 32)) 0),
+  (4, real (AluImm Sub true (InReg 10) 32)),
+  (2, real (Jcc X.Cond.Ne (short (q + 37) (q + 24)))) ]
+
+-- the first and the last bytes, and the jump to the end
+abbrev ends : (piece : Piece) (q a : ℕ) → List Line
+ends piece q a = [
+  (5, putting piece (mem (at_reg 11)) 0),
+  (7, putting piece (mem (before_sum 11 1 (bytes_in piece))) 0),
+  (2, real (Jmp (short (q + a) (q + 44)))) ]
+
+-- the first byte, the last one and the one at half
+abbrev one_by_one : (q : ℕ) → List Line
+one_by_one q = [
+  (3, real (Store One (at_reg 11) 2)),
+  (5, real (Store One (before_sum 11 1 1) 2)),
+  (3, real (Mov false 10 (InReg 1))),
+  (4, real (Shift Shr false 10 1)),
+  (4, real (Store One (at_sum 11 10) 2)),
+  (2, real (Jmp (short (q + 131) (q + 44)))) ]
+
+mod _ {host : Host} {image : Image} {readable writable : ℕ → Bool} {gate : ℕ}
+    {Ask : (ℕ → ℕ) → Cpu Real → Type 0} {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0}
+    {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ} where
+
+  abbrev Runs : Cpu Real → Type 0
+  Runs cpu = Goes host image (plain readable writable) gate Ask Back Goal place cpu
+
+  -- It goes on at pc with the registers kept and the n bytes from `to` on filled with c.
+  abbrev pub Filled : (pc : ℕ) (g b : ℕ → ℕ) (to n c : ℕ) → Type 0
+  Filled pc g b to n c =
+      (now : Cpu Real) (g' x' b' : ℕ → ℕ)
+      → Now now pc g' x' b'
+      → Kept g g'
+      → Written b b' to n (λ _. c)
+      → Runs now
+
+  few_wide : (piece : Piece) → (0 < bytes_in piece) × (bytes_in piece ≤ 32)
+  few_wide single = (omega, omega)
+  few_wide double = (omega, omega)
+  few_wide half = (omega, omega)
+  few_wide full = (omega, omega)
+
+  -- 4 to 32 bytes
+  ends_go : (piece : Piece) (q a : ℕ) {pc target to n c : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc (ends piece q a)
+      → Target writable g to n
+      → bytes_in piece ≤ n
+      → n ≤ bytes_in piece + bytes_in piece
+      → (x 0 ≡ repeated 32 c) × (c < 256)
+      → pc + 14 + 44 ≡ target + a
+      → (a ≤ 44 + 128) × (44 < a + 128)
+      → target < 2 ^ 47
+      → Now cpu pc g x b
+      → Filled target g b to n c
+      → Runs cpu
+  unfolding Code
+  ends_go piece q a {pc} {target} {to} {n} {c} {g} {x} {b} code buf least most all there near low here later =
+      let s = bytes_in piece in
+      goes_on code.0
+        (puts (mem (at_reg 11)) to (at_base 11 omega buf.to_is (omega (buf.to_in))) piece (omega (buf.to_in, least)) 0 omega
+          λ o o_in. buf.writes o (omega (o_in, least)))
+        here λ now1 here1.
+      goes_on code.1.0
+        (puts (mem (before_sum 11 1 s)) (to + (n - s))
+          (at_index 11 1 s omega omega buf.to_is buf.n_is ((few_wide piece).0, least, omega (few_wide piece)) buf.to_in) piece
+          (omega (buf.to_in, least)) 0 omega λ o o_in. last_piece writable to n s o least o_in buf.writes)
+        here1 λ now2 here2.
+      goes_on code.1.1.0 (goes_to _ target (leads q a 44 (omega (there)) near low) low) here2 λ now3 here3.
+      later now3 _ _ _ here3 (λ _ _ _ _ _. refl) (both_ends s _ _ to n least most (spelled to) (spelled (to + (n - s))))
+    where
+      spelled : (h : ℕ) → Spells (bytes_in piece) (x 0 % 256 ^ bytes_in piece) h (λ _. c)
+      spelled h =
+          subst (λ v. Spells (bytes_in piece) (v % 256 ^ bytes_in piece) h (λ _. c)) (sym all.0)
+            (filled_piece (bytes_in piece) c h all.1 (few_wide piece).1)
+
+  -- one to three bytes
+  few_go : (q : ℕ) {pc target to n : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc (one_by_one q)
+      → Target writable g to n
+      → 1 ≤ n
+      → n ≤ 3
+      → pc + 21 + 44 ≡ target + 131
+      → target < 2 ^ 47
+      → Now cpu pc g x b
+      → Filled target g b to n (g 2 % 256)
+      → Runs cpu
+  unfolding Code
+  few_go q {pc} {target} {to} {n} {g} {x} {b} code buf some most there low here later =
+      goes_on code.0
+        (stores_small (mem (at_reg 11)) to (at_base 11 omega buf.to_is (omega (buf.to_in))) One 2 omega
+          λ o o_in. buf.writes o (omega (o_in, some)))
+        here λ now1 here1.
+      goes_on code.1.0
+        (stores_small (mem (before_sum 11 1 1)) (to + (n - 1))
+          (at_index 11 1 1 omega omega buf.to_is buf.n_is (omega, some, omega) buf.to_in) One 2 omega
+          λ o o_in. last_piece writable to n 1 o some o_in buf.writes)
+        here1 λ now2 here2.
+      goes_on code.1.1.0 (moves X.Size.S32 10 1 omega (omega (buf.n_is, most))) here2 λ now3 here3.
+      goes_on code.1.1.1.0 (halves 10 omega (omega (buf.n_is, most))) here3 λ now4 here4.
+      goes_on code.1.1.1.1.0
+        (stores_small (mem (at_sum 11 10)) (to + n / 2)
+          (λ f same. omega (same 11 omega, same 10 omega, buf.to_is, buf.n_is, buf.to_in)) One 2 omega
+          λ o o_in.
+            let at : to + n / 2 ≡ to + n / 2 + o = omega (o_in) in
+            subst (λ a. writable a ≡ true) at (buf.writes (n / 2) (omega (some))))
+        here4 λ now5 here5.
+      goes_on code.1.1.1.1.1.0 (goes_to _ target (leads q 131 44 (omega (there)) (omega, omega) low) low) here5 λ now6 here6.
+      later now6 _ _ _ here6 (λ r _ _ not10 _. grind_qf only (not10)) (few_bytes (g 2) to n some most)
+
+  -- What holds in front of a block and behind it: only r10 has changed, and the m bytes from t on are filled.
+  record Turned (g b g' x' b' : ℕ → ℕ) (c t m : ℕ) : Type 0 where
+    others : (r : ℕ) → r ≢ 10 → g' r ≡ g r
+    all : x' 0 ≡ repeated 32 c
+    filled : Written b b' t m (λ _. c)
+
+  abbrev Behind : (pc j m : ℕ) (g b : ℕ → ℕ) (to c : ℕ) → Type 0
+  Behind pc j m g b to c =
+      (now : Cpu Real) (g' x' b' : ℕ → ℕ)
+      → Now now pc g' x' b'
+      → g' 10 ≡ j
+      → Turned g b g' x' b' c (to + j) m
+      → Runs now
+
+  -- the block at distance j
+  block_goes : (q j m : ℕ) {pc to n c : ℕ} {g b g' x' b' : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc (blocks_next q)
+      → Target writable g to n
+      → c < 256
+      → j + 32 + m ≤ n
+      → g' 10 ≡ j + 32
+      → Turned g b g' x' b' c (to + j + 32) m
+      → Now cpu pc g' x' b'
+      → (j ≡ 0 → Behind (pc + length_of (blocks_next q)) j (32 + m) g b to c)
+      → (j ≢ 0 → Behind pc j (32 + m) g b to c)
+      → Runs cpu
+  unfolding Code
+  block_goes q j m {pc} {to} {n} {c} {g} {b} {g'} {x'} {b'} code buf small room ten was here stop again =
+      let there : to + (j + 32 - 32) ≡ to + j = omega in
+      goes_on code.0
+        (puts (mem (before_sum 11 10 32)) (to + j)
+          (subst (PointsTo g' (mem (before_sum 11 10 32))) there
+            (at_index 11 10 32 omega omega (was.others 11 omega ∙ buf.to_is) ten (omega, omega, omega)
+              (omega (buf.to_in, room)))) full (omega (buf.to_in, room)) 0 omega
+          λ o o_in.
+            let at : to + (j + o) ≡ to + j + o = omega in
+            subst (λ a. writable a ≡ true) at (buf.writes (j + o) (omega (o_in, room))))
+        here λ now1 here1.
+      let turned : (now : ℕ → ℕ) → ((r : ℕ) → r ≢ 10 → now r ≡ g' r) → Turned g b now x'
+          (store_bytes b' 32 (to + j) (x' 0 % 256 ^ 32)) c (to + j) (32 + m) =
+        λ now but. record {
+          others = λ r not10. but r not10 ∙ was.others r not10;
+          all = was.all;
+          filled = in_front 32 (x' 0 % 256 ^ 32) (to + j) was.filled
+            (subst (λ v. Spells 32 (v % 256 ^ 32) (to + j) (λ _. c)) (sym was.all)
+              (filled_piece 32 c (to + j) small omega)) } in
+      let less : g' 10 - 32 ≡ j = omega (ten) in
+      branches (jump (short (q + 37) (q + 24))) code.1.0 code.1.1.0
+        (steps_down 10 omega (omega (ten, room, buf.to_in)) (omega (ten)))
+        (leads q 37 24 omega (omega, omega) (omega (code.0.ends.1))) (omega (code.0.ends.1)) here1
+        (λ way now2 here2.
+          again (grind_qf only (way, less)) now2 _ _ _ here2 less (turned _ λ r not10. grind_qf only (not10)))
+        (λ way now2 here2.
+          stop (grind_qf only (way, less)) now2 _ _ _ (same_place omega here2) less
+            (turned _ λ r not10. grind_qf only (not10)))
+
+  -- the loop from the block at distance 32 * i on
+  blocks_go : (q i m : ℕ) {pc to n c : ℕ} {g b g' x' b' : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc (blocks_next q)
+      → Target writable g to n
+      → c < 256
+      → 32 * i + 32 + m ≤ n
+      → g' 10 ≡ 32 * i + 32
+      → Turned g b g' x' b' c (to + 32 * i + 32) m
+      → Now cpu pc g' x' b'
+      → Behind (pc + length_of (blocks_next q)) 0 (32 * i + 32 + m) g b to c
+      → Runs cpu
+  blocks_go q zero m code buf small room ten was here later =
+      block_goes q 0 m code buf small room ten was here (λ _. later) (λ more. absurd (more refl))
+  blocks_go q (suc i) m {pc} {to} {n} {c} {g} {b} code buf small room ten was here later =
+      let up : 32 * suc i ≡ 32 * i + 32 = omega in
+      let there : to + 32 * suc i ≡ to + 32 * i + 32 = omega in
+      let whole : 32 * suc i + 32 + m ≡ 32 * i + 32 + (32 + m) = omega in
+      block_goes q (32 * suc i) m code buf small room ten was here
+        (λ none. absurd (omega (none)))
+        (λ _ now g'' x'' b'' here' ten' was'.
+          blocks_go q i (32 + m) code buf small (omega (room)) (ten' ∙ up)
+            (subst (λ t. Turned g b g'' x'' b'' c t (32 + m)) there was') here'
+            (subst (λ k. Behind (pc + length_of (blocks_next q)) 0 k g b to c) whole later))
+
+  -- the last 32 bytes, over the blocks
+  last_goes : {pc to n m c : ℕ} {g b g' x' b' : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc [ (7, putting full (mem (before_sum 11 1 32)) 0) ]
+      → Target writable g to n
+      → c < 256
+      → (32 ≤ n) × (m ≤ n) × (n ≤ m + 32)
+      → Turned g b g' x' b' c to m
+      → Now cpu pc g' x' b'
+      → Filled (pc + 7) g b to n c
+      → Runs cpu
+  unfolding Code
+  last_goes {to} {n} {c} {x'} code buf small fits was here later =
+      goes_on code.0
+        (puts (mem (before_sum 11 1 32)) (to + (n - 32))
+          (at_index 11 1 32 omega omega (was.others 11 omega ∙ buf.to_is) (was.others 1 omega ∙ buf.n_is)
+            (omega, fits.0, omega) buf.to_in) full (omega (buf.to_in, fits)) 0 omega
+          λ o o_in. last_piece writable to n 32 o fits.0 o_in buf.writes)
+        here λ now1 here1.
+      later now1 _ _ _ here1 (λ r _ _ not10 _. was.others r not10) (
+        at_the_end 32 (x' 0 % 256 ^ 32) to n was.filled fits.0 fits.2 fits.1
+          (subst (λ v. Spells 32 (v % 256 ^ 32) (to + (n - 32)) (λ _. c)) (sym was.all)
+            (filled_piece 32 c (to + (n - 32)) small omega)))
+
+  -- 32 bytes and more
+  long_goes : (q : ℕ) {pc to n c : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc (blocks_first q)
+      → Code host image (pc + length_of (blocks_first q)) (blocks_next q)
+      → Code host image (pc + length_of (blocks_first q) + length_of (blocks_next q))
+          [ (7, putting full (mem (before_sum 11 1 32)) 0) ]
+      → Target writable g to n
+      → (x 0 ≡ repeated 32 c) × (c < 256)
+      → 32 ≤ n
+      → Now cpu pc g x b
+      → Filled (pc + length_of (blocks_first q) + length_of (blocks_next q) + 7) g b to n c
+      → Runs cpu
+  unfolding Code
+  long_goes q {pc} {to} {n} {c} {g} {x} {b} first next last buf all least here later =
+      let n_in : n < 2 ^ 64 = omega (buf.to_in) in
+      goes_on first.0
+        (addresses X.Size.S64 10 (mem (before_reg 1 1)) (n - 1) (λ f same. omega (same 1 omega, buf.n_is, least, n_in)))
+        here λ now1 here1.
+      branches (jump (short (q + 24) (q + 37))) first.1.0 first.1.1.0 (cuts 10 omega (omega (n_in)))
+        (leads q 24 37 omega (omega, omega) (omega (last.0.ends.1))) (omega (last.0.ends.1)) here1
+        (λ way now2 here2.
+          let none : n - 1 - (n - 1) % 32 ≡ 0 = grind_qf only (way) in
+          last_goes {m = 0} last buf all.1 (least, omega, omega (none))
+            (record { others = λ r not10. grind_qf only (not10); all = all.0; filled = nothing_yet b to (λ _. c) }) here2 later)
+        (λ way now2 here2.
+          let i : ℕ = (n - 1) / 32 - 1 in
+          let more : n - 1 - (n - 1) % 32 ≢ 0 = grind_qf only (way) in
+          let ten : n - 1 - (n - 1) % 32 ≡ 32 * i + 32 = omega (more) in
+          blocks_go q i 0 {g = g} {b = b} next buf all.1 (omega (ten, least)) ten
+            (record {
+              others = λ r not10. grind_qf only (not10);
+              all = all.0;
+              filled = nothing_yet b (to + 32 * i + 32) (λ _. c) })
+            (same_place omega here2) λ now3 g' x' b' here3 _ was.
+          let front : to + 0 ≡ to = omega in
+          let whole : 32 * i + 32 + 0 ≡ 32 * i + 32 = omega in
+          last_goes last buf all.1 (least, omega (ten), omega (ten))
+            (subst (λ t. Turned g b g' x' b' c t (32 * i + 32)) front
+              (subst (λ m. Turned g b g' x' b' c (to + 0) m) whole was)) here3 later)
+
+  -- `vmovd` and `vpbroadcastb` put the byte into all 32 places of ymm0
+  spread_goes : {pc : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc [ (4, to_vector 0 2), (5, spreading 0 0) ]
+      → Now cpu pc g x b
+      → ((now : Cpu Real) (x' : ℕ → ℕ)
+        → Now now (pc + length_of [ (4, to_vector 0 2), (5, spreading 0 0) ]) g x' b
+        → x' 0 ≡ repeated 32 (g 2 % 256)
+        → Runs now)
+      → Runs cpu
+  unfolding Code
+  spread_goes {g} code here later =
+      goes_on code.0 (word_to_vector 0 2 omega) here λ now1 here1.
+      goes_on code.1.0 (spreads 0 0 omega) here1 λ now2 here2.
+      later now2 _ (same_place omega here2) (ap (repeated 32) omega)
+
+  -- All of `fills`. It ends in front of `pays`, with the n bytes filled.
+  pub fills_goes : (q : ℕ) {pc to n : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc (fills q)
+      → Target writable g to n
+      → (1 ≤ n) × (n < 2 ^ 32)
+      → Now cpu pc g x b
+      → ((p : ℕ) → Code host image p pays → Filled p g b to n (g 2 % 256))
+      → Runs cpu
+  fills_goes q {pc} {to} {n} {g} {x} {b} code buf fits here done =
+      let spread = cut 2 code in
+      let ask_32 = cut 2 spread.1 in
+      let first = cut 3 ask_32.1 in
+      let next = cut 3 first.1 in
+      let last = cut 1 next.1 in
+      let clear = cut 1 last.1 in
+      let pay = cut 3 clear.1 in
+      let ask_16 = cut 2 pay.1 in
+      let fill_16 = cut 3 ask_16.1 in
+      let ask_8 = cut 2 fill_16.1 in
+      let fill_8 = cut 3 ask_8.1 in
+      let ask_4 = cut 2 fill_8.1 in
+      let fill_4 = cut 3 ask_4.1 in
+      spread_goes spread.0 here λ now1 x1 here1 all.
+      let byte : (x1 0 ≡ repeated 32 (g 2 % 256)) × (g 2 % 256 < 256) = (all, omega) in
+      let low = stands_low clear.0 in
+      let on = meet clear.0 pay.0 in
+      if_below 1 32 q 14 53 ask_32.0 (omega, omega, fits.1) buf.n_is omega (omega, omega) (stands_low ask_16.0) here1
+        (λ below32 now2 here2.
+          if_below 1 16 q 58 72 ask_16.0 (omega, omega, fits.1) buf.n_is omega (omega, omega) (stands_low ask_8.0) here2
+            (λ below16 now3 here3.
+              if_below 1 8 q 77 91 ask_8.0 (omega, omega, fits.1) buf.n_is omega (omega, omega) (stands_low ask_4.0) here3
+                (λ below8 now4 here4.
+                  if_below 1 4 q 96 110 ask_4.0 (omega, omega, fits.1) buf.n_is omega (omega, omega) (stands_low fill_4.1)
+                    here4
+                    (λ below4 now5 here5. few_go q fill_4.1 buf fits.0 (omega (below4)) omega low here5 on)
+                    (λ least now5 here5.
+                      ends_go single q 110 fill_4.0 buf least (omega (below8)) byte omega (omega, omega) low here5 on))
+                (λ least now4 here4.
+                  ends_go double q 91 fill_8.0 buf least (omega (below16)) byte omega (omega, omega) low here4 on))
+            (λ least now3 here3.
+              ends_go half q 72 fill_16.0 buf least (omega (below32)) byte omega (omega, omega) low here3 on))
+        (λ least now2 here2. long_goes q first.0 next.0 last.0 buf byte least here2 on)
+    where
+      -- all ways meet in front of `vzeroupper`
+      meet : {p : ℕ}
+          → Code host image p [ (3, X.Inst.Vzeroupper) ]
+          → Code host image (p + length_of [ (3, X.Inst.Vzeroupper) ]) pays
+          → Filled p g b to n (g 2 % 256)
+      meet clear pay now g' x' b' here' kept written =
+          zeroupper_goes clear here' λ now6 x6 here6. done _ pay now6 g' x6 b' here6 kept written

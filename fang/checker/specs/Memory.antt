@@ -1,0 +1,208 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the checker does with an instruction of the machine code that touches memory. The functions of src/memory.rt
+-- return what those with the same names return here.
+
+from Rattle.checker.specs.Walk use program_in
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.checker.specs.Guest use is_here, regs_ok
+from Rattle.checker.specs.Host use arith_step, is_known, keeps
+from Rattle.checker.specs.Known use nth
+from Rattle.checker.specs.Lemmas.Accesses use count_of
+from Rattle.checker.specs.Sides use guest_reg, host_reg, set_guest, set_host
+from Rattle.checker.specs.Terms use is_const, is_op, k, less, node, plus, same_value, var
+from Rattle.checker.specs.Walk use Job, Walk
+from Rattle.checker.types use
+    Alu, Arith, At, Cmp, Delta, Eight, Four, GuestSide, HostSide, InMem, Inst, Mem, Mov, Movzx, One, Size, Table, Two,
+    Value, memory-Load as Load
+from Rattle.vm.specs.Spec use decode, fetch, sext, width
+use Rattle.vm.types as vm
+from Rattle.x64.types use Narrow
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+
+-- ## The forms that read
+
+abbrev pub size_of : (wide : Bool) → Size
+size_of wide = cond wide Eight Four
+
+-- Where i reads, and what becomes of the number: it goes into the register, or an operation takes it.
+abbrev pub load_of : Inst → Option Load
+load_of (Mov wide d (InMem m)) =
+    some (record { size = size_of wide; from = m; to = d; op = none; wide = wide })
+load_of (Movzx Narrow.N8 d (InMem m)) = some (record { size = One; from = m; to = d; op = none; wide = false })
+load_of (Movzx Narrow.N16 d (InMem m)) = some (record { size = Two; from = m; to = d; op = none; wide = false })
+load_of (Alu Cmp wide d (InMem m)) = none
+load_of (Alu it wide d (InMem m)) =
+    some (record { size = size_of wide; from = m; to = d; op = some it; wide = wide })
+load_of _ = none
+
+-- Register d gets the number that b stands for, or the result of an operation with it.
+abbrev pub takes : Option Arith → (wide : Bool) → (d : ℕ) → (b : Value) → Table → HostSide → Table × HostSide
+takes none wide d b t h = keeps h d (t, b)
+takes (some it) wide d b t h = arith_step it wide d b t h
+
+-- ## Where an operand points
+
+-- Node `by` is a distance, and the n bytes at a lie in its span.
+abbrev pub covers : Table → (fresh by : ℕ) → (a : Value) → (n : ℕ) → (stores : Bool) → Bool
+covers t fresh by a n stores =
+    leb fresh by
+    && (is_op (node t by).op Delta
+      && (eqb a.node (node t by).a.node
+        && (leb ((less a (node t by).a.plus).plus + n) (node t by).b.plus
+          && (not stores || eqb (node t by).b.node 1))))
+
+abbrev pub guarded : Table → HostSide → (by : ℕ) → (a : Value) → (n : ℕ) → (stores : Bool) → Option Value
+guarded t h by a n stores = cond (covers t h.fresh by a n stores) (some a) none
+
+-- the frame of the program: 4096 bytes below r10. c is a number with a sign
+abbrev pub in_frame : (c n : ℕ) → Option Value
+in_frame c n =
+    cond (leb (2 ^ 64 - 4096) c && leb (c + n) (2 ^ 64)) (some (record { node = 1; plus = c })) none
+
+-- the first 32 KB of the heap
+abbrev pub in_heap : (c n : ℕ) → Option Value
+in_heap c n = cond (leb (c + n) 32768) (some (k (3 * 2 ^ 32 + c))) none
+
+-- an operand without an index, which b stands for
+abbrev pub direct : Table → HostSide → (b : Value) → (n : ℕ) → (stores : Bool) → Option Value
+direct t h b n stores =
+    cond (eqb b.node 3) (in_frame b.plus n)
+      (cond (eqb b.node 4) (in_heap b.plus n)
+        (cond (is_op (node t b.node).op At)
+          (guarded t h (node t b.node).a.node (plus (plus (node t b.node).b b.plus) (node t b.node).a.plus) n stores)
+          none))
+
+-- The address of the program that the operand stands for, if its n bytes are known to lie in one region.
+abbrev pub aim : Table → HostSide → Mem → (n : ℕ) → (stores : Bool) → Option Value
+aim t h m n stores =
+    cond (is_known m.base)
+      (cond (eqb m.index 16) (direct t h (plus (host_reg h m.base) (sext 32 m.disp)) n stores)
+        (cond (is_known m.index && eqb m.scale 0)
+          (guarded t h (host_reg h m.base).node
+            (plus (host_reg h m.index) (plus (host_reg h m.base) (sext 32 m.disp)).plus) n stores) none)) none
+
+-- ## The next access of the program
+
+abbrev pub is_load : vm.Kind → Bool
+is_load vm.Load = true
+is_load _ = false
+
+-- what a store writes
+abbrev pub stored : vm.Kind → vm.Insn → GuestSide → Option Value
+stored vm.StoreReg i g = some (guest_reg g i.src)
+stored vm.StoreImm i g = some (k (sext 32 i.imm))
+stored _ i g = none
+
+-- the next instruction loads n bytes at a
+abbrev pub loads_next : (v3 : Bool) → (prog : List ℕ) → GuestSide → (a : Value) → (n : ℕ) → Bool
+loads_next v3 prog g a n =
+    is_here prog g
+    && (regs_ok (fetch prog g.pc)
+      && (is_load (decode v3 (fetch prog g.pc).opc)
+        && (eqb (width (fetch prog g.pc).opc) n
+          && same_value (plus (guest_reg g (fetch prog g.pc).src) (sext 16 (fetch prog g.pc).off)) a)))
+
+-- a value whose low bytes are those of v
+abbrev pub cut : Size → Value → Value
+cut One v = cond (is_const v) (k (v.plus % 2 ^ 8)) v
+cut Two v = cond (is_const v) (k (v.plus % 2 ^ 16)) v
+cut Four v = cond (is_const v) (k (v.plus % 2 ^ 32)) v
+cut Eight v = v
+
+abbrev pub same_bytes : Size → Value → Option Value → Bool
+same_bytes size v none = false
+same_bytes size v (some w) = same_value (cut size v) (cut size w)
+
+-- the next instruction writes the low bytes of v at a
+abbrev pub stores_next : (v3 : Bool) → (prog : List ℕ) → GuestSide → (a : Value) → Size → (v : Value) → Bool
+stores_next v3 prog g a size v =
+    is_here prog g
+    && ((leb (fetch prog g.pc).dst 10 && leb (fetch prog g.pc).src 10)
+      && (eqb (width (fetch prog g.pc).opc) (count_of size)
+        && (same_value (plus (guest_reg g (fetch prog g.pc).dst) (sext 16 (fetch prog g.pc).off)) a
+          && same_bytes size v (stored (decode v3 (fetch prog g.pc).opc) (fetch prog g.pc) g))))
+
+-- ## Both sides make their step
+
+-- one instruction more
+abbrev pub went : GuestSide → GuestSide
+went g = record g { pc = suc g.pc; ran = suc g.ran }
+
+abbrev pub loaded_at : Job → Load → Walk → Option Value → Option Walk
+loaded_at job l w none = none
+loaded_at job l w (some a) =
+    cond (is_known l.to && loads_next (program_in job).v3 (program_in job).bytes w.g a (count_of l.size))
+      (let r = var w.table (count_of l.size) in
+        let u = takes l.op l.wide l.to r.1 r.0 w.h in
+        some (record {
+          table = u.0;
+          h = u.1;
+          g = went (set_guest w.g (fetch (program_in job).bytes w.g.pc).dst r.1);
+          waiting = w.waiting })) none
+
+-- a load of the program: one new node for the number, on both sides
+abbrev pub load : Job → Load → Walk → Option Walk
+load job l w = loaded_at job l w (aim w.table w.h l.from (count_of l.size) false)
+
+abbrev pub stored_at : Job → Size → (v : Value) → Walk → Option Value → Option Walk
+stored_at job size v w none = none
+stored_at job size v w (some a) =
+    cond (leb w.h.pushes 4 && stores_next (program_in job).v3 (program_in job).bytes w.g a size v)
+      (some (record w { g = went w.g })) none
+
+-- a store of the program: the machine code writes the low bytes of v
+abbrev pub store : Job → Size → (to : Mem) → (v : Value) → Walk → Option Walk
+store job size to v w = stored_at job size v w (aim w.table w.h to (count_of size) true)
+
+-- ## Words of the state block
+
+-- how many bytes `[rdi + disp]` lies above the lowest word
+abbrev pub place_of : (disp : ℕ) → ℕ
+place_of disp = (disp + 384) % 2 ^ 32
+
+-- the slot that is word i, or 15
+abbrev pub slot_of : (i : ℕ) → ℕ
+slot_of i = cond (leb 40 i && ltb i 48) (i - 40) (cond (leb 56 i && ltb i 63) (i - 48) 15)
+
+-- the node that word i of the state block is worth, or 0
+abbrev pub node_of : HostSide → (i : ℕ) → ℕ
+node_of h i = cond (eqb i 33) 2 (cond (eqb i 34) 4 (get_or h.slots (slot_of i) 0))
+
+abbrev pub is_word : Mem → Bool
+is_word m = eqb m.base 7 && (eqb m.index 16 && eqb (place_of m.disp % 8) 0)
+
+-- a word whose number is known
+abbrev pub load_word : Load → Walk → Option Walk
+load_word l w =
+    cond (is_known l.to && (is_word l.from
+        && (eqb (count_of l.size) 8 && not (eqb (node_of w.h (place_of l.from.disp / 8)) 0))))
+      (let u = takes l.op l.wide l.to (nth (node_of w.h (place_of l.from.disp / 8))) w.table w.h in
+        some (record w { table = u.0; h = u.1 })) none
+
+-- the value of register r is kept in a slot
+abbrev pub store_word : (to : Mem) → (r : ℕ) → Walk → Option Walk
+store_word to r w =
+    cond (is_known r && (is_word to && (ltb (slot_of (place_of to.disp / 8)) 15
+        && (leb w.h.pushes 4 && eqb (host_reg w.h r).plus 0))))
+      (some (record w {
+        h = record w.h { slots = set w.h.slots (slot_of (place_of to.disp / 8)) (host_reg w.h r).node } })) none
+
+-- ## Values that wait on the host stack
+
+abbrev pub pushed : (r : ℕ) → Walk → Option Walk
+pushed r w =
+    cond (is_known r && ltb w.h.pushes 4)
+      (some (record w {
+        h = record w.h { pushed = set w.h.pushed w.h.pushes (host_reg w.h r); pushes = suc w.h.pushes } })) none
+
+abbrev pub popped : (r : ℕ) → Walk → Option Walk
+popped r w =
+    cond (is_known r && (ltb 0 w.h.pushes && leb w.h.pushes 4))
+      (some (record w {
+        h = set_host (record w.h { pushes = w.h.pushes - 1 }) r (get_or w.h.pushed (w.h.pushes - 1) (k 0)) })) none

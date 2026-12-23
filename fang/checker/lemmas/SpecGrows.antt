@@ -1,0 +1,525 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The way `grows` of `Once` in full. Its definition only says that `step` stops at a store that no region holds, and
+-- goes on when region k is longer. Here stands what that means (`Grown`): the state behind the store is the one in
+-- front of it, one unit and one instruction further, with one region that is longer and holds the value. `what_once`
+-- says so for every instruction, `grows_on` that the way is there for each store that the longer region holds.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Access use find-at
+from Rattle.checker.specs.Lemmas.Calls use frame_of
+use Rattle.checker.specs.Lemmas.Runs as Runs
+from Rattle.checker.specs.Lemmas.SpecCalls use Costs, Other, costs
+from Rattle.checker.specs.Lemmas.SpecStep use exceeds, overruns, stepped
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Run use
+    Growth, Once, SystemCalls, behind, calls_system, counted, grows, longer, other, system
+from Rattle.checker.specs.Theorem use Program
+from Rattle.vm.specs.Spec use
+    addr, apply, call_to, decode, execute, fetch, find, fits, func, index, lookup, nowhere, push, put, reg, region,
+    rel, rel_ok, sext, store, syscall, then, width
+from Rattle.vm.types use
+    AccessViolation, Alu32, Alu64, CallImm, CallOutsideTextSegment, CallReg, DivZero, ExceededMaxInstructions,
+    ExecutionOverrun, Exit, Exited, Faulted, Func, Insn, Invalid, Jump, Jump32, Kind, Lddw, Load, Outcome, Region, Res,
+    Running, State, StoreImm, StoreReg, ToBe, ToLe, Unknown, Val
+from native.Bool use eqb, leb, ltb
+from native.List use get_or-set-ne, get_or-set_same, length, length-append, length-set, set, set-set
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Only a store stops there
+
+-- another outcome than the end at a store that no region holds
+abbrev Elsewhere : Outcome → Type 0
+Elsewhere (Running u) = Unit
+Elsewhere (Exited r u) = Unit
+Elsewhere (Faulted f u) = Other f
+
+else_cond : (b : Bool) {x y : Outcome} → Elsewhere x → Elsewhere y → Elsewhere (cond b x y)
+else_cond true one two = one
+else_cond false one two = two
+
+else_then : (o : Outcome) (k : State → Outcome)
+    → Elsewhere o
+    → ((u : State) → Elsewhere (k u))
+    → Elsewhere (then o k)
+else_then (Running u) k first later = later u
+else_then (Exited r u) k first later = first
+else_then (Faulted f u) k first later = first
+
+else_apply : (s : State) (r : ℕ) (res : Res) → Elsewhere (apply s r res)
+else_apply s r (Val v) = tt
+else_apply s r DivZero = tt
+else_apply s r Invalid = tt
+
+else_call : (prog : List ℕ) (target : ℕ) (s : State) → Elsewhere (call_to prog target s)
+else_call prog target s = by (push s) (else_cond (eqb (length (s.frames ++ [ frame_of s ])) 64) tt tt)
+  where
+    by : (o : Outcome)
+        → Elsewhere o
+        → Elsewhere
+          (elim o [
+              Running u ↦ cond (leb (8 * suc target) (length prog)) (Running (record u { pc = target }))
+                            (Faulted CallOutsideTextSegment u)
+            | Exited r u ↦ Exited r u
+            | Faulted f u ↦ Faulted f u ])
+    by (Running u) it = else_cond (leb (8 * suc target) (length prog)) tt tt
+    by (Exited r u) it = it
+    by (Faulted f u) it = it
+
+else_system : (budget key : ℕ) (s : State) → Elsewhere (syscall budget key s)
+else_system budget key s = by (syscall budget key s) (costs budget key s)
+  where
+    by : (o : Outcome) → Costs s (s.used + 10) o → Elsewhere o
+    by (Running u) paid = tt
+    by (Exited r u) paid = tt
+    by (Faulted f u) paid = paid
+
+abbrev IsStore : (v3 : Bool) → Insn → Type 0
+IsStore v3 i = (decode v3 i.opc ≡ StoreImm) ⊎ (decode v3 i.opc ≡ StoreReg)
+
+only_stores : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn)
+    (s : State)
+    → Elsewhere (execute v3 prog text funcs sys budget i s) ⊎ IsStore v3 i
+only_stores v3 prog text funcs sys budget i s = by (decode v3 i.opc) refl
+  where
+    calls : (v3 : Bool)
+        → decode v3 i.opc ≡ CallImm
+        → Elsewhere (execute v3 prog text funcs sys budget i s)
+    calls true is =
+        rw is
+          (else_cond (eqb i.src 0 && ltb (index sys i.imm) (length sys))
+            (else_then (syscall budget i.imm s) _ (else_system budget i.imm s) (λ u. tt))
+            (else_cond (eqb i.src 1 && rel_ok prog s.pc i.imm) (else_call prog (rel s.pc i.imm) s) tt))
+    calls false is =
+        rw is
+          (else_cond (ltb (index sys i.imm) (length sys))
+            (else_then (syscall budget i.imm s) _ (else_system budget i.imm s)
+              (λ u.
+                else_cond (ltb (lookup funcs i.imm) (length funcs))
+                  (else_call prog (func funcs (lookup funcs i.imm)).pc (record u { regs = set u.regs 0 0; pc = s.pc }))
+                  tt))
+            (else_cond (ltb (lookup funcs i.imm) (length funcs))
+              (else_call prog (func funcs (lookup funcs i.imm)).pc s) tt))
+    by : (kind : Kind)
+        → decode v3 i.opc ≡ kind
+        → Elsewhere (execute v3 prog text funcs sys budget i s) ⊎ IsStore v3 i
+    by (Alu32 op x) is = inl (rw is (else_apply s i.dst _))
+    by (Alu64 op x) is = inl (rw is (else_apply s i.dst _))
+    by ToLe is = inl (rw is (else_apply s i.dst _))
+    by ToBe is = inl (rw is (else_apply s i.dst _))
+    by Lddw is = inl (rw is tt)
+    by Load is = inl (rw is (else_cond (ltb (find s.mem (addr (reg s i.src) i.off) (width i.opc)) (length s.mem)) tt tt))
+    by StoreImm is = inr (inl is)
+    by StoreReg is = inr (inr is)
+    by (Jump c x) is = inl (rw is tt)
+    by (Jump32 c x) is = inl (rw is tt)
+    by CallImm is = inl (calls v3 is)
+    by CallReg is = inl (rw is (else_call prog _ s))
+    by Exit is = inl (rw is (else_cond (eqb (length s.frames) 0) tt tt))
+    by Unknown is = inl (rw is tt)
+
+-- what a store writes: the immediate, or a register
+abbrev pub value_of : Program → State → ℕ
+value_of p s =
+    let i = fetch p.bytes s.pc in
+    cond (eqb (i.opc % 8) 2) (sext 32 i.imm) (reg s i.src)
+
+is_value : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn)
+    → IsStore v3 i
+    → (s : State)
+    → execute v3 prog text funcs sys budget i s
+      ≡ store i (cond (eqb (i.opc % 8) 2) (sext 32 i.imm) (reg s i.src)) s
+is_value v3 prog text funcs sys budget i (inl is) s =
+    let class : eqb (i.opc % 8) 2 ≡ true = grind (is) in
+    rw (is, class) refl
+is_value v3 prog text funcs sys budget i (inr is) s =
+    let class : eqb (i.opc % 8) 2 ≡ false = grind (is) in
+    rw (is, class) refl
+
+-- ## The region that `find` takes
+
+-- It holds the bytes,
+takes : (mem : List Region) (a n : ℕ)
+    → find mem a n < length mem
+    → fits (region mem (find mem a n)) a n ≡ true
+takes [] a n less = absurd (omega less)
+takes (r ∷ rs) a n less = by-bool (fits r a n)
+    (λ yes. ap (λ b. fits (region (r ∷ rs) (cond b 0 (suc (find rs a n)))) a n) yes ∙ yes)
+    (λ no.
+      let rest : cond false 0 (suc (find rs a n)) < suc (length rs) =
+          subst (λ b. cond b 0 (suc (find rs a n)) < suc (length rs)) no less in
+      ap (λ b. fits (region (r ∷ rs) (cond b 0 (suc (find rs a n)))) a n) no ∙ takes rs a n (omega (rest)))
+
+-- and no region before it does.
+skips : (mem : List Region) (a n i : ℕ) → i < find mem a n → fits (region mem i) a n ≡ false
+skips [] a n i less = absurd (omega less)
+skips (r ∷ rs) a n zero less = by-bool (fits r a n)
+    (λ yes. absurd (omega (subst (λ b. zero < cond b 0 (suc (find rs a n))) yes less)))
+    (λ no. no)
+skips (r ∷ rs) a n (suc i) less = by-bool (fits r a n)
+    (λ yes. absurd (omega (subst (λ b. suc i < cond b 0 (suc (find rs a n))) yes less)))
+    (λ no. skips rs a n i (omega (subst (λ b. suc i < cond b 0 (suc (find rs a n))) no less)))
+
+-- whether a store is done
+abbrev allowed : List Region → (a n : ℕ) → Bool
+allowed mem a n = ltb (find mem a n) (length mem) && (region mem (find mem a n)).writable
+
+mod _ (mem : List Region) (k : ℕ) (more : List ℕ) (a n : ℕ) where
+  abbrev old : Region
+  old = region mem k
+
+  abbrev long : Region
+  long = record old { bytes = old.bytes ++ more }
+
+  abbrev new : List Region
+  new = set mem k long
+
+  here : k < length mem → region new k ≡ long
+  here k_in = get_or-set_same mem k long nowhere k_in
+
+  elsewhere : (i : ℕ) → eqb k i ≡ false → region new i ≡ region mem i
+  elsewhere i away = get_or-set-ne mem k i long nowhere (grind_qf (away))
+
+  still_fits : fits old a n ≡ true → fits long a n ≡ true
+  still_fits fit = let longer = length-append old.bytes more in grind_qf (fit, longer)
+
+  -- A region that held the bytes before holds them in the new list as well.
+  fits_too : (i : ℕ) → i < length mem → fits (region mem i) a n ≡ true → fits (region new i) a n ≡ true
+  fits_too i i_in fit = by-bool (eqb k i)
+      (λ same.
+        let k_is : k ≡ i = grind_qf (same) in
+        let was : fits old a n ≡ true = ap (λ j. fits (region mem j) a n) k_is ∙ fit in
+        ap (λ j. fits (region new j) a n) (sym k_is)
+        ∙ ap (λ r. fits r a n) (here (omega (i_in, k_is)))
+        ∙ still_fits was)
+      (λ away. ap (λ r. fits r a n) (elsewhere i away) ∙ fit)
+
+  -- Only region k has changed, so if the store is done now and was not before, then it goes to this region.
+  mod _ (stopped : allowed mem a n ≡ false) (goes : allowed new a n ≡ true) where
+    abbrev taken : ℕ
+    taken = find new a n
+
+    taken_in : taken < length mem
+    taken_in = let same = length-set mem k long in grind_qf (goes, same)
+
+    -- the region that it goes to did not hold the bytes, or was not to be written
+    not_before : (i : ℕ) → i ≤ taken → fits (region mem i) a n ≡ true → (region mem i).writable ≡ true → ⊥
+    not_before i near fit open_there =
+        let least : find mem a n ≤ i = by-bool (ltb i (find mem a n))
+            (λ less. absurd (false≢true (sym (skips mem a n i (grind_qf (less))) ∙ fit)))
+            (λ more. grind_qf (more)) in
+        let its_in : find mem a n < length mem = omega (least, near, taken_in) in
+        let its_fit : fits (region mem (find mem a n)) a n ≡ true = takes mem a n its_in in
+        by-bool (ltb (find mem a n) taken)
+          (λ less.
+            absurd
+              (false≢true
+                (sym (skips new a n (find mem a n) (grind_qf (less))) ∙ fits_too (find mem a n) its_in its_fit)))
+          (λ no_less.
+            let far : taken ≤ find mem a n = grind_qf (no_less) in
+            let same : find mem a n ≡ i = omega (least, near, far) in
+            let its_open : (region mem (find mem a n)).writable ≡ true =
+                ap (λ j. (region mem j).writable) same ∙ open_there in
+            absurd (false≢true (sym stopped ∙ grind_qf (its_in, its_open))))
+
+    new_in : taken < length new
+    new_in = grind_qf (goes)
+
+    it_fits : fits (region new taken) a n ≡ true
+    it_fits = takes new a n new_in
+
+    it_opens : (region new taken).writable ≡ true
+    it_opens = grind_qf (goes)
+
+    is_longer : k ≡ taken
+    is_longer = by-bool (eqb k taken) (λ same. grind_qf (same)) λ away.
+        let its = elsewhere taken away in
+        absurd
+          (not_before taken omega (ap (λ r. fits r a n) (sym its) ∙ it_fits) (ap (λ r. r.writable) (sym its) ∙ it_opens))
+
+    known : k < length mem
+    known = omega (is_longer, taken_in)
+
+    there : region new taken ≡ long
+    there = ap (region new) (sym is_longer) ∙ here known
+
+    holds : fits long a n ≡ true
+    holds = ap (λ r. fits r a n) (sym there) ∙ it_fits
+
+    opened : old.writable ≡ true
+    opened = ap (λ r. r.writable) (sym there) ∙ it_opens
+
+    too_short : fits old a n ≡ false
+    too_short = by-bool (fits old a n)
+        (λ fit. absurd (not_before k (omega (is_longer)) fit opened))
+        (λ no. no)
+
+-- ## The store, in plain words
+
+-- the instruction at pc stores n bytes at the guest address a
+abbrev pub Stores : Program → State → (a n : ℕ) → Type 0
+Stores p s a n =
+    let i = fetch p.bytes s.pc in
+    IsStore p.v3 i × (addr (reg s i.dst) i.off ≡ a) × (width i.opc ≡ n)
+
+-- the state behind it if region k has got longer by `more`: registers, frames and log are those of s
+abbrev pub stored : Program → State → (k : ℕ) → (more : List ℕ) → (a n : ℕ) → State
+stored p s k more a n =
+    let old = region s.mem k in
+    record s {
+      used = suc s.used;
+      pc = suc s.pc;
+      mem = set s.mem k (record old { bytes = put (old.bytes ++ more) (a - old.start) n (value_of p s) }) }
+
+-- All that is known when a store has gone from s to t because region k has got longer by `more`
+pub record Grown (p : Program) (budget : ℕ) (s : State) (k : ℕ) (more : List ℕ) (a n : ℕ) (t : State) : Type 0 where
+  pub units_left : s.used < budget
+  pub is_store : Stores p s a n
+  pub is_there : k < length s.mem
+  -- Region k may be written. It begins in front of the bytes and ended too early for them; with `more` it does not.
+  pub may : (region s.mem k).writable ≡ true
+  pub begins : (region s.mem k).start ≤ a
+  pub too_short : (region s.mem k).start + length (region s.mem k).bytes < a + n
+  pub long_enough : a + n ≤ (region s.mem k).start + length (region s.mem k).bytes + length more
+  pub behind : t ≡ stored p s k more a n
+
+-- ## The two steps
+
+mod _ (p : Program) (budget : ℕ) (s : State) (k : ℕ) (more : List ℕ) (a n : ℕ) where
+  abbrev i : Insn
+  i = fetch p.bytes s.pc
+
+  abbrev v : ℕ
+  v = value_of p s
+
+  abbrev grown : Region
+  grown = record (region s.mem k) { bytes = (region s.mem k).bytes ++ more }
+
+  abbrev regions : List Region
+  regions = set s.mem k grown
+
+  -- `store` for the longer region, by the address and the number of bytes
+  abbrev stores_at : (at wide : ℕ) → Outcome
+  stores_at at wide =
+      let j = find regions at wide in
+      let r = region regions j in
+      cond (ltb j (length regions) && r.writable)
+        (Running (record (counted (longer s k more)) {
+          mem = set regions j (record r { bytes = put r.bytes (at - r.start) wide v });
+          pc = suc s.pc }))
+        (Faulted (AccessViolation true at wide) (counted (longer s k more)))
+
+  -- A store with units left, inside the program: the step for the longer region
+  stores_longer : leb budget s.used ≡ false
+      → leb (length p.bytes) (8 * s.pc) ≡ false
+      → Stores p s a n
+      → stepped p budget (longer s k more) ≡ stores_at a n
+  stores_longer room inside is =
+      Runs.counted p.v3 p.bytes p.text p.funcs p.sys budget (longer s k more) room inside
+      ∙ is_value p.v3 p.bytes p.text p.funcs p.sys budget i is.0 (counted (longer s k more))
+      ∙ ap (λ at. stores_at at (width i.opc)) is.1
+      ∙ ap (λ wide. stores_at a wide) is.2
+
+  to_k : (j : ℕ)
+      → j ≡ k
+      → k < length s.mem
+      → set regions j (record (region regions j) { bytes = put (region regions j).bytes (a - (region regions j).start) n v })
+        ≡ (stored p s k more a n).mem
+  to_k j is k_in =
+      ap (λ x. set regions x (record (region regions x) {
+        bytes = put (region regions x).bytes (a - (region regions x).start) n v })) is
+      ∙ ap (λ r. set regions k (record r { bytes = put r.bytes (a - r.start) n v })) (here s.mem k more a n k_in)
+      ∙ set-set s.mem k grown (record grown { bytes = put grown.bytes (a - grown.start) n v })
+
+  abbrev at_mem : List Region → State
+  at_mem mem = record s { used = suc s.used; pc = suc s.pc; mem = mem }
+
+  -- ## What follows from the two steps
+
+  mod _ (stops : stepped p budget s ≡ Faulted (AccessViolation true a n) (counted s)) where
+    -- units are left, and the instruction lies in the program
+    room : leb budget s.used ≡ false
+    room = by-bool (leb budget s.used)
+        (λ over. absurd (never (sym (exceeds p.v3 p.bytes p.text p.funcs p.sys budget s over) ∙ stops)))
+        (λ left. left)
+      where
+        never : Faulted ExceededMaxInstructions s ≡ Faulted (AccessViolation true a n) (counted s) → ⊥
+        never e = cc
+
+    inside : leb (length p.bytes) (8 * s.pc) ≡ false
+    inside = by-bool (leb (length p.bytes) (8 * s.pc))
+        (λ out. absurd (never (sym (overruns p.v3 p.bytes p.text p.funcs p.sys budget s room out) ∙ stops)))
+        (λ there. there)
+      where
+        never : Faulted ExecutionOverrun (counted s) ≡ Faulted (AccessViolation true a n) (counted s) → ⊥
+        never e = cc
+
+    runs : execute p.v3 p.bytes p.text p.funcs p.sys budget i (counted s)
+        ≡ Faulted (AccessViolation true a n) (counted s)
+    runs = sym (Runs.counted p.v3 p.bytes p.text p.funcs p.sys budget s room inside) ∙ stops
+
+    is_store : IsStore p.v3 i
+    is_store = elim (only_stores p.v3 p.bytes p.text p.funcs p.sys budget i (counted s)) [
+        inl away ↦ absurd (subst Elsewhere runs away)
+      | inr it ↦ it ]
+
+    first : store i v (counted s) ≡ Faulted (AccessViolation true a n) (counted s)
+    first = sym (is_value p.v3 p.bytes p.text p.funcs p.sys budget i is_store (counted s)) ∙ runs
+
+    -- the state behind the store if a region of s held the bytes
+    abbrev straight : State
+    straight =
+        let at = addr (reg s i.dst) i.off in
+        let j = find s.mem at (width i.opc) in
+        let r = region s.mem j in
+        at_mem (set s.mem j (record r { bytes = put r.bytes (at - r.start) (width i.opc) v }))
+
+    -- where the store goes, and that no region of s is open to it
+    asked : Stores p s a n × (allowed s.mem a n ≡ false)
+    asked = by (allowed s.mem (addr (reg s i.dst) i.off) (width i.opc)) refl
+      where
+        by : (b : Bool)
+            → allowed s.mem (addr (reg s i.dst) i.off) (width i.opc) ≡ b
+            → Stores p s a n × (allowed s.mem a n ≡ false)
+        by true so = absurd (never (sym done ∙ first))
+          where
+            done : store i v (counted s) ≡ Running straight
+            done = rw so refl
+            never : Running straight ≡ Faulted (AccessViolation true a n) (counted s) → ⊥
+            never e = cc
+        by false not_so =
+            let its : store i v (counted s)
+                ≡ Faulted (AccessViolation true (addr (reg s i.dst) i.off) (width i.opc)) (counted s) = rw not_so refl in
+            let same : Faulted (AccessViolation true (addr (reg s i.dst) i.off) (width i.opc)) (counted s)
+                ≡ Faulted (AccessViolation true a n) (counted s) = sym its ∙ first in
+            let at : addr (reg s i.dst) i.off ≡ a = cc in
+            let wide : width i.opc ≡ n = cc in
+            ((is_store, at, wide), rw (← at, ← wide) not_so)
+
+    pub grown_store : {t : State} → stepped p budget (longer s k more) ≡ Running t → Grown p budget s k more a n t
+    grown_store {t} goes_on = by (allowed regions a n) refl
+      where
+        third : stepped p budget (longer s k more) ≡ stores_at a n
+        third = stores_longer room inside asked.0
+        by : (b : Bool) → allowed regions a n ≡ b → Grown p budget s k more a n t
+        by true so =
+            let k_in = known s.mem k more a n asked.1 so in
+            let long = length-append (region s.mem k).bytes more in
+            let fit = holds s.mem k more a n asked.1 so in
+            let no_fit = too_short s.mem k more a n asked.1 so in
+            let low : (region s.mem k).start ≤ a = grind_qf (fit) in
+            let is : Running (at_mem (set regions (find regions a n) (record (region regions (find regions a n)) {
+                  bytes = put (region regions (find regions a n)).bytes
+                    (a - (region regions (find regions a n)).start) n v })))
+                ≡ Running t = sym (third ∙ rw so refl) ∙ goes_on in
+            record {
+              units_left = grind_qf (room);
+              is_store = asked.0;
+              is_there = k_in;
+              may = opened s.mem k more a n asked.1 so;
+              begins = low;
+              too_short = grind_qf (no_fit, low);
+              long_enough = grind_qf (fit, long);
+              behind =
+                sym (running is)
+                ∙ ap at_mem (to_k (find regions a n) (sym (is_longer s.mem k more a n asked.1 so)) k_in) }
+          where
+            running : {x y : State} → Running x ≡ Running y → x ≡ y
+            running e = cc
+        by false not_so = absurd (never (sym (third ∙ rw not_so refl) ∙ goes_on))
+          where
+            never : Faulted (AccessViolation true a n) (counted (longer s k more)) ≡ Running t → ⊥
+            never e = cc
+
+  -- ## And the other way round
+
+  mod _ (units : s.used < budget) (in_program : 8 * s.pc < length p.bytes) (is : Stores p s a n) where
+    -- If no region of s holds the bytes, `step` stops.
+    pub stops_there : ((j : ℕ) → j < length s.mem → fits (region s.mem j) a n ≡ false)
+        → stepped p budget s ≡ Faulted (AccessViolation true a n) (counted s)
+    stops_there nowhere_in =
+        let closed : allowed s.mem a n ≡ false = by-bool (ltb (find s.mem a n) (length s.mem))
+            (λ yes.
+              let its_in : find s.mem a n < length s.mem = grind_qf (yes) in
+              absurd (false≢true (sym (nowhere_in (find s.mem a n) its_in) ∙ takes s.mem a n its_in)))
+            (λ no. grind_qf (no)) in
+        Runs.counted p.v3 p.bytes p.text p.funcs p.sys budget s (grind_qf (units)) (grind_qf (in_program))
+        ∙ is_value p.v3 p.bytes p.text p.funcs p.sys budget i is.0 (counted s)
+        ∙ ap (λ at. stores_old at (width i.opc)) is.1
+        ∙ ap (λ wide. stores_old a wide) is.2
+        ∙ rw closed refl
+      where
+        stores_old : (at wide : ℕ) → Outcome
+        stores_old at wide =
+            let j = find s.mem at wide in
+            let r = region s.mem j in
+            cond (ltb j (length s.mem) && r.writable)
+              (Running (at_mem (set s.mem j (record r { bytes = put r.bytes (at - r.start) wide v }))))
+              (Faulted (AccessViolation true at wide) (counted s))
+
+    -- If region k may be written and holds the bytes when it is longer, the same store is done.
+    pub goes_on_there : k < length s.mem
+        → (region s.mem k).writable ≡ true
+        → fits grown a n ≡ true
+        → ((j : ℕ) → j < length s.mem → fits (region s.mem j) a n ≡ false)
+        → stepped p budget (longer s k more) ≡ Running (stored p s k more a n)
+    goes_on_there k_in open_there fit nowhere_in =
+        let there : region regions k ≡ grown = here s.mem k more a n k_in in
+        let long : length regions ≡ length s.mem = length-set s.mem k grown in
+        let found : find regions a n ≡ k =
+            find-at regions a n k (omega (k_in, long)) (ap (λ r. fits r a n) there ∙ fit) λ j less.
+              ap (λ r. fits r a n) (elsewhere s.mem k more a n j (grind_qf (less))) ∙ nowhere_in j (omega (less, k_in)) in
+        let yes : allowed regions a n ≡ true =
+            let its : (region regions (find regions a n)).writable ≡ true =
+                ap (λ j. (region regions j).writable) found ∙ ap (λ r. r.writable) there ∙ open_there in
+            grind_qf (its, found, long, k_in) in
+        stores_longer (grind_qf (units)) (grind_qf (in_program)) is
+        ∙ rw yes refl
+        ∙ ap (λ mem. Running (at_mem mem)) (to_k (find regions a n) found k_in)
+
+-- ## One instruction
+
+-- **What one instruction does**: what `step` says; or it is a system call and does what `Does` says; or it is a store for
+-- which a region has got longer, as `Grows` allows, and then `Grown` holds.
+pub what_once : {p : Program} {budget : ℕ} {Does : SystemCalls} {Grows : Growth} {s : State} {o : Outcome}
+    → Once p budget Does Grows s o
+    → (stepped p budget s ≡ o)
+      ⊎ ((key : ℕ)
+          × (did : Outcome)
+          × calls_system p s.pc key
+          × Does key (counted s) did
+          × (o ≡ then did (behind p key s.pc)))
+      ⊎ ((t : State)
+          × (k : ℕ)
+          × (more : List ℕ)
+          × (a : ℕ)
+          × (n : ℕ)
+          × Grows s k more
+          × Grown p budget s k more a n t
+          × (o ≡ Running t))
+what_once (other _ is) = inl is
+what_once (system {o} key _ calls does) = inr (inl (key, o, calls, does, refl))
+what_once {p} {budget} {s = s} (grows {t} k more a n stops longer on) =
+    inr (inr (t, k, more, a, n, longer, grown_store p budget s k more a n stops on, refl))
+
+-- **The way is there**: a store with units left, whose bytes no region holds, is done if region k may be written, holds
+-- the bytes when it is longer, and Rust makes it longer.
+pub grows_on : {p : Program} {budget : ℕ} {Does : SystemCalls} {Grows : Growth} {s : State} (k : ℕ) (more : List ℕ)
+    (a n : ℕ)
+    → s.used < budget
+    → 8 * s.pc < length p.bytes
+    → Stores p s a n
+    → ((j : ℕ) → j < length s.mem → fits (region s.mem j) a n ≡ false)
+    → k < length s.mem
+    → (region s.mem k).writable ≡ true
+    → fits (region (longer s k more).mem k) a n ≡ true
+    → Grows s k more
+    → Once p budget Does Grows s (Running (stored p s k more a n))
+grows_on {p} {budget} {s = s} k more a n units in_program is nowhere_in k_in open_there fit longer =
+    let fits_now = ap (λ r. fits r a n) (sym (here s.mem k more a n k_in)) ∙ fit in
+    grows k more a n (stops_there p budget s k more a n units in_program is nowhere_in) longer
+      (goes_on_there p budget s k more a n units in_program is k_in open_there fits_now nowhere_in)

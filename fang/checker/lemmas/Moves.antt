@@ -1,0 +1,459 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Loads and stores of the program through a checked address, of 1, 2, 4 or 8 bytes. First the specification with
+-- `Stays` alone, as in the middle of a tree of blocks; `Accesses` has the processor's side, for the same address (dist
+-- + (a + o)) % 2^64. Then both with the whole contract.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Lemmas.Access use Checked, loads_bytes, may_read, may_write, reaches, same_load, same_store
+from Rattle.checker.specs.Lemmas.Accesses use count_of, loading, loads_at, stores_at, storing
+from Rattle.checker.specs.Lemmas.Homes use apart, back_home, elsewhere
+from Rattle.checker.specs.Lemmas.Runs use counted
+from Rattle.checker.specs.Lemmas.Spaces use own_there, own_which
+from Rattle.checker.specs.Lemmas.Staying use Listed, on_open, same_way, stays_on
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Theorem use
+    Alike, Contract, Goes, Map, Program, Stays, Tables, Text, World, cell, gpr, half, rip, size, word
+from Rattle.checker.types use Eight, Four, One, Size, Two
+from Rattle.vm.specs.Spec use addr, decode, execute, fetch, le_bytes, load, reg, region, sext, step, store, width
+from Rattle.vm.types use Func, Insn, Load, Region, Running, State, StoreImm, StoreReg
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst
+use Rattle.x86_processor.specs.Lemmas.Rows as Rows
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike, store_bytes_outside, update_other, update_same
+from RattleLemmas.Widths use of_ℤ, w64
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the specification runs
+
+executes_load : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn)
+    (s : State)
+    → decode v3 i.opc ≡ Load
+    → execute v3 prog text funcs sys budget i s ≡ load i s
+executes_load v3 prog text funcs sys budget i s is = rw is refl
+
+executes_store : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn)
+    (s : State)
+    → decode v3 i.opc ≡ StoreReg
+    → execute v3 prog text funcs sys budget i s ≡ store i (reg s i.src) s
+executes_store v3 prog text funcs sys budget i s is = rw is refl
+
+executes_const : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn)
+    (s : State)
+    → decode v3 i.opc ≡ StoreImm
+    → execute v3 prog text funcs sys budget i s ≡ store i (sext 32 i.imm) s
+executes_const v3 prog text funcs sys budget i s is = rw is refl
+
+-- the instruction at pc stores v: from a register, or a constant
+abbrev pub Stored : Program → State → ℕ → Type 0
+Stored p s v =
+    ((decode p.v3 (fetch p.bytes s.pc).opc ≡ StoreReg) × (reg s (fetch p.bytes s.pc).src ≡ v))
+    ⊎ ((decode p.v3 (fetch p.bytes s.pc).opc ≡ StoreImm) × (sext 32 (fetch p.bytes s.pc).imm ≡ v))
+
+steps_store : (p : Program) (budget : ℕ) (s : State) (v : ℕ)
+    → Stored p s v
+    → leb budget s.used ≡ false
+    → leb (length p.bytes) (8 * s.pc) ≡ false
+    → step p.v3 p.bytes p.text p.funcs p.sys budget s ≡ store (fetch p.bytes s.pc) v (record s { used = suc s.used })
+steps_store p budget s v (inl is) room there =
+    counted p.v3 p.bytes p.text p.funcs p.sys budget s room there
+    ∙ executes_store p.v3 p.bytes p.text p.funcs p.sys budget (fetch p.bytes s.pc) (record s { used = suc s.used }) is.0
+    ∙ ap (λ v. store (fetch p.bytes s.pc) v (record s { used = suc s.used })) is.1
+steps_store p budget s v (inr is) room there =
+    counted p.v3 p.bytes p.text p.funcs p.sys budget s room there
+    ∙ executes_const p.v3 p.bytes p.text p.funcs p.sys budget (fetch p.bytes s.pc) (record s { used = suc s.used }) is.0
+    ∙ ap (λ v. store (fetch p.bytes s.pc) v (record s { used = suc s.used })) is.1
+
+-- ## A load
+
+-- the state behind a load of v into register d
+abbrev pub got : State → (d v : ℕ) → State
+got s d v = record s { regs = set s.regs d v; pc = suc s.pc; used = suc s.used }
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {bytes : ℕ → ℕ} {stores : Bool} {a n dist : ℕ}
+    (budget : ℕ) (s : State) (w : World p m text place s.mem bytes)
+    (c : Checked place w.is_open s.mem stores a n dist) (o size : ℕ) (inside : o + size ≤ n) (some : 0 < size)
+    (kind : decode p.v3 (fetch p.bytes s.pc).opc ≡ Load) (wide : width (fetch p.bytes s.pc).opc ≡ size)
+    (at_is : addr (reg s (fetch p.bytes s.pc).src) (fetch p.bytes s.pc).off ≡ a + o) (room : leb budget s.used ≡ false)
+    (there : leb (length p.bytes) (8 * s.pc) ≡ false) where
+
+  -- the register gets what the processor reads
+  pub load_step : step p.v3 p.bytes p.text p.funcs p.sys budget s
+      ≡ Running (got s (fetch p.bytes s.pc).dst (load_bytes bytes size ((dist + (a + o)) % 2 ^ 64)))
+  load_step =
+      counted p.v3 p.bytes p.text p.funcs p.sys budget s room there
+      ∙ executes_load p.v3 p.bytes p.text p.funcs p.sys budget (fetch p.bytes s.pc) (record s { used = suc s.used }) kind
+      ∙ same_load (fetch p.bytes s.pc) (record s { used = suc s.used }) w c o size inside some wide at_is
+
+  -- the same, with the bytes of the region that the specification has
+  pub load_step_there : step p.v3 p.bytes p.text p.funcs p.sys budget s
+      ≡ Running (got s (fetch p.bytes s.pc).dst
+          (le_bytes (region s.mem c.which).bytes (a + o - (region s.mem c.which).start) size))
+  load_step_there =
+      counted p.v3 p.bytes p.text p.funcs p.sys budget s room there
+      ∙ executes_load p.v3 p.bytes p.text p.funcs p.sys budget (fetch p.bytes s.pc) (record s { used = suc s.used }) kind
+      ∙ loads_bytes (fetch p.bytes s.pc) (record s { used = suc s.used }) w c o size inside some wide at_is
+
+-- r10 is no register that a load writes
+pub tenth_stays : (s : State) (d v : ℕ) → d < 10 → get_or (set s.regs d v) 10 0 ≡ reg s 10
+tenth_stays s d v d_in = get_or-set-ne s.regs d 10 v 0 (λ e. omega (e, d_in))
+
+pub got_stays : {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ}
+    (d v : ℕ)
+    → d < 10
+    → Stays p t m text place sp s bytes
+    → Stays p t m text place sp (got s d v) bytes
+got_stays {s} d v d_in was = stays_on s (got s d v) refl refl (tenth_stays s d v d_in) was
+
+pub got_open : {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ}
+    (d v : ℕ) (d_in : d < 10) (was : Stays p t m text place sp s bytes)
+    → (got_stays d v d_in was).world.is_open ≡ was.world.is_open
+unfolding got_stays
+got_open {s} d v d_in was = on_open s (got s d v) refl refl (tenth_stays s d v d_in) was
+
+-- A load of read-only bytes of the program itself: their value is known without memory.
+pub const_step : {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {bytes : ℕ → ℕ} (budget : ℕ) (s : State)
+    → World p m text place s.mem bytes
+    → (o size : ℕ)
+    → o + size ≤ length p.constants
+    → 0 < size
+    → decode p.v3 (fetch p.bytes s.pc).opc ≡ Load
+    → width (fetch p.bytes s.pc).opc ≡ size
+    → addr (reg s (fetch p.bytes s.pc).src) (fetch p.bytes s.pc).off ≡ p.ro + o
+    → leb budget s.used ≡ false
+    → leb (length p.bytes) (8 * s.pc) ≡ false
+    → step p.v3 p.bytes p.text p.funcs p.sys budget s
+      ≡ Running (got s (fetch p.bytes s.pc).dst (le_bytes p.constants o size))
+const_step {p} budget s w o size inside some kind wide at_is room there =
+    let any : 0 < length p.constants = omega (some, inside) in
+    let from : p.ro + o - (region s.mem w.own).start ≡ o = omega w.own_is.1 in
+    load_step_there budget s w (own_there w any) o size inside some kind wide at_is room there
+    ∙ ap (λ k.
+        Running (got s (fetch p.bytes s.pc).dst
+          (le_bytes (region s.mem k).bytes (p.ro + o - (region s.mem k).start) size))) (own_which w any)
+    ∙ ap (λ b. Running (got s (fetch p.bytes s.pc).dst (le_bytes b (p.ro + o - (region s.mem w.own).start) size)))
+        w.own_is.2
+    ∙ ap (λ f. Running (got s (fetch p.bytes s.pc).dst (le_bytes p.constants f size))) from
+
+-- ## A store
+
+-- What a store through a checked address leaves alone: everything outside of the region, so also the state block and
+-- the host stack.
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} {stores : Bool}
+    {a n dist : ℕ} (w : World p m text place mem bytes) (c : Checked place w.is_open mem stores a n dist) (o s v : ℕ)
+    (inside : o + s ≤ n) (some : 0 < s) where
+
+  abbrev h : ℕ
+  h = (dist + (a + o)) % 2 ^ 64
+
+  h_is : h ≡ place c.which + (a + o - (region mem c.which).start)
+  h_is = reaches w c o s inside some
+
+  pub region_only : (y : ℕ)
+      → ((j : ℕ) → j < size mem c.which → y ≢ place c.which + j)
+      → store_bytes bytes s ((dist + (a + o)) % 2 ^ 64) v y ≡ bytes y
+  region_only y away =
+      by-bool (ltb y h)
+        (λ so. let less : y < h = grind_qf (so) in store_bytes_outside bytes s h v y (inl less))
+        (λ not_so.
+          let low : h ≤ y = grind_qf (not_so) in
+          by-bool (ltb y (h + s))
+            (λ so.
+              let high : y < h + s = grind_qf (so) in
+              absurd (away (y - place c.which) (omega (h_is, c.low, c.high, inside, low, high)) (omega (h_is, low))))
+            (λ more.
+              let high : h + s ≤ y = grind_qf (more) in
+              store_bytes_outside bytes s h v y (inr high)))
+
+  pub block_kept : (y : ℕ)
+      → m.block - 55488 ≤ y
+      → y < m.block + 27263104
+      → store_bytes bytes s ((dist + (a + o)) % 2 ^ 64) v y ≡ bytes y
+  block_kept y low high = region_only y λ j j_in e. elim (w.off_block c.which j c.is_there j_in) [
+    | inl under ↦ omega (e, under, low)
+    | inr over ↦ omega (e, over, high) ]
+
+  pub stack_kept : (y : ℕ)
+      → m.top - 8192 ≤ y
+      → y < m.top
+      → store_bytes bytes s ((dist + (a + o)) % 2 ^ 64) v y ≡ bytes y
+  stack_kept y low high = region_only y λ j j_in e. elim (w.off_stack c.which j c.is_there j_in) [
+    | inl under ↦ omega (e, under, low)
+    | inr over ↦ omega (e, over, high) ]
+
+  -- so its words: number i of the state block, and one of the host stack
+  pub cell_kept : (i : ℕ)
+      → i < 63
+      → word (store_bytes bytes s ((dist + (a + o)) % 2 ^ 64) v) (cell m.block i) ≡ word bytes (cell m.block i)
+  cell_kept i i_in =
+      load_bytes_alike (store_bytes bytes s h v) bytes 8 (cell m.block i) (cell m.block i) λ j j_in.
+        block_kept (cell m.block i + j) (omega w.above) (omega (w.above, i_in, j_in))
+
+  pub pushed_kept : (y : ℕ)
+      → m.top - 8192 ≤ y
+      → y + 8 ≤ m.top
+      → word (store_bytes bytes s ((dist + (a + o)) % 2 ^ 64) v) y ≡ word bytes y
+  pushed_kept y low high = load_bytes_alike (store_bytes bytes s h v) bytes 8 y y λ j j_in.
+      stack_kept (y + j) (omega low) (omega (high, j_in))
+
+-- the state behind a store
+abbrev pub put_there : State → List Region → State
+put_there s mem = record s { mem = mem; pc = suc s.pc; used = suc s.used }
+
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ} (k : ℕ)
+    (mem : List Region) (after : ℕ → ℕ) (was : Stays p t m text place sp s bytes) (k_in : k < length s.mem)
+    (opened : was.world.is_open k ≡ true) (world : World p m text place mem after)
+    (kept : (y : ℕ) → ((j : ℕ) → j < size s.mem k → y ≢ place k + j) → after y ≡ bytes y) where
+
+  on_stack : (y : ℕ) → m.top - 8192 ≤ y → y + 8 ≤ m.top → word after y ≡ word bytes y
+  on_stack y low high = load_bytes_alike after bytes 8 y y λ o o_in. kept (y + o) λ j j_in e.
+      elim (was.world.off_stack k j k_in j_in) [
+        | inl under ↦ omega (e, under, low)
+        | inr over ↦ omega (e, over, high, o_in) ]
+
+  -- the words of the state block
+  pub cells_kept : (i : ℕ) → i < 63 → word after (cell m.block i) ≡ word bytes (cell m.block i)
+  cells_kept i i_in = load_bytes_alike after bytes 8 (cell m.block i) (cell m.block i) λ o o_in.
+      kept (cell m.block i + o) λ j j_in e.
+        let far : 55488 < m.block = was.world.above in
+        elim (was.world.off_block k j k_in j_in) [
+          | inl under ↦ omega (e, under, far)
+          | inr over ↦ omega (e, over, far, i_in, o_in) ]
+
+  table : (i : ℕ) → i < length p.bytes / 8 → half after (m.table + 4 * i) ≡ half bytes (m.table + 4 * i)
+  table i i_in = load_bytes_alike after bytes 4 (m.table + 4 * i) (m.table + 4 * i) λ o o_in.
+      kept (m.table + 4 * i + o) λ j j_in e.
+        let at_j : m.table + (4 * i + o) ≡ place k + j = omega e in
+        let not_so : m.writable (m.table + (4 * i + o)) ≡ false =
+            (was.world.table_stays (4 * i + o) (omega (i_in, o_in))).1 in
+        let so : m.writable (m.table + (4 * i + o)) ≡ true =
+            ap (λ y. m.writable y) at_j ∙ was.world.writes k j k_in j_in opened in
+        grind_qf (so, not_so)
+
+  -- `Stays` behind a store into region k, of whatever kind
+  pub writes_memory : Stays p t m text place sp (put_there s mem) after
+  writes_memory = record {
+    world = world;
+    depth = was.depth;
+    deep = was.deep;
+    stack = was.stack;
+    last = on_stack (sp + 40 * length s.frames + 32) (omega (was.stack, was.depth)) (omega was.stack) ∙ was.last;
+    frames = λ i i_in. (
+      same_way (sp + 40 * i)
+        (λ y low high. on_stack y (omega (low, was.stack, was.depth)) (omega (high, was.stack, i_in)))
+        (was.frames i i_in).0,
+      (was.frames i i_in).1);
+    functions = λ i i_in. subst (λ x. Listed t text x i) (sym (table i i_in)) (was.functions i i_in) }
+
+  pub writes_open : writes_memory.world ≡ world
+  unfolding writes_memory
+  writes_open = refl
+
+-- One step of the specification, the same for every budget that is not used up, and `Stays` for the bytes that the
+-- processor has then: of these only `size` bytes at the address of the store are others than before.
+pub store_step :
+    {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {bytes : ℕ → ℕ} {is_open : ℕ → Bool}
+    {a n dist : ℕ} (s : State) (v o size : ℕ) (was : Stays p t m text place sp s bytes)
+    → was.world.is_open ≡ is_open
+    → Checked place is_open s.mem true a n dist
+    → o + size ≤ n
+    → 0 < size
+    → Stored p s v
+    → width (fetch p.bytes s.pc).opc ≡ size
+    → addr (reg s (fetch p.bytes s.pc).dst) (fetch p.bytes s.pc).off ≡ a + o
+    → leb (length p.bytes) (8 * s.pc) ≡ false
+    → (new : List Region)
+      × ((budget : ℕ)
+          → leb budget s.used ≡ false
+          → step p.v3 p.bytes p.text p.funcs p.sys budget s ≡ Running (put_there s new))
+      × (after : Stays p t m text place sp (put_there s new) (store_bytes bytes size ((dist + (a + o)) % 2 ^ 64) v))
+      × (after.world.is_open ≡ is_open)
+      × Alike s.mem new
+store_step {p} {t} {m} {text} {place} {sp} {bytes} {is_open} {a} {n} {dist} s v o size was open_is known inside some is
+  wide at_is there = (
+  done.0,
+  λ budget room. steps_store p budget s v is room there ∙ done.1,
+  writes_memory c.which done.0 after was c.is_there (c.opened refl).1 done.2 only,
+  ap (λ w. w.is_open) (writes_open c.which done.0 after was c.is_there (c.opened refl).1 done.2 only) ∙ done.3 ∙ open_is,
+  done.4)
+  where
+    c : Checked place was.world.is_open s.mem true a n dist
+    c = subst (λ f. Checked place f s.mem true a n dist) (sym open_is) known
+    after : ℕ → ℕ
+    after = store_bytes bytes size ((dist + (a + o)) % 2 ^ 64) v
+    done : (new : List Region)
+        × (store (fetch p.bytes s.pc) v (record s { used = suc s.used }) ≡ Running (put_there s new))
+        × (now : World p m text place new after)
+        × (now.is_open ≡ was.world.is_open)
+        × Alike s.mem new
+    done = same_store (fetch p.bytes s.pc) v (record s { used = suc s.used }) was.world c o size inside some wide at_is
+    only : (y : ℕ) → ((j : ℕ) → j < length (region s.mem c.which).bytes → y ≢ place c.which + j) → after y ≡ bytes y
+    only y away = region_only was.world c o size v inside some y away
+
+-- ## Both sides, with the whole contract
+
+-- One register changes, on both sides.
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {budget owed sp : ℕ} {s : State}
+    {cpu : Cpu Real} (d v : ℕ) (now : Cpu Real) (d_in : d < 10)
+    (was : Contract p t m text place budget (suc owed) sp s cpu) (new : gpr now (home d) ≡ v)
+    (same : (n : ℕ) → n < 16 → n ≢ home d → gpr now n ≡ gpr cpu n) (bytes : now.bytes ≡ cpu.bytes) where
+
+  registers : (i : ℕ) → i < 10 → gpr now (home i) ≡ get_or (set s.regs d v) i 0
+  registers i i_in = by (eqb i d) refl
+    where
+      by : (b : Bool) → eqb i d ≡ b → gpr now (home i) ≡ get_or (set s.regs d v) i 0
+      by true here =
+          let is : i ≡ d = (eqb-eq-true_iff i d).0 here in
+          ap (λ k. gpr now (home k)) is ∙ new
+          ∙ sym (ap (λ k. get_or (set s.regs d v) k 0) is ∙ get_or-set_same s.regs d v 0 (omega (d_in, was.eleven)))
+      by false away =
+          let other : i ≢ d = (eqb-eq-false_iff i d).0 away in
+          same (home i) (back_home i i_in).1 (apart i d i_in d_in other) ∙ was.registers i i_in
+          ∙ sym (get_or-set-ne s.regs d i v 0 (λ e. other (sym e)))
+
+  pub writes_one : Contract p t m text place budget owed sp (got s d v) now
+  writes_one = record {
+    stays = subst (λ b. Stays p t m text place sp (got s d v) b) (sym bytes) (got_stays d v d_in was.stays);
+    eleven = length-set s.regs d v ∙ was.eleven;
+    registers = registers;
+    frame =
+      same 15 omega (elsewhere d 15 d_in refl) ∙ was.frame
+      ∙ ap (λ r. (r + word cpu.bytes (cell m.block 33)) % 2 ^ 64) (sym (tenth_stays s d v d_in))
+      ∙ ap (λ b. (get_or (set s.regs d v) 10 0 + word b (cell m.block 33)) % 2 ^ 64) (sym bytes);
+    block_at = same 7 omega (elsewhere d 7 d_in refl) ∙ was.block_at;
+    meter = omega (same 5 omega (elsewhere d 5 d_in refl), was.meter) }
+
+-- The operand of an access is the address that the specification takes: r11 has the distance.
+abbrev pub indexed : (r : ℕ) → ℤ → X.Mem
+indexed r z = X.Mem.Indexed (record { n = 11 }) (record { n = r }) X.Scale.X1 z
+
+meets_at : (first second z dist base off a : ℕ)
+    → first ≡ dist
+    → second ≡ base
+    → z ≡ off
+    → (base + off) % 2 ^ 64 ≡ a
+    → (first + second * 1 + z) % 2 ^ 64 ≡ (dist + a) % 2 ^ 64
+meets_at first second z dist base off a first_is second_is z_is a_is = omega (first_is, second_is, z_is, a_is)
+
+mod _ {host : Host} {image : Image} {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ}
+    {budget owed sp : ℕ} {s : State} {cpu : Cpu Real} {core : Core} {pc next a n dist : ℕ} {gate : ℕ}
+    {Ask : (ℕ → ℕ) → Cpu Real → Type 0} {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0}
+    {Goal : (ℕ → ℕ) → Cpu Real → Type 0} (bytes_of : Size) (o : ℕ) (z : ℤ)
+    (was : Contract p t m text place budget (suc owed) sp s cpu) (small : (y : ℕ) → cpu.bytes y < 256)
+    (inside : o + count_of bytes_of ≤ n) (wide : width (fetch p.bytes s.pc).opc ≡ count_of bytes_of)
+    (d_in : (fetch p.bytes s.pc).dst < 10) (e_in : (fetch p.bytes s.pc).src < 10) (room : leb budget s.used ≡ false)
+    (there : leb (length p.bytes) (8 * s.pc) ≡ false) (z_is : of_ℤ w64 z ≡ sext 16 (fetch p.bytes s.pc).off)
+    (dist_is : gpr cpu 11 ≡ dist) (shown : Rows.Shows host view core pc cpu) where
+
+  abbrev x : Insn
+  x = fetch p.bytes s.pc
+
+  some : 0 < count_of bytes_of
+  some = by bytes_of
+    where
+      by : (size : Size) → 0 < count_of size
+      by One = omega
+      by Two = omega
+      by Four = omega
+      by Eight = omega
+
+  place_is : (r : ℕ)
+      → r < 10
+      → addr (reg s r) x.off ≡ a + o
+      → address core.gpr (indexed (home r) z) ≡ (dist + (a + o)) % 2 ^ 64
+  place_is r r_in at_is =
+      meets_at (core.gpr 11) (core.gpr (home r)) (of_ℤ w64 z) dist (reg s r) (sext 16 x.off) (a + o)
+        (sym (shown.gpr 11 omega) ∙ dist_is)
+        (sym (shown.gpr (home r) (back_home r r_in).1) ∙ was.registers r r_in) z_is at_is
+
+  pub a_load : {stores : Bool}
+      → Checked place was.stays.world.is_open s.mem stores a n dist
+      → decode p.v3 (fetch p.bytes s.pc).opc ≡ Load
+      → addr (reg s (fetch p.bytes s.pc).src) (fetch p.bytes s.pc).off ≡ a + o
+      → HasInst host image pc
+          (loading bytes_of (home (fetch p.bytes s.pc).dst) (indexed (home (fetch p.bytes s.pc).src) z)) next
+      → ((now : Cpu Real) (u : State)
+          → step p.v3 p.bytes p.text p.funcs p.sys budget s ≡ Running u
+          → rip now ≡ next
+          → (gpr now 4 ≡ gpr cpu 4) × (gpr now 11 ≡ dist)
+          → Contract p t m text place budget owed sp u now
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+  a_load c kind at_is code_is later =
+      loads_at m.readable m.writable bytes_of (indexed (home x.src) z) ((dist + (a + o)) % 2 ^ 64) shown
+        (place_is x.src e_in at_is) (home x.dst) code_is small
+        (λ j j_in. (may_read was.stays.world c o (count_of bytes_of) inside some j j_in).0)
+        λ now after.
+          let v = load_bytes cpu.bytes (count_of bytes_of) ((dist + (a + o)) % 2 ^ 64) in
+          let new : gpr now (home x.dst) ≡ v =
+              after.gpr (home x.dst) (back_home x.dst d_in).1 ∙ update_same core.gpr (home x.dst) v in
+          let same : (n : ℕ) → n < 16 → n ≢ home x.dst → gpr now n ≡ gpr cpu n =
+              λ n n_in other.
+                after.gpr n n_in ∙ update_other core.gpr (home x.dst) v n other ∙ sym (shown.gpr n n_in) in
+          later now (got s x.dst v)
+            (load_step budget s was.stays.world c o (count_of bytes_of) inside some kind wide at_is room there)
+            after.rip
+            (same 4 omega (elsewhere x.dst 4 d_in refl), same 11 omega (elsewhere x.dst 11 d_in refl) ∙ dist_is)
+            (writes_one x.dst v now d_in was new same (fun_ext (λ y. after.bytes y ∙ sym (shown.bytes y))))
+
+  pub a_store :
+      Checked place was.stays.world.is_open s.mem true a n dist
+      → decode p.v3 (fetch p.bytes s.pc).opc ≡ StoreReg
+      → addr (reg s (fetch p.bytes s.pc).dst) (fetch p.bytes s.pc).off ≡ a + o
+      → HasInst host image pc
+          (storing bytes_of (indexed (home (fetch p.bytes s.pc).dst) z) (home (fetch p.bytes s.pc).src)) next
+      → ((now : Cpu Real) (u : State)
+          → step p.v3 p.bytes p.text p.funcs p.sys budget s ≡ Running u
+          → rip now ≡ next
+          → ((n : ℕ) → n < 16 → gpr now n ≡ gpr cpu n)
+          → Contract p t m text place budget owed sp u now
+          → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+  a_store c kind at_is code_is later =
+      stores_at m.readable m.writable bytes_of (indexed (home x.dst) z) h shown (place_is x.dst d_in at_is) (home x.src)
+        code_is (may_write was.stays.world c o (count_of bytes_of) inside some refl)
+        λ now after.
+          let same : (n : ℕ) → n < 16 → gpr now n ≡ gpr cpu n = λ n n_in. after.gpr n n_in ∙ sym (shown.gpr n n_in) in
+          let bytes : now.bytes ≡ store_bytes cpu.bytes (count_of bytes_of) h (reg s x.src) =
+              fun_ext (λ y. after.bytes y)
+              ∙ ap (λ v. store_bytes cpu.bytes (count_of bytes_of) h v)
+                  (sym (shown.gpr (home x.src) (back_home x.src e_in).1) ∙ was.registers x.src e_in) in
+          later now (put_there s done.0) (done.1 budget room) after.rip same (record {
+            stays = subst (λ b. Stays p t m text place sp (put_there s done.0) b) (sym bytes) done.2;
+            eleven = was.eleven;
+            registers = λ i i_in. same (home i) (back_home i i_in).1 ∙ was.registers i i_in;
+            frame =
+              same 15 omega ∙ was.frame
+              ∙ ap (λ w. (reg s 10 + w) % 2 ^ 64) (sym (ap (λ b. word b (cell m.block 33)) bytes ∙ distance));
+            block_at = same 7 omega ∙ was.block_at;
+            meter = omega (same 5 omega, was.meter) })
+    where
+      h : ℕ
+      h = (dist + (a + o)) % 2 ^ 64
+      stored : ℕ → ℕ
+      stored = store_bytes cpu.bytes (count_of bytes_of) h (reg s x.src)
+      done : (new : List Region)
+          × ((big : ℕ)
+              → leb big s.used ≡ false
+              → step p.v3 p.bytes p.text p.funcs p.sys big s ≡ Running (put_there s new))
+          × (after : Stays p t m text place sp (put_there s new) stored)
+          × (after.world.is_open ≡ was.stays.world.is_open)
+          × Alike s.mem new
+      done =
+          store_step s (reg s x.src) o (count_of bytes_of) was.stays refl c inside some (inl (kind, refl)) wide at_is there
+      -- where the stack of the program lies, less its guest address
+      distance : word stored (cell m.block 33) ≡ word cpu.bytes (cell m.block 33)
+      distance = cell_kept was.stays.world c o (count_of bytes_of) (reg s x.src) inside some 33 omega

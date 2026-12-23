@@ -1,0 +1,312 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From bytes to a list of instructions: where the bytes lie that the encoder writes for them, the processor model finds
+-- them, one behind the other. What the encoder asks of an instruction is tested by a function, so it is computed for a
+-- given list.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembly_theory.specs.Follows use HasBytes, IsVersion3
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Native use Line, Stands, spell
+from Rattle.checker.specs.Reading use SameBytes
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.parts.specs.Spells use Encodable, Real, bytes_of
+from Rattle.parts.specs.Table use Fit, FitImm, FitOp, FitRel, FitWide, parts_of
+from Rattle.parts.types use Operands
+from Rattle.x64.specs.Needs use Feature, beyond, feature, state
+from Rattle.x64.specs.Valid use RealMem, RealRm
+from Rattle.x64.types use Coding, Imm, Inst, Mem-Type as Mem, Op-Type as Op, Rel, Rm, vector-Long as Long
+from Rattle.x86_processor.specs.Instruction use Host
+from Rattle.x86_processor.specs.Lemmas.Execute use CanRun, HasInst, is_special
+from Rattle.x86_processor.specs.Lemmas.Rows use Enables
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use in_range
+from RattleLemmas.Integers use extent
+from RattleLemmas.Widths use FitsSigned, Width, sign_place, w32, w8
+from X86.Config.Config use CpuModel, CpuModel-has
+from X86.Std.List use all
+from X86.Syntax.Operand use Encoding
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use
+    drop, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length, length-append, take
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The tests
+
+below : (n most : ℕ) → ltb n most ≡ true → n < most
+below n most is = (ltb-eq-true_iff n most).0 is
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both a b is = grind_qf (is)
+
+abbrev pub signed_in : Width → ℤ → Bool
+signed_in w z = ltb (extent z) (2 ^ sign_place w)
+
+signed_right : (w : Width) (z : ℤ) → signed_in w z ≡ true → FitsSigned w z
+signed_right w z is = record { fits = below (extent z) (2 ^ sign_place w) is }
+
+abbrev pub imm_in : Imm → Bool
+imm_in (Imm.I8 n) = ltb n (2 ^ 8)
+imm_in (Imm.I16 n) = ltb n (2 ^ 16)
+imm_in (Imm.I32 n) = ltb n (2 ^ 32)
+imm_in (Imm.I64 z) = signed_in w32 z
+
+imm_right : (i : Imm) → imm_in i ≡ true → FitImm i
+imm_right (Imm.I8 n) is = below n (2 ^ 8) is
+imm_right (Imm.I16 n) is = below n (2 ^ 16) is
+imm_right (Imm.I32 n) is = below n (2 ^ 32) is
+imm_right (Imm.I64 z) is = signed_right w32 z is
+
+abbrev pub rel_in : Rel → Bool
+rel_in (Rel.Short z) = signed_in w8 z
+rel_in (Rel.Near z) = signed_in w32 z
+
+rel_right : (r : Rel) → rel_in r ≡ true → FitRel r
+rel_right (Rel.Short z) is = signed_right w8 z is
+rel_right (Rel.Near z) is = signed_right w32 z is
+
+-- the operations that the lists have; an operation that is not here gets no
+abbrev pub op_in : Op → Bool
+op_in (Op.Mov s d p) = true
+op_in (Op.Const d v) = ltb v (2 ^ 64)
+op_in (Op.Store w m r) = true
+op_in (Op.Movzx n d p) = true
+op_in (Op.Movsxd d p) = true
+op_in (Op.Lea s d m) = true
+op_in (Op.Alu o w d p) = true
+op_in (Op.AluTo o w p r) = true
+op_in (Op.AluImm o p i) = imm_in i
+op_in (Op.Test w p r) = true
+op_in (Op.TestImm p i) = imm_in i
+op_in (Op.Unary o w p) = true
+op_in (Op.Shift o s p n) = ltb n 256
+op_in (Op.Rorx s d p n) = ltb n 256
+op_in (Op.FloatLoad f d m) = true
+op_in (Op.FloatStore f m x) = true
+op_in (Op.VecLoad d m) = true
+op_in (Op.VecStore m x) = true
+op_in (Op.ToXmm s d r) = true
+op_in (Op.Long (Long.Load d m)) = true
+op_in (Op.Long (Long.Store m x)) = true
+op_in (Op.Long (Long.Broadcast w d l)) = true
+op_in _ = false
+
+op_right : (o : Op) → op_in o ≡ true → FitOp o × FitWide o
+op_right (Op.Mov s d p) is = (tt, tt)
+op_right (Op.Const d v) is = (below v (2 ^ 64) is, below v (2 ^ 64) is)
+op_right (Op.Store w m r) is = (tt, tt)
+op_right (Op.Movzx n d p) is = (tt, tt)
+op_right (Op.Movsxd d p) is = (tt, tt)
+op_right (Op.Lea s d m) is = (tt, tt)
+op_right (Op.Alu o w d p) is = (tt, tt)
+op_right (Op.AluTo o w p r) is = (tt, tt)
+op_right (Op.AluImm o p i) is = (imm_right i is, imm_right i is)
+op_right (Op.Test w p r) is = (tt, tt)
+op_right (Op.TestImm p i) is = (imm_right i is, imm_right i is)
+op_right (Op.Unary o w p) is = (tt, tt)
+op_right (Op.Shift o s p n) is = (below n 256 is, below n 256 is)
+op_right (Op.Rorx s d p n) is = (below n 256 is, below n 256 is)
+op_right (Op.FloatLoad f d m) is = (tt, tt)
+op_right (Op.FloatStore f m x) is = (tt, tt)
+op_right (Op.VecLoad d m) is = (tt, tt)
+op_right (Op.VecStore m x) is = (tt, tt)
+op_right (Op.ToXmm s d r) is = (tt, tt)
+op_right (Op.Long (Long.Load d m)) is = (tt, tt)
+op_right (Op.Long (Long.Store m x)) is = (tt, tt)
+op_right (Op.Long (Long.Broadcast w d l)) is = (tt, tt)
+op_right _ is = absurd (cc is)
+
+abbrev pub inst_in : Inst → Bool
+inst_in (Inst.Op c o) = op_in o
+inst_in (Inst.Jmp r) = rel_in r
+inst_in (Inst.Jcc c r) = rel_in r
+inst_in Inst.Ret = true
+inst_in Inst.Vzeroupper = true
+inst_in (Inst.Push r) = true
+inst_in (Inst.Pop r) = true
+inst_in _ = false
+
+inst_right : (i : Inst) → inst_in i ≡ true → Fit i
+inst_right (Inst.Op Coding.Plain o) is = (op_right o is).0
+inst_right (Inst.Op Coding.Vex o) is = (op_right o is).1
+inst_right (Inst.Jmp r) is = rel_right r is
+inst_right (Inst.Jcc c r) is = rel_right r is
+inst_right Inst.Ret is = tt
+inst_right Inst.Vzeroupper is = tt
+inst_right (Inst.Push r) is = tt
+inst_right (Inst.Pop r) is = tt
+inst_right _ is = absurd (cc is)
+
+abbrev pub mem_in : Mem → Bool
+mem_in (Mem.Base b d) = ltb b.n 16 && signed_in w32 d
+mem_in (Mem.Indexed b i k d) = ltb b.n 16 && (ltb i.n 16 && (not (eqb i.n 4) && signed_in w32 d))
+mem_in (Mem.Scaled i k d) = false
+
+mem_right : (m : Mem) → mem_in m ≡ true → RealMem m
+mem_right (Mem.Base b d) is =
+    let (base, far) = both (ltb b.n 16) (signed_in w32 d) is in (below b.n 16 base, signed_right w32 d far)
+mem_right (Mem.Indexed b i k d) is =
+    let (base, rest) = both (ltb b.n 16) (ltb i.n 16 && (not (eqb i.n 4) && signed_in w32 d)) is in
+    let (index, last) = both (ltb i.n 16) (not (eqb i.n 4) && signed_in w32 d) rest in
+    let (other, far) = both (not (eqb i.n 4)) (signed_in w32 d) last in
+    (below b.n 16 base, below i.n 16 index, λ four. absurd (cc (other, (eqb-eq-true_iff i.n 4).1 four)),
+      signed_right w32 d far)
+mem_right (Mem.Scaled i k d) is = absurd (cc is)
+
+abbrev pub rm_in : Rm → Bool
+rm_in (Rm.Reg r) = ltb r.n 16
+rm_in (Rm.Mem m) = mem_in m
+
+rm_right : (r : Rm) → rm_in r ≡ true → RealRm r
+rm_right (Rm.Reg r) is = below r.n 16 is
+rm_right (Rm.Mem m) is = mem_right m is
+
+abbrev pub operands_in : Operands → Bool
+operands_in Operands.None = true
+operands_in (Operands.InOpcode r) = ltb r 16
+operands_in (Operands.ModRm r p) = ltb r 16 && rm_in p
+operands_in (Operands.Rip r) = false
+operands_in Operands.Missing = false
+operands_in Operands.VexAlone = true
+operands_in (Operands.Vex r s l p) = ltb r 16 && (ltb s 16 && rm_in p)
+
+operands_right : (o : Operands) → operands_in o ≡ true → Real o
+operands_right Operands.None is = tt
+operands_right (Operands.InOpcode r) is = below r 16 is
+operands_right (Operands.ModRm r p) is =
+    let (one, other) = both (ltb r 16) (rm_in p) is in (below r 16 one, rm_right p other)
+operands_right (Operands.Rip r) is = absurd (cc is)
+operands_right Operands.Missing is = absurd (cc is)
+operands_right Operands.VexAlone is = tt
+operands_right (Operands.Vex r s l p) is =
+    let (one, rest) = both (ltb r 16) (ltb s 16 && rm_in p) is in
+    let (two, other) = both (ltb s 16) (rm_in p) rest in
+    (below r 16 one, below s 16 two, rm_right p other)
+
+-- ## Every processor with x86-64-v3 runs them
+
+-- The instructions here use no register that needs EVEX.
+no_evex : (i : Inst) → (state i ≡ Encoding.legacy) ⊎ (state i ≡ Encoding.vex)
+no_evex (Inst.Op Coding.Plain o) = inl refl
+no_evex (Inst.Op Coding.Vex o) = inr refl
+no_evex Inst.Vzeroupper = inr refl
+no_evex _ = inl refl
+
+has_all : (c : CpuModel) → ((f : Feature) → CpuModel-has c (feature f) ≡ true) → (fs : List Feature)
+    → all (map feature fs) (CpuModel-has c) ≡ true
+has_all c each [] = refl
+has_all c each (f ∷ fs) = rw (each f, has_all c each fs) refl
+
+runs : (host : Host) → IsVersion3 host → (i : Inst) → CanRun host i
+runs host recent i =
+    (λ core.
+      let c = host.config.cfg.cpu core in
+      let each : (f : Feature) → CpuModel-has c (feature f) ≡ true =
+        λ f. grind_qf (host.has_baseline core, recent.has_features core) in
+      let more = has_all c each (beyond i) in
+      grind_qf only (host.has_baseline core, more),
+      elim (no_evex i) [
+        | inl plain ↦ subst (Enables host) (sym plain) tt
+        | inr wide ↦ subst (Enables host) (sym wide) recent.enables_avx ])
+
+-- ## The list
+
+abbrev pub line_in : Line → Bool
+line_in (n, i) =
+    eqb n (length (bytes_of i)) && (inst_in i && (operands_in (parts_of i).operands && not (is_special i)))
+
+-- every line has the right size and can be encoded
+unfoldable pub fine : List Line → Bool
+fine [] = true
+fine (line ∷ rest) = line_in line && fine rest
+
+front_there : {image : Image} {pc : ℕ} (xs ys : List ℕ) → HasBytes image pc (xs ++ ys) → HasBytes image pc xs
+front_there xs ys has = record {
+    each = λ j j_in.
+      let same : get_or (xs ++ ys) j 0 ≡ get_or xs j 0 = get_or-append xs ys 0 j j_in in
+      let it = has.each j (omega (j_in, length-append xs ys)) in
+      (it.0 ∙ ap some same, it.1, subst (λ v. v < 256) same it.2);
+    is_low = omega (has.is_low, length-append xs ys) }
+
+rest_there : {image : Image} {pc : ℕ} (xs ys : List ℕ) → HasBytes image pc (xs ++ ys)
+    → HasBytes image (pc + length xs) ys
+rest_there {image} {pc} xs ys has = record {
+    each = λ j j_in.
+      let away : length xs + j - length xs ≡ j = omega in
+      let same : get_or (xs ++ ys) (length xs + j) 0 ≡ get_or ys j 0 =
+          get_or-append_right xs ys 0 (length xs + j) omega ∙ ap (λ k. get_or ys k 0) away in
+      let place : pc + (length xs + j) ≡ pc + length xs + j = omega in
+      let it = has.each (length xs + j) (omega (j_in, length-append xs ys)) in
+      (subst (λ a. image.bytes a ≡ some (get_or ys j 0)) place (it.0 ∙ ap some same),
+        subst (λ a. in_range image.code a ≡ true) place it.1, subst (λ v. v < 256) same it.2);
+    is_low = omega (has.is_low, length-append xs ys) }
+
+line_there : (host : Host) → IsVersion3 host → {image : Image} {pc : ℕ} (n : ℕ) (i : Inst)
+    → line_in (n, i) ≡ true
+    → HasBytes image pc (bytes_of i)
+    → (n ≡ length (bytes_of i)) × HasInst host image pc i (pc + n)
+line_there host recent {image} {pc} n i is has =
+    let (long, rest) = both (eqb n (length (bytes_of i)))
+          (inst_in i && (operands_in (parts_of i).operands && not (is_special i))) is in
+    let (fits, last) = both (inst_in i) (operands_in (parts_of i).operands && not (is_special i)) rest in
+    let (numbered, plain) = both (operands_in (parts_of i).operands) (not (is_special i)) last in
+    let fit : Fit i = inst_right i fits in
+    let real : Encodable i = operands_right (parts_of i).operands numbered in
+    let size : n ≡ length (bytes_of i) = (eqb-eq-true_iff n (length (bytes_of i))).0 long in
+    (size, record {
+      bytes = bytes_of i;
+      in_image = has.each;
+      ends = (omega (size), omega (size, has.is_low));
+      encodes = ((encodes i fit real).0, record { fit = fit; real = real });
+      can_run = runs host recent i;
+      is_simple = grind_qf (plain) })
+
+pub stands_there : (host : Host) → IsVersion3 host → {image : Image} (code : List Line) {pc : ℕ}
+    → fine code ≡ true
+    → HasBytes image pc (spell code)
+    → Stands host image pc code
+unfolding spell fine
+stands_there host recent [] is has = tt
+stands_there host recent {image} ((n, i) ∷ rest) {pc} is has =
+    let (here, later) = both (line_in (n, i)) (fine rest) is in
+    let (size, first) = line_there host recent n i here (front_there (bytes_of i) (spell rest) has) in
+    (first,
+      stands_there host recent rest later
+        (subst (λ m. HasBytes image (pc + m) (spell rest)) (sym size) (rest_there (bytes_of i) (spell rest) has)))
+
+-- ## A part of a text
+
+-- `own` is the part of `whole` that begins at `from`, so it stands `from` bytes behind the front of `whole`.
+pub part : {own whole code : List ℕ} {p total : ℕ} (from count : ℕ)
+    → own ≡ take count (drop from whole)
+    → from + count ≤ total
+    → SameBytes whole code p total
+    → SameBytes own code (p + from) count
+part {own} {whole} {code} {p} from count is within same j j_in =
+    let place : p + (from + j) ≡ p + from + j = omega in
+    ap (λ l. get_or l j 0) is
+    ∙ get_or-take count (drop from whole) j 0 j_in
+    ∙ get_or-drop from whole j 0
+    ∙ same (from + j) (omega (j_in, within))
+    ∙ ap (λ a. get_or code a 0) place
+
+-- What is equal to a part of a text in memory is in memory.
+pub part_there : {image : Image} {start : ℕ} {own code : List ℕ} (p : ℕ)
+    → HasBytes image start code
+    → p + length own ≤ length code
+    → SameBytes own code p (length own)
+    → HasBytes image (start + p) own
+part_there {image} {start} {own} {code} p has within same = record {
+    each = λ j j_in.
+      let place : start + (p + j) ≡ start + p + j = omega in
+      let it = has.each (p + j) (omega (j_in, within)) in
+      let is = sym (same j j_in) in
+      (subst (λ a. image.bytes a ≡ some (get_or own j 0)) place (it.0 ∙ ap some is),
+        subst (λ a. in_range image.code a ≡ true) place it.1, subst (λ v. v < 256) is it.2);
+    is_low = omega (has.is_low, within) }

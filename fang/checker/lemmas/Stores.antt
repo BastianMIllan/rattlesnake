@@ -1,0 +1,184 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A store of the program keeps the entry contract: a writable region gets other bytes, nothing outside of it changes,
+-- and everything that `World` says about regions, rows, state block and host stack is as true as before. For any new
+-- bytes, so one lemma serves stores of every size and the native memory routines.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Rows use same_first, same_guess
+from Rattle.checker.specs.Theorem use Alike, Map, Program, Text, World, cell, half, size, word
+from Rattle.vm.specs.Spec use nowhere, region
+from Rattle.vm.types use Region
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- region k with other bytes
+abbrev pub renewed : List Region → (k : ℕ) → List ℕ → List Region
+renewed mem k new = set mem k (record (region mem k) { bytes = new })
+
+abbrev start_of : Region → ℕ
+start_of r = r.start
+
+abbrev open_of : Region → Bool
+open_of r = r.writable
+
+abbrev bytes_of : Region → List ℕ
+bytes_of r = r.bytes
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} (k : ℕ)
+    (new : List ℕ) (after : ℕ → ℕ) (w : World p m text place mem bytes) (k_in : k < length mem)
+    (opened : (region mem k).writable ≡ true) (long : length new ≡ size mem k)
+    (here : (j : ℕ) → j < size mem k → after (place k + j) ≡ get_or new j 0)
+    (there : (a : ℕ) → ((j : ℕ) → j < size mem k → a ≢ place k + j) → after a ≡ bytes a) where
+
+  count : length (renewed mem k new) ≡ length mem
+  count = length-set mem k (record (region mem k) { bytes = new })
+
+  changed : region (renewed mem k new) k ≡ record (region mem k) { bytes = new }
+  changed = get_or-set_same mem k (record (region mem k) { bytes = new }) nowhere k_in
+
+  others : (l : ℕ) → l ≢ k → region (renewed mem k new) l ≡ region mem l
+  others l away = get_or-set-ne mem k l (record (region mem k) { bytes = new }) nowhere λ e. away (sym e)
+
+  -- what stays the same of every region
+  kept : (l : ℕ)
+      → ((region (renewed mem k new) l).start ≡ (region mem l).start)
+        × ((region (renewed mem k new) l).writable ≡ (region mem l).writable)
+        × (size (renewed mem k new) l ≡ size mem l)
+  kept l = by (eqb l k) refl
+    where
+      by : (b : Bool)
+          → eqb l k ≡ b
+          → ((region (renewed mem k new) l).start ≡ (region mem l).start)
+            × ((region (renewed mem k new) l).writable ≡ (region mem l).writable)
+            × (size (renewed mem k new) l ≡ size mem l)
+      by true same =
+          let is : l ≡ k = (eqb-eq-true_iff l k).0 same in
+          (ap (λ i. (region (renewed mem k new) i).start) is ∙ ap start_of changed
+             ∙ sym (ap (λ i. (region mem i).start) is),
+           ap (λ i. (region (renewed mem k new) i).writable) is ∙ ap open_of changed
+             ∙ sym (ap (λ i. (region mem i).writable) is),
+           ap (λ i. size (renewed mem k new) i) is ∙ ap (λ r. length (bytes_of r)) changed ∙ long
+             ∙ sym (ap (λ i. size mem i) is))
+      by false other =
+          let is = others l ((eqb-eq-false_iff l k).0 other) in
+          (ap start_of is, ap open_of is, ap (λ r. length (bytes_of r)) is)
+
+  pub alike : Alike mem (renewed mem k new)
+  alike = (count, λ l _. ((kept l).0, (kept l).2, (kept l).1))
+
+  -- the state block and the rows in front of it lie outside of every region
+  quiet : (a : ℕ) → m.block - 55488 ≤ a → a < m.block + 27263104 → after a ≡ bytes a
+  quiet a low high = there a λ j j_in same. by j same (w.off_block k j k_in j_in)
+    where
+      by : (j : ℕ) → a ≡ place k + j → (place k + j < m.block - 55488) ⊎ (m.block + 27263104 ≤ place k + j) → ⊥
+      by j same (inl below) = omega (same, below, low)
+      by j same (inr above) = omega (same, above, high)
+
+  same_word : (a : ℕ) → m.block - 55488 ≤ a → a + 8 ≤ m.block + 27263104 → word after a ≡ word bytes a
+  same_word a low high = load_bytes_alike after bytes 8 a a λ o o_in. quiet (a + o) (omega low) (omega (high, o_in))
+
+  same_half : (a : ℕ) → m.block - 55488 ≤ a → a + 4 ≤ m.block + 27263104 → half after a ≡ half bytes a
+  same_half a low high = load_bytes_alike after bytes 4 a a λ o o_in. quiet (a + o) (omega low) (omega (high, o_in))
+
+  holds : (l : ℕ) (j : ℕ) (b : Bool)
+      → eqb l k ≡ b
+      → l < length mem
+      → j < size mem l
+      → after (place l + j) ≡ get_or (region (renewed mem k new) l).bytes j 0
+  holds l j true same l_in j_in =
+      let is : l ≡ k = (eqb-eq-true_iff l k).0 same in
+      ap (λ i. after (place i + j)) is
+      ∙ here j (omega (j_in, ap (λ i. size mem i) is))
+      ∙ sym (ap (λ i. get_or (region (renewed mem k new) i).bytes j 0) is ∙ ap (λ r. get_or (bytes_of r) j 0) changed)
+  holds l j false other l_in j_in =
+      let away : l ≢ k = (eqb-eq-false_iff l k).0 other in
+      there (place l + j) (λ i i_in same. away (w.apart l k j i l_in k_in j_in i_in same).0)
+      ∙ w.holds l j l_in j_in
+      ∙ sym (ap (λ r. get_or (bytes_of r) j 0) (others l away))
+
+  words : (a : ℕ) → m.block - 40064 ≤ a → a + 392 ≤ m.block → word after a ≡ word bytes a
+  words a low high = same_word a (omega low) (omega high)
+
+  halves : (a : ℕ) → m.block + 124 ≤ a → a + 4 ≤ m.block + 27263104 → half after a ≡ half bytes a
+  halves a low high = same_half a (omega low) high
+
+  -- the table for calls through a register
+  pub table_unchanged : w.is_open k ≡ true
+      → (i : ℕ)
+      → i < length p.bytes / 8
+      → half after (m.table + 4 * i) ≡ half bytes (m.table + 4 * i)
+  table_unchanged is_open i i_in =
+      load_bytes_alike after bytes 4 (m.table + 4 * i) (m.table + 4 * i) λ o o_in.
+        there (m.table + 4 * i + o) λ j j_in same.
+          let at : m.table + (4 * i + o) ≡ place k + j = omega same in
+          let not_so : m.writable (m.table + (4 * i + o)) ≡ false = (w.table_stays (4 * i + o) (omega (i_in, o_in))).1 in
+          let so : m.writable (m.table + (4 * i + o)) ≡ true =
+              ap (λ a. m.writable a) at ∙ w.writes k j k_in j_in is_open in
+          grind_qf (so, not_so)
+
+  pub replaced : World p m text place (renewed mem k new) after
+  replaced = record {
+    holds = λ l j l_in j_in. holds l j (eqb l k) refl (omega (l_in, count)) (omega (j_in, (kept l).2));
+    apart = λ l n j i l_in n_in j_in i_in same.
+      w.apart l n j i (omega (l_in, count)) (omega (n_in, count)) (omega (j_in, (kept l).2)) (omega (i_in, (kept n).2))
+        same;
+    off_block = λ l j l_in j_in. w.off_block l j (omega (l_in, count)) (omega (j_in, (kept l).2));
+    off_stack = λ l j l_in j_in. w.off_stack l j (omega (l_in, count)) (omega (j_in, (kept l).2));
+    aside = w.aside;
+    reads = λ l j l_in j_in. w.reads l j (omega (l_in, count)) (omega (j_in, (kept l).2));
+    is_open = w.is_open;
+    writes = λ l j l_in j_in. w.writes l j (omega (l_in, count)) (omega (j_in, (kept l).2));
+    above = w.above;
+    block_open = w.block_open;
+    own_open = w.own_open;
+    stack_open = w.stack_open;
+    code_stays = w.code_stays;
+    shared_stays = w.shared_stays;
+    ends = λ l l_in. omega (w.ends l (omega (l_in, count)), (kept l).0, (kept l).2);
+    single = λ l n a l_in n_in l_low l_high n_low n_high.
+      w.single l n a (omega (l_in, count)) (omega (n_in, count)) (omega (l_low, (kept l).0))
+        (omega (l_high, (kept l).0, (kept l).2)) (omega (n_low, (kept n).0)) (omega (n_high, (kept n).0, (kept n).2));
+    stack = w.stack;
+    stack_is = (omega (w.stack_is.0, count), (kept w.stack).0 ∙ w.stack_is.1, (kept w.stack).2 ∙ w.stack_is.2);
+    stack_writes = ((kept w.stack).1 ∙ w.stack_writes.0, w.stack_writes.1);
+    stack_moves = ap (λ v. (v + 2 ^ 33) % 2 ^ 64) (same_word (cell m.block 33) omega omega) ∙ w.stack_moves;
+    heap = w.heap;
+    heap_is = (omega (w.heap_is.0, count), (kept w.heap).0 ∙ w.heap_is.1, omega (w.heap_is.2, (kept w.heap).2));
+    heap_writes = ((kept w.heap).1 ∙ w.heap_writes.0, w.heap_writes.1);
+    heap_there = same_word (cell m.block 34) omega omega ∙ w.heap_there;
+    own = w.own;
+    own_is =
+      (omega (w.own_is.0, count), (kept w.own).0 ∙ w.own_is.1,
+       ap bytes_of (others w.own not_own) ∙ w.own_is.2);
+    own_closed = (kept w.own).1 ∙ w.own_closed;
+    never = λ i i_in. same_word (m.block + 16 + 8 * i) omega (omega i_in) ∙ w.never i i_in;
+    guesses = λ g g_in.
+      same_guess words halves count kept (m.block + 124 + 4 * g) omega (omega g_in) (w.guesses g g_in);
+    paged = omega (w.paged, same_word (cell m.block 21) omega omega);
+    firsts = λ g g_in.
+      same_first words halves count kept (m.block + 16777344 + 4 * g) omega (omega g_in) (w.firsts g g_in);
+    limit = omega (w.limit, same_word (cell m.block 22) omega omega);
+    deepest = omega (w.deepest, same_word (cell m.block 22) omega omega, same_word (cell m.block 32) omega omega);
+    steps = ap (λ v. v % 4096) (same_word (cell m.block 32) omega omega) ∙ w.steps;
+    grows = λ i i_in.
+      omega (w.grows i i_in, same_word (cell m.block 22) omega omega, same_word (cell m.block 32) omega omega,
+        same_word (m.block - 39832 + 8 * i) omega (omega i_in));
+    code_at = same_word (cell m.block 19) omega omega ∙ w.code_at;
+    text_at = same_word (cell m.block 20) omega omega ∙ w.text_at;
+    count_at = same_word (cell m.block 28) omega omega ∙ w.count_at;
+    table_at = same_word (cell m.block 18) omega omega ∙ w.table_at;
+    table_stays = w.table_stays }
+    where
+      not_own : w.own ≢ k
+      not_own e = grind_qf (ap (λ i. (region mem i).writable) e, w.own_closed, opened)
+
+  pub replaced_open : replaced.is_open ≡ w.is_open
+  unfolding replaced
+  replaced_open = refl

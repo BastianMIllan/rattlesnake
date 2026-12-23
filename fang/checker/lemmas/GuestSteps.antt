@@ -1,0 +1,143 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one step of the specification does, as equations: `writes_one` for every instruction that writes one register,
+-- `goes_on` for the jumps, `overruns` and `is_spent` for the two ways in which a program is stopped between two
+-- instructions.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.checker.specs.Guest use behind
+from Rattle.vm.specs.Spec use
+    addr, alu32_op, alu64_op, be_op, decode, execute, fetch, find, le_bytes, le_op, low32, reg, region, sext, step,
+    taken, target, width
+from Rattle.vm.types use
+    Alu32, Alu64, CallImm, CallReg, Cmp, ExceededMaxInstructions, ExecutionOverrun, Exit, Faulted, Func, Insn, Invalid,
+    Jump, Jump32, Kind, Lddw, Load, Region, Res, Running, State, StoreImm, StoreReg, ToBe, ToLe, Unknown, Val
+from native.Bool use leb, ltb
+from native.List use get_or, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- ## Between two instructions
+
+-- With units left and inside the program, a step counts the instruction and runs it.
+pub counted : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (s : State)
+    → leb budget s.used ≡ false
+    → leb (length prog) (8 * s.pc) ≡ false
+    → step v3 prog text funcs sys budget s
+      ≡ execute v3 prog text funcs sys budget (fetch prog s.pc) (record s { used = suc s.used })
+unfolding step
+counted v3 prog text funcs sys budget s room inside = grind (room, inside)
+
+-- behind the end of the program
+pub overruns : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (s : State)
+    → leb budget s.used ≡ false
+    → leb (length prog) (8 * s.pc) ≡ true
+    → step v3 prog text funcs sys budget s ≡ Faulted ExecutionOverrun (record s { used = suc s.used })
+unfolding step
+overruns v3 prog text funcs sys budget s room outside = grind (room, outside)
+
+pub is_spent : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (s : State)
+    → leb budget s.used ≡ true
+    → step v3 prog text funcs sys budget s ≡ Faulted ExceededMaxInstructions s
+unfolding step
+is_spent v3 prog text funcs sys budget s spent = grind (spent)
+
+-- ## Instructions that write one register
+
+-- the number that goes to the register, in the words of the specification
+abbrev pub written : (prog : List ℕ) → Kind → Insn → (regs : List ℕ) → (pc : ℕ) → (mem : List Region) → Res
+written prog (Alu64 op x) i regs pc mem =
+    alu64_op op (get_or regs i.dst 0) (cond x (get_or regs i.src 0) (sext 32 i.imm))
+written prog (Alu32 op x) i regs pc mem = alu32_op op (get_or regs i.dst 0) (cond x (get_or regs i.src 0) i.imm)
+written prog ToLe i regs pc mem = le_op i.imm (get_or regs i.dst 0)
+written prog ToBe i regs pc mem = be_op i.imm (get_or regs i.dst 0)
+written prog Lddw i regs pc mem = Val (i.imm + (fetch prog (suc pc)).imm * 2 ^ 32)
+written prog Load i regs pc mem =
+    let a = addr (get_or regs i.src 0) i.off in
+    let n = width i.opc in
+    cond (ltb (find mem a n) (length mem))
+      (Val (le_bytes (region mem (find mem a n)).bytes (a - (region mem (find mem a n)).start) n)) Invalid
+written prog _ i regs pc mem = Invalid
+
+-- the state behind it
+abbrev pub after : State → (d next x : ℕ) → State
+after s d next x = record s { regs = set s.regs d x; pc = next; used = suc s.used }
+
+found : (b : Bool) (x y : ℕ) → cond b (Val y) Invalid ≡ Val x → (b ≡ true) × (y ≡ x)
+found true x y is = (refl, grind is)
+found false x y is = absurd (grind is)
+
+executes : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn) (s : State)
+    (x : ℕ) (kind : Kind)
+    → decode v3 i.opc ≡ kind
+    → written prog kind i s.regs s.pc s.mem ≡ Val x
+    → execute v3 prog text funcs sys budget i s
+      ≡ Running (record s { regs = set s.regs i.dst x; pc = behind kind s.pc })
+executes v3 prog text funcs sys budget i s x (Alu64 op _) is gives = rw is (rw gives refl)
+executes v3 prog text funcs sys budget i s x (Alu32 op _) is gives = rw is (rw gives refl)
+executes v3 prog text funcs sys budget i s x ToLe is gives = rw is (rw gives refl)
+executes v3 prog text funcs sys budget i s x ToBe is gives = rw is (rw gives refl)
+executes v3 prog text funcs sys budget i s x Lddw is gives = rw is (grind gives)
+executes v3 prog text funcs sys budget i s x Load is gives =
+    let a = addr (reg s i.src) i.off in
+    let r = region s.mem (find s.mem a (width i.opc)) in
+    let n = width i.opc in
+    let it = found (ltb (find s.mem a n) (length s.mem)) x (le_bytes r.bytes (a - r.start) n) gives in
+    rw is (rw it.0 (rw it.1 refl))
+executes v3 prog text funcs sys budget i s x StoreImm is gives = absurd (grind gives)
+executes v3 prog text funcs sys budget i s x StoreReg is gives = absurd (grind gives)
+executes v3 prog text funcs sys budget i s x (Jump _ _) is gives = absurd (grind gives)
+executes v3 prog text funcs sys budget i s x (Jump32 _ _) is gives = absurd (grind gives)
+executes v3 prog text funcs sys budget i s x CallImm is gives = absurd (grind gives)
+executes v3 prog text funcs sys budget i s x CallReg is gives = absurd (grind gives)
+executes v3 prog text funcs sys budget i s x Exit is gives = absurd (grind gives)
+executes v3 prog text funcs sys budget i s x Unknown is gives = absurd (grind gives)
+
+pub writes_one : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (s : State)
+    (x : ℕ) (kind : Kind)
+    → leb budget s.used ≡ false
+    → leb (length prog) (8 * s.pc) ≡ false
+    → decode v3 (fetch prog s.pc).opc ≡ kind
+    → written prog kind (fetch prog s.pc) s.regs s.pc s.mem ≡ Val x
+    → step v3 prog text funcs sys budget s ≡ Running (after s (fetch prog s.pc).dst (behind kind s.pc) x)
+writes_one v3 prog text funcs sys budget s x kind room inside is gives =
+    counted v3 prog text funcs sys budget s room inside
+    ∙ executes v3 prog text funcs sys budget (fetch prog s.pc) (record s { used = suc s.used }) x kind is gives
+
+-- ## Jumps
+
+-- whether the jump is taken
+abbrev pub decides : (wide : Bool) → Cmp → (a b : ℕ) → Bool
+decides wide c a b = taken c (cond wide a (low32 c a)) (cond wide b (low32 c b))
+
+-- the second operand, as a jump on 64 or 32 bits takes it
+abbrev pub second : (wide x : Bool) → Insn → State → ℕ
+second wide x i s = cond x (reg s i.src) (cond wide (sext 32 i.imm) i.imm)
+
+abbrev pub jump_kind : (wide : Bool) → Cmp → (x : Bool) → Kind
+jump_kind wide c x = cond wide (Jump c x) (Jump32 c x)
+
+goes : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn) (s : State)
+    (wide : Bool) (c : Cmp) (x : Bool)
+    → decode v3 i.opc ≡ jump_kind wide c x
+    → execute v3 prog text funcs sys budget i s
+      ≡ Running (record s {
+          pc = cond (decides wide c (reg s i.dst) (second wide x i s)) (target s.pc i.off) (suc s.pc) })
+goes v3 prog text funcs sys budget i s true c x is = rw is refl
+goes v3 prog text funcs sys budget i s false c x is = rw is refl
+
+pub goes_on : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (s : State)
+    (wide : Bool) (c : Cmp) (x : Bool)
+    → leb budget s.used ≡ false
+    → leb (length prog) (8 * s.pc) ≡ false
+    → decode v3 (fetch prog s.pc).opc ≡ jump_kind wide c x
+    → step v3 prog text funcs sys budget s
+      ≡ Running (record s {
+          pc = cond (decides wide c (reg s (fetch prog s.pc).dst) (second wide x (fetch prog s.pc) s))
+            (target s.pc (fetch prog s.pc).off) (suc s.pc);
+          used = suc s.used })
+goes_on v3 prog text funcs sys budget s wide c x room inside is =
+    counted v3 prog text funcs sys budget s room inside
+    ∙ goes v3 prog text funcs sys budget (fetch prog s.pc) (record s { used = suc s.used }) wide c x is

@@ -1,0 +1,251 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call and a return of the program, both sides: the specification makes one step, and the machine code runs from a
+-- place where the entry contract holds to a place where it holds again.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Lemmas.Calls use called, enters, frame_of, longer
+from Rattle.checker.specs.Lemmas.Returns use comes_back, lands, returned
+from Rattle.checker.specs.Lemmas.Runs use counted
+from Rattle.checker.specs.Lemmas.Stack use calls_down, comes_up, frame_down, frame_up
+from Rattle.checker.specs.Theorem use Contract, Goes, Is, Leave, Map, Program, Tables, Text, gpr, rip, word
+from Rattle.vm.specs.Spec use call_to, execute, fetch, func, index, lookup, reg, rel, rel_ok, ret, step
+from Rattle.vm.types use
+    CallDepthExceeded, CallOutsideTextSegment, Exited, Faulted, Func, Insn, Outcome, Running, State
+from Rattle.x64.specs.State use Core
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst
+use Rattle.x86_processor.specs.Lemmas.Rows as Rows
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Words use displace
+from native.Bool use eqb, eqb-eq-false_iff, leb, ltb
+from native.List use length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## The specification
+
+-- behind the push, before the jump
+abbrev below : State → State
+below s = record s {
+  regs = set s.regs 10 ((reg s 10 + 4096) % 2 ^ 64);
+  used = suc s.used;
+  frames = s.frames ++ [ frame_of s ] }
+
+abbrev going : List ℕ → (target : ℕ) → Outcome → Outcome
+going prog target o = elim o [
+    Running u ↦ cond (leb (8 * suc target) (length prog)) (Running (record u { pc = target }))
+                  (Faulted CallOutsideTextSegment u)
+  | Exited r u ↦ Exited r u
+  | Faulted f u ↦ Faulted f u ]
+
+-- a call that goes to an instruction of the program and is not too deep, of whatever kind
+pub goes_there : (prog : List ℕ) (target : ℕ) (s : State)
+    → leb (8 * suc target) (length prog) ≡ true
+    → suc (length s.frames) < 64
+    → call_to prog target (record s { used = suc s.used }) ≡ Running (called s target)
+goes_there prog target s inside shallow =
+    let count : eqb (length (s.frames ++ [ frame_of s ])) 64 ≡ false =
+        (eqb-eq-false_iff (length (s.frames ++ [ frame_of s ])) 64).1
+          (λ e. omega (e, longer s.frames (frame_of s), shallow)) in
+    ap (λ b.
+        going prog target
+          (cond b
+            (Faulted CallDepthExceeded (record s { used = suc s.used; frames = s.frames ++ [ frame_of s ] }))
+            (Running (below s)))) count
+    ∙ ap (λ b. cond b (Running (called s target)) (Faulted CallOutsideTextSegment (below s))) inside
+
+executes_call : (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn) (s : State)
+    → i.opc ≡ 133
+    → ltb (index sys i.imm) (length sys) ≡ false
+    → ltb (lookup funcs i.imm) (length funcs) ≡ true
+    → execute false prog text funcs sys budget i s ≡ call_to prog (func funcs (lookup funcs i.imm)).pc s
+executes_call prog text funcs sys budget i s is no_system known = rw (is, no_system, known) refl
+
+executes_call_3 : (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn) (s : State)
+    → i.opc ≡ 133
+    → i.src ≡ 1
+    → rel_ok prog s.pc i.imm ≡ true
+    → execute true prog text funcs sys budget i s ≡ call_to prog (rel s.pc i.imm) s
+executes_call_3 prog text funcs sys budget i s is own known = rw (is, own, known) refl
+
+-- the instruction that a call through a register goes to
+abbrev pub reached : (v3 : Bool) (text : ℕ) (i : Insn) → State → ℕ
+reached v3 text i s = (reg s (cond v3 i.dst i.imm) + 2 ^ 64 - text % 2 ^ 64) % 2 ^ 64 / 8
+
+executes_register : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn)
+    (s : State)
+    → i.opc ≡ 141
+    → execute v3 prog text funcs sys budget i s ≡ call_to prog (reached v3 text i s) s
+executes_register true prog text funcs sys budget i s is = rw is refl
+executes_register false prog text funcs sys budget i s is = rw is refl
+
+executes_exit : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn)
+    (s : State)
+    → i.opc ≡ 149
+    → execute v3 prog text funcs sys budget i s ≡ ret s
+executes_exit true prog text funcs sys budget i s is = rw is refl
+executes_exit false prog text funcs sys budget i s is = rw is refl
+
+-- `call` in the older versions, to a function of the program
+pub call_step : (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (s : State)
+    → (fetch prog s.pc).opc ≡ 133
+    → ltb (index sys (fetch prog s.pc).imm) (length sys) ≡ false
+    → ltb (lookup funcs (fetch prog s.pc).imm) (length funcs) ≡ true
+    → leb (8 * suc (func funcs (lookup funcs (fetch prog s.pc).imm)).pc) (length prog) ≡ true
+    → leb budget s.used ≡ false
+    → leb (length prog) (8 * s.pc) ≡ false
+    → suc (length s.frames) < 64
+    → step false prog text funcs sys budget s
+      ≡ Running (called s (func funcs (lookup funcs (fetch prog s.pc).imm)).pc)
+call_step prog text funcs sys budget s is no_system known inside room there shallow =
+    counted false prog text funcs sys budget s room there
+    ∙ executes_call prog text funcs sys budget (fetch prog s.pc) (record s { used = suc s.used }) is no_system known
+    ∙ goes_there prog (func funcs (lookup funcs (fetch prog s.pc).imm)).pc s inside shallow
+
+-- the same in version 3
+pub call_step_3 : (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (s : State)
+    → (fetch prog s.pc).opc ≡ 133
+    → (fetch prog s.pc).src ≡ 1
+    → rel_ok prog s.pc (fetch prog s.pc).imm ≡ true
+    → leb (8 * suc (rel s.pc (fetch prog s.pc).imm)) (length prog) ≡ true
+    → leb budget s.used ≡ false
+    → leb (length prog) (8 * s.pc) ≡ false
+    → suc (length s.frames) < 64
+    → step true prog text funcs sys budget s ≡ Running (called s (rel s.pc (fetch prog s.pc).imm))
+call_step_3 prog text funcs sys budget s is own known inside room there shallow =
+    counted true prog text funcs sys budget s room there
+    ∙ executes_call_3 prog text funcs sys budget (fetch prog s.pc) (record s { used = suc s.used }) is own known
+    ∙ goes_there prog (rel s.pc (fetch prog s.pc).imm) s inside shallow
+
+-- `callx`, a call through a register
+pub call_step_register : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ)
+    (s : State)
+    → (fetch prog s.pc).opc ≡ 141
+    → leb (8 * suc (reached v3 text (fetch prog s.pc) s)) (length prog) ≡ true
+    → leb budget s.used ≡ false
+    → leb (length prog) (8 * s.pc) ≡ false
+    → suc (length s.frames) < 64
+    → step v3 prog text funcs sys budget s ≡ Running (called s (reached v3 text (fetch prog s.pc) s))
+call_step_register v3 prog text funcs sys budget s is inside room there shallow =
+    counted v3 prog text funcs sys budget s room there
+    ∙ executes_register v3 prog text funcs sys budget (fetch prog s.pc) (record s { used = suc s.used }) is
+    ∙ goes_there prog (reached v3 text (fetch prog s.pc) s) s inside shallow
+
+pub return_step : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (s : State)
+    → (fetch prog s.pc).opc ≡ 149
+    → leb budget s.used ≡ false
+    → leb (length prog) (8 * s.pc) ≡ false
+    → 0 < length s.frames
+    → step v3 prog text funcs sys budget s ≡ Running (returned s)
+return_step v3 prog text funcs sys budget s is room there some =
+    let open_calls : eqb (length s.frames) 0 ≡ false =
+        (eqb-eq-false_iff (length s.frames) 0).1 (λ e. omega (e, some)) in
+    counted v3 prog text funcs sys budget s room there
+    ∙ executes_exit v3 prog text funcs sys budget (fetch prog s.pc) (record s { used = suc s.used }) is
+    ∙ ap (λ b. cond b (Exited (reg s 0) (record s { used = suc s.used })) (Running (returned s))) open_calls
+
+-- the end of the program
+pub exit_step : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (s : State)
+    → (fetch prog s.pc).opc ≡ 149
+    → leb budget s.used ≡ false
+    → leb (length prog) (8 * s.pc) ≡ false
+    → length s.frames ≡ 0
+    → step v3 prog text funcs sys budget s ≡ Exited (reg s 0) (record s { used = suc s.used })
+exit_step v3 prog text funcs sys budget s is room there none =
+    counted v3 prog text funcs sys budget s room there
+    ∙ executes_exit v3 prog text funcs sys budget (fetch prog s.pc) (record s { used = suc s.used }) is
+    ∙ ap (λ n. cond (eqb n 0) (Exited (reg s 0) (record s { used = suc s.used })) (Running (returned s))) none
+
+-- ## The machine code
+
+-- From the contract in front of `call` to the contract behind the entry code of the function (but for its test of the
+-- depth)
+pub a_call :
+    {host : Host} {image : Image} {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {budget sp : ℕ}
+    {s : State} {cpu : Cpu Real} {core : Core} {z : ℤ} {pc next p1 p2 p3 p4 p5 : ℕ} {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0} (x : Leave)
+    (target : ℕ)
+    → HasInst host image pc (X.Inst.Call z) next
+    → HasInst host image (displace next z) (X.Inst.Push (record { n = 3 })) p1
+    → HasInst host image p1 (X.Inst.Push (record { n = 13 })) p2
+    → HasInst host image p2 (X.Inst.Push (record { n = 14 })) p3
+    → HasInst host image p3 (X.Inst.Push (record { n = 12 })) p4
+    → HasInst host image p4 frame_up p5
+    → next ≡ m.start + x.name
+    → displace next z < 2 ^ 47
+    → Is x t.returns
+    → x.pc ≡ suc s.pc
+    → suc (length s.frames) < 64
+    → Contract p t m text place budget 1 (sp + 40) s cpu
+    → gpr cpu 4 ≡ sp + 40
+    → Rows.Shows host view core pc cpu
+    → ((now : Cpu Real)
+        → rip now ≡ p5
+        → gpr now 4 ≡ sp
+        → Contract p t m text place budget 0 sp (called s target) now
+        → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+    → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+a_call {m} {sp} {s} x target i0 i1 i2 i3 i4 i5 is_next low is_known then_there shallow was here shown later =
+    calls_down {m = m} {x = x} m.readable m.writable sp i0 i1 i2 i3 i4 i5 is_next low
+      (λ o o_in.
+        (was.stays.world.stack_open (sp + o) (omega (was.stays.stack, shallow)) (omega (was.stays.stack, o_in))).1)
+      small here shown
+      λ now is_at sp_is pushed.
+        later now is_at sp_is (enters x target now was is_known then_there shallow pushed)
+  where
+    last_byte : sp + 39 < 2 ^ 47
+    last_byte =
+        (was.stays.world.stack_open (sp + 39) (omega (was.stays.stack, shallow)) (omega was.stays.stack)).2
+    small : sp + 40 < 2 ^ 64
+    small = omega last_byte
+
+-- From the contract in front of the exit code to the contract behind the call that is open
+pub a_return :
+    {host : Host} {image : Image} {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {budget sp : ℕ}
+    {s : State} {cpu : Cpu Real} {core : Core} {pc p1 p2 p3 p4 p5 p6 : ℕ} {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0}
+    → HasInst host image pc (X.Inst.Pop (record { n = 12 })) p1
+    → HasInst host image p1 (X.Inst.Pop (record { n = 14 })) p2
+    → HasInst host image p2 (X.Inst.Pop (record { n = 13 })) p3
+    → HasInst host image p3 (X.Inst.Pop (record { n = 3 })) p4
+    → HasInst host image p4 frame_down p5
+    → HasInst host image p5 X.Inst.Ret p6
+    → ((x : Leave) → Is x t.returns → m.start + x.name < 2 ^ 47)
+    → 0 < length s.frames
+    → Contract p t m text place budget 1 sp s cpu
+    → gpr cpu 4 ≡ sp
+    → Rows.Shows host view core pc cpu
+    → ((now : Cpu Real) (x : Leave)
+        → Is x t.returns
+        → x.pc ≡ (returned s).pc
+        → rip now ≡ m.start + x.name
+        → gpr now 4 ≡ sp + 40
+        → Contract p t m text place budget 0 (sp + 40) (returned s) now
+        → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now)
+    → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+a_return {t} {m} {sp} {s} {cpu} i1 i2 i3 i4 i5 i6 low some was here shown later =
+    comes_up m.readable m.writable sp i1 i2 i3 i4 i5 i6
+      (λ o o_in.
+        (was.stays.world.stack_open (sp + o) (omega (was.stays.stack, was.stays.depth))
+          (omega (was.stays.stack, some, o_in))).0)
+      small is_low here shown
+      λ now is_at sp_is popped.
+        let it = lands was.stays was.eleven some in
+        later now it.0 it.1 it.3 (is_at ∙ it.2) sp_is (comes_back now was some popped)
+  where
+    last_byte : sp + 39 < 2 ^ 47
+    last_byte =
+        (was.stays.world.stack_open (sp + 39) (omega (was.stays.stack, was.stays.depth))
+          (omega (was.stays.stack, some))).2
+    small : sp + 40 < 2 ^ 64
+    small = omega last_byte
+    is_low : word cpu.bytes (sp + 32) < 2 ^ 47
+    is_low =
+        let it = lands was.stays was.eleven some in
+        omega (it.2, low it.0 it.1)

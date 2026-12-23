@@ -1,0 +1,129 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `sol_memcpy_`, `sol_memmove_` and `sol_memset_` behind the searches: what the instructions of `copies` and `fills`
+-- find in the registers and in memory, and what they leave there. Definitions only, there is no proof here.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Native use Line, Piece, Stands, double, full, half, single
+from Rattle.checker.specs.Theorem use Alike, Map, Program, Stays, Tables, Text, gpr, rip
+from Rattle.vm.specs.Spec use apart, reg, sys_memcpy, sys_memmove, sys_memset
+from Rattle.vm.types use Region, Running, State
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from RattleFunction.Processor use Cpu, Image
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## Bytes
+
+-- The n bytes from `to` on are those of f, which knows each byte by its address. All others are as before.
+pub record Written (before after : ℕ → ℕ) (to n : ℕ) (f : ℕ → ℕ) : Type 0 where
+  pub inside : (a : ℕ) → to ≤ a → a < to + n → after a ≡ f a
+  pub outside : (a : ℕ) → (a < to) ⊎ (to + n ≤ a) → after a ≡ before a
+
+-- the byte that a copy brings to address a, if it takes the bytes from `from` on to `to`
+abbrev pub brought : (before : ℕ → ℕ) → (to from : ℕ) → ℕ → ℕ
+brought before to from a = before (from + (a - to))
+
+abbrev pub bytes_in : Piece → ℕ
+bytes_in single = 4
+bytes_in double = 8
+bytes_in half = 16
+bytes_in full = 32
+
+-- ## The processor in front of an instruction
+
+-- `Stands`, as a word that keeps its list in sight
+unfoldable pub Code : Host → Image → (pc : ℕ) → List Line → Type 0
+Code host image pc lines = Stands host image pc lines
+
+-- the low 256 bits of a vector register
+abbrev pub vector : Cpu Real → ℕ → ℕ
+vector cpu n = toNat (Table.get cpu.registers.vec (ofNat 5 n)) % 2 ^ 256
+
+-- It is about to run the instruction at pc. The general registers hold g, the vector registers x, the memory b.
+pub record Now (cpu : Cpu Real) (pc : ℕ) (g x b : ℕ → ℕ) : Type 0 where
+  pub pc_is : rip cpu ≡ pc
+  pub regs : (r : ℕ) → r < 16 → gpr cpu r ≡ g r
+  pub vecs : (r : ℕ) → r < 32 → vector cpu r ≡ x r
+  pub bytes : (a : ℕ) → cpu.bytes a ≡ b a
+
+-- g with v in place d
+abbrev pub with_one : (g : ℕ → ℕ) → (d v : ℕ) → ℕ → ℕ
+with_one g d v r = cond (eqb r d) v (g r)
+
+-- All general registers are as before but rax, r10 and r11.
+abbrev pub Kept : (g now : ℕ → ℕ) → Type 0
+Kept g now = (r : ℕ) → r < 16 → r ≢ 0 → r ≢ 10 → r ≢ 11 → now r ≡ g r
+
+-- In front of a copy: rax and r11 hold the host addresses, rcx is n. The n bytes at `to` may be written, those at
+-- `from` may be read, and neither runs over the end of the address space.
+pub record Buffers (readable writable : ℕ → Bool) (g b : ℕ → ℕ) (to from n : ℕ) : Type 0 where
+  pub to_is : g 0 ≡ to
+  pub from_is : g 11 ≡ from
+  pub n_is : g 1 ≡ n
+  pub to_in : to + n < 2 ^ 64
+  pub from_in : from + n < 2 ^ 64
+  pub small : (a : ℕ) → b a < 256
+  pub reads : (o : ℕ) → o < n → readable (from + o) ≡ true
+  pub writes : (o : ℕ) → o < n → writable (to + o) ≡ true
+
+-- In front of a fill: r11 holds the host address, rcx is n, and the low byte of rdx is the one that fills.
+pub record Target (writable : ℕ → Bool) (g : ℕ → ℕ) (to n : ℕ) : Type 0 where
+  pub to_is : g 11 ≡ to
+  pub n_is : g 1 ≡ n
+  pub to_in : to + n < 2 ^ 64
+  pub writes : (o : ℕ) → o < n → writable (to + o) ≡ true
+
+-- ## In the words of the specification
+
+-- What a search gives for the n bytes from address a on: h is their host address.
+abbrev pub Reaches : (place : ℕ → ℕ) (is_open : ℕ → Bool) (mem : List Region) (stores : Bool) (a n h : ℕ) → Type 0
+Reaches place is_open mem stores a n h =
+    (dist : ℕ) × Checked place is_open mem stores a n dist × (h ≡ (dist + a) % 2 ^ 64)
+
+-- in front of both: the call is counted in s, and rcx is r3
+pub record Arrives (p : Program) (t : Tables) (m : Map) (text : Text) (place : ℕ → ℕ) (sp : ℕ) (s : State) (cpu : Cpu Real)
+    : Type 0 where
+  pub stays : Stays p t m text place sp s cpu.bytes
+  pub small : (a : ℕ) → cpu.bytes a < 256
+  pub count_is : gpr cpu 1 ≡ reg s 3
+  pub some : 0 < reg s 3
+  pub few : reg s 3 < 2500
+
+-- the state behind the call: 10 units are used, and `mem` are the regions
+abbrev pub finished : State → List Region → State
+finished s mem = record s { used = s.used + 10; mem = mem }
+
+-- `mem` are the regions that the specification has behind a copy of r3 bytes from r2 to r1. `sol_memcpy_` asks that the
+-- two stretches are apart
+abbrev pub Moves : State → List Region → Type 0
+Moves s mem =
+    (budget : ℕ)
+    → s.used + 10 ≤ budget
+    → (sys_memmove budget s ≡ Running (finished s mem))
+      × (apart (reg s 2) (reg s 1) (reg s 3) ≡ true → sys_memcpy budget s ≡ Running (finished s mem))
+
+-- and behind a fill
+abbrev pub Fills : State → List Region → Type 0
+Fills s mem = (budget : ℕ) → s.used + 10 ≤ budget → sys_memset budget s ≡ Running (finished s mem)
+
+-- Behind them, in front of the end of the routine
+pub record Leaves (p : Program) (t : Tables) (m : Map) (text : Text) (place : ℕ → ℕ) (sp : ℕ) (s : State) (mem : List Region)
+    (before after : Cpu Real) : Type 0 where
+  pub stays : Stays p t m text place sp (finished s mem) after.bytes
+  pub alike : Alike s.mem mem
+  -- rax, r10 and r11 have other values
+  pub kept : (n : ℕ) → n < 16 → n ≢ 0 → n ≢ 10 → n ≢ 11 → gpr after n ≡ gpr before n
+  -- of the memory the bytes that the code may not write are as before, all of the state block, and the stack of the
+  -- host
+  pub untouched : (a : ℕ) → m.writable a ≡ false → after.bytes a ≡ before.bytes a
+  pub block_kept : (a : ℕ) → m.block - 55488 ≤ a → a < m.block + 27263104 → after.bytes a ≡ before.bytes a
+  pub stack_kept : (a : ℕ) → m.top - 8192 ≤ a → a < m.top → after.bytes a ≡ before.bytes a
+  pub small : (a : ℕ) → after.bytes a < 256

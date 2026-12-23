@@ -1,0 +1,270 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which instruction the bytes at a position may be. Nothing is claimed here and nothing is refused for a reason:
+//! `read` writes the instruction again and compares the bytes.
+
+use x64::{Cond, Narrow};
+
+use crate::{Arith, Inst, Jump, Mem, Place, ShiftKind, Size};
+
+/// Byte k of the code, or behind its end a byte that starts no instruction of the checker.
+#[inline(always)]
+fn byte(code: &[u8], k: usize) -> u8 {
+    match code.get(k) {
+        Some(b) => *b,
+        None => 0x06,
+    }
+}
+
+#[inline(always)]
+fn four(code: &[u8], k: usize) -> u32 {
+    byte(code, k) as u32
+        | (byte(code, k.wrapping_add(1)) as u32) << 8
+        | (byte(code, k.wrapping_add(2)) as u32) << 16
+        | (byte(code, k.wrapping_add(3)) as u32) << 24
+}
+
+/// One byte with its sign as a field of 32 bits.
+#[inline(always)]
+fn one(code: &[u8], k: usize) -> u32 {
+    (byte(code, k).cast_signed() as i32).cast_unsigned()
+}
+
+#[inline(always)]
+fn reg(low: u8, high: u8) -> u8 {
+    (low & 7) | (high & 1) << 3
+}
+
+fn arith(digit: u8) -> Option<Arith> {
+    match digit & 7 {
+        0 => Some(Arith::Add),
+        1 => Some(Arith::Or),
+        4 => Some(Arith::And),
+        5 => Some(Arith::Sub),
+        6 => Some(Arith::Xor),
+        7 => Some(Arith::Cmp),
+        _ => None,
+    }
+}
+
+fn shift(digit: u8) -> Option<ShiftKind> {
+    match digit & 7 {
+        4 => Some(ShiftKind::Shl),
+        5 => Some(ShiftKind::Shr),
+        7 => Some(ShiftKind::Sar),
+        _ => None,
+    }
+}
+
+fn cond(digit: u8) -> Cond {
+    match digit & 15 {
+        0 => Cond::O,
+        1 => Cond::No,
+        2 => Cond::B,
+        3 => Cond::Ae,
+        4 => Cond::E,
+        5 => Cond::Ne,
+        6 => Cond::Be,
+        7 => Cond::A,
+        8 => Cond::S,
+        9 => Cond::Ns,
+        10 => Cond::P,
+        11 => Cond::Np,
+        12 => Cond::L,
+        13 => Cond::Ge,
+        14 => Cond::Le,
+        _ => Cond::G,
+    }
+}
+
+/// ModRM and what belongs to it: the operand, the other register, the digit in its place, and the position behind.
+#[derive(Clone, Copy)]
+struct Operands {
+    place: Place,
+    reg: u8,
+    digit: u8,
+    end: usize,
+}
+
+#[inline(always)]
+fn operands(code: &[u8], at: usize, rex: u8) -> Operands {
+    let modrm = byte(code, at);
+    let (kind, low, digit) = (modrm >> 6, modrm & 7, modrm >> 3 & 7);
+    let other = reg(digit, rex >> 2);
+    let mut end = at.wrapping_add(1);
+    if kind == 3 {
+        return Operands { place: Place::InReg(reg(low, rex)), reg: other, digit, end };
+    }
+    let mut mem = Mem { base: reg(low, rex), index: 16, scale: 0, disp: 0 };
+    if low == 4 {
+        let sib = byte(code, end);
+        end = end.wrapping_add(1);
+        mem.base = reg(sib, rex);
+        let index = reg(sib >> 3, rex >> 1);
+        if index != 4 {
+            mem.index = index;
+            mem.scale = sib >> 6;
+        }
+    }
+    if kind == 1 {
+        mem.disp = one(code, end);
+        end = end.wrapping_add(1);
+    } else if kind == 2 {
+        mem.disp = four(code, end);
+        end = end.wrapping_add(4);
+    }
+    Operands { place: Place::InMem(mem), reg: other, digit, end }
+}
+
+fn memory(place: Place) -> Option<Mem> {
+    match place {
+        Place::InMem(mem) => Some(mem),
+        Place::InReg(_) => None,
+    }
+}
+
+fn register(place: Place) -> Option<u8> {
+    match place {
+        Place::InReg(reg) => Some(reg),
+        Place::InMem(_) => None,
+    }
+}
+
+/// An instruction whose opcode starts with 0f.
+fn second(code: &[u8], at: usize, rex: u8, wide: bool) -> Option<Inst> {
+    let opcode = byte(code, at);
+    let at = at.wrapping_add(1);
+    if opcode & 0xf0 == 0x80 {
+        return Some(Inst::Jcc { cc: cond(opcode), to: Jump::Near(four(code, at)) });
+    }
+    if opcode & 0xf8 == 0xc8 {
+        return Some(Inst::Swap { wide, dst: reg(opcode, rex) });
+    }
+    let o = operands(code, at, rex);
+    match opcode {
+        0xb6 => Some(Inst::Movzx { size: Narrow::N8, dst: o.reg, src: o.place }),
+        0xb7 => Some(Inst::Movzx { size: Narrow::N16, dst: o.reg, src: o.place }),
+        0xaf => Some(Inst::Imul { wide, dst: o.reg, src: register(o.place)? }),
+        _ => None,
+    }
+}
+
+/// An instruction that starts with c4.
+fn third(code: &[u8], at: usize) -> Option<Inst> {
+    let (first, next) = (byte(code, at), byte(code, at.wrapping_add(1)));
+    let (opcode, modrm) = (byte(code, at.wrapping_add(2)), byte(code, at.wrapping_add(3)));
+    let dst = reg(modrm >> 3, !first >> 7);
+    let src = reg(modrm, !first >> 5);
+    if opcode == 0xf0 {
+        return Some(Inst::Rorx { dst, src, by: byte(code, at.wrapping_add(4)) });
+    }
+    let op = match next & 3 {
+        1 => ShiftKind::Shl,
+        2 => ShiftKind::Sar,
+        _ => ShiftKind::Shr,
+    };
+    Some(Inst::Shx { op, wide: next & 0x80 != 0, dst, src, by: !next >> 3 & 15 })
+}
+
+/// A store of two bytes: 66 is read already.
+fn half(code: &[u8], at: usize) -> Option<Inst> {
+    let mut at = at;
+    let mut rex: u8 = 0;
+    let mut opcode = byte(code, at);
+    at = at.wrapping_add(1);
+    if opcode & 0xf0 == 0x40 {
+        rex = opcode;
+        opcode = byte(code, at);
+        at = at.wrapping_add(1);
+    }
+    let o = operands(code, at, rex);
+    match opcode {
+        0x89 => Some(Inst::Store { size: Size::Two, dst: memory(o.place)?, src: o.reg }),
+        0xc7 => {
+            let value = byte(code, o.end) as u32 | (byte(code, o.end.wrapping_add(1)) as u32) << 8;
+            Some(Inst::StoreImm { size: Size::Two, dst: memory(o.place)?, value })
+        }
+        _ => None,
+    }
+}
+
+/// The instruction at a position, if its bytes are those of the encoder.
+pub fn guess(code: &[u8], at: usize) -> Option<Inst> {
+    let mut at = at;
+    let mut rex: u8 = 0;
+    let mut opcode = byte(code, at);
+    at = at.wrapping_add(1);
+    if opcode & 0xf0 == 0x40 {
+        rex = opcode;
+        opcode = byte(code, at);
+        at = at.wrapping_add(1);
+    }
+    let wide = rex & 8 != 0;
+    match opcode {
+        0x0f => return second(code, at, rex, wide),
+        0x50..=0x57 => return Some(Inst::Push(reg(opcode, rex))),
+        0x58..=0x5f => return Some(Inst::Pop(reg(opcode, rex))),
+        0x66 => return half(code, at),
+        0x70..=0x7f => return Some(Inst::Jcc { cc: cond(opcode), to: Jump::Short(byte(code, at)) }),
+        0xb8..=0xbf => {
+            let low = four(code, at) as u64;
+            let value = if wide { low | (four(code, at.wrapping_add(4)) as u64) << 32 } else { low };
+            return Some(Inst::Const { dst: reg(opcode, rex), value });
+        }
+        0xc3 => return Some(Inst::Ret),
+        0xc4 => return third(code, at),
+        0xe8 => return Some(Inst::Call(four(code, at))),
+        0xe9 => return Some(Inst::Jmp(Jump::Near(four(code, at)))),
+        0xeb => return Some(Inst::Jmp(Jump::Short(byte(code, at)))),
+        _ => {}
+    }
+    let o = operands(code, at, rex);
+    let size = if wide { Size::Eight } else { Size::Four };
+    match opcode {
+        0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39 => {
+            Some(Inst::AluTo { op: arith(opcode >> 3)?, wide, dst: o.place, src: o.reg })
+        }
+        0x03 | 0x0b | 0x23 | 0x2b | 0x33 | 0x3b => {
+            Some(Inst::Alu { op: arith(opcode >> 3)?, wide, dst: o.reg, src: o.place })
+        }
+        0x63 => Some(Inst::Movsxd { dst: o.reg, src: o.place }),
+        0x69 => Some(Inst::ImulImm { wide, dst: o.reg, src: register(o.place)?, value: four(code, o.end) }),
+        0x6b => Some(Inst::ImulImm { wide, dst: o.reg, src: register(o.place)?, value: one(code, o.end) }),
+        0x81 => Some(Inst::AluImm { op: arith(o.digit)?, wide, dst: o.place, value: four(code, o.end) }),
+        0x83 => Some(Inst::AluImm { op: arith(o.digit)?, wide, dst: o.place, value: one(code, o.end) }),
+        0x85 => Some(Inst::Test { wide, a: register(o.place)?, b: o.reg }),
+        0x88 => Some(Inst::Store { size: Size::One, dst: memory(o.place)?, src: o.reg }),
+        0x89 => Some(Inst::Store { size, dst: memory(o.place)?, src: o.reg }),
+        0x8b => Some(Inst::Mov { wide, dst: o.reg, src: o.place }),
+        0x8d => Some(Inst::Lea { dst: o.reg, src: memory(o.place)? }),
+        0xc1 => Some(Inst::Shift { op: shift(o.digit)?, wide, dst: register(o.place)?, by: byte(code, o.end) }),
+        0xc6 => Some(Inst::StoreImm { size: Size::One, dst: memory(o.place)?, value: byte(code, o.end) as u32 }),
+        0xc7 => {
+            let value = four(code, o.end);
+            match o.place {
+                Place::InReg(dst) => Some(Inst::Const { dst, value: (value.cast_signed() as i64).cast_unsigned() }),
+                Place::InMem(dst) => Some(Inst::StoreImm { size, dst, value }),
+            }
+        }
+        0xf6 => Some(Inst::TestImm { size: Size::One, a: register(o.place)?, value: byte(code, o.end) as u32 }),
+        0xf7 => {
+            let reg = register(o.place)?;
+            match o.digit {
+                0 => Some(Inst::TestImm { size, a: reg, value: four(code, o.end) }),
+                3 => Some(Inst::Neg { wide, dst: reg }),
+                6 => Some(Inst::Div { wide, by: reg }),
+                _ => None,
+            }
+        }
+        0xff => {
+            let reg = register(o.place)?;
+            match o.digit {
+                2 => Some(Inst::CallReg(reg)),
+                4 => Some(Inst::JmpReg(reg)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}

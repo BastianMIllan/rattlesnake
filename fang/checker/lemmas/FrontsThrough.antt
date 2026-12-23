@@ -1,0 +1,303 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The shared routine for a call through a register: what the checker reads for it is enough for `ThroughRight`. It
+-- looks the function up in the table and goes on at its entry code. If the address names no instruction, or one where
+-- no function starts, the code is left in front of the call.
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Fronts use
+    Calling, FrontRight, LeapTo, Stand, ThroughRead, ThroughRight, aimed, arriving, cell_at, fetching, numbering
+from Rattle.checker.specs.Insts use mem
+from Rattle.checker.specs.Lemmas.Accesses use address_is
+from Rattle.checker.specs.Lemmas.Fronts use contract_kept
+from Rattle.checker.specs.Lemmas.FrontsEntry use at_block
+from Rattle.checker.specs.Lemmas.FrontsOut use undone
+from Rattle.checker.specs.Lemmas.FrontsSteps use
+    After, comparing, eighth, joining, jumping_to, leaving_out, loading, loading_half, testing
+from Rattle.checker.specs.Lemmas.Known use shared
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Tested use Tested
+from Rattle.checker.specs.Theorem use Contract, Map, World, cell, gpr, half, nowhere, rip, word
+from Rattle.checker.specs.Walk use Job, Later, Right, Run, Tree, count, tables
+from Rattle.checker.types use Jcc, Near
+from Rattle.vm.specs.Spec use sext
+from Rattle.vm.types use State
+from Rattle.x64.specs.State use address
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use load_bytes-lt, load_bytes_alike, update_other, update_same
+from native.Bool use eqb, eqb-eq-false_iff, ltb, ltb-eq-true_iff
+from native.List use get_or, get_or_irrel, length
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {job : Job} (r : Run job) {early target : ℕ} {place : ℕ → ℕ} {s : State} {cpu : Cpu Real}
+    (calling : Calling job r early target place s cpu) where
+
+  abbrev m : Map
+  m = r.map
+
+  abbrev w : World (program_in job) m (text_in job) place s.mem cpu.bytes
+  w = calling.contract.stays.world
+
+  -- only r10 and r11 are other than at the start of the routine
+  record Still (pc : ℕ) (now : Cpu Real) : Type 0 where
+    pub at : rip now ≡ m.start + ((text_in job).far + pc)
+    pub same : (n : ℕ) → n < 16 → n ≢ 10 → n ≢ 11 → gpr now n ≡ gpr cpu n
+    pub bytes : (a : ℕ) → now.bytes a ≡ cpu.bytes a
+
+  one_changed : {pc to : ℕ} {old now : Cpu Real} (d v : ℕ)
+      → (d ≡ 10) ⊎ (d ≡ 11)
+      → Still pc old
+      → After now (m.start + ((text_in job).far + to)) (update (gpr old) d v) old.bytes
+      → Still to now × (gpr now d ≡ v) × ((n : ℕ) → n < 16 → n ≢ d → gpr now n ≡ gpr old n)
+  one_changed {old} {now} d v which was after = (
+    record {
+      at = after.at;
+      same = λ n n_in not_10 not_11.
+        others n n_in (elim which [ | inl ten ↦ λ e. not_10 (e ∙ ten) | inr eleven ↦ λ e. not_11 (e ∙ eleven) ])
+        ∙ was.same n n_in not_10 not_11;
+      bytes = λ a. after.bytes a ∙ was.bytes a },
+    after.regs d (elim which [ | inl ten ↦ omega ten | inr eleven ↦ omega eleven ]) ∙ update_same (gpr old) d v,
+    others)
+    where
+      others : (n : ℕ) → n < 16 → n ≢ d → gpr now n ≡ gpr old n
+      others n n_in other = after.regs n n_in ∙ update_other (gpr old) d v n other
+
+  -- ### The words of the state block
+
+  block_low : m.block < 2 ^ 47
+  block_low = omega (w.block_open m.block omega omega).1
+
+  lies : {pc : ℕ} {now : Cpu Real} (d back : ℕ)
+      → d < 2 ^ 32
+      → sext 32 d + back ≡ 2 ^ 64
+      → 0 < back
+      → back ≤ 55488
+      → Still pc now
+      → address (gpr now) (mem (cell_at d)) ≡ m.block - back
+  lies {now} d back d_in d_is front in_it it =
+      at_block (gpr now) m.block d back (it.same 7 omega (λ e. omega e) (λ e. omega e) ∙ calling.contract.block_at)
+        (omega (in_it, w.above)) block_low front d_in d_is
+
+  reads_there : (back : ℕ) → 8 ≤ back → back ≤ 55488 → (o : ℕ) → o < 8 → m.readable (m.block - back + o) ≡ true
+  reads_there back far in_it o o_in = (w.block_open (m.block - back + o) (omega in_it) (omega (o_in, w.above, far, in_it))).0
+
+  -- word i of the state block by its distance from rdi
+  value : {pc : ℕ} {now : Cpu Real} (i back : ℕ)
+      → 8 * i + back ≡ 384
+      → Still pc now
+      → word now.bytes (m.block - back) ≡ word cpu.bytes (cell m.block i)
+  value {now} i back here it =
+      load_bytes_alike now.bytes cpu.bytes 8 (m.block - back) (m.block - back) (λ o _. it.bytes (m.block - back + o))
+      ∙ ap (λ a. word cpu.bytes a) (omega (here, w.above))
+
+  small : {pc : ℕ} {now : Cpu Real} → Still pc now → (a : ℕ) → now.bytes a < 256
+  small it a = subst (λ v. v < 256) (sym (it.bytes a)) (calling.small a)
+
+  -- ### The two ends
+
+  left_there : (now : Cpu Real)
+      → Tested job
+      → rip now ≡ m.start + job.undone
+      → ((n : ℕ) → n < 16 → n ≢ 10 → n ≢ 11 → gpr now n ≡ gpr cpu n)
+      → ((a : ℕ) → now.bytes a ≡ cpu.bytes a)
+      → Right job r place now
+  left_there now tested at same bytes =
+      undone now tested calling at (same 4 omega (λ e. omega e) (λ e. omega e))
+        (λ n n_in _ not_10 not_11. same n n_in not_10 not_11) λ a _. bytes a
+
+  -- in front of the entry code of the function
+  carried : (now : Cpu Real) (to : ℕ)
+      → target ≡ to
+      → ((n : ℕ) → n < 16 → n ≢ 10 → n ≢ 11 → gpr now n ≡ gpr cpu n)
+      → ((a : ℕ) → now.bytes a ≡ cpu.bytes a)
+      → Calling job r early to place s now
+  carried now to is same bytes =
+      let ends : gpr now 4 ≡ gpr cpu 4 = same 4 omega (λ e. omega e) (λ e. omega e) in
+      subst (λ to. Calling job r early to place s now) is (record {
+        reached = calling.reached;
+        alike = calling.alike;
+        small = λ a. subst (λ v. v < 256) (sym (bytes a)) (calling.small a);
+        contract =
+          subst (λ a. Contract (program_in job) (tables job) m (text_in job) place r.budget 1 (a + 8) s now) (sym ends)
+            (contract_kept now calling.contract (λ n n_in _ not_10 not_11. same n n_in not_10 not_11) (λ a _. bytes a));
+        back = calling.back;
+        is_known = calling.is_known;
+        behind = calling.behind;
+        way =
+          ap (λ a. word now.bytes a) ends
+          ∙ load_bytes_alike now.bytes cpu.bytes 8 (gpr cpu 4) (gpr cpu 4) (λ o _. bytes (gpr cpu 4 + o)) ∙ calling.way;
+        room = omega (ends, calling.room);
+        makes = calling.makes;
+        bound = calling.bound;
+        since = calling.since })
+
+-- ## The routine
+
+mod _ {job : Job} (r : Run job) {tree : Tree} {early : ℕ} {place : ℕ → ℕ} {s : State} {cpu : Cpu Real} (tested : Tested job)
+    (functions : (i : ℕ) → i < length job.functions → FrontRight job (get_or job.functions i nowhere))
+    (later : Later job r tree early) (calling : Calling job r early (aimed job cpu) place s cpu) where
+
+  abbrev table : World (program_in job) r.map (text_in job) place s.mem cpu.bytes
+  table = calling.contract.stays.world
+
+  undone_low : r.map.start + job.undone < 2 ^ 47
+  undone_low = omega (tested.undone_in, r.low.shared)
+
+  -- The number of the instruction stands in r11. Is there one?
+  numbers : {start compared inside : ℕ}
+      → rip cpu ≡ r.map.start + ((text_in job).far + start)
+      → Stand (text_in job).shared start numbering compared
+      → LeapTo (text_in job).shared (text_in job).far compared X.Cond.Ae job.undone inside
+      → ((now : Cpu Real)
+          → Still r calling inside now
+          → gpr now 11 ≡ aimed job cpu
+          → aimed job cpu < count job
+          → Right job r place now)
+      → Right job r place cpu
+  numbers {start} {inside} at (m1, r1, (m2, r2, (m3, r3, is_end))) (by, jcc, by_in, leads) then =
+      leaving_out r shared at (cell_at (2 ^ 32 - 224)) (r.map.block - 224)
+        (lies r calling (2 ^ 32 - 224) 224 omega refl omega omega begin) 11 (reads_there r calling 224 omega omega)
+        calling.small r1 λ n1 a1.
+      let (it1, eleven_1, _) = one_changed r calling 11 _ (inr refl) begin a1 in
+      eighth r shared a1.at 11 r2 λ n2 a2.
+      let (it2, eleven_2, _) = one_changed r calling 11 _ (inr refl) it1 a2 in
+      let number : gpr n2 11 ≡ aimed job cpu =
+          omega (eleven_2, eleven_1, value r calling 20 224 omega begin, table.text_at,
+            load_bytes-lt cpu.bytes calling.small 8 (r.map.block - 224)) in
+      let limit : word n2.bytes (r.map.block - 160) ≡ count job = value r calling 28 160 omega it2 ∙ table.count_at in
+      let go : (less : Bool)
+          → ltb (gpr n2 11) (word n2.bytes (r.map.block - 160)) ≡ less
+          → ((next : Cpu Real)
+              → After next (cond (not less) (r.map.start + job.undone) (r.map.start + ((text_in job).far + inside))) (gpr n2)
+                  n2.bytes
+              → Right job r place next)
+          → Right job r place n2 =
+          λ less is then.
+            comparing r shared a2.at (cell_at (2 ^ 32 - 160)) (r.map.block - 160)
+              (lies r calling (2 ^ 32 - 160) 160 omega refl omega omega it2) 11 (reads_there r calling 160 omega omega)
+              (small r calling it2) X.Cond.Ae (Near by) inside job.undone (not less) r3
+              (subst (λ p. Reads (text_in job).shared p (Jcc X.Cond.Ae (Near by)) inside) (sym is_end) jcc)
+              (ap (λ b. some (not b)) is) by_in leads undone_low then in
+      by-bool (ltb (gpr n2 11) (word n2.bytes (r.map.block - 160)))
+        (λ so. go true so λ n3 a3.
+          let less = (ltb-eq-true_iff (gpr n2 11) (word n2.bytes (r.map.block - 160))).0 so in
+          then n3
+            (record {
+              at = a3.at;
+              same = λ n n_in not_10 not_11. a3.regs n n_in ∙ it2.same n n_in not_10 not_11;
+              bytes = λ a. a3.bytes a ∙ it2.bytes a })
+            (a3.regs 11 omega ∙ number) (omega (less, number, limit)))
+        (λ not_so. go false not_so λ n3 a3.
+          left_there r calling n3 tested a3.at (λ n n_in not_10 not_11. a3.regs n n_in ∙ it2.same n n_in not_10 not_11)
+            λ a. a3.bytes a ∙ it2.bytes a)
+    where
+      begin : Still r calling start cpu
+      begin = record { at = at; same = λ _ _ _ _. refl; bytes = λ _. refl }
+
+  -- The row of the table has the distance of the function from the start of the code. Is it 0?
+  abbrev row : ℕ
+  row = r.map.table + 4 * aimed job cpu
+
+  fetches : {inside fetched found : ℕ} (now : Cpu Real)
+      → Still r calling inside now
+      → gpr now 11 ≡ aimed job cpu
+      → aimed job cpu < count job
+      → Stand (text_in job).shared inside fetching fetched
+      → LeapTo (text_in job).shared (text_in job).far fetched X.Cond.E job.undone found
+      → ((next : Cpu Real)
+          → Still r calling found next
+          → gpr next 10 ≡ half cpu.bytes row
+          → half cpu.bytes row ≢ 0
+          → Right job r place next)
+      → Right job r place now
+  fetches {found} now it eleven inside_it (m1, r1, (m2, r2, (m3, r3, is_end))) (by, jcc, by_in, leads) then =
+      loading r shared it.at (cell_at (2 ^ 32 - 240)) (r.map.block - 240)
+        (lies r calling (2 ^ 32 - 240) 240 omega refl omega omega it) 10 (reads_there r calling 240 omega omega) r1 λ n1 a1.
+      let (it1, ten_1, others_1) = one_changed r calling 10 _ (inl refl) it a1 in
+      let table_is : gpr n1 10 ≡ r.map.table = ten_1 ∙ value r calling 18 240 omega it ∙ table.table_at in
+      let there : address (gpr n1) (mem (record { base = 10; index = 11; scale = 2; disp = 0 })) ≡ row =
+          address_is (gpr n1) (record { base = 10; index = 11; scale = 2; disp = 0 }) omega
+          ∙ omega (table_is, others_1 11 omega (λ e. omega e), eleven,
+              (table.table_stays (4 * aimed job cpu) (omega inside_it)).2) in
+      loading_half r shared a1.at (record { base = 10; index = 11; scale = 2; disp = 0 }) row there 10
+        (λ o o_in.
+          ap (λ a. r.map.readable a) {x = row + o} {y = r.map.table + (4 * aimed job cpu + o)} omega
+          ∙ (table.table_stays (4 * aimed job cpu + o) (omega (inside_it, o_in))).0)
+        (small r calling it1) r2 λ n2 a2.
+      let (it2, ten_2, _) = one_changed r calling 10 _ (inl refl) it1 a2 in
+      let number : gpr n2 10 ≡ half cpu.bytes row =
+          ten_2 ∙ load_bytes_alike n1.bytes cpu.bytes 4 row row (λ o _. it1.bytes (row + o)) in
+      let few : half cpu.bytes row < 2 ^ 32 = omega (load_bytes-lt cpu.bytes calling.small 4 row) in
+      let go : (none : Bool)
+          → eqb (gpr n2 10 % 2 ^ 32) 0 ≡ none
+          → ((next : Cpu Real)
+              → After next (cond none (r.map.start + job.undone) (r.map.start + ((text_in job).far + found))) (gpr n2) n2.bytes
+              → Right job r place next)
+          → Right job r place n2 =
+          λ none is then.
+            testing r shared a2.at 10 (Near by) found job.undone none r3
+              (subst (λ p. Reads (text_in job).shared p (Jcc X.Cond.E (Near by)) found) (sym is_end) jcc) is by_in leads
+              undone_low then in
+      by-bool (eqb (gpr n2 10 % 2 ^ 32) 0)
+        (λ so. go true so λ n3 a3.
+          left_there r calling n3 tested a3.at (λ n n_in not_10 not_11. a3.regs n n_in ∙ it2.same n n_in not_10 not_11)
+            λ a. a3.bytes a ∙ it2.bytes a)
+        (λ not_so. go false not_so λ n3 a3.
+          then n3
+            (record {
+              at = a3.at;
+              same = λ n n_in not_10 not_11. a3.regs n n_in ∙ it2.same n n_in not_10 not_11;
+              bytes = λ a. a3.bytes a ∙ it2.bytes a })
+            (a3.regs 10 omega ∙ number)
+            (λ none. (eqb-eq-false_iff (gpr n2 10 % 2 ^ 32) 0).0 not_so (omega (number, none))))
+
+  -- the entry code of the function
+  arrives : {found end : ℕ} (now : Cpu Real)
+      → Still r calling found now
+      → gpr now 10 ≡ half cpu.bytes row
+      → half cpu.bytes row ≢ 0
+      → aimed job cpu < count job
+      → Stand (text_in job).shared found arriving end
+      → Right job r place now
+  arrives now it ten listed inside_it (m1, r1, (m2, r2, _)) =
+      elim (calling.contract.stays.functions (aimed job cpu) inside_it) [
+        | inl none ↦ absurd (listed none)
+        | inr (x, (i, i_in, is), name_is, pc_is) ↦
+          let front : FrontRight job x =
+              subst (λ y. FrontRight job y) (sym (get_or_irrel job.functions x nowhere i_in) ∙ is) (functions i i_in) in
+          let low : r.map.start + x.name < 2 ^ 47 = omega (front.in_code, r.low.code) in
+          joining r shared it.at (cell_at (2 ^ 32 - 232)) (r.map.block - 232)
+            (lies r calling (2 ^ 32 - 232) 232 omega refl omega omega it) 10 (reads_there r calling 232 omega omega) r1
+            λ n1 a1.
+          let (it1, ten_1, _) = one_changed r calling 10 _ (inl refl) it a1 in
+          let to : gpr n1 10 ≡ r.map.start + x.name =
+              omega (ten_1, ten, value r calling 19 232 omega it, table.code_at, name_is, low) in
+          jumping_to r shared a1.at 10 r2 (omega (to, low)) λ n2 a2.
+            front.goes r later
+              (carried r calling n2 x.pc (sym pc_is) (λ n n_in not_10 not_11. a2.regs n n_in ∙ it1.same n n_in not_10 not_11)
+                λ a. a2.bytes a ∙ it1.bytes a)
+              (a2.at ∙ to) ]
+
+-- what the checker reads for the routine is enough
+pub through_right : {job : Job}
+    → Tested job
+    → ThroughRead job
+    → ((i : ℕ) → i < length job.functions → FrontRight job (get_or job.functions i nowhere))
+    → ThroughRight job
+through_right {job} tested routine functions = record {
+  in_shared =
+    (omega routine.name_is, omega (routine.name_is, routine.numbers.1.goes_on, routine.numbers.1.is_in));
+  goes = λ r later calling at.
+    numbers r tested functions later calling (at ∙ ap (λ a. r.map.start + a) routine.name_is) routine.numbers routine.outside
+      λ n1 it1 eleven inside_it.
+    fetches r tested functions later calling n1 it1 eleven inside_it routine.fetches routine.nothing λ n2 it2 ten listed.
+    arrives r tested functions later calling n2 it2 ten listed inside_it routine.arrives }

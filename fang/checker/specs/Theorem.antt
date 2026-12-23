@@ -1,0 +1,528 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The statement: what it means that the machine code of a program is right. `Sound` speaks of the program, the bytes of
+-- the machine code and the tables that come with it. Definitions only, there is no proof here.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembly_theory.specs.Follows use HasBytes, IsVersion3
+from Rattle.checker.specs.Sides use home
+pub from Rattle.checker.types use walk-Leave as Leave
+from Rattle.vm.specs.Spec use fetch, index, lookup, noframe, reg, region, run_for, step
+from Rattle.vm.types use
+    ExceededMaxInstructions, Exited, Faulted, Frame, Func, Outcome, Region, Running, State
+from Rattle.x86_processor.specs.Instruction use Host, MayRun, Registers as Real, Step
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleLemmas.Memory use load_bytes
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.State.Regs use Gpr-ofNumber
+from native.Bool use eqb, leb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## The program, and its run
+
+-- the program, as the interpreter `vm` runs it; `constants` are its read-only bytes, `ro` is their address
+pub record Program : Type 0 where
+  pub v3 : Bool
+  pub bytes : List ℕ
+  pub text : ℕ
+  pub funcs : List Func
+  pub sys : List ℕ
+  pub constants : List ℕ
+  pub ro : ℕ
+
+-- k instructions
+abbrev pub go : Program → (budget k : ℕ) → State → Outcome
+go p budget zero s = Running s
+go p budget (suc k) s = elim (step p.v3 p.bytes p.text p.funcs p.sys budget s) [
+    Running t ↦ go p budget k t
+  | Exited r t ↦ Exited r t
+  | Faulted f t ↦ Faulted f t ]
+
+-- the instruction at pc is a system call with this key, and nothing else: in version 0 the specification would also
+-- call a function that has the same key
+abbrev pub is_system : Program → (pc key : ℕ) → Type 0
+is_system p pc key =
+    ((fetch p.bytes pc).opc ≡ 133)
+    × ((fetch p.bytes pc).imm ≡ key)
+    × (cond p.v3 (eqb (fetch p.bytes pc).src 0) true ≡ true)
+    × (index p.sys key < length p.sys)
+    × (cond p.v3 true (leb (length p.funcs) (lookup p.funcs key)) ≡ true)
+
+abbrev pub whole : Program → (budget : ℕ) → State → Outcome
+whole p budget = run_for p.v3 p.bytes p.text p.funcs p.sys budget (suc budget)
+
+-- ## The machine code
+
+-- A `Text` is the code of the program and the routines that all programs share; `at` and `far` say where the two parts
+-- lie. These and all other places count from one origin, `start` of the map below.
+pub record Text : Type 0 where
+  pub code : List ℕ
+  pub at : ℕ
+  pub shared : List ℕ
+  pub far : ℕ
+
+-- ## The tables that come with the code
+
+-- A `Leave` is a place where the code can be left or entered: how it is known (a number in r11, or the place itself),
+-- the instruction of the program there, and the units that the code has paid too early.
+
+pub record Tables : Type 0 where
+  pub stops : List Leave    -- by number
+  pub sites : List Leave    -- region checks that found nothing: by return address
+  pub enters : List Leave   -- by position: starts of trees, and calls, returns and system calls
+  pub returns : List Leave  -- behind a call or a system call: return address, and the instruction there
+  pub functions : List Leave  -- what a call through a register may reach: place, and the instruction there
+  pub system : ℕ → ℕ        -- the place in front of the handler of a system call, by key
+  pub slow : ℕ              -- the routines that the code jumps to when it is left: with a number, for the interpreter up to the
+  pub finish : ℕ            -- next place in `enters` or to the end,
+  pub missed : ℕ            -- with the return address of a region check,
+  pub undone : ℕ            -- with that of a call that the code does not make itself: too deep, or to no function,
+  pub ended : ℕ             -- and the place behind the first call
+  pub first : ℕ             -- address of the handler for the first write to a shared region, a constant in the code
+
+abbrev pub Is : Leave → List Leave → Type 0
+Is x xs = (i : ℕ) × (i < length xs) × (get_or xs i x ≡ x)
+
+abbrev pub nowhere : Leave
+nowhere = record { name = 0; pc = 0; owed = 0 }
+
+-- one name, one entry: the engine finds an entry by its name
+abbrev pub One : List Leave → Type 0
+One xs = (i j : ℕ)
+    → i < length xs
+    → j < length xs
+    → (get_or xs i nowhere).name ≡ (get_or xs j nowhere).name
+    → i ≡ j
+
+-- ## The processor
+
+abbrev pub gpr : Cpu Real → ℕ → ℕ
+gpr cpu n = toNat (Table.get cpu.registers.gpr (Gpr-ofNumber n))
+
+abbrev pub rip : Cpu Real → ℕ
+rip cpu = toNat cpu.registers.rip
+
+abbrev pub word : (ℕ → ℕ) → ℕ → ℕ
+word bytes a = load_bytes bytes 8 a
+
+abbrev pub half : (ℕ → ℕ) → ℕ → ℕ
+half bytes a = load_bytes bytes 4 a
+
+-- word i of the state block at rdi
+abbrev pub cell : (block i : ℕ) → ℕ
+cell block i = block + 8 * i - 384
+
+-- the words of the state block that the code uses for itself: one for each of the 15 slots of `HostSide`
+abbrev pub spill : ℕ → ℕ
+spill i = get_or [ 40, 41, 42, 43, 44, 45, 46, 47, 56, 57, 58, 59, 60, 61, 62 ] i 0
+
+-- the parts of the state block that the code itself writes, and their lengths: size and registers of a first write (2),
+-- the limits of the row of the stack, the deepest frame, spilled values (2), the guesses
+abbrev pub own_place : (block i : ℕ) → ℕ
+own_place block i = block + get_or [ 24, 48, 15656, 55360, 55424, 55552, 55612 ] i 0 - 55488
+
+abbrev pub own_size : ℕ → ℕ
+own_size i = get_or [ 8, 104, 24, 8, 64, 56, 2 ^ 24 ] i 0
+
+-- the numbers of bytes that a row has a limit for
+abbrev pub span : ℕ → ℕ
+span i = get_or [ 1, 4, 8 ] i 0
+
+-- ## The entry contract, first part: memory
+
+-- the origin of all places in the code, where the state block, the host stack and a table lie, and what may be read and
+-- written
+pub record Map : Type 0 where
+  pub start : ℕ
+  pub block : ℕ
+  pub top : ℕ
+  pub table : ℕ  -- of the functions that can be called through a register
+  pub readable : ℕ → Bool
+  pub writable : ℕ → Bool
+
+abbrev pub size : List Region → ℕ → ℕ
+size mem k = length (region mem k).bytes
+
+-- the same regions, only their bytes may differ
+abbrev pub Alike : (old new : List Region) → Type 0
+Alike old new =
+    (length new ≡ length old)
+    × ((k : ℕ)
+        → k < length old
+        → ((region new k).start ≡ (region old k).start)
+          × (size new k ≡ size old k)
+          × ((region new k).writable ≡ (region old k).writable))
+
+-- a row of the region table: start, distance, limits for loads and for stores of 1, 4 and 8 bytes. A row may begin
+-- inside of its region, `skip` bytes behind the start: the heap has two rows. A limit may be too small, never too large
+pub record Row (m : Map) (place : ℕ → ℕ) (is_open : ℕ → Bool) (mem : List Region) (bytes : ℕ → ℕ) (row : ℕ) : Type 0
+  where
+  -- it lies in front of the words of the state block, where no store of the program reaches it and none of the code
+  pub low : m.block - 40064 ≤ row
+  pub high : row + 448 ≤ m.block
+  pub even : (m.block - row) % 64 ≡ 0
+  pub which : ℕ
+  pub is_there : which < length mem
+  pub skip : ℕ
+  pub inside : skip ≤ size mem which
+  -- the row whose limits the routine for a new deepest frame moves: that of the stack
+  pub stack_row : row ≡ m.block - 39872
+      → ((region mem which).start ≡ 2 ^ 33) × (size mem which ≡ 64 * 4096) × (skip ≡ 0)
+  pub start : word bytes row ≡ (region mem which).start + skip
+  pub moves : (word bytes (row + 8) + (region mem which).start) % 2 ^ 64 ≡ place which
+  pub loads : (i : ℕ) → i < 3 → word bytes (row + 16 + 8 * i) ≤ suc (size mem which) - span i - skip
+  pub stores : (i : ℕ)
+      → i < 3
+      → word bytes (row + 40 + 8 * i)
+        ≤ cond (is_open which && (region mem which).writable) (suc (size mem which) - span i - skip) 0
+
+-- a row that fits no address
+pub record Idle (m : Map) (bytes : ℕ → ℕ) (row : ℕ) : Type 0 where
+  pub low : m.block - 40064 ≤ row
+  pub high : row + 448 ≤ m.block
+  pub free : row ≢ m.block - 39872
+  pub zero : (i : ℕ) → i < 6 → word bytes (row + 16 + 8 * i) ≡ 0
+
+-- the row that a number in one of the two indices names: it lies in front of rdi, and the number has 32 bits
+abbrev pub named : Map → (ℕ → ℕ) → ℕ → ℕ
+named m bytes at = m.block + half bytes at - 2 ^ 32
+
+-- When the guess was wrong, the first row of the page is tried, and then the one behind it.
+abbrev pub First : (m : Map) (place : ℕ → ℕ) (is_open : ℕ → Bool) (mem : List Region) (bytes : ℕ → ℕ) (row : ℕ) → Type 0
+First m place is_open mem bytes row =
+    Row m place is_open mem bytes row × (Row m place is_open mem bytes (row + 64) ⊎ Idle m bytes (row + 64))
+
+-- The regions lie where `place` says, apart from each other and from everything else, and the table of regions knows
+-- them.
+pub record World (p : Program) (m : Map) (text : Text) (place : ℕ → ℕ) (mem : List Region)
+    (bytes : ℕ → ℕ) : Type 0 where
+  pub holds : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → bytes (place k + j) ≡ get_or (region mem k).bytes j 0
+  pub apart : (k l j i : ℕ)
+      → k < length mem
+      → l < length mem
+      → j < size mem k
+      → i < size mem l
+      → place k + j ≡ place l + i
+      → (k ≡ l) × (j ≡ i)
+  pub off_block : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → (place k + j < m.block - 55488) ⊎ (m.block + 27263104 ≤ place k + j)
+  pub off_stack : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → (place k + j < m.top - 8192) ⊎ (m.top ≤ place k + j)
+  pub reads : (k j : ℕ) → k < length mem → j < size mem k → (m.readable (place k + j) ≡ true) × (place k + j < 2 ^ 47)
+  -- Which regions may be written where they lie now. One that is shared with others is closed until the handler for the
+  -- first write has given it a place of its own: `writable` need not hold for the shared place, so the code never
+  -- writes there
+  pub is_open : ℕ → Bool
+  pub writes : (k j : ℕ) → k < length mem → j < size mem k → is_open k ≡ true → m.writable (place k + j) ≡ true
+  pub above : 55488 < m.block
+  pub aside : (m.top ≤ m.block - 55488) ⊎ (m.block + 27263104 ≤ m.top - 8192)
+  pub block_open : (a : ℕ) → m.block - 55488 ≤ a → a < m.block + 27263104 → (m.readable a ≡ true) × (a < 2 ^ 47)
+  pub own_open : (i j : ℕ) → i < 7 → j < own_size i → m.writable (own_place m.block i + j) ≡ true
+  pub stack_open : (a : ℕ)
+      → m.top - 8192 ≤ a
+      → a < m.top
+      → (m.readable a ≡ true) × (m.writable a ≡ true) × (a < 2 ^ 47)
+  pub code_stays : (j : ℕ) → j < length text.code → m.writable (m.start + text.at + j) ≡ false
+  pub shared_stays : (j : ℕ) → j < length text.shared → m.writable (m.start + text.far + j) ≡ false
+  -- guest addresses: a region does not wrap, and no address belongs to two, so the row that fits names the region that
+  -- the specification finds
+  pub ends : (k : ℕ) → k < length mem → (region mem k).start + size mem k ≤ 2 ^ 64
+  pub single : (k l a : ℕ)
+      → k < length mem
+      → l < length mem
+      → (region mem k).start ≤ a
+      → a < (region mem k).start + size mem k
+      → (region mem l).start ≤ a
+      → a < (region mem l).start + size mem l
+      → k ≡ l
+  -- the regions that every program has: the stack of 64 frames, at least 32 KB of heap, its own bytes, which never
+  -- change
+  pub stack : ℕ
+  pub stack_is : (stack < length mem) × ((region mem stack).start ≡ 2 ^ 33) × (size mem stack ≡ 64 * 4096)
+  pub stack_writes : ((region mem stack).writable ≡ true) × (is_open stack ≡ true)
+  pub stack_moves : (word bytes (cell m.block 33) + 2 ^ 33) % 2 ^ 64 ≡ place stack
+  pub heap : ℕ
+  pub heap_is : (heap < length mem) × ((region mem heap).start ≡ 3 * 2 ^ 32) × (32768 ≤ size mem heap)
+  pub heap_writes : ((region mem heap).writable ≡ true) × (is_open heap ≡ true)
+  pub heap_there : word bytes (cell m.block 34) ≡ place heap
+  pub own : ℕ
+  pub own_is : (own < length mem) × ((region mem own).start ≡ p.ro) × ((region mem own).bytes ≡ p.constants)
+  pub own_closed : (region mem own).writable ≡ false
+  -- The row that is tried first for a page of addresses. The row at rdi itself has only limits of 0: it never fits
+  pub never : (i : ℕ) → i < 6 → word bytes (m.block + 16 + 8 * i) ≡ 0
+  pub guesses : (g : ℕ)
+      → g < 2 ^ 22
+      → (half bytes (m.block + 124 + 4 * g) ≡ 0)
+        ⊎ Row m place is_open mem bytes (named m bytes (m.block + 124 + 4 * g))
+  pub paged : word bytes (cell m.block 21) ≤ 5 * 2 ^ 32
+  pub firsts : (g : ℕ)
+      → g < 5 * 2 ^ 19
+      → (half bytes (m.block + 16777344 + 4 * g) ≡ 0)
+        ⊎ First m place is_open mem bytes (named m bytes (m.block + 16777344 + 4 * g))
+  -- r10 of the deepest frame so far and of the last one that is allowed, as host addresses. The row of the stack allows
+  -- stores up to the deepest frame; the routine for a new deepest frame moves its three limits
+  pub limit : word bytes (cell m.block 22) ≤ place stack + 64 * 4096
+  pub deepest : word bytes (cell m.block 32) ≤ word bytes (cell m.block 22)
+  pub steps : word bytes (cell m.block 32) % 4096 ≡ place stack % 4096
+  pub grows : (i : ℕ)
+      → i < 3
+      → word bytes (m.block - 39832 + 8 * i) + (word bytes (cell m.block 22) - word bytes (cell m.block 32))
+        ≤ suc (64 * 4096) - span i
+  -- for calls through a register: where the code of the program lies, the address and the number of its instructions,
+  -- and the table, which nobody may write
+  pub code_at : word bytes (cell m.block 19) ≡ m.start + text.at
+  pub text_at : word bytes (cell m.block 20) ≡ p.text
+  pub count_at : word bytes (cell m.block 28) ≡ length p.bytes / 8
+  pub table_at : word bytes (cell m.block 18) ≡ m.table
+  pub table_stays : (j : ℕ)
+      → j < 4 * (length p.bytes / 8)
+      → (m.readable (m.table + j) ≡ true) × (m.writable (m.table + j) ≡ false) × (m.table + j < 2 ^ 47)
+
+-- ## The entry contract, second part: registers, meter and frames
+
+-- What lies on the host stack for one call: r9, r8, r7, r6 of the caller, and the way back
+pub record Way (t : Tables) (m : Map) (bytes : ℕ → ℕ) (at : ℕ) (f : Frame) : Type 0 where
+  pub ninth : word bytes at ≡ f.r9
+  pub eighth : word bytes (at + 8) ≡ f.r8
+  pub seventh : word bytes (at + 16) ≡ f.r7
+  pub sixth : word bytes (at + 24) ≡ f.r6
+  pub back : Leave
+  pub known : Is back t.returns
+  pub leads : word bytes (at + 32) ≡ m.start + back.name
+  pub goes_on : back.pc ≡ f.ret
+
+-- What holds at every place of the code, also in the middle of a tree of blocks: memory, state block, and the frames of
+-- the calls that are open. `s` is the state of the specification, `sp` where the frames begin on the host stack.
+pub record Stays (p : Program) (t : Tables) (m : Map) (text : Text) (place : ℕ → ℕ) (sp : ℕ) (s : State)
+    (bytes : ℕ → ℕ) : Type 0 where
+  pub world : World p m text place s.mem bytes
+  -- r10 is where the number of calls says, so its frame lies in the stack
+  pub depth : length s.frames < 64
+  pub deep : reg s 10 ≡ 2 ^ 33 + 4096 * suc (length s.frames)
+  -- the frames of the calls, and behind them that of the first call
+  pub stack : sp + 40 * suc (length s.frames) ≡ m.top
+  pub last : word bytes (sp + 40 * length s.frames + 32) ≡ m.start + t.ended
+  pub frames : (i : ℕ)
+      → i < length s.frames
+      → let f = get_or s.frames (length s.frames - 1 - i) noframe in
+        Way t m bytes (sp + 40 * i) f × (f.fp + 4096 * suc i ≡ reg s 10)
+  -- A call through a register reaches a function: the table has its distance from the start of the program's own code.
+  -- Or it has 0, then the interpreter makes the call
+  pub functions : (i : ℕ)
+      → i < length p.bytes / 8
+      → (half bytes (m.table + 4 * i) ≡ 0)
+        ⊎ ((x : Leave) × Is x t.functions × (text.at + half bytes (m.table + 4 * i) ≡ x.name) × (x.pc ≡ i))
+
+-- Everything that the code knows between two trees of blocks: the registers of the program lie in those of the
+-- processor. `owed` are the units that the meter has paid for instructions from s.pc on.
+pub record Contract (p : Program) (t : Tables) (m : Map) (text : Text) (place : ℕ → ℕ) (budget owed sp : ℕ) (s : State)
+    (cpu : Cpu Real) : Type 0 where
+  pub stays : Stays p t m text place sp s cpu.bytes
+  pub eleven : length s.regs ≡ 11
+  pub registers : (i : ℕ) → i < 10 → gpr cpu (home i) ≡ reg s i
+  pub frame : gpr cpu 15 ≡ (reg s 10 + word cpu.bytes (cell m.block 33)) % 2 ^ 64
+  pub block_at : gpr cpu 7 ≡ m.block
+  pub meter : (gpr cpu 5 + owed + s.used) % 2 ^ 32 ≡ budget
+
+-- ## The one handler that comes back into the middle of a block
+
+-- A store found no row that allows it, for example the first write to a shared region. The code gives the guest address
+-- in rsi and the number of bytes in rdx. The handler reads the tables, and they are right. `first` are the regions of
+-- the run, only their bytes may have changed since; they lie where `place` says.
+pub record Asked (p : Program) (m : Map) (text : Text) (first : List Region) (place : ℕ → ℕ) (cpu : Cpu Real) : Type 0
+  where
+  pub block_is : gpr cpu 7 ≡ m.block
+  pub room : (m.top - 8192 ≤ gpr cpu 4) × (gpr cpu 4 < m.top) × (gpr cpu 4 % 16 ≡ 8)
+  pub some : (0 < gpr cpu 2) × (gpr cpu 2 ≤ 2 ^ 15)
+  pub now : List Region
+  pub alike : Alike first now
+  pub world : World p m text place now cpu.bytes
+
+-- The region may get a new place with the same bytes: the regions lay where `old` says, and lie where `new` says. Rows
+-- and spilled distances that were right for the old places are right for the new ones, a region that may be written
+-- stays so, and nothing else that the code knows has changed. The answer in rax is the distance for this store, or 0.
+pub record Moved (p : Program) (m : Map) (text : Text) (first : List Region) (old new : ℕ → ℕ) (before after : Cpu Real)
+    : Type 0 where
+  pub back : (rip after ≡ word before.bytes (gpr before 4)) × (gpr after 4 ≡ gpr before 4 + 8)
+  pub kept : (n : ℕ)
+      → ◌≡◌ {A = ℕ} (get_or [ 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 ] n 0) 1
+      → gpr after n ≡ gpr before n
+  pub stack_kept : (a : ℕ) → gpr before 4 ≤ a → a < m.top → after.bytes a ≡ before.bytes a
+  pub table_kept : (j : ℕ) → j < 4 * (length p.bytes / 8) → after.bytes (m.table + j) ≡ before.bytes (m.table + j)
+  pub small : (a : ℕ) → after.bytes a < 256
+  -- where the code keeps the registers of the program meanwhile
+  pub saved_kept : (i : ℕ)
+      → i < 13
+      → word after.bytes (m.block - 55440 + 8 * i) ≡ word before.bytes (m.block - 55440 + 8 * i)
+  pub words_kept : (i : ℕ) → i < 40 → word after.bytes (cell m.block i) ≡ word before.bytes (cell m.block i)
+  pub moves : (mem : List Region)
+      → Alike first mem
+      → (was : World p m text old mem before.bytes)
+      → (w : World p m text new mem after.bytes)
+        × ((i k : ℕ)
+            → i < 15
+            → k < length mem
+            → (word before.bytes (cell m.block (spill i)) + (region mem k).start) % 2 ^ 64 ≡ old k
+            → (word after.bytes (cell m.block (spill i)) + (region mem k).start) % 2 ^ 64 ≡ new k)
+        × ((gpr after 0 ≡ 0)
+            ⊎ ((k : ℕ)
+                × (k < length mem)
+                × ((region mem k).writable ≡ true)
+                × (w.is_open k ≡ true)
+                × ((region mem k).start ≤ gpr before 6)
+                × (gpr before 6 + gpr before 2 ≤ (region mem k).start + size mem k)
+                × ((gpr after 0 + (region mem k).start) % 2 ^ 64 ≡ new k)))
+        × ((k : ℕ) → k < length mem → was.is_open k ≡ true → w.is_open k ≡ true)
+
+-- A thread on the x86 model that gets to a goal, whatever the model leaves open. `MayRun` says that the next
+-- instruction exists, may run and does nothing that it has no right to, through any number of page faults, and `Step`
+-- relates the states before and after it. The handler is no part of the code: where it is called, its contract is what
+-- is known.
+pub data Goes (host : Host) (image : Image) (rights : Rights) (first : ℕ) (Ask : (ℕ → ℕ) → Cpu Real → Type 0)
+    (Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0) (Goal : (ℕ → ℕ) → Cpu Real → Type 0)
+    : (ℕ → ℕ) → Cpu Real → Type 0 where
+  arrived : {place : ℕ → ℕ} {cpu : Cpu Real}
+      → Goal place cpu
+      → Goes host image rights first Ask Back Goal place cpu
+  steps : {place : ℕ → ℕ} {cpu : Cpu Real}
+      → MayRun host image rights cpu
+      → ((after : Cpu Real)
+          → Step host image rights cpu after
+          → Goes host image rights first Ask Back Goal place after)
+      → Goes host image rights first Ask Back Goal place cpu
+  asks : {place : ℕ → ℕ} {cpu : Cpu Real}
+      → rip cpu ≡ first
+      → Ask place cpu
+      → ((new : ℕ → ℕ) (after : Cpu Real)
+          → Back place new cpu after
+          → Goes host image rights first Ask Back Goal new after)
+      → Goes host image rights first Ask Back Goal place cpu
+
+-- ## Where the code can be left
+
+-- at a stop, at a region check that found nothing, at a call that the code does not make, or in front of the handler of
+-- a system call; `owed` units are paid for the instruction at pc and those behind it
+abbrev pub Left : (p : Program) (t : Tables) (start pc owed sp : ℕ) (cpu : Cpu Real) → Type 0
+Left p t start pc owed sp cpu =
+    ((x : Leave)
+        × Is x t.stops
+        × ((rip cpu ≡ start + t.slow) ⊎ (rip cpu ≡ start + t.finish))
+        × (gpr cpu 11 ≡ x.name)
+        × (x.pc ≡ pc)
+        × (x.owed ≡ owed)
+        × (gpr cpu 4 ≡ sp))
+    ⊎ ((x : Leave)
+        × Is x t.sites
+        × (rip cpu ≡ start + t.missed)
+        × (gpr cpu 11 ≡ start + x.name)
+        × (x.pc ≡ pc)
+        × (x.owed ≡ owed)
+        × (gpr cpu 4 ≡ sp))
+    ⊎ ((x : Leave)
+        × Is x t.returns
+        × (rip cpu ≡ start + t.undone)
+        × (word cpu.bytes (gpr cpu 4) ≡ start + x.name)
+        × (x.pc ≡ suc pc)
+        × (owed ≡ 1)
+        × (gpr cpu 4 + 8 ≡ sp))
+    ⊎ ((key : ℕ)
+        × (x : Leave)
+        × is_system p pc key
+        × Is x t.returns
+        × (rip cpu ≡ start + t.system key)
+        × (word cpu.bytes (gpr cpu 4) ≡ start + x.name)
+        × (x.pc ≡ suc pc)
+        × (owed ≡ 1)
+        × (gpr cpu 4 + 8 ≡ sp))
+
+-- Each of the k instructions costs one unit. A system call costs more, so the code has done none of them by itself.
+pub data HandsOver (p : Program) (t : Tables) (m : Map) (text : Text) (budget : ℕ) (s : State) (place : ℕ → ℕ)
+    (cpu : Cpu Real) : Type 0 where
+  -- After k instructions the code is left, and everything is as the specification says.
+  leaves : (k : ℕ) (u : State) (owed sp : ℕ)
+      → go p budget k s ≡ Running u
+      → u.used ≡ s.used + k
+      → u.used + owed ≤ budget + 2 ^ 31
+      → Left p t m.start u.pc owed sp cpu
+      → Contract p t m text place budget owed sp u cpu
+      → HandsOver p t m text budget s place cpu
+  -- The program ended.
+  ends : (k r : ℕ) (last u : State)
+      → whole p budget s ≡ Exited r u
+      → go p budget k s ≡ Running last
+      → last.used ≡ s.used + k
+      → step p.v3 p.bytes p.text p.funcs p.sys budget last ≡ Exited r u
+      → rip cpu ≡ m.start + t.ended
+      → (gpr cpu 4 ≡ m.top) × (gpr cpu 7 ≡ m.block)
+      → (gpr cpu 0 ≡ r) × ((gpr cpu 5 + u.used) % 2 ^ 32 ≡ budget)
+      → World p m text place u.mem cpu.bytes
+      → HandsOver p t m text budget s place cpu
+  -- The units do not last. The code is left some instructions behind their end, and the meter shows it: it is below 0.
+  -- State block, frames and regions are what these instructions leave with a larger budget
+  spent : (big k : ℕ) (u v : State) (owed sp : ℕ)
+      → whole p budget s ≡ Faulted ExceededMaxInstructions v
+      → budget < u.used
+      → u.used + owed ≤ budget + 2 ^ 31
+      → go p big k s ≡ Running u
+      → u.used ≡ s.used + k
+      → Left p t m.start u.pc owed sp cpu
+      → Contract p t m text place budget owed sp u cpu
+      → HandsOver p t m text budget s place cpu
+  late : (big k r : ℕ) (last u v : State)
+      → whole p budget s ≡ Faulted ExceededMaxInstructions v
+      → budget < u.used
+      → u.used ≤ budget + 2 ^ 31
+      → go p big k s ≡ Running last
+      → last.used ≡ s.used + k
+      → step p.v3 p.bytes p.text p.funcs p.sys big last ≡ Exited r u
+      → rip cpu ≡ m.start + t.ended
+      → (gpr cpu 4 ≡ m.top) × (gpr cpu 7 ≡ m.block)
+      → (gpr cpu 0 ≡ r) × ((gpr cpu 5 + u.used) % 2 ^ 32 ≡ budget)
+      → World p m text place u.mem cpu.bytes
+      → HandsOver p t m text budget s place cpu
+
+-- ## The theorem
+
+-- All places that the code jumps to or returns to lie in the lower half of the address space, where a process has its
+-- memory. The processor goes nowhere else.
+pub record Low (t : Tables) (m : Map) (text : Text) : Type 0 where
+  pub code : m.start + text.at + length text.code < 2 ^ 47
+  pub shared : m.start + text.far + length text.shared < 2 ^ 47
+  pub system : (key : ℕ) → m.start + t.system key < 2 ^ 47
+  -- and there are 8 KB below the top of the host stack
+  pub stack : 8192 ≤ m.top
+
+-- From every place where the code may be entered, with everything as the contract says, it comes to one of these ends.
+-- The way behind a system call is such a place again, so whole runs follow from this and the contracts of the handlers.
+-- `writable` may be chosen as exactly these places: the regions that are open now, and those that the handler for a
+-- first write opens before the code is left; the seven parts of the state block that the code writes; the last 8 KB of
+-- the host stack. The processor model stops at a store to any other address, so the code never makes one.
+abbrev pub Sound : (p : Program) (text : Text) (t : Tables) → Type 0
+Sound p text t =
+    (host : Host) (image : Image) (m : Map) (place : ℕ → ℕ) (budget : ℕ) (s : State) (cpu : Cpu Real) (x : Leave)
+    → IsVersion3 host
+    → HasBytes image (m.start + text.at) text.code
+    → HasBytes image (m.start + text.far) text.shared
+    → Low t m text
+    → budget < 2 ^ 31
+    → s.used ≤ budget
+    → Is x t.enters ⊎ (Is x t.returns × (x.owed ≡ 0))
+    → x.pc ≡ s.pc
+    → rip cpu ≡ m.start + x.name
+    → Contract p t m text place budget x.owed (gpr cpu 4) s cpu
+    → ((address : ℕ) → cpu.bytes address < 256)
+    → Goes host image (plain m.readable m.writable) t.first (Asked p m text s.mem) (Moved p m text s.mem)
+        (HandsOver p t m text budget s) place cpu

@@ -1,0 +1,110 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `RoutinesRight` is good for. If it goes right from both ends of a routine, then it goes right from its start
+-- (`from_ends`). Behind the call the contract holds again (`contract_kept`), and where the code is left everything is
+-- as `Sound` wants it, if the table of region checks has the return address (`left_right`).
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Lemmas.Ends use hands_over
+from Rattle.checker.specs.Routines use Around, Called, Ended, Kept, Reaches, back, left
+from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Theorem use Contract, Goes, Is, Leave, arrived, asks, gpr, rip, steps, word
+from Rattle.checker.specs.Walk use Job, Reached, Right, Run, tables
+from Rattle.checker.specs.Lemmas.Homes use back_home, elsewhere
+from Rattle.vm.specs.Spec use reg
+from Rattle.vm.types use State
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from RattleFunction.Processor use Cpu, Image, Rights
+from std.Bool use Bool
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## One way after another
+
+pub then_on : {host : Host} {image : Image} {rights : Rights} {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {One Two : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ}
+    {cpu : Cpu Real}
+    → Goes host image rights gate Ask Back One place cpu
+    → ((new : ℕ → ℕ) (after : Cpu Real) → One new after → Goes host image rights gate Ask Back Two new after)
+    → Goes host image rights gate Ask Back Two place cpu
+then_on (arrived {place} {cpu} it) later = later place cpu it
+then_on (steps may next) later = steps may λ after step. then_on (next after step) later
+then_on (asks here ask next) later = asks here ask λ new after came. then_on (next new after came) later
+
+-- ## In a run of a job
+
+abbrev pub around : {job : Job} → Run job → Around (text_in job).shared (text_in job).far
+around {job} r = record {
+  host = r.host;
+  image = r.image;
+  program = (program_in job);
+  tables = tables job;
+  map = r.map;
+  text = (text_in job);
+  first = r.start.mem;
+  recent = r.recent;
+  has_shared = r.has_shared;
+  low = r.low.shared }
+
+pub from_ends : {job : Job} (r : Run job) {place : ℕ → ℕ} {sp : ℕ} {s : State} {cpu : Cpu Real} {stores : Bool} {a n : ℕ}
+    (was : Called (around r) place sp s cpu)
+    → Reaches (around r) job.missed job.first_write stores a n was
+    → ((new : ℕ → ℕ) (after : Cpu Real)
+        → rip after ≡ word cpu.bytes (gpr cpu 4)
+        → (kept : Kept was stores new after)
+        → Checked new kept.stays.world.is_open r.start.mem stores a n (gpr after 11)
+        → Right job r new after)
+    → ((new : ℕ → ℕ) (after : Cpu Real)
+        → rip after ≡ r.map.start + job.missed
+        → gpr after 11 ≡ word cpu.bytes (gpr cpu 4)
+        → Kept was stores new after
+        → Right job r new after)
+    → Right job r place cpu
+from_ends {job} r {stores} {a} {n} was reaches behind_it left_there = then_on reaches ends
+  where
+    ends : (new : ℕ → ℕ) (after : Cpu Real) → Ended was job.missed stores a n new after → Right job r new after
+    ends new after (back is_at kept found) = behind_it new after is_at kept found
+    ends new after (left is_at way kept) = left_there new after is_at way kept
+
+-- ## The contract
+
+pub contract_kept : {job : Job} (r : Run job) {place new : ℕ → ℕ} {sp budget owed : ℕ} {s : State} {before after : Cpu Real}
+    {stores : Bool} (was : Called (around r) place sp s before)
+    → Kept was stores new after
+    → Contract (program_in job) (tables job) r.map (text_in job) place budget owed sp s before
+    → Contract (program_in job) (tables job) r.map (text_in job) new budget owed sp s after
+contract_kept {job} r {s} was kept contract = record {
+  stays = kept.stays;
+  eleven = contract.eleven;
+  registers = λ i i_in.
+    kept.same (home i) (back_home i i_in).1 (λ e. elsewhere i 4 i_in refl (sym e)) (λ e. elsewhere i 10 i_in refl (sym e))
+      (λ e. elsewhere i 11 i_in refl (sym e))
+    ∙ contract.registers i i_in;
+  frame =
+    kept.same 15 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ contract.frame
+    ∙ ap (λ w. (reg s 10 + w) % 2 ^ 64) (sym (kept.words_kept 33 omega));
+  block_at = kept.same 7 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ contract.block_at;
+  meter = omega (kept.same 5 omega (λ e. omega e) (λ e. omega e) (λ e. omega e), contract.meter) }
+
+-- The code is left at `missed` as `Sound` wants it: x is the region check that the return address names.
+pub left_right : {job : Job} (r : Run job) {place new : ℕ → ℕ} {sp owed : ℕ} {s : State} {before after : Cpu Real}
+    {stores : Bool} (was : Called (around r) place sp s before) (x : Leave)
+    → Is x job.sites
+    → x.pc ≡ s.pc
+    → x.owed ≡ owed
+    → word before.bytes (gpr before 4) ≡ r.map.start + x.name
+    → gpr before 4 + 8 ≡ sp
+    → Contract (program_in job) (tables job) r.map (text_in job) place r.budget owed sp s before
+    → Reached (program_in job) r.start s
+    → s.used + owed ≤ r.budget + 2 ^ 31
+    → rip after ≡ r.map.start + job.missed
+    → gpr after 11 ≡ word before.bytes (gpr before 4)
+    → Kept was stores new after
+    → Right job r new after
+left_right r was x listed pc_is owed_is name_is ends contract reached near is_at way kept =
+    hands_over r reached near
+      (inr (inl (x, listed, is_at, way ∙ name_is, pc_is, owed_is, kept.popped ∙ ends)))
+      (contract_kept r was kept contract)

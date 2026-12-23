@@ -1,0 +1,496 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Four system calls have a routine of their own in the shared code: `sol_memcpy_`, `sol_memcmp_`, `sol_memset_` and
+-- `sol_memmove_`. Here stand the instructions of the routines, and the sentence about them: each keeps the contract
+-- that a whole run (`Run`) asks of a native system call. Definitions only, there is no proof here.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Insts use mem, op, real, reg
+from Rattle.checker.specs.Reading use Reads, SameBytes
+from Rattle.checker.specs.Run use Saves, Setting, counted, resumed
+from Rattle.checker.specs.Theorem use Contract, Goes, Is, Leave, Map, Stays, cell, gpr, is_system, rip, word
+from Rattle.checker.types use
+    Add, Alu, AluImm, AluTo, And, Cmp, Const, Eight, Four, InMem, InReg, Inst, Jcc, Jmp, Jump, Mem, Mov, Movsxd, Movzx,
+    Near, Neg, One, Place, Pop, Push, Ret, Rorx, Shift, Short, Shr, Size, Store, Sub, Test, TestImm, Two, Xor,
+    natives-Functions as Functions
+from Rattle.parts.specs.Spells use bytes_of
+from Rattle.vm.specs.Spec use index, k_memcmp, k_memcpy, k_memmove, k_memset, syscall, then
+from Rattle.vm.types use Outcome, Running, State
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst
+from RattleFunction.Processor use Cpu, Image, plain
+from native.List use length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## How code is written down
+
+-- an instruction with its length
+abbrev pub Line : Type 0
+Line = ℕ × X.Inst
+
+-- These instructions stand one behind the other, the first at pc.
+abbrev pub Stands : Host → Image → (pc : ℕ) → List Line → Type 0
+Stands host image pc [] = Unit
+Stands host image pc ((size, i) ∷ rest) = HasInst host image pc i (pc + size) × Stands host image (pc + size) rest
+
+-- A jump to the place `to`, with 32 bits or 8 bits of distance; `next` is the place behind it. Both count from one
+-- origin.
+abbrev pub near : (next to : ℕ) → Jump
+near next to = Near ((to + 2 ^ 32 - next) % 2 ^ 32)
+
+abbrev pub short : (next to : ℕ) → Jump
+short next to = Short ((to + 2 ^ 8 - next) % 2 ^ 8)
+
+-- [base + disp], and [base + index * 2^scale + disp]
+abbrev pub at_reg : (base : ℕ) → Mem
+at_reg base = record { base = base; index = 16; scale = 0; disp = 0 }
+
+abbrev pub before_reg : (base back : ℕ) → Mem
+before_reg base back = record { base = base; index = 16; scale = 0; disp = 2 ^ 32 - back }
+
+abbrev pub at_sum : (base index : ℕ) → Mem
+at_sum base index = record { base = base; index = index; scale = 0; disp = 0 }
+
+abbrev pub before_sum : (base index back : ℕ) → Mem
+before_sum base index back = record { base = base; index = index; scale = 0; disp = 2 ^ 32 - back }
+
+-- ## Moves through vector registers
+
+-- 4, 8, 16 or 32 bytes: `vmovss`, `vmovsd`, `vmovups` of 128 bits and of 256 bits
+pub data Piece : Type 0 where
+  single double half full : Piece
+
+abbrev pub vex : X.Op → X.Inst
+vex it = X.Inst.Op X.Coding.Vex it
+
+abbrev pub lanes_of : ℕ → X.Vreg
+lanes_of n = record { n = n }
+
+-- vector register d gets the bytes, and zeros above them
+abbrev pub fetching : Piece → (d : ℕ) → X.Mem → X.Inst
+fetching single d it = vex (X.Op.FloatLoad X.Float.F32 (lanes_of d) it)
+fetching double d it = vex (X.Op.FloatLoad X.Float.F64 (lanes_of d) it)
+fetching half d it = vex (X.Op.VecLoad (lanes_of d) it)
+fetching full d it = vex (X.Op.Long (X.Long.Load (lanes_of d) it))
+
+-- the low bytes of vector register r go to memory
+abbrev pub putting : Piece → X.Mem → (r : ℕ) → X.Inst
+putting single it r = vex (X.Op.FloatStore X.Float.F32 it (lanes_of r))
+putting double it r = vex (X.Op.FloatStore X.Float.F64 it (lanes_of r))
+putting half it r = vex (X.Op.VecStore it (lanes_of r))
+putting full it r = vex (X.Op.Long (X.Long.Store it (lanes_of r)))
+
+-- `vmovd` and `vpbroadcastb`
+abbrev pub to_vector : (d r : ℕ) → X.Inst
+to_vector d r = vex (X.Op.ToXmm X.Size.S32 (lanes_of d) (record { n = r }))
+
+abbrev pub spreading : (d r : ℕ) → X.Inst
+spreading d r = vex (X.Op.Long (X.Long.Broadcast X.Width.W8 (lanes_of d) (X.Lane.Xmm (lanes_of r))))
+
+-- ## The pieces that the routines share
+
+-- A routine finds r1 to r4 in rsi, rdx, rcx and r8, the units that are left in ebp and the state block at rdi. It may
+-- use rax, r10 and r11. All places count from the first byte of the first `way`; p is that of the first instruction of
+-- a piece.
+
+-- The way out: when a routine cannot do the work it jumps here, and the handler of all system calls does it. The
+-- function goes into r10; d is the distance to the common routine `sysr`.
+abbrev pub way : (function d : ℕ) → List Line
+way function d = [ (10, real (Const 10 function)), (5, real (Jmp (Near d))) ]
+
+-- fewer than 2500 bytes, which cost 10 units, and as many units left
+abbrev pub begins : (p out : ℕ) → List Line
+begins p out = [
+  (7, real (AluImm Cmp true (InReg 1) 2500)),
+  (6, real (Jcc X.Cond.Ae (near (p + 13) out))),
+  (3, real (AluImm Cmp false (InReg 5) 10)),
+  (6, real (Jcc X.Cond.L (near (p + 22) out))) ]
+
+-- the addresses in registers d and x are at least rcx apart. d is lost
+abbrev pub distant : (d x p out : ℕ) → List Line
+distant d x p out = [
+  (3, real (AluTo Sub true (InReg d) x)),
+  (3, real (AluTo Cmp true (InReg d) 1)),
+  (6, real (Jcc X.Cond.B (near (p + 12) out))),
+  (3, real (Neg true d)),
+  (3, real (AluTo Cmp true (InReg d) 1)),
+  (6, real (Jcc X.Cond.B (near (p + 24) out))) ]
+
+-- to `to` if there are no bytes
+abbrev pub skips : (p to : ℕ) → List Line
+skips p to = [
+  (2, real (Test false 1 1)),
+  (6, real (Jcc X.Cond.E (near (p + 8) to))) ]
+
+-- word k of the row that r10 names
+abbrev pub in_row : ℕ → Place
+in_row k = InMem (record { base = 7; index = 10; scale = 0; disp = k })
+
+-- entry r of the index at rdi + k
+abbrev pub entry_at : (r k : ℕ) → Mem
+entry_at r k = record { base = 7; index = r; scale = 2; disp = k }
+
+-- the limit for one byte
+abbrev pub limit_of : (stores : Bool) → ℕ
+limit_of stores = cond stores 40 16
+
+-- The rcx bytes from the address in register a on lie in the region of the row that r10 names, or it goes on at
+-- `missed`. r11 is lost
+abbrev pub inside : (a : ℕ) (stores : Bool) (p missed : ℕ) → List Line
+inside a stores p missed = [
+  (3, real (Mov true 11 (InReg a))),
+  (4, real (Alu Sub true 11 (in_row 0))),
+  (3, real (Alu Add true 11 (InReg 1))),
+  (6, real (Jcc X.Cond.B (near (p + 16) missed))),
+  (5, real (Alu Cmp true 11 (in_row (limit_of stores)))),
+  (6, real (Jcc X.Cond.A (near (p + 27) missed))) ]
+
+-- r11 = the host address of the address in register a, if the row that its page had last is the right one
+abbrev pub looks : (a : ℕ) (stores : Bool) (p rare : ℕ) → List Line
+looks a stores p rare =
+    [ (6, real (Rorx 10 a 13)),
+      (7, real (AluImm And false (InReg 10) (2 ^ 22 - 1))),
+      (5, real (Movsxd 10 (InMem (entry_at 10 124)))) ]
+    ++ inside a stores (p + 18) rare
+    ++ [ (5, real (Mov true 11 (in_row 8))), (3, real (Alu Add true 11 (InReg a))) ]
+
+-- the row that r10 names is the one that this page is asked for first from then on
+abbrev pub notes : (a p back : ℕ) → List Line
+notes a p back = [
+  (3, real (Mov true 11 (InReg a))),
+  (4, real (Shift Shr true 11 13)),
+  (5, real (Store Four (entry_at 11 124) 10)),
+  (5, real (Jmp (near (p + 17) back))) ]
+
+-- The rare part of a search: the first row of the page, then the one behind it
+abbrev pub again : (a : ℕ) (stores : Bool) (p back out : ℕ) → List Line
+again a stores p back out =
+    [ (7, real (Alu Cmp true a (InMem (before_reg 7 216)))),
+      (6, real (Jcc X.Cond.Ae (near (p + 13) out))),
+      (3, real (Mov true 11 (InReg a))),
+      (4, real (Shift Shr true 11 13)),
+      (8, real (Movsxd 10 (InMem (entry_at 11 16777344)))),
+      (3, real (Test false 10 10)),
+      (6, real (Jcc X.Cond.E (near (p + 37) out))) ]
+    ++ inside a stores (p + 37) (p + 81)
+    ++ notes a (p + 64) back
+    ++ [ (4, real (AluImm Add true (InReg 10) 64)) ]
+    ++ inside a stores (p + 85) out
+    ++ notes a (p + 112) back
+
+-- between two searches: the first host address goes into rax
+abbrev pub keeps : List Line
+keeps = [ (3, real (Mov true 0 (InReg 11))) ]
+
+-- The end: 10 units, r0 = 0, and back
+abbrev pub pays : List Line
+pays = [
+  (3, real (AluImm Sub false (InReg 5) 10)),
+  (2, real (AluTo Xor false (InReg 0) 0)),
+  (1, real Ret) ]
+
+-- ## What `sol_memcpy_` and `sol_memmove_` do then: rcx bytes from r11 on go to rax
+
+-- The first and the last bytes of the stretch, both are read before the first are written
+abbrev pub both_ends : (piece : Piece) (size : ℕ) → List Line
+both_ends piece size = [
+  (5, fetching piece 0 (mem (at_reg 11))),
+  (7, fetching piece 1 (mem (before_sum 11 1 size))),
+  (4, putting piece (mem (at_reg 0)) 0),
+  (6, putting piece (mem (before_sum 0 1 size)) 1) ]
+
+abbrev pub copies : (p out : ℕ) → List Line
+copies p out =
+    -- 16 to 32 bytes
+    [ (4, op (X.Op.Lea X.Size.S32 (reg 10) (mem (before_reg 1 16)))),
+      (4, real (AluImm Cmp false (InReg 10) 16)),
+      (2, real (Jcc X.Cond.A (short (p + 10) (p + 38)))) ]
+    ++ both_ends half 16
+    ++ pays
+    -- 8 to 15 bytes
+    ++ [ (3, real (AluImm Cmp false (InReg 1) 16)),
+      (2, real (Jcc X.Cond.A (short (p + 43) (p + 152)))),
+      (3, real (AluImm Cmp false (InReg 1) 8)),
+      (2, real (Jcc X.Cond.B (short (p + 48) (p + 70)))),
+      (3, real (Mov true 10 (InMem (at_reg 11)))),
+      (5, real (Mov true 11 (InMem (before_sum 11 1 8)))),
+      (3, real (Store Eight (at_reg 0) 10)),
+      (5, real (Store Eight (before_sum 0 1 8) 11)) ]
+    ++ pays
+    -- 4 to 7
+    ++ [ (3, real (AluImm Cmp false (InReg 1) 4)),
+      (2, real (Jcc X.Cond.B (short (p + 75) (p + 97)))),
+      (3, real (Mov false 10 (InMem (at_reg 11)))),
+      (5, real (Mov false 11 (InMem (before_sum 11 1 4)))),
+      (3, real (Store Four (at_reg 0) 10)),
+      (5, real (Store Four (before_sum 0 1 4) 11)) ]
+    ++ pays
+    -- 2 or 3
+    ++ [ (3, real (AluImm Cmp false (InReg 1) 2)),
+      (2, real (Jcc X.Cond.B (short (p + 102) (p + 128)))),
+      (4, real (Movzx X.Narrow.N16 10 (InMem (at_reg 11)))),
+      (6, real (Movzx X.Narrow.N16 11 (InMem (before_sum 11 1 2)))),
+      (4, real (Store Two (at_reg 0) 10)),
+      (6, real (Store Two (before_sum 0 1 2) 11)) ]
+    ++ pays
+    -- one
+    ++ [ (4, real (Movzx X.Narrow.N8 10 (InMem (at_reg 11)))),
+      (6, real (Movzx X.Narrow.N8 11 (InMem (before_sum 11 1 1)))),
+      (3, real (Store One (at_reg 0) 10)),
+      (5, real (Store One (before_sum 0 1 1) 11)) ]
+    ++ pays
+    -- 33 to 64
+    ++ [ (3, real (AluImm Cmp false (InReg 1) 64)),
+      (2, real (Jcc X.Cond.A (short (p + 157) (p + 188)))) ]
+    ++ both_ends full 32
+    ++ [ (3, X.Inst.Vzeroupper) ]
+    ++ pays
+    -- More: the host addresses have to be apart too. The last 32 bytes are read first and written last, between them go
+    -- blocks of 32 bytes, the highest first
+    ++ [ (3, real (Mov true 10 (InReg 11))) ]
+    ++ distant 10 0 (p + 191) out
+    ++ [ (7, fetching full 1 (mem (before_sum 11 1 32))),
+      (4, op (X.Op.Lea X.Size.S64 (reg 10) (mem (before_reg 1 1)))),
+      (4, real (AluImm And true (InReg 10) (2 ^ 32 - 32))),
+      (7, fetching full 0 (mem (before_sum 11 10 32))),
+      (7, putting full (mem (before_sum 0 10 32)) 0),
+      (4, real (AluImm Sub true (InReg 10) 32)),
+      (2, real (Jcc X.Cond.Ne (short (p + 250) (p + 230)))),
+      (6, putting full (mem (before_sum 0 1 32)) 1),
+      (3, X.Inst.Vzeroupper) ]
+    ++ pays
+
+-- ## What `sol_memset_` does then: the rcx bytes from r11 on get the value of dl
+
+abbrev pub fills : (p : ℕ) → List Line
+fills p =
+    [ (4, to_vector 0 2),
+      (5, spreading 0 0),
+      (3, real (AluImm Cmp false (InReg 1) 32)),
+      (2, real (Jcc X.Cond.B (short (p + 14) (p + 53)))),
+      -- 32 bytes and more: blocks of 32 bytes, the highest first, and the last 32 bytes
+      (4, op (X.Op.Lea X.Size.S64 (reg 10) (mem (before_reg 1 1)))),
+      (4, real (AluImm And true (InReg 10) (2 ^ 32 - 32))),
+      (2, real (Jcc X.Cond.E (short (p + 24) (p + 37)))),
+      (7, putting full (mem (before_sum 11 10 32)) 0),
+      (4, real (AluImm Sub true (InReg 10) 32)),
+      (2, real (Jcc X.Cond.Ne (short (p + 37) (p + 24)))),
+      (7, putting full (mem (before_sum 11 1 32)) 0),
+      (3, X.Inst.Vzeroupper) ]
+    ++ pays
+    ++ [ (3, real (AluImm Cmp false (InReg 1) 16)),
+      (2, real (Jcc X.Cond.B (short (p + 58) (p + 72)))),
+      (5, putting half (mem (at_reg 11)) 0),
+      (7, putting half (mem (before_sum 11 1 16)) 0),
+      (2, real (Jmp (short (p + 72) (p + 44)))),
+      (3, real (AluImm Cmp false (InReg 1) 8)),
+      (2, real (Jcc X.Cond.B (short (p + 77) (p + 91)))),
+      (5, putting double (mem (at_reg 11)) 0),
+      (7, putting double (mem (before_sum 11 1 8)) 0),
+      (2, real (Jmp (short (p + 91) (p + 44)))),
+      (3, real (AluImm Cmp false (InReg 1) 4)),
+      (2, real (Jcc X.Cond.B (short (p + 96) (p + 110)))),
+      (5, putting single (mem (at_reg 11)) 0),
+      (7, putting single (mem (before_sum 11 1 4)) 0),
+      (2, real (Jmp (short (p + 110) (p + 44)))),
+      -- one to three: the first, the last, and the one at half
+      (3, real (Store One (at_reg 11) 2)),
+      (5, real (Store One (before_sum 11 1 1) 2)),
+      (3, real (Mov false 10 (InReg 1))),
+      (4, real (Shift Shr false 10 1)),
+      (4, real (Store One (at_sum 11 10) 2)),
+      (2, real (Jmp (short (p + 131) (p + 44)))) ]
+
+-- ## What only `sol_memcmp_` does
+
+-- The result goes to four bytes on the stack of the program, at a multiple of 4
+abbrev pub fits_result : (p out : ℕ) → List Line
+fits_result p out = [
+  (3, real (Mov true 11 (InReg 8))),
+  (4, real (Shift Shr true 11 32)),
+  (4, real (AluImm Cmp false (InReg 11) 2)),
+  (6, real (Jcc X.Cond.Ne (near (p + 17) out))),
+  (7, real (TestImm Four 8 3)),
+  (6, real (Jcc X.Cond.Ne (near (p + 30) out))),
+  (3, real (Mov false 11 (InReg 8))),
+  (7, real (Alu Cmp true 11 (InMem (before_reg 7 39824)))),
+  (6, real (Jcc X.Cond.Ae (near (p + 46) out))) ]
+
+-- rax and r11 are the host addresses of the two stretches
+abbrev pub compares : (p : ℕ) → List Line
+compares p = [
+  (1, real (Push 1)),
+  (1, real (Push 2)),
+  -- 8 bytes at a time, as long as they are equal
+  (3, real (AluImm Cmp false (InReg 1) 8)),
+  (2, real (Jcc X.Cond.B (short (p + 7) (p + 28)))),
+  (3, real (Mov true 10 (InMem (at_reg 0)))),
+  (3, real (Alu Cmp true 10 (InMem (at_reg 11)))),
+  (2, real (Jcc X.Cond.Ne (short (p + 15) (p + 28)))),
+  (4, real (AluImm Add true (InReg 0) 8)),
+  (4, real (AluImm Add true (InReg 11) 8)),
+  (3, real (AluImm Sub false (InReg 1) 8)),
+  (2, real (Jmp (short (p + 28) (p + 2)))),
+  -- byte by byte from there
+  (2, real (Test false 1 1)),
+  (2, real (Jcc X.Cond.E (short (p + 32) (p + 58)))),
+  (4, real (Movzx X.Narrow.N8 10 (InMem (at_reg 0)))),
+  (4, real (Movzx X.Narrow.N8 2 (InMem (at_reg 11)))),
+  (3, real (Alu Sub false 10 (InReg 2))),
+  (2, real (Jcc X.Cond.Ne (short (p + 45) (p + 61)))),
+  (4, real (AluImm Add true (InReg 0) 1)),
+  (4, real (AluImm Add true (InReg 11) 1)),
+  (3, real (AluImm Sub false (InReg 1) 1)),
+  (2, real (Jmp (short (p + 58) (p + 28)))),
+  -- no difference
+  (3, real (Alu Xor false 10 (InReg 10))),
+  -- r10 has the result. Word 33 of the state block is the distance of the stack
+  (1, real (Pop 2)),
+  (1, real (Pop 1)),
+  (3, real (Mov true 11 (InReg 8))),
+  (4, real (Alu Add true 11 (InMem (before_reg 7 120)))),
+  (3, real (Store Four (at_reg 11) 10)) ]
+
+-- ## The routines
+
+-- In front of the routines stand their four ways out, at 0, 16, 32 and 48. Every routine starts at a multiple of 64
+abbrev pub memcpy_code : List Line
+memcpy_code =
+    begins 64 0 ++ [ (3, real (Mov true 11 (InReg 2))) ] ++ distant 11 6 89 0 ++ skips 113 489
+    ++ looks 6 true 121 495 ++ keeps ++ looks 2 false 177 624 ++ copies 230 0
+    ++ again 6 true 495 166 0 ++ again 2 false 624 222 0
+
+abbrev pub memcmp_code : List Line
+memcmp_code =
+    begins 768 16 ++ fits_result 790 16 ++ skips 836 953
+    ++ looks 6 false 844 1032 ++ keeps ++ looks 2 false 900 1161 ++ compares 953 ++ pays
+    ++ again 6 false 1032 889 16 ++ again 2 false 1161 945 16
+
+abbrev pub memset_code : List Line
+memset_code =
+    begins 1344 32 ++ skips 1366 1474 ++ looks 6 true 1374 1558 ++ fills 1427 ++ again 6 true 1558 1419 32
+
+abbrev pub memmove_code : List Line
+memmove_code =
+    begins 1728 48 ++ skips 1750 2126
+    ++ looks 6 true 1758 2132 ++ keeps ++ looks 2 false 1814 2261 ++ copies 1867 48
+    ++ again 6 true 2132 1803 48 ++ again 2 false 2261 1859 48
+
+-- ## The contract
+
+-- The code calls a routine with everything as the entry contract says.
+pub record AsksNative (e : Setting) (place : ℕ → ℕ) (key : ℕ) (x : Leave) (u : State) (cpu : Cpu Real) : Type 0 where
+  pub at : rip cpu ≡ e.map.start + e.tables.system key
+  pub native : e.handlers.native key ≡ true
+  pub is : is_system e.program u.pc key
+  pub known : Is x e.tables.returns
+  pub pc_is : x.pc ≡ suc u.pc
+  pub back : word cpu.bytes (gpr cpu 4) ≡ e.map.start + x.name
+  pub near : u.used < e.budget + 2 ^ 31
+  pub contract : Contract e.program e.tables e.map e.text place e.budget 1 (gpr cpu 4 + 8) u cpu
+  pub notes : e.notes.Fit place u cpu.bytes
+  pub small : (a : ℕ) → cpu.bytes a < 256
+
+-- what neither the code of the program nor a routine that it calls may touch
+abbrev pub Untouched : Map → (before after : ℕ → ℕ) → Type 0
+Untouched m before after = (a : ℕ) → (m.writable a ≡ false) ⊎ Saves m a → after a ≡ before a
+
+-- It is done, and the code goes on behind the call.
+pub record Performs (e : Setting) (place : ℕ → ℕ) (key : ℕ) (x : Leave) (u : State) (before after : Cpu Real) : Type 0
+  where
+  pub back : (rip after ≡ e.map.start + x.name) × (gpr after 4 ≡ gpr before 4 + 8)
+  pub next : State
+  pub does : e.Does key (counted u) (Running next)
+  pub within : next.used ≤ e.budget
+  pub contract : Contract e.program e.tables e.map e.text place e.budget 0 (gpr after 4) (resumed u next) after
+  pub notes : e.notes.Fit place (resumed u next) after.bytes
+  pub untouched : Untouched e.map before.bytes after.bytes
+  pub small : (a : ℕ) → after.bytes a < 256
+
+-- Or it is not for this routine, for example because the units do not last. Then the handler for all system calls does
+-- it, and nothing that counts has changed: r0 is lost, but the system call sets it.
+pub record Declines (e : Setting) (place : ℕ → ℕ) (key : ℕ) (u : State) (before after : Cpu Real) : Type 0 where
+  pub at : rip after ≡ e.map.start + e.sysr
+  pub function_is : gpr after 10 ≡ e.handlers.function key
+  pub kept : (n : ℕ) → 0 < n → n < 16 → n ≢ 10 → n ≢ 11 → gpr after n ≡ gpr before n
+  pub back : word after.bytes (gpr before 4) ≡ word before.bytes (gpr before 4)
+  pub frame_kept : word after.bytes (cell e.map.block 33) ≡ word before.bytes (cell e.map.block 33)
+  pub stays : Stays e.program e.tables e.map e.text place (gpr before 4 + 8) u after.bytes
+  pub untouched : Untouched e.map before.bytes after.bytes
+  pub small : (a : ℕ) → after.bytes a < 256
+
+-- ## The sentence
+
+-- A native routine does what the specification's own call does. So the system calls of the run have to allow that; r0
+-- is 0 behind each of the four.
+abbrev pub Allows : Setting → (key : ℕ) → Type 0
+Allows e key = (s : State) (o : Outcome)
+    → then (syscall e.budget key s) (λ u. Running (record u { regs = set u.regs 0 0 })) ≡ o
+    → e.Does key s o
+
+-- Called as the contract says, the thread comes back with the work done, or it comes to the routine that all system
+-- calls share, with nothing changed that counts. It needs no handler for this, and the regions stay where they are.
+abbrev pub NativeRight : Setting → (key : ℕ) → Type 0
+NativeRight e key =
+    (place : ℕ → ℕ) (x : Leave) (u : State) (cpu : Cpu Real)
+    → AsksNative e place key x u cpu
+    → Goes e.host e.image (plain e.map.readable e.map.writable) 0 (λ _ _. ⊥) (λ _ _ _ _. ⊥)
+        (λ there after. (there ≡ place) × (Performs e place key x u cpu after ⊎ Declines e place key u cpu after))
+        place cpu
+
+-- so do all native routines that the program calls
+abbrev pub NativesRight : Setting → Type 0
+NativesRight e =
+    (key : ℕ) → index e.program.sys key < length e.program.sys → e.handlers.native key ≡ true → NativeRight e key
+
+-- ## The routines in the shared text
+
+-- the bytes that the encoder writes for all of them, one behind the other
+unfoldable pub spell : List Line → List ℕ
+spell [] = []
+spell ((size, i) ∷ rest) = bytes_of i ++ spell rest
+
+-- The way out for `function` stands at position p of the code, and leads to position `sysr`.
+abbrev pub WayLies : (code : List ℕ) (p function sysr : ℕ) → Type 0
+WayLies code p function sysr =
+    (function < 2 ^ 64)
+    × Reads code p (Const 10 function) (p + 10)
+    × Reads code (p + 10) (Jmp (near (p + 15) sysr)) (p + 15)
+
+-- From position `first` on stand the four ways out, one every 16 bytes, and then the routines.
+pub record NativesLie (code : List ℕ) (first : ℕ) (to : Functions) (sysr : ℕ) : Type 0 where
+  pub room : first + 4096 ≤ length code
+  pub sysr_in : sysr ≤ length code
+  pub short_text : length code < 2 ^ 31
+  pub memcpy_way : WayLies code first to.memcpy sysr
+  pub memcmp_way : WayLies code (first + 16) to.memcmp sysr
+  pub memset_way : WayLies code (first + 32) to.memset sysr
+  pub memmove_way : WayLies code (first + 48) to.memmove sysr
+  pub memcpy : SameBytes (spell memcpy_code) code (first + 64) 689
+  pub memcmp : SameBytes (spell memcmp_code) code (first + 768) 522
+  pub memset : SameBytes (spell memset_code) code (first + 1344) 343
+  pub memmove : SameBytes (spell memmove_code) code (first + 1728) 662
+
+-- The run has this text as its shared code.
+pub record HasText (e : Setting) (code : List ℕ) (sysr : ℕ) : Type 0 where
+  pub text_is : e.text.shared ≡ code
+  pub sysr_is : e.sysr ≡ e.text.far + sysr
+
+-- The system call `key` is the one called `name`. The code calls its routine, q bytes behind the first way out, and the
+-- function beside the key is the one that this way leads to.
+abbrev pub LeadsThere : (e : Setting) (first key name q function : ℕ) → Type 0
+LeadsThere e first key name q function =
+    (key ≡ name) × (e.tables.system key ≡ e.text.far + (first + q)) × (e.handlers.function key ≡ function)
+
+-- one of the four
+abbrev pub CallsNative : (e : Setting) (first : ℕ) (to : Functions) (key : ℕ) → Type 0
+CallsNative e first to key =
+    LeadsThere e first key k_memcpy 64 to.memcpy
+    ⊎ LeadsThere e first key k_memcmp 768 to.memcmp
+    ⊎ LeadsThere e first key k_memset 1344 to.memset
+    ⊎ LeadsThere e first key k_memmove 1728 to.memmove

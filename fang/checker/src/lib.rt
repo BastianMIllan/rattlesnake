@@ -1,0 +1,249 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A checker for machine code: it reads the x86-64 code of a program next to the sBPF text and accepts it or not.
+//!
+//! The code is run on values instead of numbers, instruction by instruction, and the program follows it. A value is a
+//! node of a table plus a constant. Two values with the same node and the same constant are worth the same number in
+//! every run, and nothing else is ever concluded.
+//!
+//! The types are here. `specs/` reads them as its own, and the contract of a function says that it returns what its
+//! twin in `specs/` returns. What the twins mean for the processor and for the program is proved in `lemmas/`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod along;
+pub mod calls;
+pub mod check;
+pub mod checks;
+pub mod control;
+pub mod door;
+pub mod fronts;
+pub mod guest;
+pub mod host;
+pub mod memory;
+pub mod natives;
+pub mod read;
+pub mod routines;
+pub mod shared;
+pub mod terms;
+pub mod tests;
+pub mod walk;
+
+// ---- The table of values
+
+/// What a node is worth, plus a constant, modulo 2^64.
+#[derive(Clone, Copy)]
+pub struct Value {
+    pub node: usize,
+    pub plus: u64,
+}
+
+/// How a node comes from its two operands. `calc` in `specs/Numbers.antt` says it on numbers.
+#[derive(Clone, Copy)]
+pub enum Op {
+    /// Nothing is known about it: a register at the start, a loaded number.
+    Var,
+    /// The distance from guest to host addresses in a region that holds the `b.plus` bytes from address `a` on.
+    /// Stores may go there if `b.node` is 1.
+    Delta,
+    /// A distance plus a guest address.
+    At,
+    Add64,
+    Sub64,
+    Mul64,
+    And64,
+    Or64,
+    Xor64,
+    Shl64,
+    Shr64,
+    Sar64,
+    Div64,
+    Rem64,
+    Neg64,
+    Swap64,
+    // These are below 2^32.
+    Add32,
+    Sub32,
+    Mul32,
+    And32,
+    Or32,
+    Xor32,
+    Shl32,
+    Shr32,
+    Sar32,
+    Div32,
+    Rem32,
+    Neg32,
+    Swap32,
+    Swap16,
+    /// The low 32 bits with their sign.
+    Sext32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Node {
+    pub op: Op,
+    pub a: Value,
+    pub b: Value,
+}
+
+/// The nodes, and lists in which a node is found again. What is found is compared before it is used.
+#[derive(Drop)]
+pub struct Table {
+    pub nodes: Vec<Node>,
+    /// for each spot the newest node there, or 0
+    pub heads: Vec<usize>,
+    /// for each node the one before it at the same spot, or 0
+    pub links: Vec<usize>,
+}
+
+// ---- The instructions of the machine code, as far as Fang's compiler uses them
+
+/// Bytes of an access.
+#[derive(Clone, Copy)]
+pub enum Size {
+    One,
+    Two,
+    Four,
+    Eight,
+}
+
+/// `[base + index * 2^scale + disp]`. There is no index if it is 16. `disp` is the raw field of 32 bits, which has a
+/// sign.
+#[derive(Clone, Copy)]
+pub struct Mem {
+    pub base: u8,
+    pub index: u8,
+    pub scale: u8,
+    pub disp: u32,
+}
+
+/// A register or memory.
+#[derive(Clone, Copy)]
+pub enum Place {
+    InReg(u8),
+    InMem(Mem),
+}
+
+#[derive(Clone, Copy)]
+pub enum Arith {
+    Add,
+    Or,
+    And,
+    Sub,
+    Xor,
+    /// Sets the flags only.
+    Cmp,
+}
+
+#[derive(Clone, Copy)]
+pub enum ShiftKind {
+    Shl,
+    Shr,
+    Sar,
+}
+
+/// The distance of a jump, from its end: the raw field of 8 or 32 bits, which has a sign.
+#[derive(Clone, Copy)]
+pub enum Jump {
+    Short(u8),
+    Near(u32),
+}
+
+/// One instruction. Registers have the processor's numbers. `wide` is true for 64 bits and false for 32, where the
+/// upper half of the register that is written gets 0. A constant is the raw field of 32 bits, which has a sign.
+#[derive(Clone, Copy)]
+pub enum Inst {
+    Mov { wide: bool, dst: u8, src: Place },
+    Const { dst: u8, value: u64 },
+    Store { size: Size, dst: Mem, src: u8 },
+    StoreImm { size: Size, dst: Mem, value: u32 },
+    Movzx { size: x64::Narrow, dst: u8, src: Place },
+    Movsxd { dst: u8, src: Place },
+    Lea { dst: u8, src: Mem },
+    Alu { op: Arith, wide: bool, dst: u8, src: Place },
+    AluTo { op: Arith, wide: bool, dst: Place, src: u8 },
+    AluImm { op: Arith, wide: bool, dst: Place, value: u32 },
+    Test { wide: bool, a: u8, b: u8 },
+    TestImm { size: Size, a: u8, value: u32 },
+    Neg { wide: bool, dst: u8 },
+    Swap { wide: bool, dst: u8 },
+    Shift { op: ShiftKind, wide: bool, dst: u8, by: u8 },
+    Imul { wide: bool, dst: u8, src: u8 },
+    ImulImm { wide: bool, dst: u8, src: u8, value: u32 },
+    /// rax = rdx:rax / by, and rdx is the remainder.
+    Div { wide: bool, by: u8 },
+    /// A shift by a register that leaves the flags alone.
+    Shx { op: ShiftKind, wide: bool, dst: u8, src: u8, by: u8 },
+    Rorx { dst: u8, src: u8, by: u8 },
+    Push(u8),
+    Pop(u8),
+    Ret,
+    Jcc { cc: x64::Cond, to: Jump },
+    Jmp(Jump),
+    JmpReg(u8),
+    Call(u32),
+    CallReg(u8),
+}
+
+// ---- What is known at one place of the code
+
+/// What is known of the processor's flags.
+#[derive(Clone, Copy)]
+pub enum Flags {
+    Lost,
+    /// They are those of `cmp a, b`, in 64 or 32 bits.
+    Compared(bool, Value, Value),
+    /// The zero flag is that of `test a, b`, in 64 or 32 bits.
+    Tested(bool, Value, Value),
+    /// The sign flag is that of the meter in ebp.
+    Metered,
+}
+
+/// A value that was seen not to be 0, in 64 or 32 bits.
+#[derive(Clone, Copy)]
+pub enum Divisor {
+    NoneSeen,
+    NotZero(bool, Value),
+}
+
+/// The processor. Registers 4, 5 and 7 (stack, meter, state block) are not known by a value: their entries mean
+/// nothing.
+#[derive(Clone, Copy)]
+pub struct HostSide {
+    pub regs: [Value; 16],
+    /// Words of the state block that hold a distance: its node, or 0.
+    pub slots: [usize; 15],
+    /// What was pushed on the stack in this frame.
+    pub pushed: [Value; 4],
+    pub pushes: usize,
+    pub flags: Flags,
+    pub divisor: Divisor,
+    /// Units that were taken off the meter since the start of the tree.
+    pub paid: u64,
+    /// The meter was seen not to be negative since then.
+    pub tested: bool,
+    /// Distances from this node on are right. The older ones were found before a region may have moved.
+    pub fresh: usize,
+}
+
+/// The program.
+#[derive(Clone, Copy)]
+pub struct GuestSide {
+    pub regs: [Value; 11],
+    /// The next instruction.
+    pub pc: usize,
+    /// Instructions that ran since the start of the tree.
+    pub ran: u64,
+}
+
+/// What a conditional jump of the program asks of the machine code: what is known of the flags, the condition with
+/// which the processor jumps, and the instruction of the program at the other end.
+#[derive(Clone, Copy)]
+pub struct Branch {
+    pub want: Flags,
+    pub cc: x64::Cond,
+    pub there: usize,
+}

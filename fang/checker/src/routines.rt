@@ -1,0 +1,359 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads the shared routines for region checks: both parts of each, and the way through the handler for a first write.
+
+ghost {
+  from Rattle.checker.specs.Lemmas.RoutinesCode use
+    AsksLies, Calls, FirstLies, HandlerLies, Jumps, JumpsIf, Leads, Lies, RoutineLies, SecondLies, Stands, Straight,
+    first_row, gives_up, guesses, in_row, lies_at, limit, mem_at, notes, own, page_test, row_test, takes, undo
+};
+ghost { from Rattle.checker.specs.Routines use RoutinesRight, SharedRight, more };
+
+use vm::sext32;
+use x64::Cond;
+
+use crate::checks::Routines;
+use crate::read::{expect, read};
+use crate::walk::Job;
+use crate::{Arith, Inst, Jump, Mem, Place, ShiftKind, Size};
+
+// Words of the state block, by their distance from rdi: a field of 32 bits, which has a sign.
+
+/// Addresses from here on have no page.
+const BOUND: u32 = 0xffff_ff28;
+/// The number of bytes, for the handler of a first write.
+const SIZE: u32 = 0xffff_2758;
+/// Registers that the handler does not keep.
+const SAVED: u32 = 0xffff_2788;
+
+fn mem_at(base: u8, index: u8, scale: u8, disp: u32) -> Mem
+    ensures { result ≡ mem_at base index scale disp }
+{
+    Mem { base, index, scale, disp }
+}
+
+fn own(disp: u32) -> Mem
+    ensures { result ≡ own disp }
+{
+    mem_at(7, 16, 0, disp)
+}
+
+/// A word of the row that r10 names.
+fn in_row(disp: u32) -> Place
+    ensures { result ≡ in_row disp }
+{
+    Place::InMem(mem_at(7, 10, 0, disp))
+}
+
+// ---- Instructions
+
+/// The position behind the wanted instructions, if they stand one behind the other from p on.
+fn straight(code: &[u8], p: usize, want: &[Inst]) -> Option<usize>
+    ensures { (q : ℕ) → result ≡ Option.some q → Straight code.now p want.now q }
+{
+    let mut at = p;
+    let mut i = 0;
+    'wanted: while i < want.len() {
+        at = expect(code, at, want[i])?;
+        i += 1;
+    }
+    Some(at)
+}
+
+/// Where a jump leads whose text ends at q, if that is in the code: `by` is a field of 32 bits, which has a sign.
+fn leads(code: &[u8], q: usize, by: u32) -> Option<usize>
+    ensures { (out : ℕ) → result ≡ Option.some out → Leads code.now q by out }
+{
+    let out = q.wrapping_add(sext32(by as u64) as usize);
+    if out <= code.len() { Some(out) } else { None }
+}
+
+/// The position behind the conditional jump at p, and the one where it leads.
+fn jumps_if(code: &[u8], p: usize, cc: Cond) -> Option<(usize, usize)>
+    ensures { (q out : ℕ) → result ≡ Option.some (q, out) → Stands code.now p (JumpsIf cc) q out }
+{
+    let (Inst::Jcc { cc: is, to: Jump::Near(by) }, q) = read(code, p)? else { return None };
+    if is != cc {
+        return None;
+    }
+    Some((q, leads(code, q, by)?))
+}
+
+fn jumps(code: &[u8], p: usize) -> Option<(usize, usize)>
+    ensures { (q out : ℕ) → result ≡ Option.some (q, out) → Stands code.now p Jumps q out }
+{
+    let (Inst::Jmp(Jump::Near(by)), q) = read(code, p)? else { return None };
+    Some((q, leads(code, q, by)?))
+}
+
+fn calls(code: &[u8], p: usize) -> Option<(usize, usize)>
+    ensures { (q out : ℕ) → result ≡ Option.some (q, out) → Stands code.now p Calls q out }
+{
+    let (Inst::Call(by), q) = read(code, p)? else { return None };
+    Some((q, leads(code, q, by)?))
+}
+
+// ---- The pieces of a routine
+
+/// What the last byte is behind the first one, if it is looked up; else 0, because the limits for 1, 4 and 8 bytes
+/// are known.
+fn more(n: u32) -> u32
+    ensures { result ≡ more n }
+{
+    if n == 1 || n == 4 || n == 8 { 0 } else { n.saturating_sub(1) }
+}
+
+/// Where the limit of a row lies.
+fn limit(stores: bool, n: u32) -> u32
+    ensures { result ≡ limit stores n }
+{
+    let first = if stores { 40 } else { 16 };
+    let kind = if n == 4 { 1 } else if n == 8 { 2 } else { 0 };
+    first + 8 * kind
+}
+
+/// The test whether a row fits: the position behind it, and the one where it goes on if not.
+fn row_test(code: &[u8], p: usize, stores: bool, n: u32) -> Option<(usize, usize)>
+    ensures { (q out : ℕ) → result ≡ Option.some (q, out) → Lies code.now p (row_test stores n) q out }
+{
+    let distance = Inst::Alu { op: Arith::Sub, wide: true, dst: 11, src: in_row(0) };
+    let compare = Inst::Alu { op: Arith::Cmp, wide: true, dst: 11, src: in_row(limit(stores, n)) };
+    let last = more(n);
+    if last == 0 {
+        let compared = straight(code, p, &[distance, compare])?;
+        return jumps_if(code, compared, Cond::Ae);
+    }
+    let add = Inst::AluImm { op: Arith::Add, wide: true, dst: Place::InReg(11), value: last };
+    let added = straight(code, p, &[distance, add])?;
+    let (kept, over) = jumps_if(code, added, Cond::B)?;
+    let compared = straight(code, kept, &[compare])?;
+    let (fits, out) = jumps_if(code, compared, Cond::Ae)?;
+    if over != out {
+        return None;
+    }
+    Some((fits, out))
+}
+
+/// Behind it r11 is the address again.
+fn undo(code: &[u8], p: usize, n: u32) -> Option<usize>
+    ensures { (q : ℕ) → result ≡ Option.some q → Lies code.now p (undo n) q 0 }
+{
+    let address = Inst::Alu { op: Arith::Add, wide: true, dst: 11, src: in_row(0) };
+    let last = more(n);
+    if last == 0 {
+        straight(code, p, &[address])
+    } else {
+        straight(code, p, &[Inst::AluImm { op: Arith::Sub, wide: true, dst: Place::InReg(11), value: last }, address])
+    }
+}
+
+/// Behind it r10 names the row that is the guess for the address.
+fn guesses(code: &[u8], p: usize) -> Option<usize>
+    ensures { (q : ℕ) → result ≡ Option.some q → Lies code.now p guesses q 0 }
+{
+    let guess = [
+        Inst::Rorx { dst: 10, src: 11, by: 13 },
+        Inst::AluImm { op: Arith::And, wide: false, dst: Place::InReg(10), value: 0x3f_ffff },
+        Inst::Movsxd { dst: 10, src: Place::InMem(mem_at(7, 10, 2, 124)) },
+    ];
+    straight(code, p, &guess)
+}
+
+/// Returns with the distance of the region.
+fn takes(code: &[u8], p: usize) -> Option<usize>
+    ensures { (q : ℕ) → result ≡ Option.some q → Lies code.now p takes q 0 }
+{
+    straight(code, p, &[Inst::Mov { wide: true, dst: 11, src: in_row(8) }, Inst::Ret])
+}
+
+/// The first part of a routine; it goes on at `second` if the guess was wrong.
+fn first_part(code: &[u8], start: usize, second: usize, stores: bool, n: u32) -> Option<()>
+    ensures { result ≡ Option.some tt → FirstLies code.now stores n start second }
+{
+    let guessed = guesses(code, start)?;
+    let (fits, out) = row_test(code, guessed, stores, n)?;
+    takes(code, fits)?;
+    if out != second {
+        return None;
+    }
+    Some(())
+}
+
+/// Whether the address has a page: the position behind the test, and the one where it goes on if not.
+fn page_test(code: &[u8], p: usize) -> Option<(usize, usize)>
+    ensures { (q out : ℕ) → result ≡ Option.some (q, out) → Lies code.now p page_test q out }
+{
+    let compare = Inst::Alu { op: Arith::Cmp, wide: true, dst: 11, src: Place::InMem(own(BOUND)) };
+    jumps_if(code, straight(code, p, &[compare])?, Cond::Ae)
+}
+
+/// Whether the page has a row, the first one: the position behind the test, and the one where it goes on if not.
+fn first_row(code: &[u8], p: usize) -> Option<(usize, usize)>
+    ensures { (q out : ℕ) → result ≡ Option.some (q, out) → Lies code.now p first_row q out }
+{
+    let row = [
+        Inst::Push(0),
+        Inst::Mov { wide: true, dst: 0, src: Place::InReg(11) },
+        Inst::Shift { op: ShiftKind::Shr, wide: true, dst: 0, by: 13 },
+        Inst::Movsxd { dst: 10, src: Place::InMem(mem_at(7, 0, 2, 0x0100_0080)) },
+        Inst::Test { wide: false, a: 10, b: 10 },
+    ];
+    jumps_if(code, straight(code, p, &row)?, Cond::E)
+}
+
+/// The row is the guess from here on; returns with the distance of the region.
+fn notes(code: &[u8], p: usize) -> Option<usize>
+    ensures { (q : ℕ) → result ≡ Option.some q → Lies code.now p notes q 0 }
+{
+    let note = [
+        Inst::Store { size: Size::Four, dst: mem_at(7, 0, 2, 124), src: 10 },
+        Inst::Pop(0),
+        Inst::Mov { wide: true, dst: 11, src: in_row(8) },
+        Inst::Ret,
+    ];
+    straight(code, p, &note)
+}
+
+/// The second part of a routine: the position where it goes on without a row.
+fn second_part(code: &[u8], start: usize, stores: bool, n: u32) -> Option<usize>
+    ensures { (last : ℕ) → result ≡ Option.some last → SecondLies code.now stores n start last }
+{
+    let bound = undo(code, start, n)?;
+    let (index, last) = page_test(code, bound)?;
+    let (first, none) = first_row(code, index)?;
+    let (hit, missed) = row_test(code, first, stores, n)?;
+    notes(code, hit)?;
+    // the row behind it
+    let step = undo(code, missed, n)?;
+    let next = straight(code, step, &[Inst::AluImm { op: Arith::Add, wide: true, dst: Place::InReg(10), value: 64 }])?;
+    let (again, missed_again) = row_test(code, next, stores, n)?;
+    let (_, noted) = jumps(code, again)?;
+    // no row
+    let left = undo(code, missed_again, n)?;
+    let popped = straight(code, none, &[Inst::Pop(0)])?;
+    if noted != hit || left != none || popped != last {
+        return None;
+    }
+    Some(last)
+}
+
+/// What a routine for stores does before it gives up: it calls the routine `first`. The position where it goes on
+/// without a right to write.
+fn asks(code: &[u8], start: usize, first: usize, n: u32) -> Option<usize>
+    ensures { (last : ℕ) → result ≡ Option.some last → AsksLies code.now n start first last }
+{
+    let sized = straight(code, start, &[Inst::StoreImm { size: Size::Four, dst: own(SIZE), value: n }])?;
+    let (back, called) = calls(code, sized)?;
+    let (answered, last) = jumps_if(code, back, Cond::E)?;
+    straight(code, answered, &[Inst::Ret])?;
+    if called != first {
+        return None;
+    }
+    Some(last)
+}
+
+/// A whole routine: `out` is where the code is left.
+fn routine(code: &[u8], first: usize, out: usize, start: usize, second: usize, stores: bool, n: u32) -> Option<()>
+    ensures { result ≡ Option.some tt → RoutineLies code.now first out stores n start second }
+{
+    first_part(code, start, second, stores, n)?;
+    let last = second_part(code, second, stores, n)?;
+    let gives = if stores { asks(code, last, first, n)? } else { last };
+    let popped = straight(code, gives, &[Inst::Pop(11)])?;
+    let (_, left) = jumps(code, popped)?;
+    if left != out {
+        return None;
+    }
+    Some(())
+}
+
+// ---- The handler for a first write
+
+/// The place of a saved register.
+fn saved(k: u32) -> Mem
+    requires { k < 7 }
+    ensures { result ≡ lies_at k }
+{
+    own(SAVED + 8 * k)
+}
+
+/// The routine that calls the handler and brings back its answer.
+fn handler(code: &[u8], start: usize, first_write: usize) -> Option<()>
+    ensures { result ≡ Option.some tt → HandlerLies code.now first_write start }
+{
+    let save = [
+        Inst::Store { size: Size::Eight, dst: saved(0), src: 0 },
+        Inst::Store { size: Size::Eight, dst: saved(1), src: 1 },
+        Inst::Store { size: Size::Eight, dst: saved(2), src: 2 },
+        Inst::Store { size: Size::Eight, dst: saved(3), src: 6 },
+        Inst::Store { size: Size::Eight, dst: saved(4), src: 8 },
+        Inst::Store { size: Size::Eight, dst: saved(5), src: 9 },
+        Inst::Store { size: Size::Eight, dst: saved(6), src: 5 },
+    ];
+    let saved_all = straight(code, start, &save)?;
+    let call = [
+        Inst::Mov { wide: true, dst: 6, src: Place::InReg(11) },
+        Inst::Mov { wide: false, dst: 2, src: Place::InMem(own(SIZE)) },
+        Inst::Push(7),
+        Inst::Mov { wide: true, dst: 5, src: Place::InReg(4) },
+        Inst::AluImm { op: Arith::And, wide: true, dst: Place::InReg(4), value: 0xffff_fff0 },
+        Inst::Const { dst: 0, value: first_write as u64 },
+        Inst::CallReg(0),
+    ];
+    let called = straight(code, saved_all, &call)?;
+    let back = [
+        Inst::Mov { wide: true, dst: 4, src: Place::InReg(5) },
+        Inst::Pop(7),
+        Inst::Mov { wide: true, dst: 11, src: Place::InReg(0) },
+    ];
+    let restored = straight(code, called, &back)?;
+    let load = [
+        Inst::Mov { wide: true, dst: 0, src: Place::InMem(saved(0)) },
+        Inst::Mov { wide: true, dst: 1, src: Place::InMem(saved(1)) },
+        Inst::Mov { wide: true, dst: 2, src: Place::InMem(saved(2)) },
+        Inst::Mov { wide: true, dst: 6, src: Place::InMem(saved(3)) },
+        Inst::Mov { wide: true, dst: 8, src: Place::InMem(saved(4)) },
+        Inst::Mov { wide: true, dst: 9, src: Place::InMem(saved(5)) },
+        Inst::Mov { wide: true, dst: 5, src: Place::InMem(saved(6)) },
+    ];
+    let loaded = straight(code, restored, &load)?;
+    straight(code, loaded, &[Inst::Test { wide: true, a: 11, b: 11 }, Inst::Ret])?;
+    Some(())
+}
+
+// ---- All of them
+
+/// Whether the shared text, which lies at the place `far`, has a right routine for every number of bytes and both
+/// directions. `missed` is the place where the code is left, `first_write` the address of the handler.
+pub fn shared_right(code: &[u8], far: usize, missed: usize, first_write: usize, routines: &Routines) -> bool
+    ensures { result ≡ true → SharedRight code.now far missed first_write routines.now.all }
+{
+    if first_write as u64 >= 1 << 47 || missed < far || routines.first < far || routines.all.len() > 1 << 16 {
+        return false;
+    }
+    let first = routines.first - far;
+    let out = missed - far;
+    if handler(code, first, first_write).is_none() {
+        return false;
+    }
+    let mut k = 2;
+    'routines: while k < routines.all.len() {
+        let x = routines.all[k];
+        if x.place < far || x.second < far {
+            return false;
+        }
+        if routine(code, first, out, x.place - far, x.second - far, k % 2 == 1, (k / 2) as u32).is_none() {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether the shared routines do what `job.checks` says of them.
+pub fn routines_right(job: &Job) -> bool
+    ensures { result ≡ true → RoutinesRight job.now }
+{
+    shared_right(&job.text.shared, job.text.far, job.missed, job.first_write, &job.checks)
+}

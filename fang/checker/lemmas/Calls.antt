@@ -1,0 +1,236 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call of a function of the program, seen from the entry contract: on one side the processor's `call`, four pushes
+-- and the step of r15, on the other the specification's `push`. What holds in front of the call holds at the first
+-- instruction of the function, so a call is an edge to the start of a tree, like a jump. `calls_stay` speaks of memory
+-- and frames alone.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Homes use back_home, elsewhere
+from Rattle.checker.specs.Lemmas.Own use Free, Mine, keeps, same_word, table_kept
+from Rattle.checker.specs.Lemmas.Staying use Listed, apart_from, in_block, same_way
+from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Theorem use Contract, Is, Leave, Map, Program, Stays, Tables, Text, Way, cell, gpr, word
+from Rattle.vm.specs.Spec use noframe, reg
+from Rattle.vm.types use Frame, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists that grow at the end
+
+pub longer : (xs : List Frame) (f : Frame) → length (xs ++ [ f ]) ≡ suc (length xs)
+longer [] f = refl
+longer (_ ∷ xs) f = ap suc (longer xs f)
+
+newest : (xs : List Frame) (f : Frame) → get_or (xs ++ [ f ]) (length xs) noframe ≡ f
+newest [] f = refl
+newest (_ ∷ xs) f = newest xs f
+
+older : (xs : List Frame) (f : Frame) (i : ℕ) → i < length xs → get_or (xs ++ [ f ]) i noframe ≡ get_or xs i noframe
+older [] _ _ never = absurd (grind never)
+older (_ ∷ _) _ zero _ = refl
+older (_ ∷ xs) f (suc i) i_in = older xs f i (grind i_in)
+
+-- ## The specification
+
+-- what it keeps, and its state behind the call
+abbrev pub frame_of : State → Frame
+frame_of s = record { r6 = reg s 6; r7 = reg s 7; r8 = reg s 8; r9 = reg s 9; fp = reg s 10; ret = suc s.pc }
+
+abbrev pub called : State → (target : ℕ) → State
+called s target = record s {
+  regs = set s.regs 10 ((reg s 10 + 4096) % 2 ^ 64);
+  pc = target;
+  used = suc s.used;
+  frames = s.frames ++ [ frame_of s ] }
+
+-- ## Memory and frames
+
+-- The host stack behind the call: five words, of which the last one lies at sp. Below them and in the state block the
+-- code may have written for itself.
+pub record Laid (m : Map) (sp : ℕ) (x : Leave) (s : State) (bytes after : ℕ → ℕ) : Type 0 where
+  pub outside : (a : ℕ) → (Free m (sp + 40) a → ⊥) → after a ≡ bytes a
+  pub ninth : word after sp ≡ reg s 9
+  pub eighth : word after (sp + 8) ≡ reg s 8
+  pub seventh : word after (sp + 16) ≡ reg s 7
+  pub sixth : word after (sp + 24) ≡ reg s 6
+  pub way : word after (sp + 32) ≡ m.start + x.name
+
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ}
+    (x : Leave) (target : ℕ) (after : ℕ → ℕ) (was : Stays p t m text place (sp + 40) s bytes) (eleven : length s.regs ≡ 11)
+    (is_known : Is x t.returns) (then_there : x.pc ≡ suc s.pc) (shallow : suc (length s.frames) < 64)
+    (laid : Laid m sp x s bytes after) where
+
+  long : length (s.frames ++ [ frame_of s ]) ≡ suc (length s.frames)
+  long = longer s.frames (frame_of s)
+
+  room : (m.top - 8192 ≤ sp) × (sp + 40 ≤ m.top)
+  room = (omega (was.stack, shallow), omega (was.stack))
+
+  wider : (a : ℕ) → Free m (sp + 40) a → Mine m a
+  wider a (inl on) = inl (on.0, omega (on.1, room))
+  wider a (inr others) = inr others
+
+  there : (a : ℕ) → (Mine m a → ⊥) → after a ≡ bytes a
+  there a away = laid.outside a (λ free. away (wider a free))
+
+  -- the older frames
+  over : (a : ℕ) → sp + 40 ≤ a → a + 8 ≤ m.top → word after a ≡ word bytes a
+  over a low high = load_bytes_alike after bytes 8 a a λ o o_in.
+      laid.outside (a + o) (far (a + o) (omega low) (omega (high, o_in)))
+    where
+      far : (b : ℕ) → sp + 40 ≤ b → b < m.top → Free m (sp + 40) b → ⊥
+      far b from to (inl on) = omega (on, from)
+      far b from to (inr others) = apart_from m b (omega (from, room)) to was.world.aside (in_block m b others)
+
+  tenth : reg (called s target) 10 ≡ (reg s 10 + 4096) % 2 ^ 64
+  tenth = get_or-set_same s.regs 10 ((reg s 10 + 4096) % 2 ^ 64) 0 (omega (eleven))
+
+  deep_is : reg (called s target) 10 ≡ 2 ^ 33 + 4096 * suc (length (s.frames ++ [ frame_of s ]))
+  deep_is = omega (tenth, was.deep, shallow, long)
+
+  last_is : word after (sp + 40 * length (s.frames ++ [ frame_of s ]) + 32) ≡ m.start + t.ended
+  last_is =
+      let at : sp + 40 * length (s.frames ++ [ frame_of s ]) + 32 ≡ sp + 40 + 40 * length s.frames + 32 = omega long in
+      ap (λ a. word after a) at ∙ over (sp + 40 + 40 * length s.frames + 32) omega (omega was.stack) ∙ was.last
+
+  new_way : Way t m after sp (frame_of s)
+  new_way = record {
+    ninth = laid.ninth;
+    eighth = laid.eighth;
+    seventh = laid.seventh;
+    sixth = laid.sixth;
+    back = x;
+    known = is_known;
+    leads = laid.way;
+    goes_on = then_there }
+
+  ways : (i : ℕ)
+      → i < length (s.frames ++ [ frame_of s ])
+      → let f = get_or (s.frames ++ [ frame_of s ]) (length (s.frames ++ [ frame_of s ]) - 1 - i) noframe in
+        Way t m after (sp + 40 * i) f × (f.fp + 4096 * suc i ≡ reg (called s target) 10)
+  ways zero _ =
+      subst (λ f. Way t m after (sp + 40 * 0) f × (f.fp + 4096 * 1 ≡ reg (called s target) 10)) (sym which)
+        (subst (λ at. Way t m after at (frame_of s)) here new_way, higher)
+    where
+      index : length (s.frames ++ [ frame_of s ]) - 1 - 0 ≡ length s.frames
+      index = omega long
+      which : get_or (s.frames ++ [ frame_of s ]) (length (s.frames ++ [ frame_of s ]) - 1 - 0) noframe ≡ frame_of s
+      which = ap (λ k. get_or (s.frames ++ [ frame_of s ]) k noframe) index ∙ newest s.frames (frame_of s)
+      here : sp ≡ sp + 40 * 0
+      here = omega
+      higher : reg s 10 + 4096 * 1 ≡ reg (called s target) 10
+      higher = omega (tenth, was.deep, shallow)
+  ways (suc i) i_in =
+      subst (λ f. Way t m after (sp + 40 * suc i) f × (f.fp + 4096 * suc (suc i) ≡ reg (called s target) 10)) (sym which)
+        (subst (λ at. Way t m after at old) here
+          (same_way (sp + 40 + 40 * i) (λ a low high. over a (omega low) (omega (high, less, was.stack)))
+            (was.frames i less).0),
+         higher)
+    where
+      less : i < length s.frames
+      less = omega (i_in, long)
+      old : Frame
+      old = get_or s.frames (length s.frames - 1 - i) noframe
+      index : length (s.frames ++ [ frame_of s ]) - 1 - suc i ≡ length s.frames - 1 - i
+      index = omega long
+      which : get_or (s.frames ++ [ frame_of s ]) (length (s.frames ++ [ frame_of s ]) - 1 - suc i) noframe ≡ old
+      which =
+          ap (λ k. get_or (s.frames ++ [ frame_of s ]) k noframe) index
+          ∙ older s.frames (frame_of s) (length s.frames - 1 - i) (omega less)
+      here : sp + 40 + 40 * i ≡ sp + 40 * suc i
+      here = omega
+      higher : old.fp + 4096 * suc (suc i) ≡ reg (called s target) 10
+      higher =
+          let before : old.fp + 4096 * suc i ≡ reg s 10 = (was.frames i less).1 in
+          omega (before, tenth, was.deep, shallow)
+
+  pub calls_stay : Stays p t m text place sp (called s target) after
+  calls_stay = record {
+    world = keeps after was.world there;
+    depth = omega (long, shallow);
+    deep = deep_is;
+    stack = omega (was.stack, long);
+    last = last_is;
+    frames = ways;
+    functions = λ i i_in.
+      subst (λ n. Listed t text n i) (sym (table_kept after was.world there i i_in)) (was.functions i i_in) }
+
+-- ## Both sides of a call
+
+-- The processor behind `call`, `push rbx, r13, r14, r12` and `add r15, 4096`; sp is where the stack ends now.
+pub record Pushed (m : Map) (sp : ℕ) (x : Leave) (cpu next : Cpu Real) : Type 0 where
+  pub same : (n : ℕ) → n < 16 → n ≢ 4 → n ≢ 15 → gpr next n ≡ gpr cpu n
+  pub up : gpr next 15 ≡ (gpr cpu 15 + 4096) % 2 ^ 64
+  pub outside : (a : ℕ) → (a < sp) ⊎ (sp + 40 ≤ a) → next.bytes a ≡ cpu.bytes a
+  pub ninth : word next.bytes sp ≡ gpr cpu 12
+  pub eighth : word next.bytes (sp + 8) ≡ gpr cpu 14
+  pub seventh : word next.bytes (sp + 16) ≡ gpr cpu 13
+  pub sixth : word next.bytes (sp + 24) ≡ gpr cpu 3
+  pub way : word next.bytes (sp + 32) ≡ m.start + x.name
+
+-- a byte that the code may not write lies on one side of the new frame
+beside : (m : Map) (sp a : ℕ) → m.top - 8192 ≤ sp → (Free m (sp + 40) a → ⊥) → (a < sp) ⊎ (sp + 40 ≤ a)
+beside m sp a from away =
+    let cases : (a < sp) ⊎ ((sp ≤ a) × (a < sp + 40)) ⊎ (sp + 40 ≤ a) = omega in
+    elim cases [
+      | inl low ↦ inl low
+      | inr (inl on) ↦ absurd (away (inl (omega (on, from), on.1)))
+      | inr (inr high) ↦ inr high ]
+
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {budget sp : ℕ} {s : State} {cpu : Cpu Real}
+    (x : Leave) (target : ℕ) (next : Cpu Real) (was : Contract p t m text place budget 1 (sp + 40) s cpu)
+    (is_known : Is x t.returns) (then_there : x.pc ≡ suc s.pc) (shallow : suc (length s.frames) < 64) (pushed : Pushed m sp x cpu next) where
+
+  pub laid : Laid m sp x s cpu.bytes next.bytes
+  laid = record {
+    outside = λ a away. pushed.outside a (beside m sp a (omega (was.stays.stack, shallow)) away);
+    ninth = pushed.ninth ∙ was.registers 9 omega;
+    eighth = pushed.eighth ∙ was.registers 8 omega;
+    seventh = pushed.seventh ∙ was.registers 7 omega;
+    sixth = pushed.sixth ∙ was.registers 6 omega;
+    way = pushed.way }
+
+  goes_on : Stays p t m text place sp (called s target) next.bytes
+  goes_on = calls_stay x target next.bytes was.stays was.eleven is_known then_there shallow laid
+
+  delta : word next.bytes (cell m.block 33) ≡ word cpu.bytes (cell m.block 33)
+  delta =
+      let far : 55488 < m.block = was.stays.world.above in
+      same_word next.bytes was.stays.world
+        (there x target next.bytes was.stays was.eleven is_known then_there shallow laid)
+        (cell m.block 33) (omega far) (omega far)
+
+  tenth_is : reg (called s target) 10 ≡ (reg s 10 + 4096) % 2 ^ 64
+  tenth_is = get_or-set_same s.regs 10 ((reg s 10 + 4096) % 2 ^ 64) 0 (omega (was.eleven))
+
+  -- rsp and r15 hold no register of the program
+  registers : (i : ℕ) → i < 10 → gpr next (home i) ≡ reg (called s target) i
+  registers i i_in =
+      pushed.same (home i) (back_home i i_in).1 (λ e. elsewhere i 4 i_in refl (sym e))
+        (λ e. elsewhere i 15 i_in refl (sym e))
+      ∙ was.registers i i_in
+      ∙ sym (get_or-set-ne s.regs 10 i ((reg s 10 + 4096) % 2 ^ 64) 0 (λ e. omega (e, i_in)))
+
+  frame_is : gpr next 15 ≡ (reg (called s target) 10 + word next.bytes (cell m.block 33)) % 2 ^ 64
+  frame_is = omega (pushed.up, was.frame, tenth_is, delta)
+
+  meter_is : (gpr next 5 + 0 + suc s.used) % 2 ^ 32 ≡ budget
+  meter_is =
+      let same : gpr next 5 ≡ gpr cpu 5 = pushed.same 5 omega (λ e. omega e) (λ e. omega e) in
+      omega (same, was.meter)
+
+  pub enters : Contract p t m text place budget 0 sp (called s target) next
+  enters = record {
+    stays = goes_on;
+    eleven = length-set s.regs 10 ((reg s 10 + 4096) % 2 ^ 64) ∙ was.eleven;
+    registers = registers;
+    frame = frame_is;
+    block_at = pushed.same 7 omega (λ e. omega e) (λ e. omega e) ∙ was.block_at;
+    meter = meter_is }

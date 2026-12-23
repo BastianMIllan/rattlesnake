@@ -1,0 +1,131 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The specification's `diff` of two stretches of memory, said with the bytes of the host: equal bytes in front do not
+-- matter, and the first place with two different bytes decides.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.vm.specs.Spec use byte_at, bytes_onto, diff, read, region
+from Rattle.vm.types use Region
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use cond
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## In the memory of the host
+
+-- the first difference between the n bytes at p and the n bytes at q
+pub differ : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+differ bytes p q zero = 0
+differ bytes p q (suc n) =
+    cond (eqb (bytes p) (bytes q)) (differ bytes (suc p) (suc q) n) ((bytes p + 2 ^ 32 - bytes q) % 2 ^ 32)
+
+pub differ_none : (bytes : ℕ → ℕ) (p q : ℕ) → differ bytes p q 0 ≡ 0
+unfolding differ
+differ_none bytes p q = refl
+
+pub differ_here : (bytes : ℕ → ℕ) (p q n : ℕ)
+    → bytes p ≢ bytes q
+    → differ bytes p q (suc n) ≡ (bytes p + 2 ^ 32 - bytes q) % 2 ^ 32
+unfolding differ
+differ_here bytes p q n other =
+    ap (λ t. cond t (differ bytes (suc p) (suc q) n) ((bytes p + 2 ^ 32 - bytes q) % 2 ^ 32))
+      ((eqb-eq-false_iff (bytes p) (bytes q)).1 other)
+
+pub differ_next : (bytes : ℕ → ℕ) (p q n : ℕ)
+    → bytes p ≡ bytes q
+    → differ bytes p q (suc n) ≡ differ bytes (suc p) (suc q) n
+unfolding differ
+differ_next bytes p q n same =
+    ap (λ t. cond t (differ bytes (suc p) (suc q) n) ((bytes p + 2 ^ 32 - bytes q) % 2 ^ 32))
+      ((eqb-eq-true_iff (bytes p) (bytes q)).1 same)
+
+moved : (bytes : ℕ → ℕ) (p q n x y k : ℕ) → p ≡ x → q ≡ y → n ≡ k → differ bytes p q n ≡ differ bytes x y k
+moved bytes p q n x y k p_is q_is n_is =
+    ap (λ a. differ bytes a q n) p_is ∙ ap (λ a. differ bytes x a n) q_is ∙ ap (λ a. differ bytes x y a) n_is
+
+-- s equal bytes in front
+pub differ_over : (bytes : ℕ → ℕ) (s p q n : ℕ)
+    → ((o : ℕ) → o < s → bytes (p + o) ≡ bytes (q + o))
+    → differ bytes p q (s + n) ≡ differ bytes (p + s) (q + s) n
+differ_over bytes zero p q n _ = moved bytes p q (0 + n) (p + 0) (q + 0) n omega omega omega
+differ_over bytes (suc s) p q n same =
+    moved bytes p q (suc s + n) p q (suc (s + n)) refl refl omega
+    ∙ differ_next bytes p q (s + n) first
+    ∙ differ_over bytes s (suc p) (suc q) n others
+    ∙ moved bytes (suc p + s) (suc q + s) n (p + suc s) (q + suc s) n omega omega refl
+  where
+    first : bytes p ≡ bytes q
+    first =
+        let p_is : p ≡ p + 0 = omega in
+        let q_is : q + 0 ≡ q = omega in
+        ap bytes p_is ∙ same 0 omega ∙ ap bytes q_is
+    others : (o : ℕ) → o < s → bytes (suc p + o) ≡ bytes (suc q + o)
+    others o o_in =
+        let p_is : suc p + o ≡ p + suc o = omega in
+        let q_is : q + suc o ≡ suc q + o = omega in
+        ap bytes p_is ∙ same (suc o) (omega o_in) ∙ ap bytes q_is
+
+-- the first s of r bytes are equal
+pub differ_past : (bytes : ℕ → ℕ) (s p q r : ℕ)
+    → s ≤ r
+    → ((o : ℕ) → o < s → bytes (p + o) ≡ bytes (q + o))
+    → differ bytes p q r ≡ differ bytes (p + s) (q + s) (r - s)
+differ_past bytes s p q r some_left same =
+    let r_is : r ≡ s + (r - s) = omega some_left in
+    ap (λ n. differ bytes p q n) r_is ∙ differ_over bytes s p q (r - s) same
+
+-- ## In the specification
+
+-- n bytes of a list from k on
+taken : List ℕ → ℕ → ℕ → List ℕ
+taken bs k zero = []
+taken bs k (suc n) = byte_at bs k ∷ taken bs (suc k) n
+
+bytes_taken : (n : ℕ) (out bs : List ℕ) (k : ℕ) → bytes_onto out bs k n ≡ out ++ taken bs k n
+unfolding taken
+bytes_taken zero out bs k = sym (append-nil out)
+bytes_taken (suc n) out bs k =
+    bytes_taken n (out ++ [ byte_at bs k ]) bs (suc k) ∙ append_assoc out [ byte_at bs k ] (taken bs (suc k) n)
+
+-- `diff` of two stretches of lists, whose bytes lie at p and at q
+diff_taken : (bytes : ℕ → ℕ) (xs ys : List ℕ) (n i j p q : ℕ)
+    → ((o : ℕ) → o < n → bytes (p + o) ≡ byte_at xs (i + o))
+    → ((o : ℕ) → o < n → bytes (q + o) ≡ byte_at ys (j + o))
+    → diff (taken xs i n) (taken ys j n) ≡ differ bytes p q n
+unfolding taken differ
+diff_taken bytes xs ys zero i j p q _ _ = refl
+diff_taken bytes xs ys (suc n) i j p q first second =
+    rw (heads xs i p first, heads ys j q second)
+      (ap (λ d. cond (eqb (bytes p) (bytes q)) d ((bytes p + 2 ^ 32 - bytes q) % 2 ^ 32))
+        (diff_taken bytes xs ys n (suc i) (suc j) (suc p) (suc q) (tails xs i p first) (tails ys j q second)))
+  where
+    heads : (zs : List ℕ) (k a : ℕ)
+        → ((o : ℕ) → o < suc n → bytes (a + o) ≡ byte_at zs (k + o))
+        → byte_at zs k ≡ bytes a
+    heads zs k a same =
+        let k_is : k ≡ k + 0 = omega in
+        let a_is : a + 0 ≡ a = omega in
+        ap (λ x. byte_at zs x) k_is ∙ sym (same 0 omega) ∙ ap bytes a_is
+    tails : (zs : List ℕ) (k a : ℕ)
+        → ((o : ℕ) → o < suc n → bytes (a + o) ≡ byte_at zs (k + o))
+        → (o : ℕ)
+        → o < n
+        → bytes (suc a + o) ≡ byte_at zs (suc k + o)
+    tails zs k a same o o_in =
+        let a_is : suc a + o ≡ a + suc o = omega in
+        let k_is : k + suc o ≡ suc k + o = omega in
+        ap bytes a_is ∙ same (suc o) (omega o_in) ∙ ap (λ x. byte_at zs x) k_is
+
+-- what the specification reads from two regions
+pub diff_is : (bytes : ℕ → ℕ) (mem : List Region) (k l a b n p q : ℕ)
+    → ((o : ℕ) → o < n → bytes (p + o) ≡ byte_at (region mem k).bytes (a - (region mem k).start + o))
+    → ((o : ℕ) → o < n → bytes (q + o) ≡ byte_at (region mem l).bytes (b - (region mem l).start + o))
+    → diff (read mem k a n) (read mem l b n) ≡ differ bytes p q n
+diff_is bytes mem k l a b n p q first second =
+    ap (λ xs. diff xs (read mem l b n)) (bytes_taken n [] (region mem k).bytes (a - (region mem k).start))
+    ∙ ap (λ ys. diff (taken (region mem k).bytes (a - (region mem k).start) n) ys)
+        (bytes_taken n [] (region mem l).bytes (b - (region mem l).start))
+    ∙ diff_taken bytes (region mem k).bytes (region mem l).bytes n (a - (region mem k).start)
+        (b - (region mem l).start) p q first second

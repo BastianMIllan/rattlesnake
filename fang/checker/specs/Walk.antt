@@ -1,0 +1,164 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the walk over the code of a program goes by: the job, one run of the code, the units that the program has used,
+-- and the bounds that keep them near the budget. What is known at a place of the code stands in `Known.antt`.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembly_theory.specs.Follows use HasBytes, IsVersion3
+from Rattle.checker.specs.Theorem use
+    Alike, Asked, Contract, Goes, HandsOver, Leave, Low, Map, Moved, Program, Tables, Text, gpr, nowhere, rip
+pub from Rattle.checker.types use
+    walk-Handler as Handler, walk-Job as Job, walk-Root as Root, walk-Tree as Tree, walk-Waiting as Waiting,
+    walk-Walk as Walk
+from Rattle.checker.types use GuestSide, HostSide, walk-Program
+from Rattle.vm.specs.Spec use step
+from Rattle.vm.types use Running, State
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from RattleFunction.Processor use Cpu, Image, plain
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## The job
+
+-- the program and the text of the statement
+abbrev pub as_program : walk-Program → Program
+as_program x = record {
+  v3 = x.v3;
+  bytes = x.bytes.now;
+  text = x.text;
+  funcs = x.funcs;
+  sys = x.sys;
+  constants = x.constants.now;
+  ro = x.ro }
+
+abbrev pub program_in : Job → Program
+program_in job = as_program job.program
+
+abbrev pub text_in : Job → Text
+text_in job = record { code = job.text.code.now; at = job.text.at; shared = job.text.shared.now; far = job.text.far }
+
+-- the instructions of the program
+abbrev pub count : Job → ℕ
+count job = length (program_in job).bytes / 8
+
+-- the place in front of the handler of a system call: the first that is listed with its key
+abbrev pub handler : List Handler → (key : ℕ) → ℕ
+handler [] key = 0
+handler (x ∷ xs) key = cond (eqb x.key key) x.place (handler xs key)
+
+-- the tables of the statement
+abbrev pub tables : Job → Tables
+tables job = record {
+  stops = job.stops;
+  sites = job.sites;
+  enters = job.enters;
+  returns = job.returns;
+  functions = job.functions;
+  system = handler job.system;
+  slow = job.slow;
+  finish = job.finish;
+  missed = job.missed;
+  undone = job.undone;
+  ended = job.ended;
+  first = job.first_write }
+
+abbrev pub enter : Job → ℕ → Leave
+enter job i = get_or job.enters i nowhere
+
+abbrev pub return : Job → ℕ → Leave
+return job i = get_or job.returns i nowhere
+
+-- ## One run of the code
+
+-- what is fixed when the code is entered
+pub record Run (job : Job) : Type 0 where
+  pub host : Host
+  pub image : Image
+  pub map : Map
+  pub budget : ℕ
+  pub start : State
+  pub recent : IsVersion3 host
+  pub has_code : HasBytes image (map.start + (text_in job).at) (text_in job).code
+  pub has_shared : HasBytes image (map.start + (text_in job).far) (text_in job).shared
+  pub low : Low (tables job) map (text_in job)
+  pub small : budget < 2 ^ 31
+  pub within : start.used ≤ budget
+
+-- From here on it goes right, whatever the processor model leaves open. The regions lie where `place` says.
+abbrev pub Right : (job : Job) → Run job → (place : ℕ → ℕ) → Cpu Real → Type 0
+Right job r place cpu =
+    Goes r.host r.image (plain r.map.readable r.map.writable) job.first_write
+      (Asked (program_in job) r.map (text_in job) r.start.mem) (Moved (program_in job) r.map (text_in job) r.start.mem)
+      (HandsOver (program_in job) (tables job) r.map (text_in job) r.budget r.start) place cpu
+
+-- ## The trace of the program
+
+-- One step, for every budget that is not used up. The code runs on when the units are used up, up to the next place
+-- where it looks at them, so the budget of the run cannot stand here.
+pub record Next (p : Program) (s u : State) : Type 0 where
+  pub runs : (big : ℕ) → s.used < big → step p.v3 p.bytes p.text p.funcs p.sys big s ≡ Running u
+  pub counts : u.used ≡ suc s.used
+
+pub data Trace (p : Program) (s : State) : (steps : ℕ) → State → Type 0 where
+  here : Trace p s 0 s
+  more : {k : ℕ} {t u : State} → Trace p s k t → Next p t u → Trace p s (suc k) u
+
+pub record Reached (p : Program) (s u : State) : Type 0 where
+  pub steps : ℕ
+  pub trace : Trace p s steps u
+
+-- ## The units at the start of a tree
+
+-- `n` are the instructions of the program, `depth` the calls that are open. A tree uses at most n units, so all bounds
+-- stay below budget + 2 ^ 31, and where the code is left the sign of the meter tells whether the units lasted.
+abbrev pub Bound : (budget n depth : ℕ) → Root → (pc used : ℕ) → Type 0
+Bound budget n depth Root.Front pc used = used ≤ budget + 131 * n
+Bound budget n depth Root.Behind pc used = used + n ≤ budget + 2 * (n * (65 - depth))
+Bound budget n depth Root.Other pc used = (used ≤ budget + 2 * (n * (65 - depth)) + pc) × (pc ≤ n)
+
+-- What the walk tests before an edge to an entry with the instruction `target`: the meter was looked at, or the tree
+-- starts behind a call, or the edge goes forward.
+abbrev pub Allowed : Tree → HostSide → GuestSide → (target : ℕ) → Type 0
+Allowed tree h g target =
+    (h.tested ≡ true) ⊎ ((tree.root ≡ Root.Behind) ⊎ ((tree.root ≡ Root.Other) × (tree.pc + g.ran ≤ target)))
+
+-- Every edge uses a unit, only behind a call an entry may begin at once.
+abbrev pub Due : Root → (early used : ℕ) → Type 0
+Due Root.Front early used = early < used
+Due Root.Behind early used = early ≤ used
+Due Root.Other early used = early < used
+
+abbrev pub root_of : Job → ℕ → Root
+root_of job i = cond (get_or job.fronts i false) Root.Front Root.Other
+
+-- ## The entries
+
+-- both machines at an entry x, which is a root of this kind
+pub record Starts (job : Job) (r : Run job) (x : Leave) (root : Root) (place : ℕ → ℕ) (s : State) (cpu : Cpu Real)
+    : Type 0 where
+  pub reached : Reached (program_in job) r.start s
+  pub alike : Alike r.start.mem s.mem
+  pub bound : Bound r.budget (count job) (length s.frames) root x.pc s.used
+  pub pc_is : x.pc ≡ s.pc
+  pub rip_is : rip cpu ≡ r.map.start + x.name
+  pub contract : Contract (program_in job) (tables job) r.map (text_in job) place r.budget x.owed (gpr cpu 4) s cpu
+  pub small : (a : ℕ) → cpu.bytes a < 256
+
+-- Every entry is right later than `early`. This closes all circles of the code: the units grow, and at last the bounds
+-- do not hold any more.
+pub record Later (job : Job) (r : Run job) (tree : Tree) (early : ℕ) : Type 0 where
+  pub enters : (i : ℕ) (place : ℕ → ℕ) (s : State) (cpu : Cpu Real)
+      → i < length job.enters
+      → Due tree.root early s.used
+      → Starts job r (enter job i) (root_of job i) place s cpu
+      → Right job r place cpu
+  pub returns : (i : ℕ) (place : ℕ → ℕ) (s : State) (cpu : Cpu Real)
+      → i < length job.returns
+      → early < s.used
+      → Starts job r (return job i) Root.Behind place s cpu
+      → Right job r place cpu

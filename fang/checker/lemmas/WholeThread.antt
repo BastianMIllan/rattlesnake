@@ -1,0 +1,135 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Run` speaks of all ways that a thread can go, so by itself it would also hold where there is none. Here is the other
+-- half: if the handlers answer, the thread gets to the goal, by steps that the processor model takes. An answer may be
+-- any that the contract allows.
+
+from Prim.Native.Nat use ℕ
+from Rattle.checker.specs.Around use Routines
+from Rattle.checker.specs.Lemmas.Alive use CanAttempt, can_step
+from Rattle.checker.specs.Lemmas.WholeRun use whole_run
+from Rattle.checker.specs.Native use NativesRight
+from Rattle.checker.specs.Run use
+    Answers, AsksFinish, AsksSlow, AsksSystem, AtCall, Done, GoesOn, InPlace, Opens, Over, Refuses, Run, Setting, done,
+    finish, first, instruction, slow, system
+from Rattle.checker.specs.Theorem use Asked, Sound, rip
+from Rattle.vm.types use State
+from Rattle.x86_processor.specs.Instruction use Registers as Real, Step
+from RattleFunction.Processor use Cpu, plain
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ◌≡◌
+
+-- The processor can go on: the direction flag is clear, and the code is in memory, where nobody may write.
+abbrev pub Alive : Setting → Cpu Real → Type 0
+Alive e cpu = CanAttempt e.image (plain e.map.readable e.map.writable) cpu
+
+-- Handlers that answer each question within their contracts. They leave the direction flag clear, as every function in
+-- C, and the code alone.
+pub record Answering (e : Setting) : Type 0 where
+  pub slow_answers : (place : ℕ → ℕ) (u : State) (cpu : Cpu Real)
+      → AsksSlow e place u cpu
+      → Alive e cpu
+      → ((new : ℕ → ℕ) × (after : Cpu Real) × GoesOn e u new cpu after × Alive e after)
+        ⊎ ((after : Cpu Real) × Refuses e u cpu after × Alive e after)
+  pub finish_answers : (place : ℕ → ℕ) (u : State) (cpu : Cpu Real)
+      → AsksFinish e place u cpu
+      → Alive e cpu
+      → (after : Cpu Real) × Over e u cpu after × Alive e after
+  pub system_answers : (place : ℕ → ℕ) (key sp : ℕ) (u : State) (cpu : Cpu Real)
+      → AsksSystem e place key sp u cpu
+      → Alive e cpu
+      → ((new : ℕ → ℕ) × (after : Cpu Real) × Answers e key sp u new cpu after × Alive e after)
+        ⊎ ((after : Cpu Real) × Refuses e u cpu after × Alive e after)
+  pub first_answers : (place : ℕ → ℕ) (u : State) (cpu : Cpu Real)
+      → rip cpu ≡ e.tables.first
+      → Asked e.program e.map e.text u.mem place cpu
+      → e.notes.Fit place u cpu.bytes
+      → Alive e cpu
+      → (new : ℕ → ℕ) × (after : Cpu Real) × Opens e u place new cpu after × Alive e after
+
+-- one way of the thread: steps of the processor, and answers of the handlers
+pub data Way (e : Setting) (there : ℕ → ℕ) (now : Cpu Real) : (ℕ → ℕ) → Cpu Real → Type 0 where
+  arrived : Way e there now there now
+  step : {place : ℕ → ℕ} {cpu after : Cpu Real}
+      → Step e.host e.image (plain e.map.readable e.map.writable) cpu after
+      → Way e there now place after
+      → Way e there now place cpu
+  goes_on : {place new : ℕ → ℕ} {cpu after : Cpu Real} {u : State}
+      → AsksSlow e place u cpu
+      → GoesOn e u new cpu after
+      → Way e there now new after
+      → Way e there now place cpu
+  goes_out : {place : ℕ → ℕ} {cpu after : Cpu Real} {u : State}
+      → AsksSlow e place u cpu
+      → Refuses e u cpu after
+      → Way e there now place after
+      → Way e there now place cpu
+  finishes : {place : ℕ → ℕ} {cpu after : Cpu Real} {u : State}
+      → AsksFinish e place u cpu
+      → Over e u cpu after
+      → Way e there now place after
+      → Way e there now place cpu
+  calls : {place new : ℕ → ℕ} {cpu after : Cpu Real} {key sp : ℕ} {u : State}
+      → AsksSystem e place key sp u cpu
+      → Answers e key sp u new cpu after
+      → Way e there now new after
+      → Way e there now place cpu
+  calls_out : {place : ℕ → ℕ} {cpu after : Cpu Real} {key sp : ℕ} {u : State}
+      → AsksSystem e place key sp u cpu
+      → Refuses e u cpu after
+      → Way e there now place after
+      → Way e there now place cpu
+  opens : {place new : ℕ → ℕ} {cpu after : Cpu Real} {u : State}
+      → rip cpu ≡ e.tables.first
+      → Opens e u place new cpu after
+      → Way e there now new after
+      → Way e there now place cpu
+
+mod _ {e : Setting} (answering : Answering e) {Goal : (ℕ → ℕ) → Cpu Real → Type 0} where
+  abbrev Arrives : (ℕ → ℕ) → Cpu Real → Type 0
+  Arrives place cpu = (there : ℕ → ℕ) × (now : Cpu Real) × Way e there now place cpu × Goal there now
+
+  pub comes_to : {place : ℕ → ℕ} {cpu : Cpu Real} → Run e Goal place cpu → Alive e cpu → Arrives place cpu
+  comes_to {place} {cpu} (done goal) alive = (place, cpu, arrived, goal)
+  comes_to (instruction may next) alive =
+      let (after, taken, still) = can_step alive may in
+      let (there, now, way, goal) = comes_to (next after taken) still in
+      (there, now, step taken way, goal)
+  comes_to {place} {cpu} (slow u asks on out) alive = elim (answering.slow_answers place u cpu asks alive) [
+    | inl (new, after, answer, still) ↦
+        let (there, now, way, goal) = comes_to (on new after answer) still in
+        (there, now, goes_on asks answer way, goal)
+    | inr (after, answer, still) ↦
+        let (there, now, way, goal) = comes_to (out after answer) still in
+        (there, now, goes_out asks answer way, goal) ]
+  comes_to {place} {cpu} (finish u asks out) alive =
+      let (after, answer, still) = answering.finish_answers place u cpu asks alive in
+      let (there, now, way, goal) = comes_to (out after answer) still in
+      (there, now, finishes asks answer way, goal)
+  comes_to {place} {cpu} (system key sp u asks on out) alive =
+      elim (answering.system_answers place key sp u cpu asks alive) [
+        | inl (new, after, answer, still) ↦
+            let (there, now, way, goal) = comes_to (on new after answer) still in
+            (there, now, calls asks answer way, goal)
+        | inr (after, answer, still) ↦
+            let (there, now, way, goal) = comes_to (out after answer) still in
+            (there, now, calls_out asks answer way, goal) ]
+  comes_to {place} {cpu} (first u at asked fits small later) alive =
+      let (new, after, answer, still) = answering.first_answers place u cpu at asked fits alive in
+      let (there, now, way, goal) = comes_to (later new after answer) still in
+      (there, now, opens at answer way, goal)
+
+-- A thread that Rust sends to `entry` comes back with an outcome.
+pub comes_back : {e : Setting}
+    → Sound e.program e.text e.tables
+    → InPlace e
+    → Routines e
+    → NativesRight e
+    → Answering e
+    → {place : ℕ → ℕ} {s : State} {cpu : Cpu Real}
+    → AtCall e place s cpu
+    → Alive e cpu
+    → (there : ℕ → ℕ) × (now : Cpu Real) × Way e there now place cpu × Done e s cpu there now
+comes_back sound loaded routines natives answering {place} {s} {cpu} ready alive =
+    comes_to answering (whole_run sound loaded routines natives place s cpu ready) alive

@@ -1,0 +1,248 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The fixed routines around the code of a program: the instructions that they have to consist of. `Fixed` says that a
+-- text has them, and `Piece` that a small text leads to the routine for system calls with a function in r10.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Run use Setting
+from Rattle.checker.types use
+    AluImm, And, Call, CallReg, Const, Eight, Four, InMem, InReg, Inst, Jcc, Jmp, JmpReg, Mem, Mov, Near, Pop, Push,
+    Ret, Store, StoreImm, Test, shared-Handlers as Handlers,
+    shared-Natives as Natives, shared-Routines as Routines, shared-Way as Way
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.vm.specs.Spec use index
+from RattleLemmas.Words use displace
+from native.Bool use eqb
+from native.List use drop, get_or, length, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## What stands at a place
+
+-- What has to stand at a place: one instruction, or a jump that leads to a place. It has 32 bits for its distance.
+pub data Want : Type 0 where
+  Is : Inst → Want
+  -- jmp, jne, call
+  Goes : (to : ℕ) → Want
+  Leaves : (to : ℕ) → Want
+  Calls : (to : ℕ) → Want
+
+-- What is wanted stands at position p of the code, and its end is at q. Places are counted from the origin of all code,
+-- and the first byte of this text has the place `far`.
+abbrev pub Meets : (code : List ℕ) (far p : ℕ) → Want → (q : ℕ) → Type 0
+Meets code far p (Want.Is i) q = Reads code p i q
+Meets code far p (Want.Goes to) q = (d : ℕ) × Reads code p (Jmp (Near d)) q × (displace (far + q) (signed 32 d) ≡ to)
+Meets code far p (Want.Leaves to) q =
+    (d : ℕ) × Reads code p (Jcc X.Cond.Ne (Near d)) q × (displace (far + q) (signed 32 d) ≡ to)
+Meets code far p (Want.Calls to) q = (d : ℕ) × Reads code p (Call d) q × (displace (far + q) (signed 32 d) ≡ to)
+
+-- one behind the other, from p to e
+abbrev pub Follows : (code : List ℕ) (far p : ℕ) → List Want → (e : ℕ) → Type 0
+Follows code far p [] e = p ≡ e
+Follows code far p (w ∷ rest) e = (q : ℕ) × Meets code far p w q × Follows code far q rest e
+
+-- these instructions, in front of a list
+abbrev pub those : List Inst → List Want → List Want
+those [] rest = rest
+those (i ∷ list) rest = Want.Is i ∷ those list rest
+
+-- If `left` in front of some list stands from `at` on, then `whole` in front of it stands from p on.
+abbrev pub Rest : (code : List ℕ) (p at : ℕ) (whole left : List Want → List Want) → Type 0
+Rest code p at whole left =
+    (list : List Want) (e : ℕ) → Follows code 0 at (left list) e → Follows code 0 p (whole list) e
+
+-- what `wants` puts in front of a list stands from p to e
+abbrev pub Covers : (code : List ℕ) (p e : ℕ) → (List Want → List Want) → Type 0
+Covers code p e wants = Rest code p e wants (λ list. list)
+
+-- ## The state block
+
+-- It begins 55488 bytes in front of the address in rdi. A place in it is known by its distance from the beginning.
+abbrev pub mem_at : (o : ℕ) → Mem
+mem_at o = record { base = 7; index = 16; scale = 0; disp = 4294911808 + o }
+
+-- the first five words: rsp of the caller, rsp of the code, the way back or the number of a stop, how the code was
+-- left, and where it goes on
+abbrev pub host_end : ℕ
+host_end = 0
+
+abbrev pub code_end : ℕ
+code_end = 8
+
+abbrev pub number : ℕ
+number = 16
+
+abbrev pub kind : ℕ
+kind = 24
+
+abbrev pub target : ℕ
+target = 32
+
+-- Registers of the processor and their words. First r0 to r9 of the program and the host address of its frame, then the
+-- meter, then the registers that a function has to keep for its caller.
+abbrev pub program_words : List (ℕ × ℕ)
+program_words = [
+  (0, 55104), (6, 55112), (2, 55120), (1, 55128), (8, 55136), (9, 55144), (3, 55152), (13, 55160), (14, 55168),
+  (12, 55176), (15, 55184) ]
+
+abbrev pub meter_word : ℕ
+meter_word = 55192
+
+abbrev pub host_words : List (ℕ × ℕ)
+host_words = [ (3, 55200), (5, 55208), (12, 55216), (13, 55224), (14, 55232), (15, 55240) ]
+
+-- the word with the place where the program starts
+abbrev pub start_word : ℕ
+start_word = 55336
+
+-- ## The routines
+
+abbrev pub saves : List (ℕ × ℕ) → List Want → List Want
+saves [] rest = rest
+saves (x ∷ list) rest = Want.Is (Store Eight (mem_at x.1) x.0) ∷ saves list rest
+
+abbrev pub loads : List (ℕ × ℕ) → List Want → List Want
+loads [] rest = rest
+loads (x ∷ list) rest = Want.Is (Mov true x.0 (InMem (mem_at x.1))) ∷ loads list rest
+
+abbrev pub load_meter : Want
+load_meter = Want.Is (Mov false 5 (InMem (mem_at meter_word)))
+
+-- mov rsp, rbp; pop rdi
+abbrev pub comes_back : List Want → List Want
+comes_back rest = Want.Is (Mov true 4 (InReg 5)) ∷ Want.Is (Pop 7) ∷ rest
+
+-- push rdi; mov rbp, rsp; and rsp, -16; mov rax, address; call rax
+abbrev pub asks_handler : (address : ℕ) → List Want → List Want
+asks_handler address rest =
+    Want.Is (Push 7) ∷ Want.Is (Mov true 5 (InReg 4)) ∷ Want.Is (AluImm And true (InReg 4) 4294967280)
+    ∷ Want.Is (Const 0 address) ∷ Want.Is (CallReg 0) ∷ comes_back rest
+
+-- test eax, eax; jne
+abbrev pub unless : (fail : ℕ) → List Want → List Want
+unless fail rest = Want.Is (Test false 0 0) ∷ Want.Leaves fail ∷ rest
+
+-- a handler has set the result
+abbrev pub fail_code : List Want
+fail_code = Want.Is (Mov true 4 (InMem (mem_at host_end))) ∷ loads host_words [ Want.Is Ret ]
+
+-- everything that the program has in registers
+abbrev pub leaving : List (ℕ × ℕ)
+leaving = (11, number) ∷ program_words ++ [ (5, meter_word), (4, code_end) ]
+
+abbrev pub note_kind : (v : ℕ) → Want
+note_kind v = Want.Is (StoreImm Four (mem_at kind) v)
+
+abbrev pub slow_rest : (fail address : ℕ) → List Want
+slow_rest fail address =
+    saves leaving (asks_handler address (unless fail (loads program_words (
+      load_meter ∷ Want.Is (Mov true 11 (InMem (mem_at target))) ∷ [ Want.Is (JmpReg 11) ]))))
+
+abbrev pub finish_rest : (fail address : ℕ) → List Want
+finish_rest fail address = saves leaving (asks_handler address [ Want.Goes fail ])
+
+abbrev pub arguments : List (ℕ × ℕ)
+arguments = [ (6, 55112), (2, 55120), (1, 55128), (8, 55136), (9, 55144) ]
+
+abbrev pub sysr_code : (fail address : ℕ) → List Want
+sysr_code fail address =
+    Want.Is (Mov true 11 (InMem (record { base = 4; index = 16; scale = 0; disp = 0 })))
+    ∷ saves ((11, number) ∷ arguments ++ [ (5, meter_word) ]) (
+      Want.Is (Mov true 6 (InReg 10))
+      ∷ asks_handler address (unless fail (loads ((0, 55104) ∷ arguments) (load_meter ∷ [ Want.Is Ret ]))))
+
+abbrev pub entry_code : (over : ℕ) → List Want
+entry_code over = saves (host_words ++ [ (4, host_end) ]) (loads program_words (load_meter ∷ [ Want.Calls over ]))
+
+abbrev pub ended_code : List Want
+ended_code = saves [ (0, 55104), (5, meter_word) ] (loads host_words [ Want.Is Ret ])
+
+abbrev pub first_code : List Want
+first_code = [
+  Want.Is (Push 3), Want.Is (Push 13), Want.Is (Push 14), Want.Is (Push 12),
+  Want.Is (Mov true 11 (InMem (mem_at start_word))),
+  Want.Is (JmpReg 11) ]
+
+-- the way to the function of a system call
+abbrev pub way_code : (function sysr : ℕ) → List Want
+way_code function sysr = Want.Is (Const 10 function) ∷ [ Want.Goes sysr ]
+
+-- ## All of them
+
+-- `slow` and `missed` differ in the kind only, and so do `finish` and `undone`: each pair has its rest in common.
+pub record Fixed (code : List ℕ) (at : Routines) (to : Handlers) : Type 0 where
+  pub fail_is : (e : ℕ) × Follows code 0 at.fail fail_code e
+  pub slow_join : ℕ
+  pub slow_is : (e : ℕ) × Follows code 0 at.slow (note_kind 0 ∷ [ Want.Goes slow_join ]) e
+  pub missed_is : Follows code 0 at.missed [ note_kind 1 ] slow_join
+  pub slow_rest_is : (e : ℕ) × Follows code 0 slow_join (slow_rest at.fail to.slow) e
+  pub finish_join : ℕ
+  pub finish_is : (e : ℕ) × Follows code 0 at.finish (note_kind 2 ∷ [ Want.Goes finish_join ]) e
+  pub undone_is : Follows code 0 at.undone (Want.Is (Pop 11) ∷ [ note_kind 3 ]) finish_join
+  pub finish_rest_is : (e : ℕ) × Follows code 0 finish_join (finish_rest at.fail to.finish) e
+  pub sysr_is : (e : ℕ) × Follows code 0 at.sysr (sysr_code at.fail to.sys) e
+  pub over : ℕ
+  pub entry_is : Follows code 0 at.entry (entry_code over) at.ended
+  pub ended_is : (e : ℕ) × Follows code 0 at.ended ended_code e
+  pub over_is : (e : ℕ) × Follows code 0 over first_code e
+
+-- The small text for a system call lies at the place `far`, and leads to `sysr`, a place too, with the function in r10.
+abbrev pub Piece : (code : List ℕ) (far function sysr : ℕ) → Type 0
+Piece code far function sysr = (function < 2 ^ 64) × (e : ℕ) × Follows code far 0 (way_code function sysr) e
+
+-- It has 15 bytes, and is the part of the shared text from position p on.
+abbrev pub small_text : (code : List ℕ) (p : ℕ) → List ℕ
+small_text code p = drop p (take (p + 15) code)
+
+abbrev pub IsNative : Natives → (place : ℕ) → Type 0
+IsNative at place = (place ≡ at.memcpy) ⊎ (place ≡ at.memcmp) ⊎ (place ≡ at.memset) ⊎ (place ≡ at.memmove)
+
+-- At the place of a system call lies a native routine or its small text. The shared text begins at the place `far`.
+abbrev pub HasWay : (code : List ℕ) (far : ℕ) (native : Natives) (sysr : ℕ) → Way → Type 0
+HasWay code far native sysr x =
+    IsNative native x.place
+    ⊎ ((p : ℕ) × (x.place ≡ far + p) × (p + 15 ≤ length code) × Piece (small_text code p) x.place x.function sysr)
+
+abbrev pub no_way : Way
+no_way = record { key = 0; function = 0; place = 0 }
+
+-- ## A setting with these routines
+
+-- What a run calls the routines and the handlers is what `Fixed` speaks about, and there is a small text for every
+-- system call but the native ones.
+pub record Agrees (e : Setting) (at : Routines) (to : Handlers) : Type 0 where
+  pub entry_is : e.entry ≡ e.text.far + at.entry
+  pub ended_is : e.tables.ended ≡ e.text.far + at.ended
+  pub slow_is : e.tables.slow ≡ e.text.far + at.slow
+  pub missed_is : e.tables.missed ≡ e.text.far + at.missed
+  pub finish_is : e.tables.finish ≡ e.text.far + at.finish
+  pub undone_is : e.tables.undone ≡ e.text.far + at.undone
+  pub sysr_is : e.sysr ≡ e.text.far + at.sysr
+  pub to_sys : e.handlers.sys ≡ to.sys
+  pub to_slow : e.handlers.slow ≡ to.slow
+  pub to_finish : e.handlers.finish ≡ to.finish
+  pub pieces : (key : ℕ)
+      → index e.program.sys key < length e.program.sys
+      → e.handlers.native key ≡ false
+      → Piece (e.handlers.piece key) (e.tables.system key) (e.handlers.function key) e.sysr
+
+-- What is registered for a key is the first row that has it.
+abbrev pub row : List Way → (key : ℕ) → Way
+row [] key = no_way
+row (x ∷ xs) key = cond (eqb x.key key) x (row xs key)
+
+-- The system calls of a setting are the rows of a table. There is a row for every one that the program knows, and the
+-- small texts are parts of the shared one.
+pub record Lists (e : Setting) (native : Natives) (list : List Way) : Type 0 where
+  pub place_is : (key : ℕ) → e.tables.system key ≡ (row list key).place
+  pub function_is : (key : ℕ) → e.handlers.function key ≡ (row list key).function
+  pub piece_is : (key p : ℕ) → e.tables.system key ≡ e.text.far + p → e.handlers.piece key ≡ small_text e.text.shared p
+  pub native_is : (key : ℕ) → IsNative native (e.tables.system key) → e.handlers.native key ≡ true
+  pub listed : (key : ℕ)
+      → index e.program.sys key < length e.program.sys
+      → (i : ℕ) × (i < length list) × ((get_or list i no_way).key ≡ key)

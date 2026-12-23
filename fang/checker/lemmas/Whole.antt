@@ -1,0 +1,246 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A whole access of the program as Fang writes it, the region check and the load or store, on both sides: from the
+-- contract for the instruction in front of it to the contract behind it, or to the place for a failed check with
+-- nothing changed.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Lemmas.Accesses use count_of, loading, storing
+from Rattle.checker.specs.Lemmas.Homes use back_home, elsewhere
+from Rattle.checker.specs.Lemmas.Lookup use
+    Near, against, cut, distance, from_start, limit_at, looks_up, looks_up_wide, name, to_last, turn
+from Rattle.checker.specs.Lemmas.Moves use a_load, a_store, indexed
+from Rattle.checker.specs.Lemmas.Staying use free_open, stays_free
+from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Theorem use Contract, Goes, Map, Program, Tables, Text, cell, gpr, rip, span, word
+from Rattle.checker.types use Size
+from Rattle.vm.specs.Spec use addr, decode, fetch, reg, sext, step, width
+from Rattle.vm.types use Insn, Kind, Load, Running, State, StoreReg
+from Rattle.x64.specs.State use Core
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst
+use Rattle.x86_processor.specs.Lemmas.Rows as Rows
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Widths use of_ℤ, w64
+from RattleLemmas.Words use displace
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.Logic use ◌≢◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## r10, r11 and the flags are free
+
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {budget owed sp : ℕ} {s : State}
+    {cpu : Cpu Real} (was : Contract p t m text place budget owed sp s cpu) (now : Cpu Real)
+    (same : (n : ℕ) → n < 16 → n ≢ 10 → n ≢ 11 → gpr now n ≡ gpr cpu n)
+    (held : (y : ℕ) → now.bytes y ≡ cpu.bytes y) where
+
+  bytes : cpu.bytes ≡ now.bytes
+  bytes = fun_ext (λ y. sym (held y))
+
+  pub still : Contract p t m text place budget owed sp s now
+  still = record {
+    stays = stays_free now.bytes was.stays (λ y _. held y);
+    eleven = was.eleven;
+    registers = λ i i_in.
+      same (home i) (back_home i i_in).1 (λ e. elsewhere i 10 i_in refl (sym e)) (λ e. elsewhere i 11 i_in refl (sym e))
+      ∙ was.registers i i_in;
+    frame =
+      same 15 omega (λ e. omega e) (λ e. omega e) ∙ was.frame
+      ∙ ap (λ b. (reg s 10 + word b (cell m.block 33)) % 2 ^ 64) bytes;
+    block_at = same 7 omega (λ e. omega e) (λ e. omega e) ∙ was.block_at;
+    meter = omega (same 5 omega (λ e. omega e) (λ e. omega e), was.meter) }
+
+  pub still_open : still.stays.world.is_open ≡ was.stays.world.is_open
+  unfolding still
+  still_open = free_open now.bytes was.stays (λ y _. held y)
+
+-- ## A check and its access
+
+-- what the specification and the contract ask of the instruction at pc: a load or a store of this size at a + o, with
+-- the base register r and the distance `off`
+pub record Accesses (p : Program) (s : State) (kind : Kind) (budget a o r : ℕ) (size : Size) (z : ℤ) : Type 0 where
+  pub is : decode p.v3 (fetch p.bytes s.pc).opc ≡ kind
+  pub wide : width (fetch p.bytes s.pc).opc ≡ count_of size
+  pub dst : (fetch p.bytes s.pc).dst < 10
+  pub src : (fetch p.bytes s.pc).src < 10
+  pub room : leb budget s.used ≡ false
+  pub there : leb (length p.bytes) (8 * s.pc) ≡ false
+  pub at : addr (reg s r) (fetch p.bytes s.pc).off ≡ a + o
+  pub off : of_ℤ w64 z ≡ sext 16 (fetch p.bytes s.pc).off
+
+abbrev pub loads_from : Size → Insn → ℤ → X.Inst
+loads_from size x z = loading size (home x.dst) (indexed (home x.src) z)
+
+abbrev pub stores_to : Size → Insn → ℤ → X.Inst
+stores_to size x z = storing size (indexed (home x.dst) z) (home x.src)
+
+mod _ {host : Host} (image : Image) {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ}
+    {budget owed sp : ℕ} {s : State} {cpu : Cpu Real} {core : Core} {pc a : ℕ} {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0}
+    (was : Contract p t m text place budget (suc owed) sp s cpu) (a_is : gpr cpu 11 ≡ a) (a_small : a < 2 ^ 64)
+    (small : (x : ℕ) → cpu.bytes x < 256) (shown : Rows.Shows host view core pc cpu) where
+
+  abbrev Next : (next : ℕ) → Type 0
+  Next next =
+      (now : Cpu Real) (u : State)
+      → step p.v3 p.bytes p.text p.funcs p.sys budget s ≡ Running u
+      → rip now ≡ next
+      → Contract p t m text place budget owed sp u now
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now
+
+  abbrev Missed : (there : ℕ) → Type 0
+  Missed there =
+      (now : Cpu Real)
+      → rip now ≡ there
+      → Contract p t m text place budget (suc owed) sp s now
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now
+
+  -- what the lookup leaves
+  abbrev Behind : (stores : Bool) (n here : ℕ) → Type 0
+  Behind stores n here =
+      (after : Core) (now : Cpu Real)
+      → Rows.Shows host view after here now
+      → Near cpu after.gpr after.mem
+      → Checked place was.stays.world.is_open s.mem stores a n (after.gpr 11)
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now
+
+  mod _ {after : Core} {now : Cpu Real} {here : ℕ} (on : Rows.Shows host view after here now)
+      (near : Near cpu after.gpr after.mem) where
+    others : (k : ℕ) → k < 16 → k ≢ 10 → k ≢ 11 → gpr now k ≡ gpr cpu k
+    others k k_in not_10 not_11 = on.gpr k k_in ∙ near.same k k_in not_10 not_11
+    held : (y : ℕ) → now.bytes y ≡ cpu.bytes y
+    held y = on.bytes y ∙ near.held y
+    kept : Contract p t m text place budget (suc owed) sp s now
+    kept = still was now others held
+    kept_open : kept.stays.world.is_open ≡ was.stays.world.is_open
+    unfolding kept
+    kept_open = still_open was now others held
+    bytes_small : (y : ℕ) → now.bytes y < 256
+    bytes_small y = subst (λ b. b < 256) (sym (held y)) (small y)
+
+  then_loads : {n here next : ℕ} {stores : Bool} (o : ℕ) (size : Size) (z : ℤ)
+      → Accesses p s Load budget a o (fetch p.bytes s.pc).src size z
+      → o + count_of size ≤ n
+      → HasInst host image here (loads_from size (fetch p.bytes s.pc) z) next
+      → Next next
+      → Behind stores n here
+  then_loads {n} {stores} o size z x inside code_is goes_on after now on near checked =
+      a_load size o z (kept on near) (bytes_small on near) inside x.wide x.dst x.src x.room x.there x.off
+        (on.gpr 11 omega) on
+        (subst (λ f. Checked place f s.mem stores a n (after.gpr 11)) (sym (kept_open on near)) checked)
+        x.is x.at code_is (λ new u ran at _ holds. goes_on new u ran at holds)
+
+  then_stores : {n here next : ℕ} (o : ℕ) (size : Size) (z : ℤ)
+      → Accesses p s StoreReg budget a o (fetch p.bytes s.pc).dst size z
+      → o + count_of size ≤ n
+      → HasInst host image here (stores_to size (fetch p.bytes s.pc) z) next
+      → Next next
+      → Behind true n here
+  then_stores {n} o size z x inside code_is goes_on after now on near checked =
+      a_store size o z (kept on near) (bytes_small on near) inside x.wide x.dst x.src x.room x.there x.off
+        (on.gpr 11 omega) on
+        (subst (λ f. Checked place f s.mem true a n (after.gpr 11)) (sym (kept_open on near)) checked)
+        x.is x.at code_is (λ new u ran at _ holds. goes_on new u ran at holds)
+
+  not_there : {there : ℕ}
+      → Missed there
+      → (after : Core) (now : Cpu Real)
+      → Rows.Shows host view after there now
+      → Near cpu after.gpr after.mem
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place now
+  not_there missed after now on near = missed now on.rip (kept on near)
+
+  -- a check of its own
+  mod _ {p1 p2 p3 p4 p5 p6 p7 : ℕ} (by i : ℕ) (far : ℤ) (stores : Bool) (i_in : i < 3)
+      (i1 : HasInst host image pc (turn by) p1) (i2 : HasInst host image p1 cut p2) (i3 : HasInst host image p2 name p3)
+      (i4 : HasInst host image p3 from_start p4) (i5 : HasInst host image p4 (against (limit_at stores i)) p5)
+      (i6 : HasInst host image p5 (X.Inst.Jcc X.Cond.Ae (X.Rel.Near far)) p6) (i7 : HasInst host image p6 distance p7)
+      (low_jump : displace p6 far < 2 ^ 47) (missed : Missed (displace p6 far)) where
+
+    checked : Behind stores (span i) p7 → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+    checked later =
+        looks_up image stores by was.stays.world was.block_at a_is a_small small shown i far i_in i1 i2 i3 i4 i5 i6 i7
+          low_jump later (not_there missed)
+
+    pub load_checked : {next : ℕ} (size : Size) (z : ℤ)
+        → Accesses p s Load budget a 0 (fetch p.bytes s.pc).src size z
+        → count_of size ≤ span i
+        → HasInst host image p7 (loads_from size (fetch p.bytes s.pc) z) next
+        → Next next
+        → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+    load_checked size z x inside i8 goes_on = checked (then_loads {n = span i} 0 size z x (omega inside) i8 goes_on)
+
+  -- a check for more bytes, of which these are a part
+  mod _ {p1 p2 p3 p4 p5 p6 p7 p8 p9 : ℕ} (by more : ℕ) (early far : ℤ) (stores : Bool) (more_in : more < 2 ^ 31)
+      (i1 : HasInst host image pc (turn by) p1) (i2 : HasInst host image p1 cut p2) (i3 : HasInst host image p2 name p3)
+      (i4 : HasInst host image p3 from_start p4) (i5 : HasInst host image p4 (to_last more) p5)
+      (i6 : HasInst host image p5 (X.Inst.Jcc X.Cond.B (X.Rel.Near early)) p6)
+      (i7 : HasInst host image p6 (against (limit_at stores 0)) p7)
+      (i8 : HasInst host image p7 (X.Inst.Jcc X.Cond.Ae (X.Rel.Near far)) p8) (i9 : HasInst host image p8 distance p9)
+      (one_place : displace p6 early ≡ displace p8 far) (low_jump : displace p8 far < 2 ^ 47)
+      (missed : Missed (displace p8 far)) where
+
+    checked_wide : Behind stores (suc more) p9
+        → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+    checked_wide later =
+        looks_up_wide image stores by was.stays.world was.block_at a_is a_small small shown more early far more_in i1 i2 i3
+          i4 i5 i6 i7 i8 i9 one_place low_jump later (not_there missed)
+
+    pub load_checked_wide : {next : ℕ} (o : ℕ) (size : Size) (z : ℤ)
+        → Accesses p s Load budget a o (fetch p.bytes s.pc).src size z
+        → o + count_of size ≤ suc more
+        → HasInst host image p9 (loads_from size (fetch p.bytes s.pc) z) next
+        → Next next
+        → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+    load_checked_wide o size z x inside i10 goes_on = checked_wide (then_loads o size z x inside i10 goes_on)
+
+  pub store_checked : {p1 p2 p3 p4 p5 p6 p7 next : ℕ} (by i : ℕ) (far z : ℤ) (size : Size)
+      → Accesses p s StoreReg budget a 0 (fetch p.bytes s.pc).dst size z
+      → i < 3
+      → count_of size ≤ span i
+      → HasInst host image pc (turn by) p1
+      → HasInst host image p1 cut p2
+      → HasInst host image p2 name p3
+      → HasInst host image p3 from_start p4
+      → HasInst host image p4 (against (limit_at true i)) p5
+      → HasInst host image p5 (X.Inst.Jcc X.Cond.Ae (X.Rel.Near far)) p6
+      → HasInst host image p6 distance p7
+      → HasInst host image p7 (stores_to size (fetch p.bytes s.pc) z) next
+      → displace p6 far < 2 ^ 47
+      → Next next
+      → Missed (displace p6 far)
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+  store_checked by i far z size x i_in inside i1 i2 i3 i4 i5 i6 i7 i8 low_jump goes_on missed =
+      checked by i far true i_in i1 i2 i3 i4 i5 i6 i7 low_jump missed
+        (then_stores {n = span i} 0 size z x (omega inside) i8 goes_on)
+
+  pub store_checked_wide : {p1 p2 p3 p4 p5 p6 p7 p8 p9 next : ℕ} (by o more : ℕ) (early far z : ℤ) (size : Size)
+      → Accesses p s StoreReg budget a o (fetch p.bytes s.pc).dst size z
+      → o + count_of size ≤ suc more
+      → more < 2 ^ 31
+      → HasInst host image pc (turn by) p1
+      → HasInst host image p1 cut p2
+      → HasInst host image p2 name p3
+      → HasInst host image p3 from_start p4
+      → HasInst host image p4 (to_last more) p5
+      → HasInst host image p5 (X.Inst.Jcc X.Cond.B (X.Rel.Near early)) p6
+      → HasInst host image p6 (against (limit_at true 0)) p7
+      → HasInst host image p7 (X.Inst.Jcc X.Cond.Ae (X.Rel.Near far)) p8
+      → HasInst host image p8 distance p9
+      → HasInst host image p9 (stores_to size (fetch p.bytes s.pc) z) next
+      → displace p6 early ≡ displace p8 far
+      → displace p8 far < 2 ^ 47
+      → Next next
+      → Missed (displace p8 far)
+      → Goes host image (plain m.readable m.writable) gate Ask Back Goal place cpu
+  store_checked_wide by o more early far z size x inside more_in i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 one_place low_jump goes_on
+    missed =
+      checked_wide by more early far true more_in i1 i2 i3 i4 i5 i6 i7 i8 i9 one_place low_jump missed
+        (then_stores o size z x inside i10 goes_on)

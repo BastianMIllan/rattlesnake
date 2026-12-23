@@ -1,0 +1,233 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A copy of up to 64 bytes: the first and the last bytes are read, both, and then written. So it does not matter
+-- whether the buffers overlap.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Copies use Buffers, Code, Kept, Now, Written, brought, bytes_in
+from Rattle.checker.specs.Insts use jump, mem, real
+from Rattle.checker.specs.Lemmas.Accesses use count_of, loading, storing
+from Rattle.checker.specs.Lemmas.CopiesNumbers use both_ends as both_written, byte_of_low, loaded_piece
+from Rattle.checker.specs.Lemmas.CopiesSteps use
+    asks_above, asks_below, at_base, at_index, branches, clears, cut, fetches, goes_on, leads, length_of, loads_small, puts,
+    same_place, stands_low, stores_small
+from Rattle.checker.specs.Native use Line, Piece, at_reg, before_sum, both_ends, double, full, half, pays, short, single
+from Rattle.checker.specs.Theorem use Goes
+from Rattle.checker.types use AluImm, Cmp, Eight, Four, InReg, Jcc, One, Size, Two
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from RattleFunction.Processor use Cpu, Image, plain
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+-- the first and the last 8, 4, 2 or 1 bytes, through r10 and r11
+abbrev pub small_ends : (l₀ l₁ l₂ l₃ : ℕ) → Size → List Line
+small_ends l₀ l₁ l₂ l₃ size = [
+  (l₀, loading size 10 (mem (at_reg 11))),
+  (l₁, loading size 11 (mem (before_sum 11 1 (count_of size)))),
+  (l₂, storing size (mem (at_reg 0)) 10),
+  (l₃, storing size (mem (before_sum 0 1 (count_of size))) 11) ]
+
+-- `cmp`, and `ja` or `jb` to the place b. Both places count from q
+abbrev pub asks : (k : X.Cond) (l₀ l₁ r v q a b : ℕ) → List Line
+asks k l₀ l₁ r v q a b = [ (l₀, real (AluImm Cmp false (InReg r) v)), (l₁, real (Jcc k (short (q + a) (q + b)))) ]
+
+-- the last s bytes of n may be used if all may
+pub last_piece : (may : ℕ → Bool) (h n s o : ℕ)
+    → s ≤ n
+    → o < s
+    → ((o : ℕ) → o < n → may (h + o) ≡ true)
+    → may (h + (n - s) + o) ≡ true
+last_piece may h n s o fits o_in all =
+    let there : h + (n - s + o) ≡ h + (n - s) + o = omega in
+    subst (λ a. may a ≡ true) there (all (n - s + o) (omega (fits, o_in)))
+
+mod _ {host : Host} {image : Image} {readable writable : ℕ → Bool} {gate : ℕ}
+    {Ask : (ℕ → ℕ) → Cpu Real → Type 0} {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0}
+    {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ} where
+
+  abbrev pub On : Cpu Real → Type 0
+  On cpu = Goes host image (plain readable writable) gate Ask Back Goal place cpu
+
+  -- It goes on at pc with the registers kept and the n bytes copied.
+  abbrev pub Copied : (pc : ℕ) (g b : ℕ → ℕ) (to from n : ℕ) → Type 0
+  Copied pc g b to from n =
+      (now : Cpu Real) (g' x' b' : ℕ → ℕ)
+      → Now now pc g' x' b'
+      → Kept g g'
+      → Written b b' to n (brought b to from)
+      → On now
+
+  few : (size : Size) → (0 < count_of size) × (count_of size ≤ 2 ^ 31)
+  few One = (omega, omega)
+  few Two = (omega, omega)
+  few Four = (omega, omega)
+  few Eight = (omega, omega)
+
+  few_wide : (piece : Piece) → (0 < bytes_in piece) × (bytes_in piece ≤ 2 ^ 31)
+  few_wide single = (omega, omega)
+  few_wide double = (omega, omega)
+  few_wide half = (omega, omega)
+  few_wide full = (omega, omega)
+
+  -- 1 to 16 bytes, through r10 and r11
+  pub small_goes : (size : Size) {l₀ l₁ l₂ l₃ pc : ℕ} {g x b : ℕ → ℕ} {to from n : ℕ} {cpu : Cpu Real}
+      → Code host image pc (small_ends l₀ l₁ l₂ l₃ size)
+      → Buffers readable writable g b to from n
+      → count_of size ≤ n
+      → n ≤ count_of size + count_of size
+      → Now cpu pc g x b
+      → Copied (pc + length_of (small_ends l₀ l₁ l₂ l₃ size)) g b to from n
+      → On cpu
+  unfolding Code
+  small_goes size {g} {x} {b} {to} {from} {n} code buf least most here later =
+      goes_on code.0
+        (loads_small (mem (at_reg 11)) from (at_base 11 omega buf.from_is (omega (buf.from_in))) size 10 buf.small
+          λ o o_in. buf.reads o (omega (o_in, least)))
+        here λ now1 here1.
+      goes_on code.1.0
+        (loads_small (mem (before_sum 11 1 (count_of size))) (from + (n - count_of size))
+          (at_index 11 1 (count_of size) omega omega buf.from_is buf.n_is ((few size).0, least, (few size).1) buf.from_in)
+          size 11 buf.small λ o o_in. last_piece readable from n (count_of size) o least o_in buf.reads)
+        here1 λ now2 here2.
+      goes_on code.1.1.0
+        (stores_small (mem (at_reg 0)) to (at_base 0 omega buf.to_is (omega (buf.to_in))) size 10 omega
+          λ o o_in. buf.writes o (omega (o_in, least)))
+        here2 λ now3 here3.
+      goes_on code.1.1.1.0
+        (stores_small (mem (before_sum 0 1 (count_of size))) (to + (n - count_of size))
+          (at_index 0 1 (count_of size) omega omega buf.to_is buf.n_is ((few size).0, least, (few size).1) buf.to_in)
+          size 11 omega λ o o_in. last_piece writable to n (count_of size) o least o_in buf.writes)
+        here3 λ now4 here4.
+      later now4 _ _ _ (same_place omega here4) (λ r _ _ not10 not11. grind_qf only (not10, not11)) (
+        both_written (count_of size) _ _ to n least most
+          (loaded_piece (count_of size) to from from to (omega, omega) buf.small λ a _ _. refl)
+          (loaded_piece (count_of size) to from (from + (n - count_of size)) (to + (n - count_of size)) (omega, omega)
+            buf.small λ a _ _. refl))
+
+  -- 16 to 64 bytes, through xmm0 and xmm1 or ymm0 and ymm1
+  pub wide_goes : (piece : Piece) {pc : ℕ} {g x b : ℕ → ℕ} {to from n : ℕ} {cpu : Cpu Real}
+      → Code host image pc (both_ends piece (bytes_in piece))
+      → Buffers readable writable g b to from n
+      → bytes_in piece ≤ n
+      → n ≤ bytes_in piece + bytes_in piece
+      → Now cpu pc g x b
+      → Copied (pc + length_of (both_ends piece (bytes_in piece))) g b to from n
+      → On cpu
+  unfolding Code
+  wide_goes piece {g} {x} {b} {to} {from} {n} code buf least most here later =
+      let s = bytes_in piece in
+      goes_on code.0
+        (fetches (mem (at_reg 11)) from (at_base 11 omega buf.from_is (omega (buf.from_in))) piece
+          (omega (buf.from_in, least)) 0 buf.small λ o o_in. buf.reads o (omega (o_in, least)))
+        here λ now1 here1.
+      goes_on code.1.0
+        (fetches (mem (before_sum 11 1 s)) (from + (n - s))
+          (at_index 11 1 s omega omega buf.from_is buf.n_is ((few_wide piece).0, least, (few_wide piece).1) buf.from_in) piece
+          (omega (buf.from_in, least)) 1 buf.small λ o o_in. last_piece readable from n s o least o_in buf.reads)
+        here1 λ now2 here2.
+      goes_on code.1.1.0
+        (puts (mem (at_reg 0)) to (at_base 0 omega buf.to_is (omega (buf.to_in))) piece
+          (omega (buf.to_in, least)) 0 omega λ o o_in. buf.writes o (omega (o_in, least)))
+        here2 λ now3 here3.
+      goes_on code.1.1.1.0
+        (puts (mem (before_sum 0 1 s)) (to + (n - s))
+          (at_index 0 1 s omega omega buf.to_is buf.n_is ((few_wide piece).0, least, (few_wide piece).1) buf.to_in) piece
+          (omega (buf.to_in, least)) 1 omega λ o o_in. last_piece writable to n s o least o_in buf.writes)
+        here3 λ now4 here4.
+      later now4 _ _ _ (same_place omega here4) (λ r _ _ _ _. refl) (
+        both_written s _ _ to n least most
+          (λ o o_in. byte_of_low s _ o o_in
+            ∙ loaded_piece s to from from to (omega, omega) buf.small (λ a _ _. refl) o o_in)
+          (λ o o_in. byte_of_low s _ o o_in
+            ∙ loaded_piece s to from (from + (n - s)) (to + (n - s)) (omega, omega) buf.small (λ a _ _. refl) o o_in))
+
+  pub if_above : (r v q a b : ℕ) {pc target l₀ l₁ n : ℕ} {g x b' : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc (asks X.Cond.A l₀ l₁ r v q a b)
+      → (r < 16) × (v < 2 ^ 32) × (n < 2 ^ 32)
+      → g r ≡ n
+      → pc + l₀ + l₁ + b ≡ target + a
+      → (a ≤ b + 128) × (b < a + 128)
+      → target < 2 ^ 47
+      → Now cpu pc g x b'
+      → (v < n → (now : Cpu Real) → Now now target g x b' → On now)
+      → (n ≤ v → (now : Cpu Real) → Now now (pc + (l₀ + (l₁ + 0))) g x b' → On now)
+      → On cpu
+  unfolding Code
+  if_above r v q a b {n} {g} code small is there near low here above other =
+      let small_too : g r < 2 ^ 32 = omega (is, small.2) in
+      branches (jump (short (q + a) (q + b))) code.0 code.1.0 (asks_above r v small.0 small_too small.1)
+        (leads q a b there near low) low here
+        (λ way. above (grind_qf only (way, is)))
+        (λ way now here1. other (grind_qf only (way, is)) now (same_place omega here1))
+
+  pub if_below : (r v q a b : ℕ) {pc target l₀ l₁ n : ℕ} {g x b' : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc (asks X.Cond.B l₀ l₁ r v q a b)
+      → (r < 16) × (v < 2 ^ 32) × (n < 2 ^ 32)
+      → g r ≡ n
+      → pc + l₀ + l₁ + b ≡ target + a
+      → (a ≤ b + 128) × (b < a + 128)
+      → target < 2 ^ 47
+      → Now cpu pc g x b'
+      → (n < v → (now : Cpu Real) → Now now target g x b' → On now)
+      → (v ≤ n → (now : Cpu Real) → Now now (pc + (l₀ + (l₁ + 0))) g x b' → On now)
+      → On cpu
+  unfolding Code
+  if_below r v q a b {n} {g} code small is there near low here below other =
+      let small_too : g r < 2 ^ 32 = omega (is, small.2) in
+      branches (jump (short (q + a) (q + b))) code.0 code.1.0 (asks_below r v small.0 small_too small.1)
+        (leads q a b there near low) low here
+        (λ way. below (grind_qf only (way, is)))
+        (λ way now here1. other (grind_qf only (way, is)) now (same_place omega here1))
+
+  pub zeroupper_goes : {pc : ℕ} {g x b : ℕ → ℕ} {cpu : Cpu Real}
+      → Code host image pc [ (3, X.Inst.Vzeroupper) ]
+      → Now cpu pc g x b
+      → ((now : Cpu Real) (x' : ℕ → ℕ) → Now now (pc + length_of [ (3, X.Inst.Vzeroupper) ]) g x' b → On now)
+      → On cpu
+  unfolding Code
+  zeroupper_goes code here later = goes_on code.0 clears here λ now after. later now _ after
+
+  -- up to 16 bytes, by the lines of `copies`
+  abbrev pub up_to_16 : (q : ℕ) → List Line
+  up_to_16 q =
+      asks X.Cond.B 3 2 1 8 q 48 70 ++ small_ends 3 5 3 5 Eight ++ pays
+      ++ asks X.Cond.B 3 2 1 4 q 75 97 ++ small_ends 3 5 3 5 Four ++ pays
+      ++ asks X.Cond.B 3 2 1 2 q 102 128 ++ small_ends 4 6 4 6 Two ++ pays
+      ++ small_ends 4 6 3 5 One ++ pays
+
+  pub to_16_goes : (q : ℕ) {pc : ℕ} {g x b : ℕ → ℕ} {to from n : ℕ} {cpu : Cpu Real}
+      → Code host image pc (up_to_16 q)
+      → Buffers readable writable g b to from n
+      → 1 ≤ n
+      → n ≤ 16
+      → Now cpu pc g x b
+      → ((p : ℕ) → Code host image p pays → Copied p g b to from n)
+      → On cpu
+  to_16_goes q {n} code buf some most here done =
+      let small : (1 < 16) × (n < 2 ^ 32) = (omega, omega (most)) in
+      let ask8 = cut 2 code in
+      let copy8 = cut 4 ask8.1 in
+      let pay8 = cut 3 copy8.1 in
+      let ask4 = cut 2 pay8.1 in
+      let copy4 = cut 4 ask4.1 in
+      let pay4 = cut 3 copy4.1 in
+      let ask2 = cut 2 pay4.1 in
+      let copy2 = cut 4 ask2.1 in
+      let pay2 = cut 3 copy2.1 in
+      let copy1 = cut 4 pay2.1 in
+      if_below 1 8 q 48 70 ask8.0 (small.0, omega, small.1) buf.n_is omega (omega, omega) (stands_low ask4.0) here
+        (λ below8 now4 here4.
+          if_below 1 4 q 75 97 ask4.0 (small.0, omega, small.1) buf.n_is omega (omega, omega) (stands_low ask2.0) here4
+            (λ below4 now2 here2.
+              if_below 1 2 q 102 128 ask2.0 (small.0, omega, small.1) buf.n_is omega (omega, omega) (stands_low copy1.0) here2
+                (λ below2 now1 here1.
+                  small_goes One copy1.0 buf some (omega (below2)) here1 (done _ copy1.1))
+                (λ least now1 here1.
+                  small_goes Two copy2.0 buf least (omega (below4)) here1 (done _ pay2.0)))
+            (λ least now2 here2.
+              small_goes Four copy4.0 buf least (omega (below8)) here2 (done _ pay4.0)))
+        (λ least now4 here4.
+          small_goes Eight copy8.0 buf least (omega (most)) here4 (done _ pay8.0))

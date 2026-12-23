@@ -1,0 +1,266 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first part of a shared routine, and the two ways out of it: r11 is a guest address, the guess for it names a
+-- row, and if the row fits, r11 is the distance of its region behind the call. Else the second part has to look.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Insts use mem as operand
+from Rattle.checker.specs.Lemmas.Access use Checked, alike_back, checked_alike, found, row_of
+from Rattle.checker.specs.Lemmas.Accesses use address_is, may_load
+from Rattle.checker.specs.Lemmas.HostJumps use jmp_runs
+from Rattle.checker.specs.Lemmas.HostNumbers use is_small
+from Rattle.checker.specs.Lemmas.HostRuns use alu_imm_runs, rorx_runs, sums
+from Rattle.checker.specs.Lemmas.RoutinesCode use Lies, gives_up, guesses, mem_at, row_test, takes
+from Rattle.checker.specs.Lemmas.RoutinesHeld use
+    Found, Held, Here, Keeps, Regs, See, block_here, ends_here, held_keeps, held_start, here_on, keeps_opened, kept_by,
+    see_on
+from Rattle.checker.specs.Lemmas.RoutinesRow use
+    Looked, On, block_low, found as stands, here, in_64, leads, may_block, may_row, only_on, row_word, same_word,
+    tests_row
+from Rattle.checker.specs.Lemmas.RoutinesSteps use Only, goes_to, mov_mem, movsxd_mem, seen, sets, takes_up
+from Rattle.checker.specs.Lemmas.Stack use pops, returns
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Routines use Around, Called, Ended, Failed, back, left, more
+from Rattle.checker.specs.Theorem use Row, World, arrived, gpr, half, rip, word
+from Rattle.checker.types use And, Near, Ret
+from Rattle.vm.specs.Spec use sext
+from Rattle.vm.types use Region, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use core_of
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Memory use allowed, can_read
+from RattleLemmas.Proofs.Memory use load_bytes-lt, load_bytes_alike
+from native.Bits use bit_and-le_right
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The guess
+
+mod _ {shared : List ℕ} {far : ℕ} (r : Around shared far) {gate : ℕ} {Goal : (ℕ → ℕ) → Cpu Real → Type 0}
+    {place : ℕ → ℕ} {mem : List Region} {cpu : Cpu Real} (w : World r.program r.map r.text place mem cpu.bytes)
+    (small : (x : ℕ) → cpu.bytes x < 256) (block_at : gpr cpu 7 ≡ r.map.block) where
+
+  -- what the guess g names may be looked at
+  guessed_row : (g : ℕ)
+      → g < 2 ^ 22
+      → Looked r.map place w.is_open mem cpu.bytes (row_of r.map cpu.bytes g)
+  guessed_row g g_in = elim (found w g 0 1 0 g_in omega omega omega omega) [
+    | inl first ↦
+        record {
+          low = omega first;
+          high = omega first;
+          what = inr (λ i i_in. ap (λ x. word cpu.bytes (x + 16 + 8 * i)) first ∙ w.never i i_in) }
+    | inr it ↦ record { low = it.low; high = omega (it.high); what = inl it } ]
+
+  pub finds_guess : {p q out : ℕ}
+      → Lies shared p guesses q out
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real) (row : ℕ)
+          → rip now ≡ here r q
+          → Only 10 cpu now
+          → (r.map.block + gpr now 10) % 2 ^ 64 ≡ row
+          → Looked r.map place w.is_open mem cpu.bytes row
+          → On r gate Goal place now)
+      → On r gate Goal place cpu
+  finds_guess {q} (p1, turns, (p2, cuts, (p3, loads, ends))) at_p later =
+      sets 10 ((gpr cpu 11 * 2 ^ 51 + gpr cpu 11 / 2 ^ 13) % 2 ^ 64) (core_of cpu).flags omega (stands r turns) at_p
+        (rorx_runs 10 11 13 (here r p1) (seen r.image r.map.readable r.map.writable cpu) (in_64 cpu 11) omega)
+        λ c1 at_1 on_1 _.
+      let g = bit_and (gpr c1 10 % 2 ^ 32) 4194303 in
+      let g_in : g < 2 ^ 22 = omega (bit_and-le_right (gpr c1 10 % 2 ^ 32) 4194303) in
+      sets 10 g (sums And false (gpr c1 10) (sext 32 4194303)) omega (stands r cuts) at_1
+        (alu_imm_runs And false 10 4194303 (here r p2) (seen r.image r.map.readable r.map.writable c1) (λ e. grind (e))
+          omega (is_small false (gpr c1 10) (in_64 c1 10)))
+        λ c2 at_2 on_2 is_g.
+      let on = only_on on_1 on_2 in
+      let h = r.map.block + 124 + 4 * g in
+      let there : (gpr c2 7 + gpr c2 10 * 4 + 124) % 2 ^ 64 ≡ h =
+          omega (on.same 7 omega (λ e. omega e), block_at, is_g, g_in, block_low r w) in
+      let same : half c2.bytes h ≡ half cpu.bytes h =
+          load_bytes_alike c2.bytes cpu.bytes 4 h h (λ o _. on.held (h + o)) in
+      sets 10 (sext 32 (half c2.bytes h % 2 ^ 32)) (core_of c2).flags omega (stands r loads) at_2
+        (movsxd_mem 10 (here r p3) h (operand (mem_at 7 10 2 124)) (seen r.image r.map.readable r.map.writable c2)
+          (address_is (gpr c2) (mem_at 7 10 2 124) omega ∙ there) (may_block r w 4 h omega (omega g_in)))
+        λ c3 at_3 on_3 is_guess.
+      later c3 (row_of r.map cpu.bytes g) (at_3 ∙ ap (here r) ends) (only_on on on_3)
+        (ap (λ x. (r.map.block + x) % 2 ^ 64)
+          (is_guess ∙ ap (λ x. sext 32 (x % 2 ^ 32)) same
+            ∙ ap (sext 32) (mod_small (half cpu.bytes h) (load_bytes-lt cpu.bytes small 4 h))))
+        (guessed_row g g_in)
+    where
+      mod_small : (x : ℕ) → x < 2 ^ 32 → x % 2 ^ 32 ≡ x
+      mod_small x less = omega less
+
+-- ## The two ways out
+
+mod _ {shared : List ℕ} {far : ℕ} {r : Around shared far} {place : ℕ → ℕ} {sp : ℕ} {s : State} {before : Cpu Real}
+    (was : Called r place sp s before) {missed gate : ℕ} {stores : Bool} {a n : ℕ} where
+
+  -- it comes to an end of the routine
+  abbrev pub Ends : Cpu Real → Type 0
+  Ends cpu = On r gate (Ended was missed stores a n) place cpu
+
+  -- what the code finds in a row, said with the regions of the first moment
+  pub good : {bytes : ℕ → ℕ} {d : ℕ} (it : Held was bytes)
+      → Checked place it.stays.world.is_open s.mem stores a n d
+      → Checked place was.stays.world.is_open r.first stores a n d
+  good {d} it c =
+      checked_alike (alike_back was.alike) (subst (λ o. Checked place o s.mem stores a n d) it.opened c)
+
+  pub found_here : {bytes : ℕ → ℕ} {d : ℕ}
+      → Held was bytes
+      → Checked place was.stays.world.is_open r.first stores a n d
+      → Found was stores a n d place bytes
+  found_here {d} it c =
+      (held_keeps was stores it, subst (λ o. Checked place o r.first stores a n d) (sym (keeps_opened was stores it)) c)
+
+  -- The last word of the stack is the return address. The regions may have moved.
+  mod _ {new : ℕ → ℕ} {cpu : Cpu Real} (k : Keeps was stores new cpu.bytes) (ends : gpr cpu 4 ≡ gpr before 4) where
+
+    may_end : allowed can_read (permissions r.image (plain r.map.readable r.map.writable)) 8 (gpr before 4) ≡ true
+    may_end = may_load r.image r.map.readable r.map.writable 8 (gpr before 4) λ o o_in.
+        (was.stays.world.stack_open (gpr before 4 + o) (omega (was.room)) (omega (was.room, was.stays.stack, o_in))).0
+
+    end_in : gpr before 4 + 8 < 2 ^ 64
+    end_in =
+        omega ((was.stays.world.stack_open (gpr before 4) (omega (was.room)) (omega (was.room, was.stays.stack))).2)
+
+    goes_back : word cpu.bytes (gpr before 4) ≡ word before.bytes (gpr before 4)
+    goes_back = load_bytes_alike cpu.bytes before.bytes 8 (gpr before 4) (gpr before 4) λ o o_in.
+        k.stack_kept (gpr before 4 + o) omega (omega (was.room, was.stays.stack, o_in))
+
+    -- ret: behind the call, with the distance of a region that has the bytes
+    pub returns_back : {p q : ℕ}
+        → Reads shared p Ret q
+        → rip cpu ≡ here r p
+        → Regs was cpu
+        → Checked new k.stays.world.is_open r.first stores a n (gpr cpu 11)
+        → On r gate (Ended was missed stores a n) new cpu
+    returns_back {q} code at_p regs c =
+        sets 4 (gpr before 4 + 8) (core_of cpu).flags omega (stands r code) at_p
+          (returns (here r q) (gpr before 4) (core_of cpu) (permissions r.image (plain r.map.readable r.map.writable))
+            ends end_in may_end (subst (λ v. v < 2 ^ 47) (sym goes_back) was.back_low))
+          λ now at_now on up.
+        let same : Regs was now = λ n n_in not_4 not_10 not_11.
+          on.same n n_in not_4 ∙ regs n n_in not_4 not_10 not_11 in
+        let it : Found was stores a n (gpr now 11) new now.bytes =
+            subst (λ b. Found was stores a n (gpr now 11) new b) (sym (fun_ext on.held))
+              (k, subst (λ d. Checked new k.stays.world.is_open r.first stores a n d)
+                (sym (on.same 11 omega (λ e. omega e))) c) in
+        arrived (back (at_now ∙ goes_back) (kept_by was stores it.0 same up) it.1)
+
+    -- pop r11; jmp missed: the code is left
+    pub leaves : {p q out : ℕ}
+        → Lies shared p gives_up q out
+        → rip cpu ≡ here r p
+        → Regs was cpu
+        → missed ≡ far + out
+        → On r gate (Ended was missed stores a n) new cpu
+    leaves {q} {out} (p1, pop, (p2, (d, jumps, to), ends_at)) at_p regs out_is =
+        takes_up 11 (gpr before 4) omega (λ e. omega e) (stands r pop) at_p
+          (pops 11 (here r p1) (gpr before 4) (core_of cpu)
+            (permissions r.image (plain r.map.readable r.map.writable)) ends end_in may_end)
+          λ c1 at_1 up.
+        goes_to (stands r jumps) at_1
+          (jmp_runs (Near d) (here r p2) (seen r.image r.map.readable r.map.writable c1) to.0
+            (subst (λ x. x < 2 ^ 47) (sym (leads r to).0) (leads r to).1))
+          λ now at_now on.
+        let same : Regs was now = λ n n_in not_4 not_10 not_11.
+          on.same n n_in ∙ up.same n n_in not_4 not_11 ∙ regs n n_in not_4 not_10 not_11 in
+        let it : Keeps was stores new now.bytes =
+            subst (λ b. Keeps was stores new b) (sym (fun_ext (λ x. on.held x ∙ up.held x))) k in
+        arrived (left (at_now ∙ (leads r to).0 ∙ omega out_is) (on.same 11 omega ∙ up.taken ∙ goes_back)
+          (kept_by was stores it same (on.same 4 omega ∙ up.ends)))
+
+  -- mov r11, [rdi + r10 + 8]; ret, if r10 names the row of a region that has the bytes
+  pub takes_out : {cpu : Cpu Real} {p q out row : ℕ}
+      → Here was cpu
+      → Lies shared p takes q out
+      → rip cpu ≡ here r p
+      → (r.map.block - 40064 ≤ row) × (row ≤ r.map.block)
+      → (r.map.block + gpr cpu 10) % 2 ^ 64 ≡ row
+      → Checked place was.stays.world.is_open r.first stores a n (word cpu.bytes (row + 8))
+      → Ends cpu
+  takes_out {cpu} {row} it (p1, loads, (p2, returns, _)) at_p row_in named c =
+      let w = it.held.stays.world in
+      sets 11 (word cpu.bytes (row + 8)) (core_of cpu).flags omega (stands r loads) at_p
+        (mov_mem 11 (here r p1) (row + 8) (operand (mem_at 7 10 0 8)) (seen r.image r.map.readable r.map.writable cpu)
+          (row_word r.map.block (gpr cpu) 8 omega (block_low r w) row_in.1 (block_here was it) named)
+          (may_row r w 8 row_in.0 row_in.1 omega))
+        λ now at_now on is.
+      let new = here_on was (inr refl) it on in
+      let ok =
+          found_here new.held (subst (λ d. Checked place was.stays.world.is_open r.first stores a n d) (sym is) c) in
+      returns_back ok.0 (ends_here was new) returns at_now (λ n n_in _ not_10 not_11. new.same n n_in not_10 not_11)
+        ok.1
+
+  -- ## The test
+
+  pub tests : {cpu : Cpu Real} {p q out row : ℕ} (it : Held was cpu.bytes)
+      → 0 < n
+      → n < 2 ^ 31
+      → a < 2 ^ 64
+      → See was cpu.bytes row
+      → gpr cpu 7 ≡ r.map.block
+      → (r.map.block + gpr cpu 10) % 2 ^ 64 ≡ row
+      → gpr cpu 11 ≡ a
+      → Lies shared p (row_test stores n) q out
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real)
+          → rip now ≡ here r q
+          → Only 11 cpu now
+          → Row r.map place was.stays.world.is_open s.mem cpu.bytes row
+          → Checked place was.stays.world.is_open r.first stores a n (word cpu.bytes (row + 8))
+          → Ends now)
+      → ((now : Cpu Real)
+          → rip now ≡ here r out
+          → Only 11 cpu now
+          → gpr now 11 ≡ (a + 2 ^ 64 - word cpu.bytes row + more n) % 2 ^ 64
+          → Ends now)
+      → Ends cpu
+  tests {cpu} {row} it some most a_in sees block_at named is_a lies at_p hit missed =
+      tests_row r stores it.stays.world it.small
+        (subst (λ o. Looked r.map place o s.mem cpu.bytes row) (sym it.opened) sees) block_at named some most a_in lies
+        at_p is_a
+        (λ now at_now on is_row c.
+          hit now at_now on (subst (λ o. Row r.map place o s.mem cpu.bytes row) it.opened is_row) (good it c))
+        missed
+
+-- ## The first part
+
+mod _ {shared : List ℕ} {far : ℕ} {r : Around shared far} {place : ℕ → ℕ} {sp : ℕ} {s : State} {cpu : Cpu Real}
+    (was : Called r place sp s cpu) {missed gate : ℕ} {stores : Bool} {n : ℕ} (some : 0 < n) (most : n < 2 ^ 31) where
+
+  pub first_part : {p p1 p2 p3 second any other : ℕ}
+      → Lies shared p guesses p1 any
+      → Lies shared p1 (row_test stores n) p2 second
+      → Lies shared p2 takes p3 other
+      → rip cpu ≡ here r p
+      → ((now : Cpu Real)
+          → rip now ≡ here r second
+          → Here was now
+          → Failed r.map (gpr cpu 11) n now
+          → Ends was {missed = missed} {gate = gate} {stores = stores} {a = gpr cpu 11} {n = n} now)
+      → Ends was {missed = missed} {gate = gate} {stores = stores} {a = gpr cpu 11} {n = n} cpu
+  first_part {any} {other} guess test take at_p later =
+      finds_guess r was.stays.world was.small was.block_at {out = any} guess at_p λ c1 row at_1 on_1 named sees.
+      let one = here_on was (inl refl) (record { same = λ _ _ _ _. refl; held = held_start was }) on_1 in
+      tests was one.held some most (in_64 cpu 11) (see_on was on_1.held sees) (block_here was one) named
+        (on_1.same 11 omega (λ e. omega e)) test at_1
+        (λ c2 at_2 on_2 is_row c.
+          let two = here_on was (inr refl) one on_2 in
+          takes_out was {out = other} two take at_2 (sees.low, sees.high)
+            (ap (λ x. (r.map.block + x) % 2 ^ 64) (on_2.same 10 omega (λ e. omega e)) ∙ named)
+            (subst (λ d. Checked place was.stays.world.is_open r.first stores (gpr cpu 11) n d)
+              (sym (same_word on_2 (row + 8))) c))
+        (λ c2 at_2 on_2 made.
+          later c2 at_2 (here_on was (inr refl) one on_2) (record {
+            row = row;
+            row_in = (sees.low, sees.high);
+            named = ap (λ x. (r.map.block + x) % 2 ^ 64) (on_2.same 10 omega (λ e. omega e)) ∙ named;
+            made =
+              made ∙ ap (λ v. (gpr cpu 11 + 2 ^ 64 - v + more n) % 2 ^ 64) (sym (same_word on_2 row)) }))

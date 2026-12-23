@@ -1,0 +1,158 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the two functions of src/door.rt promise. The engine hands over rows of numbers, the same ones that its handlers
+-- and the code itself read later. Here stands which program, which text and which tables of the statement they are. All
+-- places are addresses.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Routines use RoutinesRight
+from Rattle.checker.specs.Theorem use Is, Low, Map, One, Sound, Tables
+use Rattle.checker.specs.Theorem as theorem
+from Rattle.checker.specs.Walk use Handler, Job
+pub from Rattle.checker.types use
+    door-Block as Block, door-Check as Check, door-Enter as Enter, door-Function as Function, door-Program as Program,
+    door-Return as Return, door-Shared as Shared, door-Site as Site, door-Stop as Stop, door-System as System
+from Rattle.checker.types use checks-Routine, walk-Hint as Hint, walk-Leave as Leave
+from Rattle.vm.types use Func
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, not
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## Rows
+
+-- the name of a stop is its number
+abbrev pub stops_from : ℕ → List Stop → List Leave
+stops_from i [] = []
+stops_from i (x ∷ xs) = record { name = i; pc = x.pc; owed = x.units } ∷ stops_from (suc i) xs
+
+abbrev pub site_of : (at : ℕ) → Site → Leave
+site_of at x = record { name = at + x.place; pc = x.pc; owed = x.units }
+
+abbrev pub return_of : (at : ℕ) → Return → Leave
+return_of at x = record { name = at + x.place; pc = x.pc; owed = 0 }
+
+abbrev pub enter_of : (at owed : ℕ) → Enter → Leave
+enter_of at owed x = record { name = at + x.place; pc = x.pc; owed = owed }
+
+-- one place for each instruction, from pc on; 0 says that no function starts there
+abbrev pub functions_from : (at pc : ℕ) → List ℕ → List Leave
+functions_from at pc [] = []
+functions_from at pc (x ∷ xs) =
+    cond (eqb x 0) (functions_from at (suc pc) xs)
+      (record { name = at + x; pc = pc; owed = 0 } ∷ functions_from at (suc pc) xs)
+
+-- the place beside the first row with this key, 0 if there is none
+abbrev pub place_of : List System → (key : ℕ) → ℕ
+place_of [] key = 0
+place_of (x ∷ xs) key = cond (eqb x.key key) x.place (place_of xs key)
+
+abbrev pub key_of : System → ℕ
+key_of x = x.key
+
+abbrev pub func_of : Function → Func
+func_of x = record { key = x.key; pc = x.pc }
+
+-- ## The program, its text and its tables
+
+abbrev pub program_of : Shared → Program → theorem.Program
+program_of s p = record {
+  v3 = eqb p.version 3;
+  bytes = p.text.now;
+  text = p.text_at;
+  funcs = map func_of p.functions.now;
+  sys = map key_of s.system.now;
+  constants = p.constants.now;
+  ro = p.constants_at }
+
+abbrev pub text_of : Shared → Program → theorem.Text
+text_of s p = record { code = p.code.now; at = p.at; shared = s.code.now; far = s.far }
+
+abbrev pub tables_of : Shared → Program → Tables
+tables_of s p = record {
+  stops = stops_from 0 p.stops.now;
+  sites = map (site_of p.at) p.sites.now;
+  enters = map (enter_of p.at 0) p.enters.now ++ map (enter_of p.at 1) p.leaves.now;
+  returns = map (return_of p.at) p.returns.now;
+  functions = functions_from p.at 0 p.entries.now;
+  system = place_of s.system.now;
+  slow = s.far + s.places.slow_ix;
+  finish = s.far + s.places.fin_ix;
+  missed = s.far + s.places.slow_ra;
+  undone = s.far + s.places.finret;
+  ended = s.far + s.places.ended;
+  first = s.first_write }
+
+-- ## The job
+
+abbrev pub handler_of : System → Handler
+handler_of x = record { key = x.key; place = x.place }
+
+abbrev pub routine_of : (far : ℕ) → Check → checks-Routine
+routine_of far x = record { place = far + x.place; second = far + x.second }
+
+abbrev pub hint_of : (at : ℕ) → Block → Hint
+hint_of at x = record {
+  pc = x.pc;
+  start = at + x.start;
+  end = at + x.end;
+  rare = at + x.rare;
+  rare_end = at + x.rare_end }
+
+-- whether a function starts there
+abbrev pub front_of : List ℕ → Enter → Bool
+front_of entries x = not (eqb (get_or entries x.pc 0) 0)
+
+abbrev pub job_of : Shared → Program → Job
+job_of s p = record {
+  program = record {
+    v3 = eqb p.version 3;
+    bytes = p.text;
+    text = p.text_at;
+    funcs = map func_of p.functions.now;
+    sys = map key_of s.system.now;
+    constants = p.constants;
+    ro = p.constants_at };
+  text = record { code = p.code; at = p.at; shared = s.code; far = s.far };
+  stops = stops_from 0 p.stops.now;
+  sites = map (site_of p.at) p.sites.now;
+  enters = map (enter_of p.at 0) p.enters.now ++ map (enter_of p.at 1) p.leaves.now;
+  fronts = map (front_of p.entries.now) p.enters.now;
+  returns = map (return_of p.at) p.returns.now;
+  functions = functions_from p.at 0 p.entries.now;
+  system = map handler_of s.system.now;
+  slow = s.far + s.places.slow_ix;
+  finish = s.far + s.places.fin_ix;
+  missed = s.far + s.places.slow_ra;
+  undone = s.far + s.places.finret;
+  ended = s.far + s.places.ended;
+  first_write = s.first_write;
+  checks = record { all = map (routine_of s.far) s.checks.now; first = s.far + s.places.firstr };
+  calls = record { deeper = s.far + s.places.deepr; through = s.far + s.places.callxr };
+  hints = map (hint_of p.at) p.blocks.now;
+  free = length p.enters.now;
+  heap_end = p.heap_end }
+
+-- ## What the answer 0 means
+
+-- of `accepts_shared`: the shared routines are right, whatever program comes later
+abbrev pub SharedRight : Shared → Type 0
+SharedRight s = (p : Program) → RoutinesRight (job_of s p)
+
+-- of `accepts_program`
+pub record Accepted (s : Shared) (p : Program) : Type 0 where
+  pub sound : Sound (program_of s p) (text_of s p) (tables_of s p)
+  pub stops : One (tables_of s p).stops
+  pub sites : One (tables_of s p).sites
+  pub returns : One (tables_of s p).returns
+  pub low : (m : Map) → m.start ≡ 0 → 8192 ≤ m.top → Low (tables_of s p) m (text_of s p)
+  -- the places where the code is entered, and those behind a call
+  pub near : (x : Leave) → Is x (tables_of s p).enters ⊎ Is x (tables_of s p).returns → x.name < 2 ^ 47
+  -- the place where the program starts is an entry for its first instruction, and nothing is paid there
+  pub begins : Is (record { name = p.at + p.first; pc = p.entry; owed = 0 }) (tables_of s p).enters
+  pub version : (p.version ≡ 0) ⊎ (p.version ≡ 3)
+  -- one place for each instruction in the table that a call through a register reads
+  pub entries : length p.entries.now ≡ length p.text.now / 8

@@ -1,0 +1,232 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A new guess. The second part of a routine writes the number of the row that it found into the first index, where
+-- the next check of this page looks. Everything that holds at every place of the code still holds then.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Accesses use stores_alike
+from Rattle.checker.specs.Lemmas.Staying use Listed, same_way
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Theorem use
+    First, Idle, Map, Program, Row, Stays, Tables, Text, World, cell, half, named, word
+from Rattle.checker.types use Four
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Region, State
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use
+    load_bytes-store_bytes, load_bytes-store_bytes_apart, load_bytes_alike, store_bytes_outside
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Rows, read from other bytes
+
+mod _ {m : Map} {place : ℕ → ℕ} {is_open : ℕ → Bool} {mem : List Region} {bytes after : ℕ → ℕ}
+    (words : (a : ℕ) → m.block - 40064 ≤ a → a + 8 ≤ m.block → word after a ≡ word bytes a) where
+
+  pub same_row : {row : ℕ} → Row m place is_open mem bytes row → Row m place is_open mem after row
+  same_row {row} r = record {
+    low = r.low;
+    high = r.high;
+    even = r.even;
+    which = r.which;
+    is_there = r.is_there;
+    skip = r.skip;
+    inside = r.inside;
+    stack_row = r.stack_row;
+    start = words row r.low (omega r.high) ∙ r.start;
+    moves =
+      ap (λ v. (v + (region mem r.which).start) % 2 ^ 64) (words (row + 8) (omega r.low) (omega r.high)) ∙ r.moves;
+    loads = λ i i_in. omega (r.loads i i_in, words (row + 16 + 8 * i) (omega r.low) (omega (r.high, i_in)));
+    stores = λ i i_in. omega (r.stores i i_in, words (row + 40 + 8 * i) (omega r.low) (omega (r.high, i_in))) }
+
+  same_next : {row : ℕ}
+      → Row m place is_open mem bytes row ⊎ Idle m bytes row
+      → Row m place is_open mem after row ⊎ Idle m after row
+  same_next (inl r) = inl (same_row r)
+  same_next {row} (inr it) = inr (record {
+    low = it.low;
+    high = it.high;
+    free = it.free;
+    zero = λ i i_in. words (row + 16 + 8 * i) (omega it.low) (omega (it.high, i_in)) ∙ it.zero i i_in })
+
+  same_first : (at : ℕ)
+      → half after at ≡ half bytes at
+      → (half bytes at ≡ 0) ⊎ First m place is_open mem bytes (named m bytes at)
+      → (half after at ≡ 0) ⊎ First m place is_open mem after (named m after at)
+  same_first at same (inl none) = inl (same ∙ none)
+  same_first at same (inr both) =
+      inr (subst (λ h. First m place is_open mem after (m.block + h - 2 ^ 32)) (sym same)
+        (same_row both.0, same_next both.1))
+
+-- ## Other guesses
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} (after : ℕ → ℕ)
+    (w : World p m text place mem bytes)
+    (there : (a : ℕ) → (a < m.block + 124) ⊎ (m.block + 16777340 ≤ a) → after a ≡ bytes a)
+    (right : (g : ℕ)
+      → g < 2 ^ 22
+      → (half after (m.block + 124 + 4 * g) ≡ 0)
+        ⊎ Row m place w.is_open mem after (named m after (m.block + 124 + 4 * g))) where
+
+  same_before : (n a : ℕ) → a + n ≤ m.block + 124 → load_bytes after n a ≡ load_bytes bytes n a
+  same_before n a high = load_bytes_alike after bytes n a a λ o o_in. there (a + o) (inl (omega (high, o_in)))
+
+  same_behind : (n a : ℕ) → m.block + 16777340 ≤ a → load_bytes after n a ≡ load_bytes bytes n a
+  same_behind n a low = load_bytes_alike after bytes n a a λ o o_in. there (a + o) (inr (omega low))
+
+  pub guess_words : (a : ℕ) → m.block - 40064 ≤ a → a + 8 ≤ m.block → word after a ≡ word bytes a
+  guess_words a _ high = same_before 8 a (omega high)
+
+  fixed : (i : ℕ) → i < 40 → word after (cell m.block i) ≡ word bytes (cell m.block i)
+  fixed i i_in = same_before 8 (cell m.block i) (omega (i_in, w.above))
+
+  pub guessed : World p m text place mem after
+  guessed = record {
+    holds = λ k j k_in j_in.
+      there (place k + j) (elim (w.off_block k j k_in j_in) [
+        | inl under ↦ inl (omega under)
+        | inr over ↦ inr (omega over) ])
+      ∙ w.holds k j k_in j_in;
+    apart = w.apart;
+    off_block = w.off_block;
+    off_stack = w.off_stack;
+    aside = w.aside;
+    reads = w.reads;
+    is_open = w.is_open;
+    writes = w.writes;
+    above = w.above;
+    block_open = w.block_open;
+    own_open = w.own_open;
+    stack_open = w.stack_open;
+    code_stays = w.code_stays;
+    shared_stays = w.shared_stays;
+    ends = w.ends;
+    single = w.single;
+    stack = w.stack;
+    stack_is = w.stack_is;
+    stack_writes = w.stack_writes;
+    stack_moves = ap (λ v. (v + 2 ^ 33) % 2 ^ 64) (fixed 33 omega) ∙ w.stack_moves;
+    heap = w.heap;
+    heap_is = w.heap_is;
+    heap_writes = w.heap_writes;
+    heap_there = fixed 34 omega ∙ w.heap_there;
+    own = w.own;
+    own_is = w.own_is;
+    own_closed = w.own_closed;
+    never = λ i i_in. same_before 8 (m.block + 16 + 8 * i) (omega i_in) ∙ w.never i i_in;
+    guesses = right;
+    paged = omega (w.paged, fixed 21 omega);
+    firsts = λ g g_in.
+      same_first guess_words (m.block + 16777344 + 4 * g) (same_behind 4 (m.block + 16777344 + 4 * g) omega)
+        (w.firsts g g_in);
+    limit = omega (w.limit, fixed 22 omega);
+    deepest = omega (w.deepest, fixed 22 omega, fixed 32 omega);
+    steps = ap (λ v. v % 4096) (fixed 32 omega) ∙ w.steps;
+    grows = λ i i_in.
+      omega
+        (w.grows i i_in, fixed 22 omega, fixed 32 omega,
+          same_before 8 (m.block - 39832 + 8 * i) (omega (w.above, i_in)));
+    code_at = fixed 19 omega ∙ w.code_at;
+    text_at = fixed 20 omega ∙ w.text_at;
+    count_at = fixed 28 omega ∙ w.count_at;
+    table_at = fixed 18 omega ∙ w.table_at;
+    table_stays = w.table_stays }
+
+  pub guessed_open : guessed.is_open ≡ w.is_open
+  unfolding guessed
+  guessed_open = refl
+
+-- ## The guess g is the row that v names
+
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ}
+    (was : Stays p t m text place sp s bytes) {row : ℕ} (g v : ℕ) (g_in : g < 2 ^ 22)
+    (r : Row m place was.world.is_open s.mem bytes row) (names : m.block + v % 2 ^ 32 ≡ row + 2 ^ 32) where
+
+  abbrev new : ℕ → ℕ
+  new = store_bytes bytes 4 (m.block + 124 + 4 * g) v
+
+  there : (a : ℕ) → (a < m.block + 124) ⊎ (m.block + 16777340 ≤ a) → new a ≡ bytes a
+  there a (inl under) = store_bytes_outside bytes 4 (m.block + 124 + 4 * g) v a (inl (omega under))
+  there a (inr over) = store_bytes_outside bytes 4 (m.block + 124 + 4 * g) v a (inr (omega (over, g_in)))
+
+  written : half new (m.block + 124 + 4 * g) ≡ v % 2 ^ 32
+  written =
+      ap (λ b. half b (m.block + 124 + 4 * g))
+        (stores_alike Four bytes (m.block + 124 + 4 * g) v (v % 2 ^ 32) (omega))
+      ∙ load_bytes-store_bytes bytes 4 (m.block + 124 + 4 * g) (v % 2 ^ 32) omega
+
+  before_block : (a : ℕ) → m.block - 40064 ≤ a → a + 8 ≤ m.block → word new a ≡ word bytes a
+  before_block a _ high = load_bytes-store_bytes_apart bytes 4 (m.block + 124 + 4 * g) v 8 a (inl (omega high))
+
+  abbrev Right : ℕ → Type 0
+  Right i =
+      (half new (m.block + 124 + 4 * i) ≡ 0)
+      ⊎ Row m place was.world.is_open s.mem new (named m new (m.block + 124 + 4 * i))
+
+  right : (i : ℕ) → i < 2 ^ 22 → Right i
+  right i i_in = by-bool (eqb i g)
+      (λ so.
+        let same : g ≡ i = grind_qf (so) in
+        subst Right same
+          (inr
+            (subst (λ x. Row m place was.world.is_open s.mem new x) (omega (names, written))
+              (same_row before_block r))))
+      (λ not_so.
+        let other : i ≢ g = λ e. grind (e, not_so) in
+        let kept : half new (m.block + 124 + 4 * i) ≡ half bytes (m.block + 124 + 4 * i) =
+            load_bytes-store_bytes_apart bytes 4 (m.block + 124 + 4 * g) v 4 (m.block + 124 + 4 * i) (omega other) in
+        elim (was.world.guesses i i_in) [
+          | inl none ↦ inl (kept ∙ none)
+          | inr it ↦
+              inr (subst (λ h. Row m place was.world.is_open s.mem new (m.block + h - 2 ^ 32)) (sym kept)
+                (same_row before_block it)) ])
+
+  -- the host stack lies apart from the state block, and nobody writes the table of functions
+  on_stack : (a : ℕ) → m.top - 8192 ≤ a → a < m.top → (a < m.block + 124) ⊎ (m.block + 16777340 ≤ a)
+  on_stack a low high = elim was.world.aside [
+    | inl under ↦ inl (omega (under, high))
+    | inr over ↦ inr (omega (over, low)) ]
+
+  in_table : (a : ℕ) → m.writable a ≡ false → (a < m.block + 124) ⊎ (m.block + 16777340 ≤ a)
+  in_table a closed = by-bool (leb (m.block + 124) a && ltb a (m.block + 16777340))
+      (λ so.
+        let low : m.block + 124 ≤ a = grind_qf (so) in
+        let high : a < m.block + 16777340 = grind_qf (so) in
+        let at : m.block + 55612 - 55488 + (a - (m.block + 124)) ≡ a = omega low in
+        let is_open : m.writable a ≡ true =
+            ap (λ x. m.writable x) (sym at) ∙ was.world.own_open 6 (a - (m.block + 124)) omega (omega (low, high)) in
+        absurd (false≢true (sym closed ∙ is_open)))
+      (λ not_so. let far : (a < m.block + 124) ⊎ (m.block + 16777340 ≤ a) = grind_qf (not_so) in far)
+
+  stack_word : (a : ℕ) → sp ≤ a → a + 8 ≤ m.top → word new a ≡ word bytes a
+  stack_word a low high = load_bytes_alike new bytes 8 a a λ o o_in.
+      there (a + o) (on_stack (a + o) (omega (was.stack, was.depth, low)) (omega (high, o_in)))
+
+  table_half : (i : ℕ) → i < length p.bytes / 8 → half new (m.table + 4 * i) ≡ half bytes (m.table + 4 * i)
+  table_half i i_in = load_bytes_alike new bytes 4 (m.table + 4 * i) (m.table + 4 * i) λ o o_in.
+      let at : m.table + 4 * i + o ≡ m.table + (4 * i + o) = omega in
+      there (m.table + 4 * i + o)
+        (in_table (m.table + 4 * i + o)
+          (ap (λ a. m.writable a) at ∙ (was.world.table_stays (4 * i + o) (omega (i_in, o_in))).1))
+
+  pub noted : Stays p t m text place sp s new
+  noted = record {
+    world = guessed new was.world there right;
+    depth = was.depth;
+    deep = was.deep;
+    stack = was.stack;
+    last = stack_word (sp + 40 * length s.frames + 32) omega (omega was.stack) ∙ was.last;
+    frames = λ i i_in. (
+      same_way (sp + 40 * i) (λ a low high. stack_word a (omega low) (omega (high, i_in, was.stack)))
+        (was.frames i i_in).0,
+      (was.frames i i_in).1);
+    functions = λ i i_in. subst (λ n. Listed t text n i) (sym (table_half i i_in)) (was.functions i i_in) }
+
+  pub noted_open : noted.world.is_open ≡ was.world.is_open
+  unfolding noted
+  noted_open = guessed_open new was.world there right

@@ -1,0 +1,305 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A store of the program: the processor writes the same bytes at the place where the program's address lies. Everything
+-- that the code keeps for itself, the state block and the host stack, stays as it was.
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Guest use is_here
+from Rattle.checker.specs.Host use is_known
+from Rattle.checker.specs.Insts use mem, real
+from Rattle.checker.specs.Known use At, From, Held, Kept, Known, Leads, Opens
+from Rattle.checker.specs.Lemmas.Access use Checked, alike_join, may_write
+from Rattle.checker.specs.Lemmas.Accesses use const_of, count_of, may_store, stores_alike, stores_const_is, stores_is
+from Rattle.checker.specs.Lemmas.Guest use not_past
+from Rattle.checker.specs.Lemmas.Host use k_is, reg_is
+from Rattle.checker.specs.Lemmas.HostNumbers use sext_fits
+from Rattle.checker.specs.Lemmas.Known use found, own
+from Rattle.checker.specs.Lemmas.Memory use some_bytes
+from Rattle.checker.specs.Lemmas.MemoryAims use aimed
+from Rattle.checker.specs.Lemmas.Moves use Stored, cell_kept, pushed_kept, put_there, store_step
+from Rattle.checker.specs.Lemmas.Opens use goes_on, grows_same
+from Rattle.checker.specs.Lemmas.Runs use one
+from Rattle.checker.specs.Lemmas.Spaces use spill_in
+from Rattle.checker.specs.Lemmas.Terms use both, chosen, same_value_is
+from Rattle.checker.specs.Lemmas.Trace use one_more
+from Rattle.checker.specs.Memory use aim, cut, same_bytes, store, stored, stored_at, stores_next, went
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Sides use Holds, guest_reg, host_reg
+from Rattle.checker.specs.Terms use is_const, k, plus, same_value
+from Rattle.checker.specs.Theorem use Alike, Stays, cell, spill, word
+from Rattle.checker.specs.Walk use Job, Right, Run, Tree, Walk, tables
+from Rattle.checker.specs.Worth use Good, number
+from Rattle.checker.types use Eight, Four, GuestSide, HostSide, Inst, Mem, One, Size, Store, StoreImm, Table, Two, Value
+from Rattle.vm.specs.Spec use addr, decode, fetch, reg, sext, width
+use Rattle.vm.types as vm
+from Rattle.vm.types use Region, State
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.State use Core, address
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Memory use allowed, can_write, store_bytes
+from RattleLemmas.Processor use at, set_mem
+from RattleLemmas.Proofs.Memory use store_bytes-lt
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What `stores_next` says
+
+-- the low bytes of a value are those of what `cut` leaves of it
+cut_is : (worth : ℕ → ℕ) (size : Size) (v : Value)
+    → worth 0 ≡ 0
+    → number worth (cut size v) % 256 ^ count_of size ≡ number worth v % 256 ^ count_of size
+cut_is worth size v zero = by size (is_const v) refl
+  where
+    by : (size : Size) (b : Bool)
+        → is_const v ≡ b
+        → number worth (cut size v) % 256 ^ count_of size ≡ number worth v % 256 ^ count_of size
+    by One true is = let at = (eqb-eq-true_iff v.node 0).0 is in rw is (rw at (omega zero))
+    by Two true is = let at = (eqb-eq-true_iff v.node 0).0 is in rw is (rw at (omega zero))
+    by Four true is = let at = (eqb-eq-true_iff v.node 0).0 is in rw is (rw at (omega zero))
+    by One false is = rw is refl
+    by Two false is = rw is refl
+    by Four false is = rw is refl
+    by Eight _ is = refl
+
+low_bytes : (worth : ℕ → ℕ) (size : Size) (v w : Value)
+    → worth 0 ≡ 0
+    → same_value (cut size v) (cut size w) ≡ true
+    → number worth v % 256 ^ count_of size ≡ number worth w % 256 ^ count_of size
+low_bytes worth size v w zero is =
+    sym (cut_is worth size v zero)
+    ∙ ap (λ x. number worth x % 256 ^ count_of size) (same_value_is (cut size v) (cut size w) is)
+    ∙ cut_is worth size w zero
+
+-- the number that the instruction x writes when it is of this kind
+abbrev Writes_it : vm.Kind → vm.Insn → (regs : ℕ → ℕ) → ℕ → Type 0
+Writes_it kind x regs z = ((kind ≡ vm.StoreReg) × (regs x.src ≡ z)) ⊎ ((kind ≡ vm.StoreImm) × (sext 32 x.imm ≡ z))
+
+wraps : (size : Size) (x : ℕ) → x % 2 ^ 64 % 256 ^ count_of size ≡ x % 256 ^ count_of size
+wraps One x = omega
+wraps Two x = omega
+wraps Four x = omega
+wraps Eight x = omega
+
+written_by : (worth regs : ℕ → ℕ) (size : Size) (v : Value) (kind : vm.Kind) (x : vm.Insn) (g : GuestSide)
+    → worth 0 ≡ 0
+    → regs x.src ≡ number worth (guest_reg g x.src)
+    → same_bytes size v (stored kind x g) ≡ true
+    → (z : ℕ) × Writes_it kind x regs z × (number worth v % 256 ^ count_of size ≡ z % 256 ^ count_of size)
+written_by worth regs size v vm.StoreReg x g zero src_is is =
+    (regs x.src, inl (refl, refl),
+      low_bytes worth size v (guest_reg g x.src) zero is ∙ ap (λ n. n % 256 ^ count_of size) (sym src_is))
+written_by worth regs size v vm.StoreImm x g zero src_is is =
+    let alone : worth 0 + sext 32 x.imm ≡ sext 32 x.imm = omega zero in
+    (sext 32 x.imm, inr (refl, refl),
+      low_bytes worth size v (k (sext 32 x.imm)) zero is
+      ∙ ap (λ n. n % 2 ^ 64 % 256 ^ count_of size) alone
+      ∙ wraps size (sext 32 x.imm))
+written_by worth regs size v _ x g zero src_is is = absurd (grind is)
+
+record Puts (v3 : Bool) (prog : List ℕ) (g : GuestSide) (a : Value) (size : Size) (v : Value) : Type 0 where
+  pub here : ltb (8 * g.pc) (length prog) ≡ true
+  pub dst_in : (fetch prog g.pc).dst < 11
+  pub src_in : (fetch prog g.pc).src < 11
+  pub wide : width (fetch prog g.pc).opc ≡ count_of size
+  pub at_is : plus (guest_reg g (fetch prog g.pc).dst) (sext 16 (fetch prog g.pc).off) ≡ a
+  pub same : same_bytes size v (stored (decode v3 (fetch prog g.pc).opc) (fetch prog g.pc) g) ≡ true
+
+puts_there : (v3 : Bool) (prog : List ℕ) (g : GuestSide) (a : Value) (size : Size) (v : Value)
+    → stores_next v3 prog g a size v ≡ true
+    → Puts v3 prog g a size v
+puts_there v3 prog g a size v is =
+    let x = fetch prog g.pc in
+    let one = both (is_here prog g) _ is in
+    let two = both (leb x.dst 10 && leb x.src 10) _ one.1 in
+    let three = both (eqb (width x.opc) (count_of size)) _ two.1 in
+    let four = both (same_value (plus (guest_reg g x.dst) (sext 16 x.off)) a) _ three.1 in
+    let regs = both (leb x.dst 10) (leb x.src 10) two.0 in
+    record {
+      here = (both (ltb (8 * g.pc) (length prog)) (ltb g.ran (2 ^ 32)) one.0).0;
+      dst_in = omega ((leb-eq-true_iff x.dst 10).0 regs.0);
+      src_in = omega ((leb-eq-true_iff x.src 10).0 regs.1);
+      wide = (eqb-eq-true_iff (width x.opc) (count_of size)).0 three.0;
+      at_is = same_value_is (plus (guest_reg g x.dst) (sext 16 x.off)) a four.0;
+      same = four.1 }
+
+-- ## The step
+
+-- One step of i writes the low bytes of `y c` at the operand m.
+abbrev pub Stores : (i : Inst) → Size → Mem → (y : Core → ℕ) → Type 0
+Stores i size m y =
+    (next : ℕ) (c : Core)
+    → allowed can_write c.perm (count_of size) (address c.gpr (mem m)) ≡ true
+    → exec (real i) next c
+      ≡ some (at next (set_mem c (store_bytes c.mem (count_of size) (address c.gpr (mem m)) (y c))))
+
+-- What is known of memory, if a store of the program left the words of the code alone.
+stored_held : {job : Job} {r : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide} {worth : ℕ → ℕ} {sp : ℕ} {s : State}
+    {bytes : ℕ → ℕ} (mem : List Region) (after : ℕ → ℕ) (held : Held job r place t h worth sp s bytes)
+    (stays : Stays (program_in job) (tables job) r.map (text_in job) place sp (put_there s mem) after)
+    → stays.world.is_open ≡ held.stays.world.is_open
+    → Alike s.mem mem
+    → ((b : ℕ) → after b < 256)
+    → ((i : ℕ) → i < 63 → word after (cell r.map.block i) ≡ word bytes (cell r.map.block i))
+    → ((i : ℕ) → i < h.pushes → word after (sp - 8 * suc i) ≡ word bytes (sp - 8 * suc i))
+    → Held job r place t h worth sp (put_there s mem) after
+stored_held {r} {place} {t} {h} {worth} mem after held stays open_is alike small cells pushes = record {
+  stays = stays;
+  small = small;
+  alike = alike_join held.alike alike;
+  good = subst (λ f. Good (Checked place f r.start.mem) h.fresh t.nodes worth) (sym open_is) held.good;
+  frame = held.frame;
+  offset = held.offset ∙ sym (cells 33 omega);
+  heap = held.heap ∙ sym (cells 34 omega);
+  slots = λ i i_in some_node. cells (spill i) (spill_in i i_in).1 ∙ held.slots i i_in some_node;
+  pushed = λ i i_in. pushes i i_in ∙ held.pushed i i_in }
+
+mod _ {job : Job} {tree : Tree} {p q : ℕ} {i : Inst} (size : Size) (m : Mem) (y : Core → ℕ) (t : Table) (h : HostSide)
+    (g : GuestSide) (a v : Value) (reads : Reads (text_in job).code p i q) (does : Stores i size m y)
+    (small : m.disp < 2 ^ 32) (few : h.pushes ≤ 4) (aims : aim t h m (count_of size) true ≡ some a)
+    (next : stores_next (program_in job).v3 (program_in job).bytes g a size v ≡ true)
+    (then : From job tree ((text_in job).at + q) t h (went g)) where
+
+  store_on : (run : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+      → Known job run tree ((text_in job).at + p) t h g place worth early units sp s core cpu
+      → ((c : Core) → ((r : ℕ) → c.gpr r ≡ core.gpr r) → y c ≡ number worth v)
+      → Right job run place cpu
+  store_on run {place} {worth} {early} {units} {sp} {s} {core} {cpu} known y_is =
+      let prog = (program_in job) in
+      let n = count_of size in
+      let some_n = some_bytes size in
+      let x = fetch prog.bytes g.pc in
+      let there = address core.gpr (mem m) in
+      let rights = permissions run.image (plain run.map.readable run.map.writable) in
+      let was = known.held.stays in
+      let tests = puts_there prog.v3 prog.bytes g a size v next in
+      let to = aimed known.held n true some_n known.holds known.host_in m small a aims in
+      let opens : (o : ℕ) → o < n → run.map.writable (there + o) ≡ true =
+          λ o o_in.
+          ap (λ b. run.map.writable (b + o)) to.there_is
+          ∙ may_write was.world to.checked to.o n to.inside some_n refl o o_in in
+      let w = written_by worth (reg s) size v (decode prog.v3 x.opc) x g known.held.good.zero_is
+          (known.follows.regs x.src tests.src_in) tests.same in
+      let x_is : fetch prog.bytes s.pc ≡ x = ap (fetch prog.bytes) known.follows.place in
+      let kind : Stored prog s w.0 =
+          subst (λ (j : vm.Insn). Writes_it (decode prog.v3 j.opc) j (reg s) w.0) (sym x_is) w.1 in
+      let at_is : addr (reg s x.dst) x.off ≡ to.first + to.o =
+          omega (known.follows.regs x.dst tests.dst_in, ap (number worth) tests.at_is, to.a_is) in
+      let done =
+          store_step s w.0 to.o n was refl to.checked to.inside some_n kind
+            (ap (λ (j : vm.Insn). width j.opc) x_is ∙ tests.wide)
+            (ap (λ (j : vm.Insn). addr (reg s j.dst) j.off) x_is ∙ at_is)
+            (not_past prog.bytes g s known.follows.place tests.here) in
+      one run.map.readable run.map.writable (found run own reads) known.shown
+        (does (run.map.start + ((text_in job).at + q)) (record core { perm = rights })
+          (may_store run.image run.map.readable run.map.writable n there opens))
+        λ after shown.
+          let at = (to.dist + (to.first + to.o)) % 2 ^ 64 in
+          let bytes = store_bytes cpu.bytes n at w.0 in
+          let z = y (record core { perm = rights }) in
+          let same_number : store_bytes cpu.bytes n there z ≡ store_bytes cpu.bytes n there w.0 =
+              stores_alike size cpu.bytes there z w.0
+                (ap (λ b. b % 256 ^ n) (y_is (record core { perm = rights }) (λ _. refl)) ∙ w.2) in
+          let now_bytes : bytes ≡ after.bytes =
+              ap (λ b. store_bytes cpu.bytes n b w.0) (sym to.there_is) ∙ sym same_number
+              ∙ ap (λ b. store_bytes b n there z) (fun_ext known.shown.bytes) ∙ sym (fun_ext shown.bytes) in
+          let u = put_there s done.0 in
+          let held : Held job run place t h worth sp u bytes =
+              stored_held done.0 bytes known.held done.2 done.3 done.4
+                (store_bytes-lt cpu.bytes n at w.0 known.held.small)
+                (cell_kept was.world to.checked to.o n w.0 to.inside some_n)
+                λ j j_in.
+                  pushed_kept was.world to.checked to.o n w.0 to.inside some_n (sp - 8 * suc j)
+                    (omega (was.stack, was.depth, j_in, few, run.low.stack)) (omega (was.stack, j_in, few)) in
+          then.goes run (record {
+            shown = shown;
+            held = subst (λ b. Held job run place t h worth sp u b) now_bytes held;
+            host_in = known.host_in;
+            guest_in = record { eleven = known.guest_in.eleven; regs_in = known.guest_in.regs_in };
+            holds = known.holds;
+            follows = record {
+              all = known.follows.all;
+              regs = known.follows.regs;
+              place = ap suc known.follows.place;
+              used = omega known.follows.used };
+            stack_is = known.stack_is;
+            block_is = known.block_is;
+            reached = one_more known.reached (record {
+              runs = λ big room. done.1 big ((leb-eq-false_iff big s.used).1 room);
+              counts = refl });
+            meter = known.meter;
+            bound = known.bound;
+            tested = known.tested;
+            later = known.later })
+
+const_fits : (size : Size) (c : ℕ) → c < 2 ^ 32 → const_of size c < 2 ^ 64
+const_fits One c small = omega small
+const_fits Two c small = omega small
+const_fits Four c small = omega small
+const_fits Eight c small = sext_fits c small
+
+-- what `store` tests, and the state behind it
+stored_is : (job : Job) (size : Size) (v : Value) (w new : Walk) (o : Option Value)
+    → stored_at job size v w o ≡ some new
+    → (a : Value) × (o ≡ some a) × (w.h.pushes ≤ 4)
+      × (stores_next (program_in job).v3 (program_in job).bytes w.g a size v ≡ true) × (record w { g = went w.g } ≡ new)
+stored_is job size v w new none is = absurd (grind is)
+stored_is job size v w new (some a) is =
+    let test = stores_next (program_in job).v3 (program_in job).bytes w.g a size v in
+    let it = chosen (leb w.h.pushes 4 && test) (record w { g = went w.g }) new is in
+    let tests = both (leb w.h.pushes 4) test it.0 in
+    (a, refl, (leb-eq-true_iff w.h.pushes 4).0 tests.0, tests.1, it.1)
+
+-- A store of the program, by an instruction that writes the low bytes of `y c`. This is what v stands for.
+store_leads : {job : Job} {tree : Tree} (p q : ℕ) (i : Inst) (size : Size) (m : Mem) (y : Core → ℕ) (v : Value)
+    (old new : Walk)
+    → Reads (text_in job).code p i q
+    → Stores i size m y
+    → m.disp < 2 ^ 32
+    → ((units : ℕ) (worth : ℕ → ℕ) (core c : Core)
+        → worth 0 ≡ 0
+        → Holds units old.h worth core.gpr core.flags
+        → ((r : ℕ) → c.gpr r ≡ core.gpr r)
+        → y c ≡ number worth v)
+    → store job size m v old ≡ some new
+    → Leads job tree p old q new
+store_leads {job} {tree} p q i size m y v old new reads does small y_is is kept =
+    let it = stored_is job size v old new (aim old.table old.h m (count_of size) true) is in
+    subst (λ w. Kept w × Opens job tree old w (At job tree q w) (At job tree p old)) it.4
+      (record {
+          worth = kept.worth;
+          good = kept.good;
+          host_in = kept.host_in;
+          guest_in = record { eleven = kept.guest_in.eleven; regs_in = kept.guest_in.regs_in };
+          tenth = kept.tenth },
+        goes_on old (record old { g = went old.g }) (grows_same old.table old.table refl) refl λ then. record {
+          goes = λ run {place} {worth} {early} {units} {sp} {s} {core} known.
+            store_on size m y old.table old.h old.g it.0 v reads does small it.2 it.1 it.3 then run known λ c same.
+              y_is units worth core c known.held.good.zero_is known.holds same })
+
+pub store_reg_leads : {job : Job} {tree : Tree} (p q : ℕ) (size : Size) (m : Mem) (r : ℕ) (old new : Walk)
+    → Reads (text_in job).code p (Store size m r) q
+    → is_known r ≡ true
+    → store job size m (host_reg old.h r) old ≡ some new
+    → Leads job tree p old q new
+store_reg_leads p q size m r old new reads known_r =
+    store_leads p q (Store size m r) size m (λ c. c.gpr r) (host_reg old.h r) old new reads
+      (λ next c may. stores_is size r next (mem m) c may) reads.fits
+      λ units worth core c zero holds same. same r ∙ reg_is holds r known_r
+
+pub store_const_leads : {job : Job} {tree : Tree} (p q : ℕ) (size : Size) (m : Mem) (c : ℕ) (old new : Walk)
+    → Reads (text_in job).code p (StoreImm size m c) q
+    → store job size m (k (const_of size c)) old ≡ some new
+    → Leads job tree p old q new
+store_const_leads p q size m c old new reads =
+    store_leads p q (StoreImm size m c) size m (λ _. const_of size c) (k (const_of size c)) old new reads
+      (λ next core may. stores_const_is size c next (mem m) core reads.fits.1 may) reads.fits.0
+      λ units worth core _ zero _ _. sym (k_is worth (const_of size c) zero (const_fits size c reads.fits.1))

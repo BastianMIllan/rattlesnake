@@ -1,0 +1,247 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `aim` promises. The bytes at the address that it gives lie in one region of the program, and the operand of the
+-- machine code leads to them: through the frame, the start of the heap, or a distance that was checked before.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Host use is_known
+from Rattle.checker.specs.Insts use mem
+from Rattle.checker.specs.Known use Held
+from Rattle.checker.specs.Lemmas.Access use Checked, also_loads, checked_alike
+from Rattle.checker.specs.Lemmas.Accesses use address_is
+from Rattle.checker.specs.Lemmas.Host use reg_in, reg_is
+from Rattle.checker.specs.Lemmas.Spaces use frame_there, heap_at, heap_moves, heap_there, tenth_low
+from Rattle.checker.specs.Lemmas.Terms use both, chosen, is_op_is, passed
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Memory use aim, covers, direct, guarded, in_frame, in_heap
+from Rattle.checker.specs.Numbers use calc, is_plain
+from Rattle.checker.specs.Promises use In
+from Rattle.checker.specs.Sides use Holds, HostIn, host_reg
+from Rattle.checker.specs.Terms use free, is_op, k, less, node, plus
+from Rattle.checker.specs.Theorem use Alike, Map, Program, Text, World, cell, word
+from Rattle.checker.specs.Walk use Job, Run
+from Rattle.checker.specs.Worth use Good, number
+from Rattle.checker.types use At, Delta, HostSide, Mem, Table, Value
+from Rattle.vm.specs.Spec use reg, sext
+from Rattle.vm.types use Region, State
+use Rattle.x64.specs.Flags as F
+from Rattle.x64.specs.State use address
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or-eq_default, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `size` bytes from the guest address a on lie in one region, and `there` is where the processor finds them.
+pub record Aimed (place : ℕ → ℕ) (is_open : ℕ → Bool) (mem : List Region) (stores : Bool) (size a there : ℕ) : Type 0
+  where
+  pub first : ℕ
+  pub n : ℕ
+  pub dist : ℕ
+  pub o : ℕ
+  pub checked : Checked place is_open mem stores first n dist
+  pub inside : o + size ≤ n
+  pub a_is : a ≡ first + o
+  pub there_is : there ≡ (dist + (first + o)) % 2 ^ 64
+
+-- ## Choices
+
+then_is : {A : Type 0} (c : Bool) (x y z : A) → c ≡ true → cond c x y ≡ z → x ≡ z
+then_is true x y z _ is = is
+then_is false x y z never _ = absurd (false≢true never)
+
+else_is : {A : Type 0} (c : Bool) (x y z : A) → c ≡ false → cond c x y ≡ z → y ≡ z
+else_is true x y z never _ = absurd (false≢true (sym never))
+else_is false x y z _ is = is
+
+-- where stores may go, loads may too
+either_way : {place : ℕ → ℕ} {is_open : ℕ → Bool} {mem : List Region} {a n dist : ℕ} (allows stores : Bool)
+    → (not stores || allows) ≡ true
+    → Checked place is_open mem allows a n dist
+    → Checked place is_open mem stores a n dist
+either_way {place} {is_open} {mem} {a} {n} {dist} allows true so c =
+    subst (λ b. Checked place is_open mem b a n dist) so c
+either_way allows false _ c = also_loads c
+
+-- for a region in which stores are allowed
+stores_or_not : (stores : Bool) → (not stores || true) ≡ true
+stores_or_not true = refl
+stores_or_not false = refl
+
+-- ## A distance that was checked
+
+only_nodes : (t : Table) (i : ℕ) → (node t i).op ≡ Delta → i < length t.nodes
+only_nodes t i is = by-bool (ltb i (length t.nodes)) (λ less. (ltb-eq-true_iff i (length t.nodes)).0 less) λ more.
+    let none : node t i ≡ free = get_or-eq_default t.nodes free ((ltb-eq-false_iff i (length t.nodes)).0 more) in
+    absurd (grind (sym (ap (λ x. x.op) none) ∙ is))
+
+-- a is o bytes behind the start of the span
+behind_start : (w a f o n size : ℕ)
+    → o ≡ (a + 2 ^ 64 - f % 2 ^ 64) % 2 ^ 64
+    → o + size ≤ n
+    → 0 < size
+    → (w + f) % 2 ^ 64 + n ≤ 2 ^ 64
+    → (w + a) % 2 ^ 64 ≡ (w + f) % 2 ^ 64 + o
+behind_start w a f o n size o_is inside any fits = omega
+
+pub covered : {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {old mem : List Region} {bytes : ℕ → ℕ}
+    {worth : ℕ → ℕ} (w : World p m text place mem bytes) (t : Table) (fresh by : ℕ) (a : Value) (size : ℕ)
+    (stores : Bool)
+    → Alike old mem
+    → Good (Checked place w.is_open old) fresh t.nodes worth
+    → 0 < size
+    → covers t fresh by a size stores ≡ true
+    → Aimed place w.is_open mem stores size (number worth a) ((worth by + number worth a) % 2 ^ 64)
+covered {place} {mem} {worth} w t fresh by a size stores alike good any is =
+    let f = node t by in
+    let o = (less a f.a.plus).plus in
+    let right = not stores || eqb f.b.node 1 in
+    let one = both (leb fresh by) _ is in
+    let two = both (is_op f.op Delta) _ one.1 in
+    let three = both (eqb a.node f.a.node) _ two.1 in
+    let four = both (leb (o + size) f.b.plus) right three.1 in
+    let is_delta : f.op ≡ Delta = is_op_is f.op Delta two.0 in
+    let c : Checked place w.is_open mem (eqb f.b.node 1) (number worth f.a) f.b.plus (worth by) =
+        checked_alike alike
+          (good.spans by ((leb-eq-true_iff fresh by).0 one.0) (only_nodes t by is_delta) is_delta) in
+    let inside : o + size ≤ f.b.plus = (leb-eq-true_iff (o + size) f.b.plus).0 four.0 in
+    let same : a.node ≡ f.a.node = (eqb-eq-true_iff a.node f.a.node).0 three.0 in
+    let a_is : number worth a ≡ number worth f.a + o =
+        ap (λ n. (worth n + a.plus) % 2 ^ 64) same
+        ∙ behind_start (worth f.a.node) a.plus f.a.plus o f.b.plus size refl inside any
+            (omega (c.low, c.high, w.ends c.which c.is_there)) in
+    record {
+      first = number worth f.a;
+      n = f.b.plus;
+      dist = worth by;
+      o = o;
+      checked = either_way (eqb f.b.node 1) stores four.1 c;
+      inside = inside;
+      a_is = a_is;
+      there_is = ap (λ x. (worth by + x) % 2 ^ 64) a_is }
+
+-- ## The operand
+
+mod _ {job : Job} {r : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide} {worth : ℕ → ℕ} {sp : ℕ} {s : State}
+    {bytes : ℕ → ℕ} (held : Held job r place t h worth sp s bytes) (size : ℕ) (stores : Bool) (any : 0 < size) where
+
+  abbrev Leads_to : (a : Value) → (there : ℕ) → Type 0
+  Leads_to a there = Aimed place held.stays.world.is_open s.mem stores size (number worth a) there
+
+  -- r10 minus something
+  framed : (c : ℕ) (a : Value)
+      → c < 2 ^ 64
+      → in_frame c size ≡ some a
+      → Leads_to a ((worth 3 + c) % 2 ^ 64)
+  framed c a small is =
+      let test = leb (2 ^ 64 - 4096) c && leb (c + size) (2 ^ 64) in
+      let it = chosen test (record { node = 1; plus = c }) a is in
+      let tests = both (leb (2 ^ 64 - 4096) c) (leb (c + size) (2 ^ 64)) it.0 in
+      let low : 2 ^ 64 - 4096 ≤ c = (leb-eq-true_iff (2 ^ 64 - 4096) c).0 tests.0 in
+      let high : c + size ≤ 2 ^ 64 = (leb-eq-true_iff (c + size) (2 ^ 64)).0 tests.1 in
+      let ends = tenth_low held.stays in
+      subst (λ v. Leads_to v ((worth 3 + c) % 2 ^ 64)) it.1 (record {
+        first = reg s 10 - 4096;
+        n = 4096;
+        dist = word bytes (cell r.map.block 33);
+        o = c - (2 ^ 64 - 4096);
+        checked = either_way true stores (stores_or_not stores) (frame_there held.stays);
+        inside = omega (low, high);
+        a_is = omega (held.frame, low, small, ends);
+        there_is = omega (held.good.frame_is, held.frame, held.offset, low, small, ends) })
+
+  heaped : (c : ℕ) (a : Value) → in_heap c size ≡ some a → Leads_to a ((worth 4 + c) % 2 ^ 64)
+  heaped c a is =
+      let it = chosen (leb (c + size) 32768) (k (3 * 2 ^ 32 + c)) a is in
+      let high : c + size ≤ 32768 = (leb-eq-true_iff (c + size) 32768).0 it.0 in
+      let at = heap_at held.stays.world c (omega (high, any)) in
+      subst (λ v. Leads_to v ((worth 4 + c) % 2 ^ 64)) it.1 (record {
+        first = 3 * 2 ^ 32;
+        n = 32768;
+        dist = heap_moves r.map bytes;
+        o = c;
+        checked = either_way true stores (stores_or_not stores) (heap_there held.stays.world);
+        inside = high;
+        a_is = omega (held.good.zero_is, high);
+        there_is = omega (held.heap, at) })
+
+  -- a distance plus an address
+  ranged : (by : ℕ) (a v : Value)
+      → guarded t h by v size stores ≡ some a
+      → Leads_to a ((worth by + number worth v) % 2 ^ 64)
+  ranged by a v is =
+      let it = chosen (covers t h.fresh by v size stores) v a is in
+      subst (λ x. Leads_to x ((worth by + number worth v) % 2 ^ 64)) it.1
+        (covered held.stays.world t h.fresh by v size stores held.alike held.good any it.0)
+
+  -- a node that is a distance plus an address
+  joined : (b a : Value)
+      → In b t
+      → (node t b.node).op ≡ At
+      → guarded t h (node t b.node).a.node (plus (plus (node t b.node).b b.plus) (node t b.node).a.plus) size stores
+        ≡ some a
+      → Leads_to a (number worth b)
+  joined b a b_in op_is is =
+      let x = node t b.node in
+      let sum : worth b.node ≡ (number worth x.a + number worth x.b) % 2 ^ 64 =
+          (held.good.each b.node b_in).1.1 (ap is_plain op_is)
+          ∙ ap (λ op. calc op (number worth x.a) (number worth x.b)) op_is in
+      let moved : (worth x.a.node + number worth (plus (plus x.b b.plus) x.a.plus)) % 2 ^ 64 ≡ number worth b =
+          omega (sum) in
+      subst (Leads_to a) moved (ranged x.a.node a (plus (plus x.b b.plus) x.a.plus) is)
+
+  directed : (b a : Value) → b.plus < 2 ^ 64 → In b t → direct t h b size stores ≡ some a → Leads_to a (number worth b)
+  directed b a small b_in is =
+      let x = node t b.node in
+      let last = guarded t h x.a.node (plus (plus x.b b.plus) x.a.plus) size stores in
+      let third = cond (is_op x.op At) last none in
+      let second = cond (eqb b.node 4) (in_heap b.plus size) third in
+      by-bool (eqb b.node 3)
+        (λ taken. subst (λ n. Leads_to a ((worth n + b.plus) % 2 ^ 64)) (sym ((eqb-eq-true_iff b.node 3).0 taken))
+          (framed b.plus a small (then_is (eqb b.node 3) (in_frame b.plus size) second (some a) taken is)))
+        λ other.
+          let rest = else_is (eqb b.node 3) (in_frame b.plus size) second (some a) other is in
+          by-bool (eqb b.node 4)
+            (λ taken. subst (λ n. Leads_to a ((worth n + b.plus) % 2 ^ 64)) (sym ((eqb-eq-true_iff b.node 4).0 taken))
+              (heaped b.plus a (then_is (eqb b.node 4) (in_heap b.plus size) third (some a) taken rest)))
+            λ more.
+              let behind = else_is (eqb b.node 4) (in_heap b.plus size) third (some a) more rest in
+              let it = passed (is_op x.op At) last a behind in
+              joined b a b_in (is_op_is x.op At it.0) it.1
+
+  -- The operand of an instruction leads to the bytes at the address that `aim` gives.
+  pub aimed : {units : ℕ} {gpr : ℕ → ℕ} {f : F.Flags}
+      → Holds units h worth gpr f
+      → HostIn t h
+      → (m : Mem)
+      → m.disp < 2 ^ 32
+      → (a : Value)
+      → aim t h m size stores ≡ some a
+      → Leads_to a (address gpr (mem m))
+  aimed {gpr} holds ins m small a is =
+      let b = plus (host_reg h m.base) (sext 32 m.disp) in
+      let far = guarded t h (host_reg h m.base).node (plus (host_reg h m.index) b.plus) size stores in
+      let straight = direct t h b size stores in
+      let indexed = is_known m.index && eqb m.scale 0 in
+      let one = passed (is_known m.base) (cond (eqb m.index 16) straight (cond indexed far none)) a is in
+      let base_is = reg_is holds m.base one.0 in
+      let at = address_is gpr m small in
+      by-bool (eqb m.index 16)
+        (λ none_there.
+          let there : address gpr (mem m) ≡ number worth b =
+              at ∙ (rw none_there (omega (base_is))) in
+          subst (Leads_to a) (sym there)
+            (directed b a (omega) (reg_in ins m.base one.0)
+              (then_is (eqb m.index 16) straight (cond indexed far none) (some a) none_there one.1)))
+        λ there_is_one.
+          let two = passed indexed far a
+              (else_is (eqb m.index 16) straight (cond indexed far none) (some a) there_is_one one.1) in
+          let tests = both (is_known m.index) (eqb m.scale 0) two.0 in
+          let index_is = reg_is holds m.index tests.0 in
+          let once : m.scale ≡ 0 = (eqb-eq-true_iff m.scale 0).0 tests.1 in
+          let there : address gpr (mem m)
+              ≡ (worth (host_reg h m.base).node + number worth (plus (host_reg h m.index) b.plus)) % 2 ^ 64 =
+              at ∙ (rw there_is_one (rw once (omega (base_is, index_is)))) in
+          subst (Leads_to a) (sym there) (ranged (host_reg h m.base).node a (plus (host_reg h m.index) b.plus) two.1)

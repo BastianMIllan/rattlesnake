@@ -1,0 +1,421 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Conditional jumps. `compared` says what each condition means after `cmp a, b`, as a comparison of the numbers a and
+-- b, and `tested` what it means after `test a, b`. `code_right` says that it is the comparison of the specification,
+-- `opposite_is` that the opposite condition jumps in the other case, `meter_says` and `zero_says` what the jumps to the
+-- cold routines decide. `jcc_runs` and `jmp_runs` run a jump to its target.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Claims use CodeRight, Jumps, code
+from Rattle.checker.specs.Insts use jump, real, word_of
+from Rattle.checker.specs.Lemmas.HostNumbers use signed_byte_is, signed_is
+from Rattle.checker.specs.Lemmas.HostRuns use and_low
+from Rattle.checker.specs.Lemmas.Terms use same_value_is
+from Rattle.checker.specs.Sides use Holds, Nonzero, Tells
+from Rattle.checker.specs.Terms use k, same_value
+from Rattle.checker.specs.Worth use number
+from Rattle.checker.types use
+    Branch, Compared, Flags, GuestSide, HostSide, Jcc, Jmp, Jump, Metered, Near, NotZero, Short, Tested, Value
+from Rattle.vm.specs.Spec use low32, sext, taken
+from Rattle.vm.types use Cmp, Ja, Jeq, Jge, Jgt, Jle, Jlt, Jne, Jset, Jsge, Jsgt, Jsle, Jslt
+from Rattle.x64.specs.Exec use exec, goto
+use Rattle.x64.specs.Flags as F
+from Rattle.x64.specs.Operand use distance
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags, holds
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_flags_is, flags_number
+from Rattle.x64_theory.specs.Lemmas.Conds use answer, holds_is
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Processor use at
+from RattleLemmas.Widths use Width, bits, sign_place, w64
+from RattleLemmas.Words use displace, low_part, sign_bit, wrapping_sub
+from native.Bits use bit_and-mod-two-pow, bit_and_self
+from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true
+from std.List use List
+from std.Logic use ◌≢◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## After a compare
+
+-- The order of these numbers is the order of the words with their signs.
+abbrev pub turned : Width → ℕ → ℕ
+turned w a = (a + 2 ^ sign_place w) % 2 ^ bits w
+
+-- what the condition is after `cmp a, b` on words of width w
+abbrev pub says : X.Cond → Width → ℕ → ℕ → Option Bool
+says X.Cond.E w a b = some (eqb a b)
+says X.Cond.Ne w a b = some (not (eqb a b))
+says X.Cond.B w a b = some (ltb a b)
+says X.Cond.Ae w a b = some (not (ltb a b))
+says X.Cond.Be w a b = some (leb a b)
+says X.Cond.A w a b = some (not (leb a b))
+says X.Cond.L w a b = some (ltb (turned w a) (turned w b))
+says X.Cond.Ge w a b = some (not (ltb (turned w a) (turned w b)))
+says X.Cond.Le w a b = some (leb (turned w a) (turned w b))
+says X.Cond.G w a b = some (not (leb (turned w a) (turned w b)))
+says X.Cond.S w a b = some (sign_bit w (wrapping_sub w a b))
+says X.Cond.Ns w a b = some (not (sign_bit w (wrapping_sub w a b)))
+says X.Cond.O w a b = answer X.Cond.O (flags_number X.AluOp.Cmp 0 w a b)
+says X.Cond.No w a b = answer X.Cond.No (flags_number X.AluOp.Cmp 0 w a b)
+says X.Cond.P w a b = answer X.Cond.P (flags_number X.AluOp.Cmp 0 w a b)
+says X.Cond.Np w a b = answer X.Cond.Np (flags_number X.AluOp.Cmp 0 w a b)
+
+answered : (c : X.Cond) (wide : Bool) (a b : ℕ)
+    → a < 2 ^ bits (word_of wide)
+    → b < 2 ^ bits (word_of wide)
+    → answer c (flags_number X.AluOp.Cmp 0 (word_of wide) a b) ≡ says c (word_of wide) a b
+answered X.Cond.E true a b a_fits b_fits = grind_qf
+answered X.Cond.E false a b a_fits b_fits = grind_qf
+answered X.Cond.Ne true a b a_fits b_fits = grind_qf
+answered X.Cond.Ne false a b a_fits b_fits = grind_qf
+answered X.Cond.B wide a b a_fits b_fits = refl
+answered X.Cond.Ae wide a b a_fits b_fits = refl
+answered X.Cond.Be true a b a_fits b_fits = grind_qf
+answered X.Cond.Be false a b a_fits b_fits = grind_qf
+answered X.Cond.A true a b a_fits b_fits = grind_qf
+answered X.Cond.A false a b a_fits b_fits = grind_qf
+answered X.Cond.L true a b a_fits b_fits = grind_qf
+answered X.Cond.L false a b a_fits b_fits = grind_qf
+answered X.Cond.Ge true a b a_fits b_fits = grind_qf
+answered X.Cond.Ge false a b a_fits b_fits = grind_qf
+answered X.Cond.Le true a b a_fits b_fits = grind_qf
+answered X.Cond.Le false a b a_fits b_fits = grind_qf
+answered X.Cond.G true a b a_fits b_fits = grind_qf
+answered X.Cond.G false a b a_fits b_fits = grind_qf
+answered X.Cond.S wide a b a_fits b_fits = refl
+answered X.Cond.Ns wide a b a_fits b_fits = refl
+answered X.Cond.O wide a b a_fits b_fits = refl
+answered X.Cond.No wide a b a_fits b_fits = refl
+answered X.Cond.P wide a b a_fits b_fits = refl
+answered X.Cond.Np wide a b a_fits b_fits = refl
+
+pub compared : (c : X.Cond) (wide : Bool) (a b : ℕ)
+    → a < 2 ^ bits (word_of wide)
+    → b < 2 ^ bits (word_of wide)
+    → holds c (alu_flags X.AluOp.Cmp 0 (word_of wide) a b) ≡ says c (word_of wide) a b
+compared c wide a b a_fits b_fits =
+    holds_is c _
+    ∙ ap (answer c) (alu_flags_is X.AluOp.Cmp false (word_of wide) a b a_fits b_fits)
+    ∙ answered c wide a b a_fits b_fits
+
+-- After `test a, b` only `je` and `jne` are used. `je` jumps if the words have no common bit.
+pub tested : (f : F.Flags) {nothing : Bool}
+    → f.zf ≡ some nothing
+    → (holds X.Cond.E f ≡ some nothing) × (holds X.Cond.Ne f ≡ some (not nothing))
+tested f is =
+    (holds_is X.Cond.E f ∙ is, holds_is X.Cond.Ne f ∙ ap (λ (z : Option Bool). z >>= λ b. some (not b)) is)
+
+-- After `add a, b` of 64 bits `jb` jumps if the sum has no room, as in the check of a wide span.
+pub carried : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → holds X.Cond.B (alu_flags X.AluOp.Add 0 w64 a b) ≡ some (leb (2 ^ 64) (a + b))
+carried a b a_fits b_fits =
+    holds_is X.Cond.B _ ∙ ap (answer X.Cond.B) (alu_flags_is X.AluOp.Add false w64 a b a_fits b_fits)
+
+-- ## The conditions of the specification
+
+-- The words that the processor compares, and the numbers that the specification compares.
+agrees : (c : Cmp) (wide : Bool) (x y : ℕ)
+    → c ≢ Ja
+    → c ≢ Jset
+    → x < 2 ^ 64
+    → y < 2 ^ 64
+    → says (code c) (word_of wide) (low_part (word_of wide) x) (low_part (word_of wide) y)
+      ≡ some (taken c (cond wide x (low32 c x)) (cond wide y (low32 c y)))
+agrees Ja wide x y is_test other x_fits y_fits = absurd (is_test refl)
+agrees Jset wide x y is_test other x_fits y_fits = absurd (other refl)
+agrees Jeq true x y is_test other x_fits y_fits = refl
+agrees Jeq false x y is_test other x_fits y_fits = refl
+agrees Jne true x y is_test other x_fits y_fits = refl
+agrees Jne false x y is_test other x_fits y_fits = refl
+agrees Jgt true x y is_test other x_fits y_fits = grind_qf
+agrees Jgt false x y is_test other x_fits y_fits = grind_qf
+agrees Jge true x y is_test other x_fits y_fits = grind_qf
+agrees Jge false x y is_test other x_fits y_fits = grind_qf
+agrees Jlt true x y is_test other x_fits y_fits = refl
+agrees Jlt false x y is_test other x_fits y_fits = refl
+agrees Jle true x y is_test other x_fits y_fits = refl
+agrees Jle false x y is_test other x_fits y_fits = refl
+agrees Jsgt true x y is_test other x_fits y_fits = grind_qf
+agrees Jsgt false x y is_test other x_fits y_fits = grind_qf
+agrees Jsge true x y is_test other x_fits y_fits = grind_qf
+agrees Jsge false x y is_test other x_fits y_fits = grind_qf
+agrees Jslt true x y is_test other x_fits y_fits = grind_qf
+agrees Jslt false x y is_test other x_fits y_fits = grind_qf
+agrees Jsle true x y is_test other x_fits y_fits = grind_qf
+agrees Jsle false x y is_test other x_fits y_fits = grind_qf
+
+number_fits : (worth : ℕ → ℕ) (v : Value) → number worth v < 2 ^ 64
+number_fits worth v = omega
+
+low_fits : (wide : Bool) (x : ℕ) → x < 2 ^ 64 → low_part (word_of wide) x < 2 ^ bits (word_of wide)
+low_fits true x fits = fits
+low_fits false x fits = omega
+
+-- the condition after a compare of the two values
+after_compare : (c : Cmp) (wide : Bool) (a b : Value) (worth gpr : ℕ → ℕ) (f : F.Flags)
+    → c ≢ Ja
+    → c ≢ Jset
+    → Tells worth gpr f (Compared wide a b)
+    → holds (code c) f
+      ≡ some (taken c (cond wide (number worth a) (low32 c (number worth a)))
+          (cond wide (number worth b) (low32 c (number worth b))))
+after_compare c wide a b worth gpr f is_test other is =
+    let x = number worth a in
+    let y = number worth b in
+    ap (holds (code c)) is
+    ∙ compared (code c) wide (low_part (word_of wide) x) (low_part (word_of wide) y)
+        (low_fits wide x (number_fits worth a)) (low_fits wide y (number_fits worth b))
+    ∙ agrees c wide x y is_test other (number_fits worth a) (number_fits worth b)
+
+
+constant_is : (worth : ℕ → ℕ) (b : Value)
+    → worth 0 ≡ 0
+    → b.node ≡ 0
+    → number worth b % 2 ^ 32 ≡ number worth (k (b.plus % 2 ^ 32))
+constant_is worth b zero is_k = let none_there : worth b.node ≡ 0 = rw is_k zero in omega (none_there, zero)
+
+-- `jset` with a constant is a test of 64 bits
+common_imm : (wide : Bool) (a b : Value) (worth gpr : ℕ → ℕ) (f : F.Flags)
+    → worth 0 ≡ 0
+    → b.node ≡ 0
+    → Tells worth gpr f (Tested true a (cond wide b (k (b.plus % 2 ^ 32))))
+    → holds X.Cond.Ne f
+      ≡ some (taken Jset (cond wide (number worth a) (low32 Jset (number worth a)))
+          (cond wide (number worth b) (low32 Jset (number worth b))))
+common_imm true a b worth gpr f zero is_k is = (tested f is).1
+common_imm false a b worth gpr f zero is_k is =
+    let low = constant_is worth b zero is_k in
+    (tested f is).1
+    ∙ ap (λ n. some (not (eqb n 0)))
+        (sym (and_low 32 (number worth a) (number worth (k (b.plus % 2 ^ 32))) (subst (λ n. n < 2 ^ 32) low omega))
+         ∙ ap (bit_and (number worth a % 2 ^ 32)) (sym low))
+
+self_bits : (wide : Bool) (x y nothing : ℕ)
+    → x ≡ y
+    → nothing ≡ 0
+    → some (not (eqb (low_part (word_of wide) x) (low_part (word_of wide) nothing)))
+      ≡ some (taken Jset (cond wide x (low32 Jset x)) (cond wide y (low32 Jset y)))
+self_bits true x y nothing same is_0 =
+    rw is_0 (rw (← same) (ap (λ n. some (not (eqb n 0))) (sym (bit_and_self x))))
+self_bits false x y nothing same is_0 =
+    rw is_0 (rw (← same) (ap (λ n. some (not (eqb n 0))) (sym (bit_and_self (x % 2 ^ 32)))))
+
+-- `jset` with a register: a value that is tested against itself has a bit if it is not 0
+common_self : (wide : Bool) (a b : Value) (worth gpr : ℕ → ℕ) (f : F.Flags)
+    → a ≡ b
+    → worth 0 ≡ 0
+    → Tells worth gpr f (Compared wide a (k 0))
+    → holds X.Cond.Ne f
+      ≡ some (taken Jset (cond wide (number worth a) (low32 Jset (number worth a)))
+          (cond wide (number worth b) (low32 Jset (number worth b))))
+common_self wide a b worth gpr f same zero is =
+    let w = word_of wide in
+    let x = number worth a in
+    let nothing = number worth (k 0) in
+    ap (holds X.Cond.Ne) is
+    ∙ compared X.Cond.Ne wide (low_part w x) (low_part w nothing) (low_fits wide x (number_fits worth a))
+        (low_fits wide nothing (number_fits worth (k 0)))
+    ∙ self_bits wide x (number worth b) nothing (ap (number worth) same) (omega zero)
+
+common : (wide : Bool) (a b : Value) (worth gpr : ℕ → ℕ) (f : F.Flags)
+    → Tells worth gpr f (Tested wide a b)
+    → holds X.Cond.Ne f
+      ≡ some (taken Jset (cond wide (number worth a) (low32 Jset (number worth a)))
+          (cond wide (number worth b) (low32 Jset (number worth b))))
+common true a b worth gpr f is = (tested f is).1
+common false a b worth gpr f is =
+    (tested f is).1 ∙ ap (λ n. some (not (eqb n 0))) (bit_and-mod-two-pow 32 (number worth a) (number worth b))
+
+common_right : (wide : Bool) (a b : Value) (worth gpr : ℕ → ℕ) (f : F.Flags)
+    → worth 0 ≡ 0
+    → Tells worth gpr f (cond (same_value a b) (Compared wide a (k 0)) (Tested wide a b))
+    → holds X.Cond.Ne f
+      ≡ some (taken Jset (cond wide (number worth a) (low32 Jset (number worth a)))
+          (cond wide (number worth b) (low32 Jset (number worth b))))
+common_right wide a b worth gpr f zero = by (same_value a b) refl
+  where
+    by : (t : Bool)
+        → same_value a b ≡ t
+        → Tells worth gpr f (cond t (Compared wide a (k 0)) (Tested wide a b))
+        → holds X.Cond.Ne f
+          ≡ some (taken Jset (cond wide (number worth a) (low32 Jset (number worth a)))
+              (cond wide (number worth b) (low32 Jset (number worth b))))
+    by true same = common_self wide a b worth gpr f (same_value_is a b same) zero
+    by false _ = common wide a b worth gpr f
+
+-- With the flags that the checker asks for, the condition of the processor is the one of the specification.
+pub code_right : CodeRight
+code_right Ja wide imm a b worth gpr f is_test zero constant is = absurd (is_test refl)
+code_right Jeq wide imm a b worth gpr f is_test zero constant is =
+    after_compare Jeq wide a b worth gpr f is_test (λ e. grind e) is
+code_right Jgt wide imm a b worth gpr f is_test zero constant is =
+    after_compare Jgt wide a b worth gpr f is_test (λ e. grind e) is
+code_right Jge wide imm a b worth gpr f is_test zero constant is =
+    after_compare Jge wide a b worth gpr f is_test (λ e. grind e) is
+code_right Jset wide true a b worth gpr f is_test zero constant is =
+    common_imm wide a b worth gpr f zero (constant refl) is
+code_right Jset wide false a b worth gpr f is_test zero constant is = common_right wide a b worth gpr f zero is
+code_right Jne wide imm a b worth gpr f is_test zero constant is =
+    after_compare Jne wide a b worth gpr f is_test (λ e. grind e) is
+code_right Jsgt wide imm a b worth gpr f is_test zero constant is =
+    after_compare Jsgt wide a b worth gpr f is_test (λ e. grind e) is
+code_right Jsge wide imm a b worth gpr f is_test zero constant is =
+    after_compare Jsge wide a b worth gpr f is_test (λ e. grind e) is
+code_right Jlt wide imm a b worth gpr f is_test zero constant is =
+    after_compare Jlt wide a b worth gpr f is_test (λ e. grind e) is
+code_right Jle wide imm a b worth gpr f is_test zero constant is =
+    after_compare Jle wide a b worth gpr f is_test (λ e. grind e) is
+code_right Jslt wide imm a b worth gpr f is_test zero constant is =
+    after_compare Jslt wide a b worth gpr f is_test (λ e. grind e) is
+code_right Jsle wide imm a b worth gpr f is_test zero constant is =
+    after_compare Jsle wide a b worth gpr f is_test (λ e. grind e) is
+
+-- ## The opposite condition
+
+-- cc with its lowest bit turned
+abbrev pub opposite : X.Cond → X.Cond
+opposite X.Cond.O = X.Cond.No
+opposite X.Cond.No = X.Cond.O
+opposite X.Cond.B = X.Cond.Ae
+opposite X.Cond.Ae = X.Cond.B
+opposite X.Cond.E = X.Cond.Ne
+opposite X.Cond.Ne = X.Cond.E
+opposite X.Cond.Be = X.Cond.A
+opposite X.Cond.A = X.Cond.Be
+opposite X.Cond.S = X.Cond.Ns
+opposite X.Cond.Ns = X.Cond.S
+opposite X.Cond.P = X.Cond.Np
+opposite X.Cond.Np = X.Cond.P
+opposite X.Cond.L = X.Cond.Ge
+opposite X.Cond.Ge = X.Cond.L
+opposite X.Cond.Le = X.Cond.G
+opposite X.Cond.G = X.Cond.Le
+
+turned_answer : (c : X.Cond) (f : F.Flags) (way : Bool)
+    → answer c f ≡ some way
+    → answer (opposite c) f ≡ some (not way)
+turned_answer X.Cond.O f way is = grind_qf
+turned_answer _ f way is = grind_qf
+
+pub opposite_is : (c : X.Cond) (f : F.Flags) (way : Bool)
+    → holds c f ≡ some way
+    → holds (opposite c) f ≡ some (not way)
+opposite_is c f way is = holds_is (opposite c) f ∙ turned_answer c f way (sym (holds_is c f) ∙ is)
+
+-- The flags are those that a jump of the program asks for, so its comparison decides the jump of the machine code. With
+-- the opposite condition the two ways are exchanged.
+pub branch_says : {v3 : Bool} {prog : List ℕ} {g : GuestSide} {q : Branch} {units : ℕ} {h : HostSide}
+    {worth gpr : ℕ → ℕ} {f : F.Flags}
+    → (it : Jumps v3 prog g q)
+    → Holds units h worth gpr f
+    → h.flags ≡ q.want
+    → worth 0 ≡ 0
+    → let yes =
+          taken it.test (cond it.wide (number worth it.a) (low32 it.test (number worth it.a)))
+            (cond it.wide (number worth it.b) (low32 it.test (number worth it.b))) in
+      (holds q.cc f ≡ some yes) × (holds (opposite q.cc) f ≡ some (not yes))
+branch_says {q} {worth} {gpr} {f} it known same zero =
+    let way =
+        ap (λ c. holds c f) it.cc_is
+        ∙ code_right it.test it.wide it.imm it.a it.b worth gpr f it.is_test zero it.constant
+            (subst (Tells worth gpr f) (same ∙ it.want_is) known.flags) in
+    (way, opposite_is q.cc f _ way)
+
+-- ## The jumps to the cold routines
+
+sign_of_rest : (g paid units early budget : ℕ)
+    → budget < 2 ^ 31
+    → early + paid ≤ budget + 2 ^ 31
+    → (units + early) % 2 ^ 32 ≡ budget
+    → (g + paid) % 2 ^ 32 ≡ units
+    → leb (2 ^ 31) (g % 2 ^ 32) ≡ ltb budget (early + paid)
+sign_of_rest g paid units early budget small most rest is = grind_qf
+
+low_zero : (wide : Bool) → low_part (word_of wide) 0 ≡ 0
+low_zero true = refl
+low_zero false = refl
+
+-- After `sub ebp, v` the sign says whether more units are used than there are. Of `budget` units `early` were taken off
+-- before the state that `units` belongs to, and `h.paid` since then.
+pub meter_says : {units : ℕ} {h : HostSide} {worth gpr : ℕ → ℕ} {f : F.Flags} (early budget : ℕ)
+    → Holds units h worth gpr f
+    → h.flags ≡ Metered
+    → (units + early) % 2 ^ 32 ≡ budget
+    → budget < 2 ^ 31
+    → early + h.paid ≤ budget + 2 ^ 31
+    → holds X.Cond.S f ≡ some (ltb budget (early + h.paid))
+meter_says {units} {h} {worth} {gpr} {f} early budget it metered rest small most =
+    holds_is X.Cond.S f
+    ∙ subst (Tells worth gpr f) metered it.flags
+    ∙ ap some (sign_of_rest (gpr 5) h.paid units early budget small most rest it.meter)
+
+-- `cmp a, 0` and its jump: whether the word a is 0
+pub zero_says : {units : ℕ} {h : HostSide} {worth gpr : ℕ → ℕ} {f : F.Flags}
+    → Holds units h worth gpr f
+    → (wide : Bool) (a : Value)
+    → h.flags ≡ Compared wide a (k 0)
+    → worth 0 ≡ 0
+    → holds X.Cond.E f ≡ some (eqb (low_part (word_of wide) (number worth a)) 0)
+zero_says {units} {h} {worth} {gpr} {f} it wide a seen zero =
+    let w = word_of wide in
+    let x = number worth a in
+    let nothing = number worth (k 0) in
+    let nothing_is : nothing ≡ 0 = omega zero in
+    ap (holds X.Cond.E) (subst (Tells worth gpr f) seen it.flags)
+    ∙ compared X.Cond.E wide (low_part w x) (low_part w nothing) (low_fits wide x (number_fits worth a))
+        (low_fits wide nothing (number_fits worth (k 0)))
+    ∙ ap (λ n. some (eqb (low_part w x) (low_part w n))) nothing_is
+    ∙ ap (λ n. some (eqb (low_part w x) n)) (low_zero wide)
+
+-- so a division behind the jump that was not taken has a divisor
+pub zero_missed : {units : ℕ} {h : HostSide} {worth gpr : ℕ → ℕ} {f : F.Flags}
+    → Holds units h worth gpr f
+    → (wide : Bool) (a : Value)
+    → h.flags ≡ Compared wide a (k 0)
+    → worth 0 ≡ 0
+    → holds X.Cond.E f ≡ some false
+    → Nonzero worth (NotZero wide a)
+zero_missed it wide a seen zero missed e = grind (zero_says it wide a seen zero, missed, e)
+
+-- ## Jumps and their targets
+
+abbrev pub FitsJump : Jump → Type 0
+FitsJump (Short b) = b < 2 ^ 8
+FitsJump (Near d) = d < 2 ^ 32
+
+-- where a jump leads whose text ends at `next`
+abbrev pub target : ℕ → Jump → ℕ
+target next (Short b) = (next + sext 8 b) % 2 ^ 64
+target next (Near d) = (next + sext 32 d) % 2 ^ 64
+
+target_is : (next : ℕ) (to : Jump) → FitsJump to → displace next (distance (jump to)) ≡ target next to
+target_is next (Short b) fits = ap (λ z. (next + z) % 2 ^ 64) (signed_byte_is b fits)
+target_is next (Near d) fits = ap (λ z. (next + z) % 2 ^ 64) (signed_is d fits)
+
+lands : (a : ℕ) (c : Core) → a < 2 ^ 47 → goto a c ≡ some (at a c)
+lands a c low = rw ((ltb-eq-true_iff a (2 ^ 47)).1 low) refl
+
+-- A conditional jump, both ways: nothing changes but the place.
+pub jcc_runs : (c : X.Cond) (to : Jump) (next : ℕ) (core : Core) (way : Bool)
+    → FitsJump to
+    → holds c core.flags ≡ some way
+    → (way ≡ true → target next to < 2 ^ 47)
+    → exec (real (Jcc c to)) next core ≡ some (at (cond way (target next to) next) core)
+unfolding exec
+jcc_runs c to next core true fits is low =
+    rw is (ap (λ a. goto a core) (target_is next to fits) ∙ lands (target next to) core (low refl))
+jcc_runs c to next core false fits is low = rw is refl
+
+pub jmp_runs : (to : Jump) (next : ℕ) (core : Core)
+    → FitsJump to
+    → target next to < 2 ^ 47
+    → exec (real (Jmp to)) next core ≡ some (at (target next to) core)
+unfolding exec
+jmp_runs to next core fits low =
+    ap (λ a. goto a core) (target_is next to fits) ∙ lands (target next to) core low

@@ -1,0 +1,217 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code writes for itself lies apart from everything that `World` speaks about, so `World` stays true: the
+-- frames of calls on the host stack, distances in the slots of the state block, and what the shared routines keep in
+-- its front.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Rows use same_first, same_guess
+from Rattle.checker.specs.Theorem use Map, Program, Text, World, cell, half, own_place, own_size, word
+from Rattle.vm.types use Region
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The bytes that the code writes for itself when the frames of open calls begin at sp: the host stack below them, and
+-- of the state block the size and the registers of a first write and the two groups of slots, words 40 to 47 and 56 to
+-- 62
+abbrev pub Free : Map → (sp : ℕ) → ℕ → Type 0
+Free m sp a =
+    ((m.top - 8192 ≤ a) × (a < sp))
+    ⊎ ((m.block - 55464 ≤ a) × (a < m.block - 55456))
+    ⊎ ((m.block - 55440 ≤ a) × (a < m.block - 55336))
+    ⊎ ((m.block - 64 ≤ a) × (a < m.block))
+    ⊎ ((m.block + 64 ≤ a) × (a < m.block + 120))
+
+-- the same with all of the host stack
+abbrev pub Mine : Map → ℕ → Type 0
+Mine m a = Free m m.top a
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} (after : ℕ → ℕ)
+    (w : World p m text place mem bytes) (there : (a : ℕ) → (Mine m a → ⊥) → after a ≡ bytes a) where
+
+  on_stack : (a : ℕ) → m.block - 55488 ≤ a → a < m.block + 27263104 → (m.top - 8192 ≤ a) × (a < m.top) → ⊥
+  on_stack a low high on = by w.aside
+    where
+      by : (m.top ≤ m.block - 55488) ⊎ (m.block + 27263104 ≤ m.top - 8192) → ⊥
+      by (inl under) = omega (under, on, low)
+      by (inr over) = omega (over, on, high)
+
+  -- the rows and the words of the state block in front of the slots
+  front : (a : ℕ) → m.block - 40064 ≤ a → a < m.block - 64 → Mine m a → ⊥
+  front a low high (inl on) = on_stack a (omega low) (omega high) on
+  front a low high (inr (inl kept)) = omega (kept, low, w.above)
+  front a low high (inr (inr (inl kept))) = omega (kept, low, w.above)
+  front a low high (inr (inr (inr (inl slot)))) = omega (slot, high)
+  front a low high (inr (inr (inr (inr slot)))) = omega (slot, high)
+
+  -- the row that never fits
+  middle : (a : ℕ) → m.block ≤ a → a < m.block + 64 → Mine m a → ⊥
+  middle a low high (inl on) = on_stack a (omega low) (omega high) on
+  middle a low high (inr (inl kept)) = omega (kept, low)
+  middle a low high (inr (inr (inl kept))) = omega (kept, low)
+  middle a low high (inr (inr (inr (inl slot)))) = omega (slot, low)
+  middle a low high (inr (inr (inr (inr slot)))) = omega (slot, high)
+
+  -- the two indices of the table of regions
+  behind : (a : ℕ) → m.block + 120 ≤ a → a < m.block + 27263104 → Mine m a → ⊥
+  behind a low high (inl on) = on_stack a (omega low) high on
+  behind a low high (inr (inl kept)) = omega (kept, low)
+  behind a low high (inr (inr (inl kept))) = omega (kept, low)
+  behind a low high (inr (inr (inr (inl slot)))) = omega (slot, low)
+  behind a low high (inr (inr (inr (inr slot)))) = omega (slot, low)
+
+  -- a byte in part i of the state block
+  in_part : (i a : ℕ) → i < 7 → own_place m.block i ≤ a → a < own_place m.block i + own_size i → m.writable a ≡ true
+  in_part i a i_in low high =
+      let at : own_place m.block i + (a - own_place m.block i) ≡ a = omega low in
+      ap (λ x. m.writable x) (sym at) ∙ w.own_open i (a - own_place m.block i) i_in (omega (low, high))
+
+  pub opens : (a : ℕ) → Mine m a → m.writable a ≡ true
+  opens a (inl on) = (w.stack_open a on.0 on.1).1
+  opens a (inr (inl kept)) = in_part 0 a omega (omega kept) (omega (kept, w.above))
+  opens a (inr (inr (inl kept))) = in_part 1 a omega (omega kept) (omega (kept, w.above))
+  opens a (inr (inr (inr (inl slot)))) = in_part 4 a omega (omega slot) (omega (slot, w.above))
+  opens a (inr (inr (inr (inr slot)))) = in_part 5 a omega (omega slot) (omega (slot, w.above))
+
+  -- what the code may not write
+  closed : (a : ℕ) → m.writable a ≡ false → Mine m a → ⊥
+  closed a not_so mine =
+      let so : m.writable a ≡ true = opens a mine in
+      grind_qf (so, not_so)
+
+  same : (n a : ℕ) → ((o : ℕ) → o < n → Mine m (a + o) → ⊥) → load_bytes after n a ≡ load_bytes bytes n a
+  same n a away = load_bytes_alike after bytes n a a λ o o_in. there (a + o) (away o o_in)
+
+  pub same_word : (a : ℕ) → m.block - 40064 ≤ a → a + 8 ≤ m.block - 64 → word after a ≡ word bytes a
+  same_word a low high = same 8 a λ o o_in. front (a + o) (omega low) (omega (high, o_in))
+
+  words : (a : ℕ) → m.block - 40064 ≤ a → a + 392 ≤ m.block → word after a ≡ word bytes a
+  words a low high = same_word a (omega low) (omega high)
+
+  halves : (a : ℕ) → m.block + 124 ≤ a → a + 4 ≤ m.block + 27263104 → half after a ≡ half bytes a
+  halves a low high = same 4 a λ o o_in. behind (a + o) (omega low) (omega (high, o_in))
+
+  -- the table for calls through a register
+  pub table_kept : (i : ℕ)
+      → i < length p.bytes / 8
+      → half after (m.table + 4 * i) ≡ half bytes (m.table + 4 * i)
+  table_kept i i_in = same 4 (m.table + 4 * i) λ o o_in. closed (m.table + 4 * i + o) (not_so o o_in)
+    where
+      not_so : (o : ℕ) → o < 4 → m.writable (m.table + 4 * i + o) ≡ false
+      not_so o o_in =
+          let at : m.table + 4 * i + o ≡ m.table + (4 * i + o) = omega in
+          ap (λ a. m.writable a) at ∙ (w.table_stays (4 * i + o) (omega (i_in, o_in))).1
+
+  off : (a : ℕ) → (a < m.block - 55488) ⊎ (m.block + 27263104 ≤ a) → m.block - 55488 ≤ a → a < m.block + 120 → ⊥
+  off a (inl under) low high = omega (under, low)
+  off a (inr over) low high = omega (over, high)
+
+  clear : (a : ℕ) → (a < m.top - 8192) ⊎ (m.top ≤ a) → (m.top - 8192 ≤ a) × (a < m.top) → ⊥
+  clear a (inl under) on = omega (under, on)
+  clear a (inr over) on = omega (over, on)
+
+  -- a byte of a region
+  far : (a : ℕ)
+      → (a < m.block - 55488) ⊎ (m.block + 27263104 ≤ a)
+      → (a < m.top - 8192) ⊎ (m.top ≤ a)
+      → Mine m a
+      → ⊥
+  far a block stack (inl on) = clear a stack on
+  far a block stack (inr (inl kept)) = off a block (omega kept) (omega kept)
+  far a block stack (inr (inr (inl kept))) = off a block (omega kept) (omega kept)
+  far a block stack (inr (inr (inr (inl slot)))) = off a block (omega slot) (omega slot)
+  far a block stack (inr (inr (inr (inr slot)))) = off a block (omega slot) (omega slot)
+
+  -- word i of the state block, in front of the slots
+  fixed : (i : ℕ) → i < 40 → word after (cell m.block i) ≡ word bytes (cell m.block i)
+  fixed i i_in =
+      let above : 55488 < m.block = w.above in
+      same_word (cell m.block i) (omega above) (omega (above, i_in))
+
+  pub keeps : World p m text place mem after
+  keeps = record {
+    holds = λ k j k_in j_in.
+      there (place k + j) (far (place k + j) (w.off_block k j k_in j_in) (w.off_stack k j k_in j_in))
+      ∙ w.holds k j k_in j_in;
+    apart = w.apart;
+    off_block = w.off_block;
+    off_stack = w.off_stack;
+    aside = w.aside;
+    reads = w.reads;
+    is_open = w.is_open;
+    writes = w.writes;
+    above = w.above;
+    block_open = w.block_open;
+    own_open = w.own_open;
+    stack_open = w.stack_open;
+    code_stays = w.code_stays;
+    shared_stays = w.shared_stays;
+    ends = w.ends;
+    single = w.single;
+    stack = w.stack;
+    stack_is = w.stack_is;
+    stack_writes = w.stack_writes;
+    stack_moves = ap (λ v. (v + 2 ^ 33) % 2 ^ 64) (fixed 33 omega) ∙ w.stack_moves;
+    heap = w.heap;
+    heap_is = w.heap_is;
+    heap_writes = w.heap_writes;
+    heap_there = fixed 34 omega ∙ w.heap_there;
+    own = w.own;
+    own_is = w.own_is;
+    own_closed = w.own_closed;
+    never = λ i i_in.
+      same 8 (m.block + 16 + 8 * i) (λ o o_in. middle (m.block + 16 + 8 * i + o) omega (omega (i_in, o_in)))
+      ∙ w.never i i_in;
+    guesses = λ g g_in.
+      same_guess words halves refl (λ l. (refl, refl, refl)) (m.block + 124 + 4 * g) omega (omega g_in)
+        (w.guesses g g_in);
+    paged = omega (w.paged, fixed 21 omega);
+    firsts = λ g g_in.
+      same_first words halves refl (λ l. (refl, refl, refl)) (m.block + 16777344 + 4 * g) omega (omega g_in)
+        (w.firsts g g_in);
+    limit = omega (w.limit, fixed 22 omega);
+    deepest = omega (w.deepest, fixed 22 omega, fixed 32 omega);
+    steps = ap (λ v. v % 4096) (fixed 32 omega) ∙ w.steps;
+    grows = λ i i_in.
+      let above : 55488 < m.block = w.above in
+      let row = words (m.block - 39832 + 8 * i) omega (omega (above, i_in)) in
+      omega (w.grows i i_in, fixed 22 omega, fixed 32 omega, row);
+    code_at = fixed 19 omega ∙ w.code_at;
+    text_at = fixed 20 omega ∙ w.text_at;
+    count_at = fixed 28 omega ∙ w.count_at;
+    table_at = fixed 18 omega ∙ w.table_at;
+    table_stays = w.table_stays }
+
+  pub keeps_open : keeps.is_open ≡ w.is_open
+  unfolding keeps
+  keeps_open = refl
+
+-- a store of n bytes there
+pub own_store :
+    {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} (n h v : ℕ)
+    → World p m text place mem bytes
+    → ((o : ℕ) → o < n → Mine m (h + o))
+    → World p m text place mem (store_bytes bytes n h v)
+unfolding store_bytes
+own_store {m} {bytes} n h v w mine = keeps (store_bytes bytes n h v) w there
+  where
+    outside : (a : ℕ)
+        → (Mine m a → ⊥)
+        → (b : Bool)
+        → (leb h a && ltb a (h + n)) ≡ b
+        → (leb h a && ltb a (h + n)) ≡ false
+    outside a away true is =
+        let low : h ≤ a = grind_qf (is) in
+        let high : a < h + n = grind_qf (is) in
+        let at : h + (a - h) ≡ a = omega low in
+        absurd (away (subst (λ x. Mine m x) at (mine (a - h) (omega (low, high)))))
+    outside a away false is = is
+    there : (a : ℕ) → (Mine m a → ⊥) → store_bytes bytes n h v a ≡ bytes a
+    there a away = ap (λ t. cond t (v / 256 ^ (a - h) % 256) (bytes a)) (outside a away (leb h a && ltb a (h + n)) refl)

@@ -1,6 +1,6 @@
 # The block race: Fang, Agave and three other engines
 
-> **Experimental, and not proved yet.** The interpreter in [`vm/`](../../vm) has a proof, but Fang does not use it. Of Fang, only one piece has a proof so far, its memory check, and [`fang/memory`](../../fang/memory) says what this proof does not cover. Fang is a prototype in Rust, made of changes to
+> **Experimental. The engine that raced here has no proof.** The [proof of Fang](../../fang) is newer: a checker, itself proved, reads the machine code of each program before it runs. It is about the machine code alone, and it needs a newer engine than the one in this folder. That engine is not in this repository yet. On the raced blocks it was as fast with the checker as without it ([table](results/after-the-race/with-checker.txt)). Fang is a prototype in Rust, made of changes to
 > Agave and solana-sbpf.
 > Do not run it in a validator.
 
@@ -15,7 +15,7 @@ The files are older than the name. In them `rattlesnake` is Fang, and `rattlesna
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../.github/block-race-dark.svg">
-  <img src="../../.github/block-race-light.svg" width="860" alt="Seconds for the transactions of 128 mainnet blocks on one core. Agave 4.5.1: 6.66. solana-sbpf 0.32.0: 5.59. lean-svm-jit (lazy mode, our adapter): 5.37. trjitt: 4.77. Fang, compiler only: 3.91. Fang: 1.51. All programs were compiled before the clock, with the same small memory allocator for all. With Agave's allocator and signature checks in both and without our account table Fang was 2.2 times as fast as Agave. Fang is experimental and not proved.">
+  <img src="../../.github/block-race-light.svg" width="860" alt="Seconds for the transactions of 128 mainnet blocks on one core. Agave 4.5.1: 6.66. solana-sbpf 0.32.0: 5.59. lean-svm-jit (lazy mode, our adapter): 5.37. trjitt: 4.77. Fang, compiler only: 3.91. Fang: 1.51. All programs were compiled before the clock, with the same small memory allocator for all. With Agave's allocator and signature checks in both and without our account table Fang was 2.2 times as fast as Agave. Fang raced without a proof.">
 </picture>
 
 128 blocks (slots 484198511 to 484198638), 28,868 transactions, 1.36 billion compute units. AMD Ryzen 9 7950X3D under WSL2, one core, all programs compiled before the
@@ -116,6 +116,7 @@ Counted in other ways, from the same runs ([`results/main-facts.txt`](results/ma
   consensus, reading from disk, compiling, hashing at the end of a block.
 - **One of our short cuts would not run in a validator.** Agave's validator puts a callback between execution and commit, and then our short way for the accounts of a transaction (`flat_batch` in
   `engines/rattlesnake/files/solana-runtime/src/bank/flat.rs`) steps aside. Without the whole account table behind it Fang was 3.46 [3.34, 3.55] times as fast as Agave ([table](results/after-the-race/account-table.txt)).
+- **One number can differ from Agave, in a case that mainnet does not allow.** A bank counts the bytes of its accounts. If a nonce account pays a fee with its whole balance, our short way does not count its bytes as Agave does. Agave accepts such a payment only where no minimum balance is asked for. We found this after the race.
 - **It is one stretch of 28 seconds, on one machine**, right behind the 64 blocks that we used to test the harness. Every run plays those 64 first.
 - **Protection is missing.** Agave hides constants and inserts random no-ops in the compiled code. Ours does neither. (In an earlier test on 16 older blocks Agave with both switched off was not measurably
   faster: 1.01 times as fast [0.98, 1.04], 6 rounds, both built with full link-time optimisation. These lines are not in this folder.) Ours looks up the learned files with a hash that is easy to forge.
@@ -124,7 +125,7 @@ Counted in other ways, from the same runs ([`results/main-facts.txt`](results/ma
 - **A block holds only valid signatures**, so the race does not show that our signature checks refuse what Agave refuses. A separate test with 330,140 sound and damaged signatures found no difference; it is
   not in this folder.
 - **Firedancer is not here.** It cannot run inside this program, and we have not measured it.
-- **Two of the others are ahead of Fang in proofs.** lean-svm-jit and trjitt come with machine-checked proofs for large parts of their code generation. Fang has one only for its memory check ([`fang/memory`](../../fang/memory)).
+- **Two of the others raced with proofs.** lean-svm-jit and trjitt come with machine-checked proofs for large parts of their code generation. Fang had none when it raced. Its [proof](../../fang) came later, and we have not compared what the three proofs cover.
 - **It says little about the other engines elsewhere.** lean-svm-jit runs on an adapter that we wrote, because it was a little faster here than the one of its authors. In 96 of the 128 blocks
   its programs ran 1.70 times as fast as Agave's, in the other 32 together only 0.89 times. In its lazy mode the raced version has room for 4 MiB of machine code per program, and compiles again, also inside the clock, when a program needs
   more. In a test on the 64 open blocks with more room, its programs were faster than Agave's in every block ([more](engines/README.md#the-other-projects)). With our adapter its eager mode did not give the right

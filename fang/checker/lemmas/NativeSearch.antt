@@ -1,0 +1,710 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The search for the region of n > 0 bytes. The row that the page had last is tried first. If it does not fit, the rare
+-- part tries the first row of the page and the one behind it, and notes the one that fits. Behind the search r11 is the
+-- host address.
+
+from Prim.Native.Nat use bit_and, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Insts use mem as operand, real
+from Rattle.checker.specs.Lemmas.Access use Checked, behind, found
+from Rattle.checker.specs.Lemmas.Accesses use address_is, stores_is
+from Rattle.checker.specs.Lemmas.HostJumps use carried, compared, jmp_runs, tested
+from Rattle.checker.specs.Lemmas.HostNumbers use is_small, sext_low
+from Rattle.checker.specs.Lemmas.HostRuns use
+    alu_imm_runs, alu_runs, mov_runs, rorx_runs, shift_runs, sums, test_runs, test_zero
+from Rattle.checker.specs.Lemmas.NativeNumbers use in_64, near_fits, near_leads, sext_back, sext_same
+from Rattle.checker.specs.Lemmas.NativeSteps use
+    Held, Memory, On, above, block_is, block_low, count_is, held_noted, held_only, held_still, may_note, may_read_block,
+    only_on, only_still
+from Rattle.checker.specs.Lemmas.RoutinesGuess use same_row
+from Rattle.checker.specs.Lemmas.RoutinesSteps use
+    Bytes, Only, cmp_mem, goes_to, mov_mem, movsxd_mem, seen, sets, sets_and_jumps, sub_mem, tests_and_jumps, writes
+from Rattle.checker.specs.Lemmas.Runs use not_below
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Native use
+    AsksNative, Line, Stands, again, before_reg, entry_at, in_row, inside, limit_of, looks, near, notes
+from Rattle.checker.specs.Run use Setting
+from Rattle.checker.specs.Theorem use Leave, Row, cell, gpr, half, named, rip, size, word
+from Rattle.checker.types use
+    Add, Alu, AluImm, And, Cmp, Four, InMem, InReg, Jcc, Mov, Movsxd, Rorx, Shift, Shr, Sub, Test
+from Rattle.vm.specs.Spec use region, sext
+from Rattle.vm.types use State
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use core_of
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLemmas.Memory use allowed, can_read, can_write, store_bytes
+from RattleLemmas.Processor use at as state_at
+from RattleLemmas.Processor use set_mem
+from RattleLemmas.Proofs.Memory use load_bytes-lt, load_bytes-store_bytes_apart, load_bytes_alike
+from RattleLemmas.Widths use w32, w64
+from RattleLemmas.Words use low_part
+from native.Bits use bit_and-le_right, bit_and_self
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists of instructions
+
+unfoldable pub size_of : List Line → ℕ
+size_of [] = 0
+size_of ((n, _) ∷ rest) = n + size_of rest
+
+stands_both : {host : Host} {image : Image} (xs ys : List Line) {pc : ℕ}
+    → Stands host image pc (xs ++ ys)
+    → Stands host image pc xs × Stands host image (pc + size_of xs) ys
+unfolding size_of
+stands_both {host} {image} [] ys {pc} it =
+    let same : pc ≡ pc + 0 = omega in
+    (tt, subst (λ q. Stands host image q ys) same it)
+stands_both {host} {image} ((n, i) ∷ rest) ys {pc} it =
+    let next = stands_both rest ys it.1 in
+    let same : pc + n + size_of rest ≡ pc + (n + size_of rest) = omega in
+    ((it.0, next.0), subst (λ q. Stands host image q ys) same next.1)
+
+-- a list in two parts, the second one from place `to` on
+pub splits : {host : Host} {image : Image} (xs ys : List Line) (n : ℕ) {pc : ℕ} (to : ℕ)
+    → Stands host image pc (xs ++ ys)
+    → size_of xs ≡ n
+    → pc + n ≡ to
+    → Stands host image pc xs × Stands host image to ys
+splits {host} {image} xs ys n to it size there =
+    let both = stands_both xs ys it in
+    (both.0, subst (λ q. Stands host image q ys) (ap (λ k. _ + k) size ∙ there) both.1)
+
+mod _ {e : Setting} {place : ℕ → ℕ} {key : ℕ} {x : Leave} {u : State} {cpu : Cpu Real}
+    (asks : AsksNative e place key x u cpu) {at : ℕ} (at_low : at + 2 ^ 12 ≤ 2 ^ 47) {a : ℕ} (a_in : a < 16)
+    (a_free : (a ≢ 0) × (a ≢ 10) × (a ≢ 11)) (some_bytes : 0 < gpr cpu 1) (most : gpr cpu 1 < 2 ^ 31) where
+
+  -- ## Rows
+
+  abbrev is_open : ℕ → Bool
+  is_open = asks.contract.stays.world.is_open
+
+  -- the bytes lie in one region, and `dist` leads from its guest to its host addresses
+  abbrev pub Fits : (stores : Bool) (dist : ℕ) → Type 0
+  Fits stores dist = Checked place is_open u.mem stores (gpr cpu a) (gpr cpu 1) dist
+
+  -- a row that the code may look at: it belongs to a region, or it fits no address
+  pub record Looked (bytes : ℕ → ℕ) (row : ℕ) : Type 0 where
+    pub low : e.map.block - 40064 ≤ row
+    pub high : row ≤ e.map.block
+    pub what : Row e.map place is_open u.mem bytes row ⊎ ((i : ℕ) → i < 6 → word bytes (row + 16 + 8 * i) ≡ 0)
+
+  -- the address and the n bytes behind it lie between the ends of the region
+  between : (start size skip named a n limit : ℕ)
+      → named ≡ start + skip
+      → start + size ≤ 2 ^ 64
+      → limit ≤ suc size - 1 - skip
+      → (a + 2 ^ 64 - named) % 2 ^ 64 + n ≤ limit
+      → 0 < n
+      → a < 2 ^ 64
+      → (start ≤ a) × (a + n ≤ start + size)
+  between start size skip named a n limit same ends small pass filled low =
+      (omega (same, ends, small, pass, filled, low), omega (same, ends, small, pass, filled, low))
+
+  mod _ {bytes : ℕ → ℕ} {row : ℕ} (it : Memory asks bytes) where
+    by_row : {limit : ℕ} (stores : Bool) (r : Row e.map place is_open u.mem bytes row)
+        → limit ≤ suc (size u.mem r.which) - 1 - r.skip
+        → (stores ≡ true → ((region u.mem r.which).writable ≡ true) × (is_open r.which ≡ true))
+        → behind bytes row (gpr cpu a) + gpr cpu 1 ≤ limit
+        → Fits stores (word bytes (row + 8))
+    by_row {limit} stores r small opened pass =
+        let both =
+            between (region u.mem r.which).start (size u.mem r.which) r.skip (word bytes row) (gpr cpu a) (gpr cpu 1) limit
+              r.start (it.stays.world.ends r.which r.is_there) small pass some_bytes (in_64 cpu a) in
+        record {
+          which = r.which;
+          is_there = r.is_there;
+          low = both.0;
+          high = both.1;
+          leads = r.moves;
+          opened = opened }
+
+    pub what_fits : (stores : Bool)
+        → Looked bytes row
+        → behind bytes row (gpr cpu a) + gpr cpu 1 ≤ word bytes (row + limit_of stores)
+        → Row e.map place is_open u.mem bytes row × Fits stores (word bytes (row + 8))
+    what_fits stores sees pass = by stores sees.what pass
+      where
+        by : (stores : Bool)
+            → Row e.map place is_open u.mem bytes row ⊎ ((i : ℕ) → i < 6 → word bytes (row + 16 + 8 * i) ≡ 0)
+            → behind bytes row (gpr cpu a) + gpr cpu 1 ≤ word bytes (row + limit_of stores)
+            → Row e.map place is_open u.mem bytes row × Fits stores (word bytes (row + 8))
+        by false (inl r) pass =
+            let same : row + 16 ≡ row + 16 + 8 * 0 = omega in
+            (r, by_row false r (omega (r.loads 0 omega, ap (word bytes) same)) (λ never. absurd (false≢true never)) pass)
+        by true (inl r) pass =
+            let same : row + 40 ≡ row + 40 + 8 * 0 = omega in
+            by-bool (is_open r.which && (region u.mem r.which).writable)
+              (λ so.
+                let limit = ap (λ b. cond b (suc (size u.mem r.which) - 1 - r.skip) 0) so in
+                (r, by_row true r (omega (r.stores 0 omega, ap (word bytes) same, limit)) (λ _. (grind (so), grind (so)))
+                  pass))
+              (λ not_so.
+                let limit = ap (λ b. cond b (suc (size u.mem r.which) - 1 - r.skip) 0) not_so in
+                absurd (omega (r.stores 0 omega, ap (word bytes) same, limit, pass, some_bytes)))
+        by false (inr none) pass =
+            let same : row + 16 ≡ row + 16 + 8 * 0 = omega in
+            absurd (omega (pass, ap (word bytes) same, none 0 omega, some_bytes))
+        by true (inr none) pass =
+            let same : row + 40 ≡ row + 16 + 8 * 3 = omega in
+            absurd (omega (pass, ap (word bytes) same, none 3 omega, some_bytes))
+
+  -- ## The test of a row
+  -- mov r11, a; sub r11, [start]; add r11, rcx; jb missed; cmp r11, [limit]; ja missed
+
+  -- as long as rdi and r10 name the row, the operand is its word d
+  row_word : (g : ℕ → ℕ) {block row : ℕ} (d : ℕ)
+      → d < 92
+      → block < 2 ^ 47
+      → row ≤ block
+      → g 7 ≡ block
+      → (block + g 10) % 2 ^ 64 ≡ row
+      → address g (operand (record { base = 7; index = 10; scale = 0; disp = d })) ≡ row + d
+  row_word g d d_in low high block_at named =
+      address_is g (record { base = 7; index = 10; scale = 0; disp = d }) (omega d_in)
+      ∙ omega (sext_same d (omega d_in), low, high, block_at, named, d_in)
+
+  -- the thread as the model of numbers sees it
+  abbrev core : Cpu Real → Core
+  core now = seen e.image e.map.readable e.map.writable now
+
+  -- a word after steps that wrote nothing
+  same_word : {now next : Cpu Real} → ((h : ℕ) → next.bytes h ≡ now.bytes h) → (h : ℕ) → word next.bytes h ≡ word now.bytes h
+  same_word {now} {next} same h = load_bytes_alike next.bytes now.bytes 8 h h λ o _. same (h + o)
+
+  mod _ {now : Cpu Real} {row : ℕ} (it : Held asks now) (sees : Looked now.bytes row)
+      (names : (e.map.block + gpr now 10) % 2 ^ 64 ≡ row) where
+
+    may_row : (d : ℕ)
+        → d < 92
+        → allowed can_read (permissions e.image (plain e.map.readable e.map.writable)) 8 (row + d) ≡ true
+    may_row d d_in = may_read_block asks it.memory 8 (row + d) (omega (sees.low, d_in)) (omega (sees.high, d_in))
+
+    pub tests_row : {p missed : ℕ} (stores : Bool)
+        → p + 27 < 2 ^ 12
+        → missed < 2 ^ 12
+        → Stands e.host e.image (at + p) (inside a stores p missed)
+        → rip now ≡ at + p
+        → ((next : Cpu Real)
+            → rip next ≡ at + (p + 27)
+            → Only 11 now next
+            → Row e.map place is_open u.mem now.bytes row
+            → Fits stores (word now.bytes (row + 8))
+            → On asks next)
+        → ((next : Cpu Real) → rip next ≡ at + missed → Only 11 now next → On asks next)
+        → On asks now
+    tests_row {p} {missed} stores p_in missed_in (moves, (subtracts, (adds, (early, (compares, (late, _)))))) here hit miss =
+        let low = block_low asks it.memory in
+        let is_a : gpr now a ≡ gpr cpu a = it.same a a_in a_free.0 a_free.1 a_free.2 in
+        let first : row + 0 ≡ row = omega in
+        sets 11 (gpr now a) (core_of now).flags omega moves here (mov_runs true 11 a (at + p + 3) (core now))
+          λ c1 at_1 on_1 is_1.
+        sets 11 ((gpr c1 11 + 2 ^ 64 - word c1.bytes (row + 0)) % 2 ^ 64)
+          (alu_flags X.AluOp.Sub 0 w64 (gpr c1 11) (word c1.bytes (row + 0))) omega subtracts at_1
+          (sub_mem 11 (at + p + 3 + 4) (row + 0) (operand (record { base = 7; index = 10; scale = 0; disp = 0 })) (core c1)
+            (row_word (gpr c1) 0 omega low sees.high (on_1.same 7 omega (λ e. omega e) ∙ block_is asks it)
+              (ap (λ v. (e.map.block + v) % 2 ^ 64) (on_1.same 10 omega (λ e. omega e)) ∙ names))
+            (may_row 0 omega)
+            (load_bytes-lt c1.bytes (λ h. subst (λ b. b < 256) (sym (on_1.held h)) (it.memory.small h)) 8 (row + 0)))
+          λ c2 at_2 on_2 is_2.
+        let start : word c1.bytes (row + 0) ≡ word now.bytes row =
+            same_word {now = now} {next = c1} on_1.held (row + 0) ∙ ap (word now.bytes) first in
+        let start_in : word now.bytes row < 2 ^ 64 = load_bytes-lt now.bytes it.memory.small 8 row in
+        let far : gpr c2 11 ≡ behind now.bytes row (gpr cpu a) = omega (is_2, is_1, is_a, start) in
+        let count : gpr c2 1 ≡ gpr cpu 1 =
+            on_2.same 1 omega (λ e. omega e) ∙ on_1.same 1 omega (λ e. omega e) ∙ count_is asks it in
+        sets_and_jumps 11 ((gpr c2 11 + gpr c2 1) % 2 ^ 64) (sums Add true (gpr c2 11) (gpr c2 1))
+          (leb (2 ^ 64) (gpr c2 11 + gpr c2 1)) (at + missed) omega adds early at_2
+          (alu_runs Add true 11 1 (at + p + 3 + 4 + 3) (core c2) (λ e. grind (e)) (in_64 c2 11) (in_64 c2 1))
+          (carried (gpr c2 11) (gpr c2 1) (in_64 c2 11) (in_64 c2 1)) (near_fits (p + 16) missed)
+          (near_leads at (p + 16) missed (at + p + 3 + 4 + 3 + 6) (omega p_in) missed_in (omega at_low) omega)
+          (omega (at_low, missed_in))
+          λ c3 at_3 on_3 is_3.
+        let on : Only 11 now c3 = only_on on_1 (only_on on_2 on_3) in
+        by-bool (leb (2 ^ 64) (gpr c2 11 + gpr c2 1))
+          (λ over. miss c3 (at_3 ∙ ap (λ t. cond t (at + missed) (at + p + 3 + 4 + 3 + 6)) over) on)
+          (λ room.
+            let less : gpr c2 11 + gpr c2 1 < 2 ^ 64 = grind_qf (room) in
+            let d = limit_of stores in
+            let d_in : d < 92 = by-bool stores (λ so. rw so omega) (λ not_so. rw not_so omega) in
+            let limit = word c3.bytes (row + d) in
+            let limit_in : limit < 2 ^ 64 =
+                load_bytes-lt c3.bytes (λ h. subst (λ b. b < 256) (sym (on.held h)) (it.memory.small h)) 8 (row + d) in
+            tests_and_jumps (alu_flags X.AluOp.Cmp 0 w64 (gpr c3 11) limit) (not (leb (gpr c3 11) limit)) (at + missed)
+              compares late (at_3 ∙ ap (λ t. cond t (at + missed) (at + p + 3 + 4 + 3 + 6)) room)
+              (cmp_mem 11 (at + p + 3 + 4 + 3 + 6 + 5) (row + d)
+                (operand (record { base = 7; index = 10; scale = 0; disp = d })) (core c3)
+                (row_word (gpr c3) d d_in low sees.high (on.same 7 omega (λ e. omega e) ∙ block_is asks it)
+                  (ap (λ v. (e.map.block + v) % 2 ^ 64) (on.same 10 omega (λ e. omega e)) ∙ names))
+                (may_row d d_in))
+              (compared X.Cond.A true (gpr c3 11) limit (in_64 c3 11) limit_in) (near_fits (p + 27) missed)
+              (near_leads at (p + 27) missed (at + p + 3 + 4 + 3 + 6 + 5 + 6) p_in missed_in (omega at_low) omega)
+              (omega (at_low, missed_in))
+              λ next at_next still.
+            by-bool (leb (gpr c3 11) limit)
+              (λ within.
+                let inside_it : gpr c3 11 ≤ limit = grind_qf (within) in
+                let pass : behind now.bytes row (gpr cpu a) + gpr cpu 1 ≤ word now.bytes (row + d) =
+                    omega (inside_it, is_3, less, far, count, same_word {now = now} {next = c3} on.held (row + d)) in
+                let good = what_fits it.memory stores sees pass in
+                hit next
+                  (at_next ∙ ap (λ t. cond (not t) (at + missed) (at + p + 3 + 4 + 3 + 6 + 5 + 6)) within ∙ omega)
+                  (only_still on still) good.0 good.1)
+              (λ beyond.
+                miss next (at_next ∙ ap (λ t. cond (not t) (at + missed) (at + p + 3 + 4 + 3 + 6 + 5 + 6)) beyond)
+                  (only_still on still)))
+
+  -- ## Rows named by the two indexes
+
+  -- the number in an index is negative, read as 32 bits
+  names : (block h : ℕ)
+      → block < 2 ^ 47
+      → h < 2 ^ 32
+      → block - 40064 ≤ block + h - 2 ^ 32
+      → block + h - 2 ^ 32 + 448 ≤ block
+      → 55488 < block
+      → (block + sext 32 h) % 2 ^ 64 ≡ block + h - 2 ^ 32
+  names block h small h_in low high above =
+      let far : 2 ^ 31 ≤ h = omega (low, above) in
+      omega (sext_back h far, small, h_in, low, high, above)
+
+  -- behind the first row of a page comes a second one, or one that fits nothing
+  record Named (bytes : ℕ → ℕ) (number : ℕ) : Type 0 where
+    row : ℕ
+    is_row : (e.map.block + number) % 2 ^ 64 ≡ row
+    sees : Looked bytes row
+
+  as_opened : {bytes : ℕ → ℕ} (it : Memory asks bytes) {row : ℕ}
+      → Row e.map place it.stays.world.is_open u.mem bytes row
+      → Row e.map place is_open u.mem bytes row
+  as_opened {bytes} it {row} r = subst (λ o. Row e.map place o u.mem bytes row) it.opened r
+
+  mod _ {bytes : ℕ → ℕ} (it : Memory asks bytes) where
+    half_in : (h : ℕ) → half bytes h < 2 ^ 32
+    half_in h = load_bytes-lt bytes it.small 4 h
+
+    guess_names : (g : ℕ) → g < 2 ^ 22 → Named bytes (sext 32 (half bytes (e.map.block + 124 + 4 * g)))
+    guess_names g g_in =
+        let h = e.map.block + 124 + 4 * g in
+        let w = it.stays.world in
+        elim (w.guesses g g_in) [
+          | inl none ↦ record {
+              row = e.map.block;
+              is_row =
+                ap (λ x. (e.map.block + sext 32 x) % 2 ^ 64) none ∙ omega (sext_same 0 omega, block_low asks it);
+              sees = record { low = omega; high = omega; what = inr w.never } }
+          | inr r ↦ record {
+              row = named e.map bytes h;
+              is_row = names e.map.block (half bytes h) (block_low asks it) (half_in h) r.low r.high w.above;
+              sees = record { low = r.low; high = omega (r.high); what = inl (as_opened it r) } } ]
+
+    first_names : (g : ℕ)
+        → g < 5 * 2 ^ 19
+        → half bytes (e.map.block + 16777344 + 4 * g) ≢ 0
+        → (row : ℕ)
+          × (((e.map.block + sext 32 (half bytes (e.map.block + 16777344 + 4 * g))) % 2 ^ 64 ≡ row)
+            × (row + 448 ≤ e.map.block)
+            × Looked bytes row
+            × Looked bytes (row + 64))
+    first_names g g_in other =
+        let h = e.map.block + 16777344 + 4 * g in
+        let w = it.stays.world in
+        elim (w.firsts g g_in) [
+          | inl none ↦ absurd (other none)
+          | inr both ↦
+              (named e.map bytes h, (names e.map.block (half bytes h) (block_low asks it) (half_in h) both.0.low both.0.high
+                w.above, both.0.high,
+                record { low = both.0.low; high = omega (both.0.high); what = inl (as_opened it both.0) },
+                elim both.1 [
+                  | inl next ↦ record { low = next.low; high = omega (next.high); what = inl (as_opened it next) }
+                  | inr idle ↦ record { low = idle.low; high = omega (idle.high); what = inr idle.zero } ])) ]
+
+  -- ## The steps of the search
+
+  -- between the steps r10 and r11 are free, and rax is as before
+  pub record Looking (rax : ℕ) (now : Cpu Real) : Type 0 where
+    pub held : Held asks now
+    pub first_is : gpr now 0 ≡ rax
+
+  mod _ {rax : ℕ} (stores : Bool) where
+
+    looking_on : {d : ℕ} {now next : Cpu Real} → (d ≡ 10) ⊎ (d ≡ 11) → Looking rax now → Only d now next → Looking rax next
+    looking_on free it on = record {
+      held = held_only asks (inr free) it.held on;
+      first_is =
+        on.same 0 omega (λ is. elim free [ | inl is_10 ↦ omega (is, is_10) | inr is_11 ↦ omega (is, is_11) ])
+        ∙ it.first_is }
+
+    looking_still : {now next : Cpu Real} → Looking rax now → Bytes now.bytes now next → Looking rax next
+    looking_still it on = record { held = held_still asks it.held on; first_is = on.same 0 omega ∙ it.first_is }
+
+    -- the region is found, and r11 is the host address
+    abbrev pub Found : ℕ → Type 0
+    Found q =
+        (next : Cpu Real) (dist : ℕ)
+        → rip next ≡ at + q
+        → Looking rax next
+        → Fits stores dist
+        → gpr next 11 ≡ (dist + gpr cpu a) % 2 ^ 64
+        → On asks next
+
+    abbrev pub Lost : ℕ → Type 0
+    Lost out = (next : Cpu Real) → rip next ≡ at + out → Looking rax next → On asks next
+
+    -- r10 names a row that fits
+    record Row_at (now : Cpu Real) (row : ℕ) : Type 0 where
+      named : (e.map.block + gpr now 10) % 2 ^ 64 ≡ row
+      is_row : Row e.map place is_open u.mem now.bytes row
+      fits : Fits stores (word now.bytes (row + 8))
+
+    a_is : {now : Cpu Real} → Looking rax now → gpr now a ≡ gpr cpu a
+    a_is it = it.held.same a a_in a_free.0 a_free.1 a_free.2
+
+    -- mov r11, [row + 8]; add r11, a
+    takes_host : {p row : ℕ} {now : Cpu Real}
+        → Stands e.host e.image (at + p) [ (5, real (Mov true 11 (in_row 8))), (3, real (Alu Add true 11 (InReg a))) ]
+        → rip now ≡ at + p
+        → Looking rax now
+        → Row_at now row
+        → Found (p + 8)
+        → On asks now
+    takes_host {p} {row} {now} (loads, (adds, _)) here it r found =
+        let low = block_low asks it.held.memory in
+        sets 11 (word now.bytes (row + 8)) (core_of now).flags omega loads here
+          (mov_mem 11 (at + p + 5) (row + 8) (operand (record { base = 7; index = 10; scale = 0; disp = 8 })) (core now)
+            (row_word (gpr now) 8 omega low (omega (r.is_row.high)) (block_is asks it.held) r.named)
+            (may_read_block asks it.held.memory 8 (row + 8) (omega (r.is_row.low)) (omega (r.is_row.high))))
+          λ c1 at_1 on_1 is_1.
+        sets 11 ((gpr c1 11 + gpr c1 a) % 2 ^ 64) (sums Add true (gpr c1 11) (gpr c1 a)) omega adds at_1
+          (alu_runs Add true 11 a (at + p + 5 + 3) (core c1) (λ e. grind (e)) (in_64 c1 11) (in_64 c1 a))
+          λ c2 at_2 on_2 is_2.
+        found c2 (word now.bytes (row + 8)) (at_2 ∙ omega)
+          (looking_on (inr refl) (looking_on (inr refl) it on_1) on_2) r.fits
+          (is_2 ∙ ap₂ (λ v w. (v + w) % 2 ^ 64) is_1 (on_1.same a a_in a_free.2 ∙ a_is it))
+
+    -- the same row after steps that changed r11 only
+    still_row : {now next : Cpu Real} {row : ℕ}
+        → Only 11 now next
+        → (e.map.block + gpr now 10) % 2 ^ 64 ≡ row
+        → Row e.map place is_open u.mem now.bytes row
+        → Fits stores (word now.bytes (row + 8))
+        → Row_at next row
+    still_row {now} {next} {row} on named is_row fits = record {
+      named = ap (λ v. (e.map.block + v) % 2 ^ 64) (on.same 10 omega (λ e. omega e)) ∙ named;
+      is_row = subst (λ b. Row e.map place is_open u.mem b row) (sym (fun_ext on.held)) is_row;
+      fits = subst (λ b. Fits stores (word b (row + 8))) (sym (fun_ext on.held)) fits }
+
+    same_half : {now next : Cpu Real}
+        → Memory asks now.bytes
+        → ((h : ℕ) → next.bytes h ≡ now.bytes h)
+        → (h : ℕ)
+        → half now.bytes h % 2 ^ 32 ≡ half next.bytes h
+    same_half {now} {next} it same h =
+        omega (half_in it h, load_bytes_alike next.bytes now.bytes 4 h h (λ o _. same (h + o)))
+
+    -- the first look at the index, and the end of the search
+    abbrev asking : List Line
+    asking = [
+      (6, real (Rorx 10 a 13)), (7, real (AluImm And false (InReg 10) (2 ^ 22 - 1))),
+      (5, real (Movsxd 10 (InMem (entry_at 10 124)))) ]
+
+    abbrev taking : List Line
+    taking = [ (5, real (Mov true 11 (in_row 8))), (3, real (Alu Add true 11 (InReg a))) ]
+
+    inside_size : (p missed : ℕ) → size_of (inside a stores p missed) ≡ 27
+    unfolding size_of
+    inside_size p missed = refl
+
+    -- ## The row that the page had last
+
+    -- rorx r10, a, 13; and r10d, 2 ^ 22 - 1; movsxd r10, [rdi + 4 * r10 + 124]: some row that may be looked at
+    takes_guess : {p : ℕ} {now : Cpu Real}
+        → Stands e.host e.image (at + p) [
+            (6, real (Rorx 10 a 13)), (7, real (AluImm And false (InReg 10) (2 ^ 22 - 1))),
+            (5, real (Movsxd 10 (InMem (entry_at 10 124)))) ]
+        → rip now ≡ at + p
+        → Looking rax now
+        → ((next : Cpu Real)
+            → rip next ≡ at + (p + 18)
+            → Looking rax next
+            → Named next.bytes (gpr next 10)
+            → On asks next)
+        → On asks now
+    takes_guess {p} {now} (turns, (cuts, (loads, _))) here it later =
+        sets 10 ((gpr now a * 2 ^ (64 - 13) + gpr now a / 2 ^ 13) % 2 ^ 64) (core_of now).flags omega turns here
+          (rorx_runs 10 a 13 (at + p + 6) (core now) (in_64 now a) omega)
+          λ c1 at_1 on_1 is_1.
+        let g = bit_and (gpr c1 10 % 2 ^ 32) (2 ^ 22 - 1) in
+        let g_in : g < 2 ^ 22 = omega (bit_and-le_right (gpr c1 10 % 2 ^ 32) (2 ^ 22 - 1)) in
+        sets 10 g (sums And false (gpr c1 10) (sext 32 (2 ^ 22 - 1))) omega cuts at_1
+          (alu_imm_runs And false 10 (2 ^ 22 - 1) (at + p + 6 + 7) (core c1) (λ e. grind (e)) omega
+            (is_small false (gpr c1 10) (in_64 c1 10)))
+          λ c2 at_2 on_2 is_2.
+        let two = looking_on (inl refl) (looking_on (inl refl) it on_1) on_2 in
+        let h = e.map.block + 124 + 4 * g in
+        let low = block_low asks two.held.memory in
+        sets 10 (sext 32 (half c2.bytes h % 2 ^ 32)) (core_of c2).flags omega loads at_2
+          (movsxd_mem 10 (at + p + 6 + 7 + 5) h (operand (entry_at 10 124)) (core c2)
+            (address_is (gpr c2) (entry_at 10 124) omega ∙ omega (block_is asks two.held, is_2, g_in, low))
+            (may_read_block asks two.held.memory 4 h omega (omega g_in)))
+          λ c3 at_3 on_3 is_3.
+        let three = looking_on (inl refl) two on_3 in
+        later c3 (at_3 ∙ omega) three
+          (subst (Named c3.bytes) (sym (is_3 ∙ ap (sext 32) (same_half {now = c2} {next = c3} two.held.memory on_3.held h)))
+            (guess_names three.held.memory g g_in))
+
+    pub looks_up : {p rare : ℕ} {now : Cpu Real}
+        → p + 53 < 2 ^ 12
+        → rare < 2 ^ 12
+        → Stands e.host e.image (at + p) (looks a stores p rare)
+        → rip now ≡ at + p
+        → Looking rax now
+        → Found (p + 53)
+        → Lost rare
+        → On asks now
+    unfolding size_of
+    looks_up {p} {rare} p_in rare_in code here it found lost =
+        let test = inside a stores (p + 18) rare in
+        let first = splits asking (test ++ taking) 18 (at + (p + 18)) code refl omega in
+        let second = splits test taking 27 (at + (p + 45)) first.1 (inside_size (p + 18) rare) omega in
+        takes_guess first.0 here it λ c1 at_1 one names.
+        tests_row one.held names.sees names.is_row {p = p + 18} {missed = rare} stores (omega p_in) rare_in second.0 at_1
+          (λ c2 at_2 on_2 is_row fits.
+            takes_host {p = p + 45} second.1 (at_2 ∙ omega) (looking_on (inr refl) one on_2)
+              (still_row on_2 names.is_row is_row fits)
+              (λ next dist at_next. found next dist (at_next ∙ omega)))
+          (λ c2 at_2 on_2. lost c2 at_2 (looking_on (inr refl) one on_2))
+
+    -- ## The rare part
+
+    -- mov r11, a; shr r11, 13; mov [rdi + 4 * r11 + 124], r10d; jmp back: the row is the guess for the page from here
+    -- on
+    notes_it : {p back row : ℕ} {now : Cpu Real}
+        → p + 17 < 2 ^ 12
+        → back < 2 ^ 12
+        → gpr cpu a < 5 * 2 ^ 32
+        → Stands e.host e.image (at + p) (notes a p back)
+        → rip now ≡ at + p
+        → Looking rax now
+        → Row_at now row
+        → ((next : Cpu Real) → rip next ≡ at + back → Looking rax next → Row_at next row → On asks next)
+        → On asks now
+    notes_it {p} {back} {row} {now} p_in back_in paged (moves, (shifts, (stores_it, (jumps, _)))) here it r later =
+        sets 11 (gpr now a) (core_of now).flags omega moves here (mov_runs true 11 a (at + p + 3) (core now))
+          λ c1 at_1 on_1 is_1.
+        sets 11 (gpr c1 11 / 2 ^ 13) _ omega shifts at_1
+          (shift_runs Shr true 11 13 (at + p + 3 + 4) (core c1) (in_64 c1 11))
+          λ c2 at_2 on_2 is_2.
+        let on = only_on on_1 on_2 in
+        let two = looking_on (inr refl) it on in
+        let two_r = still_row on r.named r.is_row r.fits in
+        let g = gpr cpu a / 2 ^ 13 in
+        let g_in : g < 5 * 2 ^ 19 = omega paged in
+        let is_g : gpr c2 11 ≡ g = is_2 ∙ ap (λ v. v / 2 ^ 13) (is_1 ∙ a_is it) in
+        let h = e.map.block + 124 + 4 * g in
+        let low = block_low asks two.held.memory in
+        let there : address (gpr c2) (operand (entry_at 11 124)) ≡ h =
+            address_is (gpr c2) (entry_at 11 124) omega ∙ omega (block_is asks two.held, is_g, g_in, low) in
+        let new = store_bytes c2.bytes 4 h (gpr c2 10) in
+        writes new stores_it at_2
+          (stores_is Four 10 (at + p + 3 + 4 + 5) (operand (entry_at 11 124)) (core c2)
+              (ap (λ x. allowed can_write (permissions e.image (plain e.map.readable e.map.writable)) 4 x) there
+                ∙ may_note asks two.held.memory g (omega g_in))
+            ∙ ap (λ x. some (state_at (at + p + 3 + 4 + 5) (set_mem (core c2) (store_bytes c2.bytes 4 x (gpr c2 10))))) there)
+          λ c3 at_3 on_3.
+        goes_to jumps at_3
+          (jmp_runs (near (p + 17) back) (at + p + 3 + 4 + 5 + 5) (core c3) (near_fits (p + 17) back)
+            (subst (λ t. t < 2 ^ 47)
+              (sym (near_leads at (p + 17) back (at + p + 3 + 4 + 5 + 5) (omega p_in) back_in (omega at_low) omega))
+              (omega (at_low, back_in))))
+          λ c4 at_4 on_4.
+        let names_it : e.map.block + gpr c2 10 % 2 ^ 32 ≡ row + 2 ^ 32 =
+            omega (two_r.named, in_64 c2 10, two_r.is_row.low, two_r.is_row.high, above asks two.held.memory, low) in
+        let three : Held asks c3 = held_noted asks g (gpr c2 10) two.held (omega g_in)
+          (subst (λ o. Row e.map place o u.mem c2.bytes row) (sym two.held.memory.opened) two_r.is_row) names_it on_3 in
+        let four : Looking rax c4 = record {
+          held = held_still asks three on_4;
+          first_is = on_4.same 0 omega ∙ on_3.same 0 omega ∙ two.first_is } in
+        let words : (x : ℕ) → e.map.block - 40064 ≤ x → x + 8 ≤ e.map.block → word c4.bytes x ≡ word c2.bytes x =
+            λ x _ high.
+              load_bytes_alike c4.bytes new 8 x x (λ o _. on_4.held (x + o) ∙ on_3.held (x + o))
+              ∙ load_bytes-store_bytes_apart c2.bytes 4 h (gpr c2 10) 8 x (inl (omega high)) in
+        later c4 (at_4 ∙ near_leads at (p + 17) back (at + p + 3 + 4 + 5 + 5) (omega p_in) back_in (omega at_low) omega) four
+          (record {
+            named = ap (λ v. (e.map.block + v) % 2 ^ 64) (on_4.same 10 omega ∙ on_3.same 10 omega) ∙ two_r.named;
+            is_row = same_row words two_r.is_row;
+            fits = subst (λ v. Fits stores v)
+              (sym (words (row + 8) (omega (two_r.is_row.low)) (omega (two_r.is_row.high)))) two_r.fits })
+
+    -- cmp a, [rdi - 216]; jae out; mov r11, a; shr r11, 13; movsxd r10, [rdi + 4 * r11 + 16777344]; test r10d, r10d; je
+    -- out
+    abbrev paging : (p out : ℕ) → List Line
+    paging p out = [
+      (7, real (Alu Cmp true a (InMem (before_reg 7 216)))), (6, real (Jcc X.Cond.Ae (near (p + 13) out))),
+      (3, real (Mov true 11 (InReg a))), (4, real (Shift Shr true 11 13)),
+      (8, real (Movsxd 10 (InMem (entry_at 11 16777344)))), (3, real (Test false 10 10)),
+      (6, real (Jcc X.Cond.E (near (p + 37) out))) ]
+
+    -- r10 names the first row of the page
+    finds_first : {p out : ℕ} {now : Cpu Real}
+        → p + 37 < 2 ^ 12
+        → out < 2 ^ 12
+        → Stands e.host e.image (at + p) (paging p out)
+        → rip now ≡ at + p
+        → Looking rax now
+        → ((next : Cpu Real) (row : ℕ)
+            → rip next ≡ at + (p + 37)
+            → Looking rax next
+            → gpr cpu a < 5 * 2 ^ 32
+            → (e.map.block + gpr next 10) % 2 ^ 64 ≡ row
+            → row + 448 ≤ e.map.block
+            → Looked next.bytes row
+            → Looked next.bytes (row + 64)
+            → On asks next)
+        → Lost out
+        → On asks now
+    finds_first {p} {out} {now} p_in out_in (compares, (above_it, (moves, (shifts, (loads, (tests, (none, _))))))) here it found
+      lost =
+        let w = it.held.memory.stays.world in
+        let low = block_low asks it.held.memory in
+        let high = above asks it.held.memory in
+        let end = cell e.map.block 21 in
+        let end_in : word now.bytes end < 2 ^ 64 = load_bytes-lt now.bytes it.held.memory.small 8 end in
+        tests_and_jumps (alu_flags X.AluOp.Cmp 0 w64 (gpr now a) (word now.bytes end))
+          (not (ltb (gpr now a) (word now.bytes end))) (at + out) compares above_it here
+          (cmp_mem a (at + p + 7) end (operand (before_reg 7 216)) (core now)
+            (address_is (gpr now) (before_reg 7 216) omega ∙ omega (block_is asks it.held, low, high))
+            (may_read_block asks it.held.memory 8 end (omega high) (omega high)))
+          (not_below (gpr now a) (word now.bytes end) (in_64 now a) end_in) (near_fits (p + 13) out)
+          (near_leads at (p + 13) out (at + p + 7 + 6) (omega p_in) out_in (omega at_low) omega) (omega (at_low, out_in))
+          λ c1 at_1 on_1.
+        let one = looking_still it on_1 in
+        by-bool (ltb (gpr now a) (word now.bytes end))
+          (λ less.
+            let is_less : gpr now a < word now.bytes end = grind_qf (less) in
+            let paged : gpr cpu a < 5 * 2 ^ 32 = omega (is_less, w.paged, a_is it) in
+            sets 11 (gpr c1 a) (core_of c1).flags omega moves
+              (at_1 ∙ ap (λ t. cond (not t) (at + out) (at + p + 7 + 6)) less) (mov_runs true 11 a (at + p + 7 + 6 + 3) (core c1))
+              λ c2 at_2 on_2 is_2.
+            sets 11 (gpr c2 11 / 2 ^ 13) _ omega shifts at_2
+              (shift_runs Shr true 11 13 (at + p + 7 + 6 + 3 + 4) (core c2) (in_64 c2 11))
+              λ c3 at_3 on_3 is_3.
+            let three = looking_on (inr refl) one (only_on on_2 on_3) in
+            let g = gpr cpu a / 2 ^ 13 in
+            let g_in : g < 5 * 2 ^ 19 = omega paged in
+            let is_g : gpr c3 11 ≡ g = is_3 ∙ ap (λ v. v / 2 ^ 13) (is_2 ∙ a_is one) in
+            let h = e.map.block + 16777344 + 4 * g in
+            sets 10 (sext 32 (half c3.bytes h % 2 ^ 32)) (core_of c3).flags omega loads at_3
+              (movsxd_mem 10 (at + p + 7 + 6 + 3 + 4 + 8) h (operand (entry_at 11 16777344)) (core c3)
+                (address_is (gpr c3) (entry_at 11 16777344) omega ∙ omega (block_is asks three.held, is_g, g_in, low))
+                (may_read_block asks three.held.memory 4 h omega (omega g_in)))
+              λ c4 at_4 on_4 is_4.
+            let four = looking_on (inl refl) three on_4 in
+            let v = half c4.bytes h in
+            let v_in : v < 2 ^ 32 = half_in four.held.memory h in
+            let number : gpr c4 10 ≡ sext 32 v =
+                is_4 ∙ ap (sext 32) (same_half {now = c3} {next = c4} three.held.memory on_4.held h) in
+            let low_half : low_part w32 (bit_and (gpr c4 10) (gpr c4 10)) ≡ v =
+                ap (λ x. x % 2 ^ 32) (bit_and_self (gpr c4 10) ∙ number) ∙ sext_low v v_in in
+            tests_and_jumps (sums And false (gpr c4 10) (gpr c4 10)) (eqb v 0) (at + out) tests none at_4
+              (test_runs false 10 10 (at + p + 7 + 6 + 3 + 4 + 8 + 3) (core c4))
+              (tested (sums And false (gpr c4 10) (gpr c4 10))
+                (test_zero false (gpr c4 10) (gpr c4 10) (is_small false (gpr c4 10) (in_64 c4 10))
+                    (is_small false (gpr c4 10) (in_64 c4 10))
+                  ∙ ap (λ x. some (eqb x 0)) low_half)).0
+              (near_fits (p + 37) out)
+              (near_leads at (p + 37) out (at + p + 7 + 6 + 3 + 4 + 8 + 3 + 6) p_in out_in (omega at_low) omega)
+              (omega (at_low, out_in))
+              λ c5 at_5 on_5.
+            let five = looking_still four on_5 in
+            by-bool (eqb v 0)
+              (λ zero.
+                lost c5 (at_5 ∙ ap (λ t. cond t (at + out) (at + p + 7 + 6 + 3 + 4 + 8 + 3 + 6)) zero) five)
+              (λ some_row.
+                let rows = first_names four.held.memory g g_in (λ e. grind (e, some_row)) in
+                found c5 rows.0
+                  (at_5 ∙ ap (λ t. cond t (at + out) (at + p + 7 + 6 + 3 + 4 + 8 + 3 + 6)) some_row ∙ omega) five paged
+                  (ap (λ x. (e.map.block + x) % 2 ^ 64) (on_5.same 10 omega ∙ number) ∙ rows.1.0) rows.1.1
+                  (subst (λ b. Looked b rows.0) (sym (fun_ext on_5.held)) rows.1.2)
+                  (subst (λ b. Looked b (rows.0 + 64)) (sym (fun_ext on_5.held)) rows.1.3)))
+          (λ beyond.
+            lost c1 (at_1 ∙ ap (λ t. cond (not t) (at + out) (at + p + 7 + 6)) beyond) one)
+
+    -- both rows of the page are tried; the one that fits is noted, and the thread is at `back`
+    tries_again : {p back out : ℕ} {now : Cpu Real}
+        → p + 129 < 2 ^ 12
+        → back < 2 ^ 12
+        → out < 2 ^ 12
+        → Stands e.host e.image (at + p) (again a stores p back out)
+        → rip now ≡ at + p
+        → Looking rax now
+        → ((next : Cpu Real) (row : ℕ) → rip next ≡ at + back → Looking rax next → Row_at next row → On asks next)
+        → Lost out
+        → On asks now
+    unfolding size_of
+    tries_again {p} {back} {out} p_in back_in out_in code here it found lost =
+        let one = inside a stores (p + 37) (p + 81) in
+        let note_1 = notes a (p + 64) back in
+        let more : List Line = [ (4, real (AluImm Add true (InReg 10) 64)) ] in
+        let two = inside a stores (p + 85) out in
+        let note_2 = notes a (p + 112) back in
+        let c1 = splits (paging p out) (one ++ note_1 ++ more ++ two ++ note_2) 37 (at + (p + 37)) code refl omega in
+        let c2 = splits one (note_1 ++ more ++ two ++ note_2) 27 (at + (p + 64)) c1.1 (inside_size (p + 37) (p + 81)) omega in
+        let c3 = splits note_1 (more ++ two ++ note_2) 17 (at + (p + 81)) c2.1 refl omega in
+        let c4 = splits more (two ++ note_2) 4 (at + (p + 85)) c3.1 refl omega in
+        let c5 = splits two note_2 27 (at + (p + 112)) c4.1 (inside_size (p + 85) out) omega in
+        finds_first (omega p_in) out_in c1.0 here it
+          (λ n1 row at_1 s1 paged named high sees next_sees.
+            tests_row s1.held sees named {p = p + 37} {missed = p + 81} stores (omega p_in) (omega p_in) c2.0 at_1
+              (λ n2 at_2 on_2 is_row fits.
+                notes_it {p = p + 64} (omega p_in) back_in paged c3.0 (at_2 ∙ omega) (looking_on (inr refl) s1 on_2)
+                  (still_row on_2 named is_row fits) (λ n3 at_3. found n3 row at_3))
+              (λ n2 at_2 on_2.
+                let s2 = looking_on (inr refl) s1 on_2 in
+                sets 10 ((gpr n2 10 + 64) % 2 ^ 64) (sums Add true (gpr n2 10) 64) omega c4.0.0 at_2
+                  (alu_imm_runs Add true 10 64 (at + (p + 81) + 4) (core n2) (λ e. grind (e)) omega (in_64 n2 10))
+                  λ n3 at_3 on_3 is_3.
+                let s3 = looking_on (inl refl) s2 on_3 in
+                let next_named : (e.map.block + gpr n3 10) % 2 ^ 64 ≡ row + 64 =
+                    omega (is_3, on_2.same 10 omega (λ e. omega e), named, high, block_low asks s3.held.memory) in
+                let sees_it : Looked n3.bytes (row + 64) =
+                    subst (λ b. Looked b (row + 64)) (sym (fun_ext (λ x. on_3.held x ∙ on_2.held x))) next_sees in
+                tests_row s3.held sees_it next_named {p = p + 85} {missed = out} stores (omega p_in) out_in c5.0
+                  (at_3 ∙ omega)
+                  (λ n4 at_4 on_4 is_row fits.
+                    notes_it {p = p + 112} (omega p_in) back_in paged c5.1 (at_4 ∙ omega) (looking_on (inr refl) s3 on_4)
+                      (still_row on_4 next_named is_row fits) (λ n5 at_5. found n5 (row + 64) at_5))
+                  (λ n4 at_4 on_4. lost n4 at_4 (looking_on (inr refl) s3 on_4))))
+          lost
+
+    -- The whole search: `looks` stands at p, its rare part at q. It ends behind `looks`, or at `out`
+    pub searches : {p q out : ℕ} {now : Cpu Real}
+        → p + 53 < 2 ^ 12
+        → q + 129 < 2 ^ 12
+        → out < 2 ^ 12
+        → Stands e.host e.image (at + p) (looks a stores p q)
+        → Stands e.host e.image (at + q) (again a stores q (p + 45) out)
+        → rip now ≡ at + p
+        → Looking rax now
+        → Found (p + 53)
+        → Lost out
+        → On asks now
+    unfolding size_of
+    searches {p} {q} {out} p_in q_in out_in often rare here it found lost =
+        let test = inside a stores (p + 18) q in
+        let first = splits asking (test ++ taking) 18 (at + (p + 18)) often refl omega in
+        let second = splits test taking 27 (at + (p + 45)) first.1 (inside_size (p + 18) q) omega in
+        looks_up p_in (omega q_in) often here it found λ n1 at_1 s1.
+          tries_again q_in (omega p_in) out_in rare at_1 s1
+            (λ n2 row at_2 s2 r.
+              takes_host {p = p + 45} second.1 at_2 s2 r (λ next dist at_next. found next dist (at_next ∙ omega)))
+            lost

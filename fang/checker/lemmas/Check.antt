@@ -1,0 +1,139 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The loops of src/check.rt: the places that wait, and the entries.
+
+from Rattle.checker.specs.Walk use text_in
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Check use InOrder
+from Rattle.checker.specs.Known use
+    AllInside, Ends, Entry, From, Kept, Rising, Waits, plain_guest, plain_host, plain_table
+from Rattle.checker.specs.Lemmas.Opens use
+    grows_same, inside_split, rising_split, rising_under, same_inside, same_nodes, takes_up
+from Rattle.checker.specs.Lemmas.Roots use plain_inside
+from Rattle.checker.specs.Lemmas.TermsBack use back_is, grows_back, grows_on
+from Rattle.checker.specs.Terms use back, empty, free, var
+from Rattle.checker.specs.Theorem use Leave
+from Rattle.checker.specs.Walk use Job, Root, Tree, Waiting, Walk, root_of
+from Rattle.checker.specs.Worth use Grows
+from Rattle.checker.types use Front, Other, Table
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or, length, length-replicate, replicate, replicate-append-replicate, take,
+    take-length, take-suc
+from native.Nat use eq-or-lt_of_le
+from std.Bool use Bool, cond, false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+pub element : {A : Type 0} (l : List A) (i : ℕ) (d x : A)
+    → i < length l
+    → get_elem? l i ≡ some x
+    → get_or l i d ≡ x
+element l i d x low is = some_inj.0 (sym (get_elem?-eq-get_or l d low) ∙ is)
+
+-- a list from which the last element x was taken
+pub without_last : {A : Type 0} (l : List A) (x : A)
+    → get_elem? l (length l - 1) ≡ some x
+    → l ≡ take (length l - 1) l ++ [ x ]
+without_last [] x last = absurd (cc (last))
+without_last (y ∷ ys) x last =
+    let l = y ∷ ys in
+    let low : length l - 1 < length l = omega in
+    let whole : suc (length l - 1) ≡ length l = omega in
+    sym (take-length l) ∙ ap (λ n. take n l) (sym whole) ∙ take-suc l (length l - 1) x low
+      ∙ ap (λ e. take (length l - 1) l ++ [ e ]) (element l (length l - 1) x x low last)
+
+-- ## A tree
+
+plain_long : length plain_table.nodes ≡ 21
+plain_long = length-replicate 21 free
+
+pub five_free : empty.nodes ≡ replicate 5 free
+unfolding native.List.replicate
+five_free = refl
+
+one_is : [ free ] ≡ replicate 1 free
+unfolding native.List.replicate
+one_is = refl
+
+pub one_free : (t : Table) (n : ℕ) → t.nodes ≡ replicate n free → (var t 0).0.nodes ≡ replicate (n + 1) free
+one_free t n is =
+    ap (λ l. l ++ [ free ]) is ∙ ap (λ l. replicate n free ++ l) one_is ∙ replicate-append-replicate n 1 free
+
+pub all_free : (t : Table) (n : ℕ) → t.nodes ≡ replicate n free → n ≤ 21 → 21 ≤ n → Grows plain_table t
+all_free t n is less more =
+    grows_same plain_table t (sym (is ∙ ap (λ n. replicate n free) (omega (less, more))))
+
+-- The state in front of the entry was made from a table that has the first nodes, and the way of the first block has
+-- ended. Then what waits is in order, and if all of it is right, so is the entry.
+pub starts : {job : Job} {tree : Tree} {p : ℕ} (table : Table) (pc owed : ℕ) (old new : Walk)
+    → old ≡ record { table = back table 21; h = plain_host owed; g = plain_guest pc; waiting = [] }
+    → Grows plain_table table
+    → Ends job tree p old new
+    → InOrder new
+      × (Waits job tree new.table new.waiting
+          → From job tree ((text_in job).at + p) plain_table (plain_host owed) (plain_guest pc))
+starts {job} {tree} {p} table pc owed old new is grown ends =
+    let first : Table = back table 21 in
+    let same : plain_table.nodes ≡ first.nodes =
+        subst (λ n. plain_table.nodes ≡ take n table.nodes) plain_long (sym (back_is plain_table table grown)) in
+    let long : length first.nodes ≡ 21 = ap (λ l. length l) (sym same) ∙ plain_long in
+    let it = subst (λ w. Ends job tree p w new) is ends (same_inside plain_table first same (plain_inside owed pc)) in
+    (record {
+        grown = grows_on plain_table first new.table (grows_same plain_table first same) it.nodes;
+        inside = subst (λ l. AllInside new.table l) (sym it.added) it.inside;
+        rising =
+          subst (λ l. Rising 21 l (length new.table.nodes)) (sym it.added)
+            (subst (λ n. Rising n it.places (length new.table.nodes)) long it.rising) },
+      λ waits.
+        same_nodes first plain_table (sym same) (it.goes (subst (λ l. Waits job tree new.table l) it.added waits) tt))
+
+-- The place that was put aside last is taken up, and its way has ended.
+pub one_less : {job : Job} {tree : Tree} (w : Walk) (rest : List Waiting) (x : Waiting) (new : Walk)
+    → InOrder w
+    → w.waiting ≡ rest ++ [ x ]
+    → Ends job tree x.place (record { table = back w.table x.count; h = x.h; g = x.g; waiting = rest }) new
+    → InOrder new × (Waits job tree new.table new.waiting → Waits job tree w.table w.waiting)
+one_less {job} {tree} w rest x new order last ends =
+    let old : Walk = record { table = back w.table x.count; h = x.h; g = x.g; waiting = rest } in
+    let all : AllInside w.table (rest ++ [ x ]) = subst (λ l. AllInside w.table l) last order.inside in
+    let up : Rising 21 (rest ++ [ x ]) (length w.table.nodes) =
+        subst (λ l. Rising 21 l (length w.table.nodes)) last order.rising in
+    let parts = rising_split rest [ x ] up in
+    let some : 21 ≤ x.count = omega (rising_under rest parts.1, parts.2.0) in
+    let kept : Kept old = (inside_split rest [ x ] all).1.0 in
+    let it = takes_up w.table rest x old new 21 up refl refl refl refl all ends in
+    (record {
+        grown =
+          grows_on plain_table old.table new.table
+            (grows_back plain_table w.table x.count (omega (some, plain_long)) order.grown)
+            (ends kept).nodes;
+        inside = it.0;
+        rising = it.1 },
+      λ waits. subst (λ l. Waits job tree w.table l) (sym last) (it.2 waits))
+
+-- the name of an entry is its place, p is its position in the code of the program
+pub named : {job : Job} {root : Root} (x : Leave) (p : ℕ)
+    → (text_in job).at ≤ x.name
+    → p ≡ x.name - (text_in job).at
+    → From job (record { root = root; pc = x.pc }) ((text_in job).at + p) plain_table (plain_host x.owed) (plain_guest x.pc)
+    → Entry job root x
+named {job} {root} x p low is right =
+    subst (λ n. From job (record { root = root; pc = x.pc }) n plain_table (plain_host x.owed) (plain_guest x.pc))
+      (omega (low, is)) right
+
+-- ## The entries
+
+pub kind : (job : Job) (i : ℕ) {front : Bool}
+    → get_or job.fronts i false ≡ front
+    → root_of job i ≡ cond front Front Other
+kind job i is = ap (λ b. cond b Front Other) is
+
+-- all before i, and i itself
+pub one_more : {A : ℕ → Type 0} (i : ℕ) → ((k : ℕ) → k < i → A k) → A i → (k : ℕ) → k < i + 1 → A k
+one_more {A} i before here k low =
+    elim (eq-or-lt_of_le (omega low)) [ inl same ↦ subst A (sym same) here | inr less ↦ before k less ]

@@ -1,0 +1,195 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the steps of the two sides promise, as types: `HostRight` for instructions of the machine code, `GuestRight`
+-- for instructions of the program, `BranchRight` and `CodeRight` for the two halves of a conditional jump.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌^◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Insts use Fits, real
+from Rattle.checker.specs.Sides use AllBytes, Follows, GuestIn, Holds, HostIn, Nonzero, Tells
+from Rattle.checker.specs.Terms use k, same_value
+from Rattle.checker.specs.Worth use Far, Good, Grows, Same, number
+from Rattle.checker.types use
+    Branch, Compared, Divisor, Flags, GuestSide, HostSide, Inst, Lost, Table, Tested, Value
+from Rattle.vm.specs.Spec use low32, step, taken
+from Rattle.vm.types use
+    Cmp, Func, Ja, Jeq, Jge, Jgt, Jle, Jlt, Jne, Jset, Jsge, Jsgt, Jsle, Jslt, Region, Running, State
+use Rattle.x64.specs.Flags as F
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use holds
+from RattleLemmas.Processor use at
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use ◌≢◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- ## The machine code
+
+-- what an instruction without memory leaves alone in the processor
+pub record Kept (before after : Core) : Type 0 where
+  pub mem : after.mem ≡ before.mem
+  pub perm : after.perm ≡ before.perm
+  pub stack : after.gpr 4 ≡ before.gpr 4
+  pub block : after.gpr 7 ≡ before.gpr 7
+
+-- The processor runs i and goes on behind it, and what the checker knows then is true.
+pub record Stepped (units : ℕ) (u : HostSide) (new : ℕ → ℕ) (i : Inst) (core : Core) (next : ℕ) : Type 0 where
+  pub after : Core
+  pub runs : exec (real i) next core ≡ some (at next after)
+  pub holds : Holds units u new after.gpr after.flags
+  pub kept : Kept core after
+
+-- in one run: the numbers of the new nodes, whatever the registers hold
+pub record HostRan (far : Far) (fresh : ℕ) (table more : Table) (h u : HostSide) (worth : ℕ → ℕ) (i : Inst) : Type 0
+  where
+  pub new : ℕ → ℕ
+  pub good : Good far fresh more.nodes new
+  pub same : Same (length table.nodes) worth new
+  pub is_in : HostIn more u
+  pub steps : (units next : ℕ) (core : Core)
+      → Holds units h worth core.gpr core.flags
+      → Stepped units u new i core next
+
+-- the slots, the pushed values, `tested` and `fresh` stay
+abbrev pub HostFrame : (h u : HostSide) → Type 0
+HostFrame h u = u ≡ record h { regs = u.regs; flags = u.flags; divisor = u.divisor; paid = u.paid }
+
+-- r is a right account of what i does.
+abbrev pub HostDoes : Far → Inst → Table → HostSide → (r : Table × HostSide) → Type 0
+HostDoes far i table h r =
+    Grows table r.0
+    × HostFrame h r.1
+    × ((fresh : ℕ) (worth : ℕ → ℕ)
+        → Good far fresh table.nodes worth
+        → HostRan far fresh table r.0 h r.1 worth i)
+
+-- `does` is what the checker does with i: none if it refuses i. It must be right for every table and state.
+abbrev pub HostRight : Far → (i : Inst) → (does : Table → HostSide → Option (Table × HostSide)) → Type 0
+HostRight far i does =
+    Fits i
+    → (table : Table) (h : HostSide) (r : Table × HostSide)
+    → HostIn table h
+    → does table h ≡ some r
+    → HostDoes far i table h r
+
+-- ## The program
+
+-- what an instruction without memory leaves alone in the state of the specification
+pub record StateKept (before after : State) : Type 0 where
+  pub mem : after.mem ≡ before.mem
+  pub frames : after.frames ≡ before.frames
+  pub log : after.log ≡ before.log
+
+pub record Went (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget early : ℕ)
+    (u : GuestSide) (new : ℕ → ℕ) (s : State) : Type 0 where
+  pub after : State
+  pub runs : step v3 prog text funcs sys budget s ≡ Running after
+  pub follows : Follows early u new after
+  pub kept : StateKept s after
+
+-- In one run: the numbers of the new nodes do not depend on whether the units last. If they do, the specification
+-- goes on. `Mem` is what must be known of the memory of the program.
+pub record GuestRan (far : Far) (Mem : List Region → Type 0) (fresh : ℕ) (v3 : Bool) (prog : List ℕ) (d : Divisor)
+    (table more : Table) (g u : GuestSide) (worth : ℕ → ℕ) : Type 0 where
+  pub grows : Grows table more
+  pub new : ℕ → ℕ
+  pub good : Good far fresh more.nodes new
+  pub same : Same (length table.nodes) worth new
+  pub is_in : GuestIn more u
+  pub steps : (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget early : ℕ) (s : State)
+      → Mem s.mem
+      → Nonzero worth d
+      → Follows early g worth s
+      → leb budget s.used ≡ false
+      → Went v3 prog text funcs sys budget early u new s
+
+-- r is a right account of what the instruction at pc does. d is a value that the machine code has seen not to be 0.
+abbrev pub GuestDoes : Far → (Mem : List Region → Type 0)
+    → (v3 : Bool) → (prog : List ℕ) → Divisor → Table → GuestSide → (r : Table × GuestSide) → Type 0
+GuestDoes far Mem v3 prog d table g r =
+    (fresh : ℕ) (worth : ℕ → ℕ)
+    → Good far fresh table.nodes worth
+    → GuestRan far Mem fresh v3 prog d table r.0 g r.1 worth
+
+-- `does` is what the checker does with the instruction at pc: none if it is not one that only changes registers.
+abbrev pub GuestRight : Far → (Mem : List Region → Type 0)
+    → (does : (v3 : Bool) → (prog : List ℕ) → Divisor → Table → GuestSide → Option (Table × GuestSide))
+    → Type 0
+GuestRight far Mem does =
+    (v3 : Bool) (prog : List ℕ) (d : Divisor) (table : Table) (g : GuestSide) (r : Table × GuestSide)
+    → AllBytes prog
+    → GuestIn table g
+    → does v3 prog d table g ≡ some r
+    → GuestDoes far Mem v3 prog d table g r
+
+-- ## A conditional jump
+
+-- the condition code that the machine code uses
+abbrev pub code : Cmp → X.Cond
+code Ja = X.Cond.O
+code Jeq = X.Cond.E
+code Jgt = X.Cond.A
+code Jge = X.Cond.Ae
+code Jset = X.Cond.Ne
+code Jne = X.Cond.Ne
+code Jsgt = X.Cond.G
+code Jsge = X.Cond.Ge
+code Jlt = X.Cond.B
+code Jle = X.Cond.Be
+code Jslt = X.Cond.L
+code Jsle = X.Cond.Le
+
+-- What must be known of the flags: a compare of the two values, or a test. With a constant (`imm`) a test may be one
+-- of 64 bits against the constant without its sign, and a test of a value against itself is a compare with 0.
+abbrev pub wanted : Cmp → (wide imm : Bool) → (a b : Value) → Flags
+wanted Jset wide true a b = Tested true a (cond wide b (k (b.plus % 2 ^ 32)))
+wanted Jset wide false a b = cond (same_value a b) (Compared wide a (k 0)) (Tested wide a b)
+wanted Ja wide imm a b = Lost
+wanted _ wide imm a b = Compared wide a b
+
+-- The processor: with these flags the condition is the one of the specification.
+abbrev pub CodeRight : Type 0
+CodeRight =
+    (c : Cmp) (wide imm : Bool) (a b : Value) (worth gpr : ℕ → ℕ) (f : F.Flags)
+    → c ≢ Ja
+    → worth 0 ≡ 0
+    → (imm ≡ true → b.node ≡ 0)
+    → Tells worth gpr f (wanted c wide imm a b)
+    → holds (code c) f
+      ≡ some (taken c (cond wide (number worth a) (low32 c (number worth a)))
+          (cond wide (number worth b) (low32 c (number worth b))))
+
+-- The program: what q asks for is what one of its comparisons needs, and the specification goes on where it says.
+pub record Jumps (v3 : Bool) (prog : List ℕ) (g : GuestSide) (q : Branch) : Type 0 where
+  pub test : Cmp
+  pub wide : Bool
+  pub imm : Bool
+  pub a : Value
+  pub b : Value
+  pub is_test : test ≢ Ja
+  pub constant : imm ≡ true → b.node ≡ 0
+  pub want_is : q.want ≡ wanted test wide imm a b
+  pub cc_is : q.cc ≡ code test
+  pub steps : (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget early : ℕ) (worth : ℕ → ℕ) (s : State)
+      → worth 0 ≡ 0
+      → Follows early g worth s
+      → leb budget s.used ≡ false
+      → step v3 prog text funcs sys budget s
+        ≡ Running (record s {
+            pc = cond
+              (taken test (cond wide (number worth a) (low32 test (number worth a)))
+                (cond wide (number worth b) (low32 test (number worth b)))) q.there (suc s.pc);
+            used = suc s.used })
+
+-- `does` gives what the instruction at pc asks for: none if it is no conditional jump.
+abbrev pub BranchRight : (does : (v3 : Bool) → (prog : List ℕ) → GuestSide → Option Branch) → Type 0
+BranchRight does =
+    (v3 : Bool) (prog : List ℕ) (g : GuestSide) (q : Branch)
+    → AllBytes prog
+    → does v3 prog g ≡ some q
+    → Jumps v3 prog g q

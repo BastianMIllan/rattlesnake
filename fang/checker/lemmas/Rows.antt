@@ -1,0 +1,83 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The table of regions and its two indices stay right as long as nobody writes to them and no region gets another
+-- start, length or right. For the stores of the program (Stores) and for what the code writes for itself (Own).
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Theorem use First, Idle, Map, Row, half, named, size, span, word
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Region
+from native.List use length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {m : Map} {place : ℕ → ℕ} {is_open : ℕ → Bool} {mem new : List Region} {bytes after : ℕ → ℕ}
+    (words : (a : ℕ) → m.block - 40064 ≤ a → a + 392 ≤ m.block → word after a ≡ word bytes a)
+    (halves : (a : ℕ) → m.block + 124 ≤ a → a + 4 ≤ m.block + 27263104 → half after a ≡ half bytes a)
+    (count : length new ≡ length mem)
+    (kept : (l : ℕ)
+        → ((region new l).start ≡ (region mem l).start)
+          × ((region new l).writable ≡ (region mem l).writable)
+          × (size new l ≡ size mem l)) where
+
+  row : (at : ℕ) → Row m place is_open mem bytes at → Row m place is_open new after at
+  row at r = record {
+    low = r.low;
+    high = r.high;
+    even = r.even;
+    which = r.which;
+    is_there = omega (r.is_there, count);
+    skip = r.skip;
+    inside = omega (r.inside, (kept r.which).2);
+    stack_row = λ here.
+      let it = r.stack_row here in
+      ((kept r.which).0 ∙ it.0, omega ((kept r.which).2, it.1), it.2);
+    start = omega (words at r.low (omega r.high), r.start, (kept r.which).0);
+    moves =
+      ap (λ v. (v + (region new r.which).start) % 2 ^ 64) (words (at + 8) (omega r.low) (omega r.high))
+      ∙ ap (λ v. (word bytes (at + 8) + v) % 2 ^ 64) (kept r.which).0
+      ∙ r.moves;
+    loads = λ i i_in.
+      omega (r.loads i i_in, words (at + 16 + 8 * i) (omega r.low) (omega (r.high, i_in)), (kept r.which).2);
+    stores = λ i i_in.
+      let limit =
+        ap (λ b. cond (is_open r.which && b) (suc (size new r.which) - span i - r.skip) 0) (kept r.which).1
+        ∙ ap (λ z. cond (is_open r.which && (region mem r.which).writable) (suc z - span i - r.skip) 0)
+            (kept r.which).2 in
+      omega (r.stores i i_in, words (at + 40 + 8 * i) (omega r.low) (omega (r.high, i_in)), limit) }
+
+  idle : (at : ℕ) → Idle m bytes at → Idle m after at
+  idle at it = record {
+    low = it.low;
+    high = it.high;
+    free = it.free;
+    zero = λ i i_in. words (at + 16 + 8 * i) (omega it.low) (omega (it.high, i_in)) ∙ it.zero i i_in }
+
+  next : (at : ℕ)
+      → Row m place is_open mem bytes at ⊎ Idle m bytes at
+      → Row m place is_open new after at ⊎ Idle m after at
+  next at (inl r) = inl (row at r)
+  next at (inr it) = inr (idle at it)
+
+  pub same_guess : (at : ℕ)
+      → m.block + 124 ≤ at
+      → at + 4 ≤ m.block + 27263104
+      → (half bytes at ≡ 0) ⊎ Row m place is_open mem bytes (named m bytes at)
+      → (half after at ≡ 0) ⊎ Row m place is_open new after (named m after at)
+  same_guess at low high (inl none) = inl (halves at low high ∙ none)
+  same_guess at low high (inr r) =
+      inr (subst (λ h. Row m place is_open new after (m.block + h - 2 ^ 32)) (sym (halves at low high))
+        (row (named m bytes at) r))
+
+  pub same_first : (at : ℕ)
+      → m.block + 124 ≤ at
+      → at + 4 ≤ m.block + 27263104
+      → (half bytes at ≡ 0) ⊎ First m place is_open mem bytes (named m bytes at)
+      → (half after at ≡ 0) ⊎ First m place is_open new after (named m after at)
+  same_first at low high (inl none) = inl (halves at low high ∙ none)
+  same_first at low high (inr both) =
+      inr (subst (λ h. First m place is_open new after (m.block + h - 2 ^ 32)) (sym (halves at low high))
+        (row (named m bytes at) both.0, next (named m bytes at + 64) both.1))

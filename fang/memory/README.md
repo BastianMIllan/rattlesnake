@@ -1,7 +1,8 @@
 # Fang's memory check
 
-> **Fang is not proved.** This folder has a proof about one piece of its machine code: the check in front of a
-> load or store, together with the load or store right behind it.
+> This was the first piece of the [proof](..): theorems about one piece of Fang's machine code alone, the check in
+> front of a load or store, together with the load or store right behind it. The [checker](../checker) next to it
+> covers the whole machine code, and has its own theorems about such checks.
 
 [Fang](../../README.md#fang) is an experimental compiler from sBPF, the instruction set of Solana programs, to
 x86-64. The memory of a program is a few regions, such as its stack and its heap, and each of them lies somewhere
@@ -84,7 +85,8 @@ in the code for these blocks have the proved bytes.
 - The loads and stores without a theorem in the table, and the routines that copy, fill or compare memory. These
   routines have checks of their own, with other instructions.
 - That Fang writes these bytes. A program compares them: [`bytes/`](bytes) has it, with the commands.
-- Everything else in Fang: arithmetic, jumps, calls, compute units, errors and system calls.
+- Everything else in Fang: arithmetic, jumps, calls, compute units, errors and system calls. The page [above](..)
+  says for which of these there is a proof now.
 - That the theorems speak of real threads, to the letter. Rattle's model of the processor has only threads without a
   thread segment (`fs.base` is 0), and each thread of a Rust program has one. The check does not use it. The model also
   has no byte of memory with two addresses. But wherever memory has only been read, as in parts of the tables, Linux

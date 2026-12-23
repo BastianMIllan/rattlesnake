@@ -1,0 +1,234 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One step of the specification: a system call, or an instruction that costs one unit and is the same with every budget
+-- and every kind of system calls.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Calls use frame_of
+use Rattle.checker.specs.Lemmas.Runs as Runs
+from Rattle.checker.specs.Lemmas.SpecCalls use Costs, costs
+from Rattle.checker.specs.Lemmas.SpecSplit use Quiet, any_budget, executes_system, is_call, quiet_other
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Run use behind, calls_system, counted
+from Rattle.checker.specs.Theorem use Alike, Program
+from Rattle.vm.specs.Spec use call_to, execute, fetch, func, index, lookup, push, step, syscall, then
+from Rattle.vm.types use
+    CallOutsideTextSegment, ExceededMaxInstructions, ExecutionOverrun, Exited, Faulted, Func, Outcome, Running, State
+from native.Bool use eqb, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_or-eq_default, length, set
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub stepped : Program → (budget : ℕ) → State → Outcome
+stepped p budget s = step p.v3 p.bytes p.text p.funcs p.sys budget s
+
+-- a step that is no system call
+pub record Own (p : Program) (budget : ℕ) (s : State) : Type 0 where
+  pub room : s.used < budget
+  pub no_system : (key : ℕ) → calls_system p s.pc key → ⊥
+  pub quiet : Quiet (counted s) (stepped p budget s)
+  pub anywhere : (other : ℕ) → s.used < other → stepped p other s ≡ stepped p budget s
+
+-- one that is a system call
+pub record Out (p : Program) (budget : ℕ) (s : State) : Type 0 where
+  pub room : s.used < budget
+  pub key : ℕ
+  pub is : calls_system p s.pc key
+  pub does : stepped p budget s
+      ≡ then (syscall budget key (counted s)) (λ u. behind p key s.pc (record u { regs = set u.regs 0 0 }))
+
+pub exceeds : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (s : State)
+    → leb budget s.used ≡ true
+    → step v3 prog text funcs sys budget s ≡ Faulted ExceededMaxInstructions s
+unfolding step
+exceeds v3 prog text funcs sys budget s over = rw over refl
+
+pub overruns : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (s : State)
+    → leb budget s.used ≡ false
+    → leb (length prog) (8 * s.pc) ≡ true
+    → step v3 prog text funcs sys budget s ≡ Faulted ExecutionOverrun (counted s)
+unfolding step
+overruns v3 prog text funcs sys budget s room outside = rw (room, outside) refl
+
+more_room : (budget : ℕ) (s : State) → s.used < budget → leb budget s.used ≡ false
+more_room budget s room = (leb-eq-false_iff budget s.used).1 room
+
+-- outside of the program there is no instruction
+outside : (p : Program) (budget : ℕ) (s : State)
+    → s.used < budget
+    → leb (length p.bytes) (8 * s.pc) ≡ true
+    → Own p budget s
+outside p budget s room out = record {
+  room = room;
+  no_system = λ key is.
+      let nothing : (fetch p.bytes s.pc).opc ≡ 0 =
+          get_or-eq_default p.bytes 0 {n = 8 * s.pc} ((leb-eq-true_iff _ _).0 out) in
+      absurd (omega (nothing, is.0));
+  quiet = rw (overruns p.v3 p.bytes p.text p.funcs p.sys budget s (more_room budget s room) out) tt;
+  anywhere = λ other left.
+      overruns p.v3 p.bytes p.text p.funcs p.sys other s (more_room other s left) out
+      ∙ sym (overruns p.v3 p.bytes p.text p.funcs p.sys budget s (more_room budget s room) out) }
+
+mod _ (p : Program) (budget : ℕ) (s : State) (room : s.used < budget)
+    (there : leb (length p.bytes) (8 * s.pc) ≡ false) where
+  runs : (other : ℕ)
+      → s.used < other
+      → stepped p other s ≡ execute p.v3 p.bytes p.text p.funcs p.sys other (fetch p.bytes s.pc) (counted s)
+  runs other left = Runs.counted p.v3 p.bytes p.text p.funcs p.sys other s (more_room other s left) there
+
+  system_call : (fetch p.bytes s.pc).opc ≡ 133 → is_call p.v3 p.sys (fetch p.bytes s.pc) ≡ true → Out p budget s
+  system_call is call =
+      let key = (fetch p.bytes s.pc).imm in
+      let not_own : cond p.v3 (eqb (fetch p.bytes s.pc).src 0) true ≡ true = grind_qf (call) in
+      let known : ltb (index p.sys key) (length p.sys) ≡ true = grind_qf (call) in
+      record {
+        room = room;
+        key = key;
+        is = (is, refl, not_own, (ltb-eq-true_iff _ _).0 known);
+        does =
+          runs budget room
+          ∙ executes_system p.v3 p.bytes p.text p.funcs p.sys budget (fetch p.bytes s.pc) (counted s) is call }
+
+  is_made : (key : ℕ) → calls_system p s.pc key → is_call p.v3 p.sys (fetch p.bytes s.pc) ≡ true
+  is_made key is =
+      let known : ltb (index p.sys (fetch p.bytes s.pc).imm) (length p.sys) ≡ true =
+          (ltb-eq-true_iff _ _).1 (subst (λ k. index p.sys k < length p.sys) (sym is.1) is.3) in
+      rw (is.2, known) refl
+
+  no_system_call : ((fetch p.bytes s.pc).opc ≡ 133 → is_call p.v3 p.sys (fetch p.bytes s.pc) ≡ false)
+      → Own p budget s
+  no_system_call other = record {
+    room = room;
+    no_system = λ key is. absurd (false≢true (sym (other is.0) ∙ is_made key is));
+    quiet =
+      rw (runs budget room)
+        (quiet_other p.v3 p.bytes p.text p.funcs p.sys budget (fetch p.bytes s.pc) (counted s) other);
+    anywhere = λ more left.
+      runs more left
+      ∙ any_budget p.v3 p.bytes p.text p.funcs p.sys more budget (fetch p.bytes s.pc) (counted s) other
+      ∙ sym (runs budget room) }
+
+  inside : Own p budget s ⊎ Out p budget s
+  inside = by-bool (eqb (fetch p.bytes s.pc).opc 133 && is_call p.v3 p.sys (fetch p.bytes s.pc))
+      (λ yes. inr (system_call (grind_qf (yes)) (grind_qf (yes))))
+      (λ no. inl (no_system_call λ is. grind_qf (no, is)))
+
+-- Every step is one of three: the units are used up, it is no system call, or it is one.
+pub what_step : (p : Program) (budget : ℕ) (s : State)
+    → ((budget ≤ s.used) × (stepped p budget s ≡ Faulted ExceededMaxInstructions s))
+      ⊎ Own p budget s
+      ⊎ Out p budget s
+what_step p budget s = by-bool (leb budget s.used)
+    (λ over.
+      inl ((leb-eq-true_iff budget s.used).0 over, exceeds p.v3 p.bytes p.text p.funcs p.sys budget s over))
+    (λ left.
+      let room : s.used < budget = (leb-eq-false_iff budget s.used).0 left in
+      inr
+        (by-bool (leb (length p.bytes) (8 * s.pc)) (λ out. inl (outside p budget s room out))
+          (λ there. inside p budget s room there)))
+
+-- ## The units of a step
+
+-- With this outcome n units or more are used, and it is not the end of the program.
+abbrev Least : ℕ → Outcome → Type 0
+Least n (Running u) = n ≤ u.used
+Least n (Exited r u) = ⊥
+Least n (Faulted f u) = Unit
+
+least_cond : (n : ℕ) (b : Bool) {x y : Outcome} → Least n x → Least n y → Least n (cond b x y)
+least_cond n true one other = one
+least_cond n false one other = other
+
+least_then : (s : State) (n : ℕ) (o : Outcome) (k : State → Outcome)
+    → Costs s n o
+    → ((u : State) → n ≤ u.used → Least n (k u))
+    → Least n (then o k)
+least_then s n (Running u) k paid later = later u paid.0
+least_then s n (Exited r u) k paid later = paid
+least_then s n (Faulted f u) k paid later = tt
+
+least_call : (n : ℕ) (prog : List ℕ) (target : ℕ) (s : State) → n ≤ s.used → Least n (call_to prog target s)
+least_call n prog target s enough =
+    by (push s) (least_cond n (eqb (length (s.frames ++ [ frame_of s ])) 64) tt enough)
+  where
+    by : (o : Outcome)
+        → Least n o
+        → Least n
+          (elim o [
+              Running u ↦ cond (leb (8 * suc target) (length prog)) (Running (record u { pc = target }))
+                            (Faulted CallOutsideTextSegment u)
+            | Exited r u ↦ Exited r u
+            | Faulted f u ↦ Faulted f u ])
+    by (Running u) it = least_cond n (leb (8 * suc target) (length prog)) it tt
+    by (Exited r u) it = it
+    by (Faulted f u) it = tt
+
+least_behind : (n : ℕ) (p : Program) (key pc : ℕ) (u : State) → n ≤ u.used → Least n (behind p key pc u)
+least_behind n p key pc u enough =
+    least_cond n p.v3 enough
+      (least_cond n (ltb (lookup p.funcs key) (length p.funcs))
+        (least_call n p.bytes (func p.funcs (lookup p.funcs key)).pc (record u { pc = pc }) enough) enough)
+
+-- A system call costs eleven units or more, and it does not end the program.
+least_out : {p : Program} {budget : ℕ} {s : State} → Out p budget s → Least (s.used + 11) (stepped p budget s)
+least_out {p} {budget} {s} out =
+    let n = s.used + 11 in
+    rw out.does
+      (least_then (counted s) n (syscall budget out.key (counted s))
+        (λ u. behind p out.key s.pc (record u { regs = set u.regs 0 0 }))
+        (subst (λ m. Costs (counted s) m (syscall budget out.key (counted s))) (omega)
+          (costs budget out.key (counted s)))
+        λ u enough. least_behind n p out.key s.pc (record u { regs = set u.regs 0 0 }) enough)
+
+-- An instruction that costs one unit, wherever the budget ends.
+pub record Plain (p : Program) (s t : State) : Type 0 where
+  pub no_system : (key : ℕ) → calls_system p s.pc key → ⊥
+  pub runs : (budget : ℕ) → s.used < budget → stepped p budget s ≡ Running t
+  pub counts : t.used ≡ suc s.used
+  pub log : t.log ≡ s.log
+  pub alike : Alike s.mem t.mem
+
+pub grows_by_one : (p : Program) (budget : ℕ) (s t : State)
+    → stepped p budget s ≡ Running t
+    → (suc s.used ≤ t.used) × (t.used ≡ suc s.used → Plain p s t)
+grows_by_one p budget s t is = elim (what_step p budget s) [
+    | inl over ↦ absurd (never (sym over.1 ∙ is))
+    | inr (inl own) ↦ from own (subst (Quiet (counted s)) is own.quiet)
+    | inr (inr out) ↦ system (subst (Least (s.used + 11)) is (least_out out)) ]
+  where
+    never : Faulted ExceededMaxInstructions s ≡ Running t → ⊥
+    never e = cc
+    from : Own p budget s → Quiet (counted s) (Running t) → (suc s.used ≤ t.used) × (t.used ≡ suc s.used → Plain p s t)
+    from own quiet = (omega (quiet.0), λ counts. record {
+        no_system = own.no_system;
+        runs = λ other room. own.anywhere other room ∙ is;
+        counts = counts;
+        log = quiet.1;
+        alike = quiet.2 })
+    system : s.used + 11 ≤ t.used → (suc s.used ≤ t.used) × (t.used ≡ suc s.used → Plain p s t)
+    system more = (omega (more), λ counts. absurd (omega (more, counts)))
+
+-- the instruction that ends the program
+pub record Last (p : Program) (budget : ℕ) (s : State) (r : ℕ) (u : State) : Type 0 where
+  pub room : s.used < budget
+  pub no_system : (key : ℕ) → calls_system p s.pc key → ⊥
+  pub counts : u.used ≡ suc s.used
+  pub log : u.log ≡ s.log
+  pub alike : Alike s.mem u.mem
+
+pub ends_plainly : (p : Program) (budget : ℕ) (s : State) (r : ℕ) (u : State)
+    → stepped p budget s ≡ Exited r u
+    → Last p budget s r u
+ends_plainly p budget s r u is = elim (what_step p budget s) [
+    | inl over ↦ absurd (never (sym over.1 ∙ is))
+    | inr (inl own) ↦ from own (subst (Quiet (counted s)) is own.quiet)
+    | inr (inr out) ↦ absurd (subst (Least (s.used + 11)) is (least_out out)) ]
+  where
+    never : Faulted ExceededMaxInstructions s ≡ Exited r u → ⊥
+    never e = cc
+    from : Own p budget s → Quiet (counted s) (Exited r u) → Last p budget s r u
+    from own quiet =
+        record { room = own.room; no_system = own.no_system; counts = quiet.0; log = quiet.1; alike = quiet.2 }

@@ -1,0 +1,234 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the rights of the code give: `Sound`, used with the rights that the code needs, as a way with all rights of the
+-- run. On this way the code leaves everything of the state block alone that is not its own.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembly_theory.specs.Follows use HasBytes, IsVersion3
+from Rattle.checker.specs.Around use AtEntry, Goal, Saved
+from Rattle.checker.specs.Lemmas.Access use alike_self
+from Rattle.checker.specs.Lemmas.RightsJoin use carries, same_rights, step_keeps_word, with_more
+from Rattle.checker.specs.Lemmas.RightsKeep use step_keeps, step_small
+from Rattle.checker.specs.Lemmas.RightsLess use Covers, closed_too
+from Rattle.checker.specs.Lemmas.RightsWorld use
+    Closed, LeadsBack, closed, contract_for_code, contract_with_all, for_code, open_for_code, open_with_all, register,
+    not_for_code, return_address, stack_pointer, way_back_closed, world_for_code, world_with_all
+from Rattle.checker.specs.Run use InPlace, Run, Saves, Setting, first, instruction, rust_stack
+from Rattle.checker.specs.Theorem use
+    Asked, Contract, Goes, HandsOver, Is, Leave, Low, Map, Moved, Program, Sound, Tables, Text, arrived, asks,
+    cell, ends, gpr, late, leaves, rip, spent, steps, word
+from Rattle.vm.types use Region, State
+from Rattle.x86_processor.specs.Instruction use Host, MayRun, Registers as Real, Step
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from std.Bool use false
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- ## The handler and the ends, with other rights
+
+mod _ {p : Program} {m : Map} {text : Text} (never : Closed p m text) where
+  pub asked_with_all : {first : List Region} {place : ℕ → ℕ} {cpu : Cpu Real}
+      → Asked p (for_code m) text first place cpu
+      → Asked p m text first place cpu
+  asked_with_all asked = record {
+    block_is = asked.block_is;
+    room = asked.room;
+    some = asked.some;
+    now = asked.now;
+    alike = asked.alike;
+    world = world_with_all never asked.world }
+
+  pub moved_for_code : {first : List Region} {old new : ℕ → ℕ} {before after : Cpu Real}
+      → Moved p m text first old new before after
+      → Moved p (for_code m) text first old new before after
+  moved_for_code it = record {
+    back = it.back;
+    kept = it.kept;
+    stack_kept = it.stack_kept;
+    table_kept = it.table_kept;
+    small = it.small;
+    saved_kept = it.saved_kept;
+    words_kept = it.words_kept;
+    moves = λ mem alike was.
+      let (w, distances, answer, still) = it.moves mem alike (world_with_all never was) in
+      (world_for_code w, distances, rw (open_for_code w) answer,
+        λ k k_in opened. rw (open_for_code w) (still k k_in (rw (open_with_all never was) opened))) }
+
+  pub hands_over_with_all : {t : Tables} {budget : ℕ} {s : State} {place : ℕ → ℕ} {cpu : Cpu Real}
+      → HandsOver p t (for_code m) text budget s place cpu
+      → HandsOver p t m text budget s place cpu
+  hands_over_with_all (leaves k u owed sp ran counted near left contract) =
+      leaves k u owed sp ran counted near left (contract_with_all never contract)
+  hands_over_with_all (ends k r last u outcome ran counted final at stack shown world) =
+      ends k r last u outcome ran counted final at stack shown (world_with_all never world)
+  hands_over_with_all (spent big k u v owed sp fails over near ran counted left contract) =
+      spent big k u v owed sp fails over near ran counted left (contract_with_all never contract)
+  hands_over_with_all (late big k r last u v fails over near ran counted final at stack shown world) =
+      late big k r last u v fails over near ran counted final at stack shown (world_with_all never world)
+
+-- Two of the words that lead back to the caller are not in the promise of the handler. If it keeps them, it keeps all.
+pub handler_keeps : {p : Program} {m : Map} {text : Text} {first : List Region} {old new : ℕ → ℕ}
+    {before after : Cpu Real} (a : ℕ)
+    → Moved p m text first old new before after
+    → word after.bytes (m.block - 55488) ≡ word before.bytes (m.block - 55488)
+    → word after.bytes m.top ≡ word before.bytes m.top
+    → LeadsBack m a
+    → word after.bytes a ≡ word before.bytes a
+handler_keeps _ _ pointer _ stack_pointer = pointer
+handler_keeps _ moved _ _ (register i _ i_in) = moved.words_kept i (omega i_in)
+handler_keeps _ _ _ return return_address = return
+
+-- ## The code runs
+
+covers : (m : Map) → Covers m.readable (for_code m).writable m.readable m.writable
+covers m = record { reads = λ _ it. it; writes = λ a it. grind_qf (it) }
+
+low_for_code : {t : Tables} {m : Map} {text : Text} → Low t m text → Low t (for_code m) text
+low_for_code it = record { code = it.code; shared = it.shared; system = it.system; stack = it.stack }
+
+mod _ {p : Program} {text : Text} {t : Tables} (sound : Sound p text t) {host : Host} {image : Image} {m : Map}
+    {place : ℕ → ℕ} {budget : ℕ} {s : State} {cpu : Cpu Real} {x : Leave} (version : IsVersion3 host)
+    (in_code : HasBytes image (m.start + text.at) text.code)
+    (in_shared : HasBytes image (m.start + text.far) text.shared)
+    (low : Low t m text) (limit : budget < 2 ^ 31) (left : s.used ≤ budget)
+    (known : Is x t.enters ⊎ (Is x t.returns × (x.owed ≡ 0))) (same_pc : x.pc ≡ s.pc) (at : rip cpu ≡ m.start + x.name)
+    (contract : Contract p t m text place budget x.owed (gpr cpu 4) s cpu) (small : (a : ℕ) → cpu.bytes a < 256) where
+  -- to whatever is closed under steps with all rights and under calls of the handler for a first write
+  pub code_leads : {Then : (ℕ → ℕ) → Cpu Real → Type 0} (Kept : (ℕ → ℕ) → Cpu Real → Type 0)
+      → ((there : ℕ → ℕ) (before after : Cpu Real)
+          → Kept there before
+          → Step host image (plain m.readable (for_code m).writable) before after
+          → Kept there after)
+      → ((there : ℕ → ℕ) (now : Cpu Real)
+          → Kept there now
+          → ((a : ℕ) → now.bytes a < 256)
+          → HandsOver p t m text budget s there now
+          → Then there now)
+      → ((there : ℕ → ℕ) (now : Cpu Real)
+          → MayRun host image (plain m.readable m.writable) now
+          → ((after : Cpu Real) → Step host image (plain m.readable m.writable) now after → Then there after)
+          → Then there now)
+      → ((there : ℕ → ℕ) (now : Cpu Real)
+          → Kept there now
+          → ((a : ℕ) → now.bytes a < 256)
+          → rip now ≡ t.first
+          → Asked p m text s.mem there now
+          → ((new : ℕ → ℕ) (after : Cpu Real)
+              → Moved p m text s.mem there new now after
+              → Kept new after
+              → Then new after)
+          → Then there now)
+      → Kept place cpu
+      → Then place cpu
+  code_leads Kept step_kept at_end by_step by_asking here =
+      let never = closed contract.stays.world in
+      carries (covers m) (λ there now. Kept there now × ((a : ℕ) → now.bytes a < 256))
+        (λ there before after kept stepped. (step_kept there before after kept.0 stepped, step_small kept.1 stepped))
+        (λ there now kept goal. at_end there now kept.0 kept.1 (hands_over_with_all never goal)) by_step
+        (λ there now kept is_there asked later.
+          by_asking there now kept.0 kept.1 is_there (asked_with_all never asked) λ new after moved still.
+            later new after (moved_for_code never moved) (still, moved.small))
+        (here, small)
+        (sound host image (for_code m) place budget s cpu x version in_code in_shared (low_for_code low) limit left
+          known same_pc at (contract_for_code contract) small)
+
+  -- The words at these places stay as they are, if the code may not write there and the handler keeps them too.
+  pub code_goes : (Places : ℕ → Type 0)
+      → ((a j : ℕ) → Places a → j < 8 → (for_code m).writable (a + j) ≡ false)
+      → let Same : (before after : Cpu Real) → Type 0 =
+          λ before after. (a : ℕ) → Places a → word after.bytes a ≡ word before.bytes a in
+        Goes host image (plain m.readable m.writable) t.first (Asked p m text s.mem)
+          (λ old new before after. Moved p m text s.mem old new before after × Same before after)
+          (λ there now. HandsOver p t m text budget s there now × Same cpu now × ((a : ℕ) → now.bytes a < 256))
+          place cpu
+  code_goes Places closed_there =
+      code_leads (λ _ now. (a : ℕ) → Places a → word now.bytes a ≡ word cpu.bytes a)
+        (λ _ before after kept stepped a is.
+          step_keeps_word a (λ j j_in. closed_there a j is j_in) stepped ∙ kept a is)
+        (λ _ _ kept bytes goal. arrived (goal, kept, bytes)) (λ _ _ may later. steps may later)
+        (λ _ _ kept _ there asked later. asks there asked λ new after back.
+          later new after back.0 λ a is. back.1 a is ∙ kept a is)
+        λ _ _. refl
+
+  -- So the way back to the caller is there wherever the code is left.
+  pub code_comes_back : ((j : ℕ) → j < 8 → m.writable (m.top + j) ≡ false)
+      → Goes host image (plain m.readable m.writable) t.first (Asked p m text s.mem)
+          (λ old new before after.
+            Moved p m text s.mem old new before after
+            × (word after.bytes (m.block - 55488) ≡ word before.bytes (m.block - 55488))
+            × (word after.bytes m.top ≡ word before.bytes m.top))
+          (λ there now.
+            HandsOver p t m text budget s there now
+            × ((a : ℕ) → LeadsBack m a → word now.bytes a ≡ word cpu.bytes a)
+            × ((a : ℕ) → now.bytes a < 256))
+          place cpu
+  code_comes_back closed_top =
+      with_more same_rights (λ _ _ asked. asked)
+        (λ _ _ _ _ _ gives. (gives.0, λ a is. handler_keeps a gives.0 gives.1 gives.2 is))
+        (code_goes (LeadsBack m) λ a j is j_in. way_back_closed a j contract.stays.world.above closed_top is j_in)
+
+-- ## The same as a piece of a whole run
+
+-- where the entry has saved what leads back to Rust, and the address of the return
+abbrev pub Guards : Setting → ℕ → Type 0
+Guards e a = Saves e.map a ⊎ ((e.map.top ≤ a) × (a < e.map.top + 8))
+
+pub saved_lasts : {e : Setting} {start : Cpu Real} {before after : ℕ → ℕ}
+    → 55488 < e.map.block
+    → ((a : ℕ) → Guards e a → after a ≡ before a)
+    → Saved e start before
+    → Saved e start after
+saved_lasts {e} {before} {after} above same it = record {
+  stack = still (rust_stack e.map) (λ j j_in. inl (inl (omega (above, j_in)))) ∙ it.stack;
+  registers = λ i i_in.
+    still (cell e.map.block (12 + i)) (λ j j_in. inl (inr (omega (above, i_in, j_in)))) ∙ it.registers i i_in;
+  way = still e.map.top (λ j j_in. inr (omega j_in)) ∙ it.way;
+  way_low = it.way_low }
+  where
+    still : (a : ℕ) → ((j : ℕ) → j < 8 → Guards e (a + j)) → word after a ≡ word before a
+    still a inside = load_bytes_alike after before 8 a a λ j j_in. same (a + j) (inside j j_in)
+
+mod _ {e : Setting} (sound : Sound e.program e.text e.tables) (loaded : InPlace e) where
+  -- The code has no right to write there.
+  guards_closed : 55488 < e.map.block → (a : ℕ) → Guards e a → (for_code e.map).writable a ≡ false
+  guards_closed above a (inl saves) = not_for_code e.map a (grind (above, saves))
+  guards_closed above a (inr (low, high)) =
+      let closed_there = (loaded.way_back (a - e.map.top) (omega (low, high))).1 in
+      let same : e.map.top + (a - e.map.top) ≡ a = omega low in
+      grind_qf (closed_there, same)
+
+  -- From an entry the code runs until it is left, and the run goes on from there. What the entry has saved is still
+  -- there, and the notes of Rust still fit the state at the entry.
+  pub code_runs : (goal : Goal) (start : Cpu Real) (place : ℕ → ℕ) (s : State) (cpu : Cpu Real)
+      → AtEntry e start place s cpu
+      → ((there : ℕ → ℕ) (now : Cpu Real)
+          → HandsOver e.program e.tables e.map e.text e.budget s there now
+          → Saved e start now.bytes
+          → e.notes.Fit there s now.bytes
+          → ((a : ℕ) → now.bytes a < 256)
+          → Run e goal there now)
+      → Run e goal place cpu
+  code_runs goal start place s cpu here goes_on =
+      let above = here.contract.stays.world.above in
+      code_leads sound loaded.version loaded.code loaded.shared loaded.low loaded.budget_small here.within here.known
+        here.pc_is here.at here.contract here.small
+        (λ there now. Saved e start now.bytes × e.notes.Fit there s now.bytes)
+        (λ _ before after kept stepped.
+          (saved_lasts above (λ a guarded. step_keeps a (guards_closed above a guarded) stepped) kept.0,
+            e.notes.lasts kept.1 (alike_self s.mem) refl λ a closed_there.
+              step_keeps a (closed_too (covers e.map) a closed_there) stepped))
+        (λ there now kept small ends. goes_on there now ends kept.0 kept.1 small)
+        (λ _ _ may later. instruction may later)
+        (λ _ now kept small is_there asked later.
+          first s is_there asked kept.1 small λ new after opens.
+            later new after opens.moved
+              (saved_lasts above
+                (λ a guarded. elim guarded [
+                  | inl saves ↦ opens.saved_kept a saves
+                  | inr way ↦ opens.way_kept a way.0 way.1 ])
+                kept.0,
+                opens.notes))
+        (here.saved, here.notes)

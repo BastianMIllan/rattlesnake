@@ -1,0 +1,418 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code is left for the interpreter, which makes some steps: `slow` with the number of a stop, `missed` with the
+-- return address of a region check. Everything that the program has in registers goes to the state block and comes back
+-- from there.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Around use AtEntry, Interprets, Saved
+from Rattle.checker.specs.Insts use mem
+from Rattle.checker.specs.Lemmas.Leaving use
+    Room, Sees, Stands, fits, gets, jumps_register, loaded, loaded_at, loaded_other, loads_run, names_slot, nothing,
+    puts_const, saves_run, slot, stored, stored_range, stored_small
+from Rattle.checker.specs.Lemmas.LeavingCalls use
+    Entered, Placed, Touched, Way, block_same, calls_run, jump_run, notes_same, others_same, room_of, runs,
+    same_bytes, saved_behind, saved_same, saves_same, stays_same, way_same, word_there
+from Rattle.checker.specs.Lemmas.LeavingEnds use goes_on_run, stops_run
+from Rattle.checker.specs.Run use
+    Called, GoesOn, Holds, InPlace, Run, Setting, code_stack, goes_on_at, left_at, left_how, slow
+from Rattle.checker.specs.Shared use
+    Want, asks_handler, comes_back, kind, leaving, load_meter, loads, mem_at, meter_word, note_kind, program_words,
+    saves, slow_rest, target, unless
+from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Theorem use Contract, Is, Map, Stays, arrived, cell, gpr, half, rip, word
+from Rattle.checker.types use Eight, Four, InMem, JmpReg, Mov
+from Rattle.vm.specs.Spec use reg
+from Rattle.vm.types use State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use load_bytes, store_bytes, update
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes, load_bytes_alike, store_bytes-lt, store_bytes_outside
+from native.Bool use eqb, ltb, of_all_below
+from native.List use get_or, length
+from std.Bool use not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The registers of the program and their words
+
+leaving_is : (i : ℕ)
+    → i < 11
+    → ((get_or leaving (suc i) nothing).1 ≡ 55104 + 8 * i) × ((get_or leaving (suc i) nothing).0 ≡ home i)
+leaving_is i i_in =
+    let it =
+      of_all_below 11
+        (λ i. eqb (get_or leaving (suc i) nothing).1 (55104 + 8 * i)
+          && eqb (get_or leaving (suc i) nothing).0 (home i)) refl i
+        i_in in
+    grind_qf (it)
+
+pub words_is : (i : ℕ)
+    → i < 11
+    → ((get_or program_words i nothing).1 ≡ 55104 + 8 * i) × ((get_or program_words i nothing).0 ≡ home i)
+      × (home i ≢ 5)
+      × (home i ≢ 11) × (home i < 16)
+words_is i i_in =
+    let it =
+      of_all_below 11
+        (λ i. eqb (get_or program_words i nothing).1 (55104 + 8 * i) && eqb (get_or program_words i nothing).0 (home i)
+          && not (eqb (home i) 5) && not (eqb (home i) 11) && ltb (home i) 16) refl i i_in in
+    grind_qf (it)
+
+-- a load of 32 bits is the lower half of a word
+pub lower_half : (b : ℕ → ℕ) (a : ℕ) → ((a : ℕ) → b a < 256) → half b a ≡ word b a % 2 ^ 32
+unfolding load_bytes
+lower_half b a small =
+    let one = small a in
+    let two = small (suc a) in
+    let three = small (suc (suc a)) in
+    let four = small (suc (suc (suc a))) in
+    omega (one, two, three, four)
+
+-- ## What a handler finds when the code has been left
+
+-- The code was left in state u with registers f and bytes b, and `owed` units are paid too early.
+pub record Left (e : Setting) (start : Cpu Real) (place : ℕ → ℕ) (owed : ℕ) (u : State) (f b : ℕ → ℕ) : Type 0 where
+  pub stays : Stays e.program e.tables e.map e.text place (f 4) u b
+  pub eleven : length u.regs ≡ 11
+  pub registers : (i : ℕ) → i < 10 → f (home i) ≡ reg u i
+  pub frame : f 15 ≡ (reg u 10 + word b (cell e.map.block 33)) % 2 ^ 64
+  pub block_at : f 7 ≡ e.map.block
+  pub meter : (f 5 + owed + u.used) % 2 ^ 32 ≡ e.budget
+  pub saved : Saved e start b
+  pub notes : e.notes.Fit place u b
+  pub small : (a : ℕ) → b a < 256
+
+-- there is room for a call below the frames
+pub inside : {e : Setting} {start : Cpu Real} {place : ℕ → ℕ} {owed : ℕ} {u : State} {f b : ℕ → ℕ}
+    → InPlace e
+    → Left e start place owed u f b
+    → (e.map.top - 8192 + 32 ≤ f 4) × (f 4 ≤ e.map.top)
+inside loaded left =
+    let low = loaded.low.stack in
+    (omega (low, left.stays.stack, left.stays.depth), omega (left.stays.stack))
+
+-- Then the handler finds the state in the state block, with the kind v of this way out and with r11.
+pub record Handed (e : Setting) (start : Cpu Real) (place : ℕ → ℕ) (owed v address : ℕ) (u : State) (f : ℕ → ℕ)
+  (at : Cpu Real)
+    : Type 0 where
+  pub called : Called e.map address (word at.bytes (code_stack e.map)) at
+  pub kind_is : half at.bytes (left_how e.map) ≡ v
+  pub number_is : word at.bytes (left_at e.map) ≡ f 11
+  pub end_is : word at.bytes (code_stack e.map) ≡ f 4
+  pub holds : Holds e place owed u at.bytes
+  pub saved : Saved e start at.bytes
+
+-- the bytes behind the stores
+abbrev pub behind_stores : (block v : ℕ) (f b : ℕ → ℕ) → ℕ → ℕ
+behind_stores block v f b = stored block leaving f (store_bytes b 4 (slot block kind) v)
+
+mod _ {e : Setting} {start : Cpu Real} {place : ℕ → ℕ} {owed : ℕ} {u : State} {f b : ℕ → ℕ} (loaded_1 : InPlace e)
+    (left : Left e start place owed u f b) (f_small : (n : ℕ) → n < 16 → f n < 2 ^ 64) where
+
+  room : Room e.map
+  room = room_of e loaded_1 left.stays.world
+
+  mod _ (v address next : ℕ) (at : Cpu Real) (v_small : v < 2 ^ 32)
+      (entered : Entered address next f (behind_stores e.map.block v f b) at) where
+
+    abbrev noted : ℕ → ℕ
+    noted = store_bytes b 4 (slot e.map.block kind) v
+
+    within : (e.map.top - 8192 + 32 ≤ f 4) × (f 4 ≤ e.map.top)
+    within = inside loaded_1 left
+
+    found : (i : ℕ)
+        → i < 14
+        → (get_or leaving i nothing).1 ≤ 55480
+        → word at.bytes (slot e.map.block (get_or leaving i nothing).1) ≡ f (get_or leaving i nothing).0
+    found = word_there room leaving f f noted address next at entered within f_small refl
+
+    kept : (a : ℕ) → (Touched e.map (f 4) a → ⊥) → at.bytes a ≡ b a
+    kept a away =
+        others_same room leaving f f noted address next at entered within refl a away
+        ∙ store_bytes_outside b 4 (slot e.map.block kind) v a (grind (room.above, away))
+
+    end_is : word at.bytes (code_stack e.map) ≡ f 4
+    end_is = ap (λ a. word at.bytes a) (omega (room.above)) ∙ found 13 omega omega
+
+    registers : (i : ℕ) → i < 11 → word at.bytes (cell e.map.block i) ≡ f (home i)
+    registers i i_in =
+        let (there, who) = leaving_is i i_in in
+        ap (λ a. word at.bytes a) (omega (there, room.above))
+          ∙ found (suc i) (omega i_in) (omega (there, i_in)) ∙ ap f who
+
+    -- the distance of the stack is as before
+    distance : word at.bytes (cell e.map.block 33) ≡ word b (cell e.map.block 33)
+    distance = load_bytes_alike at.bytes b 8 (cell e.map.block 33) (cell e.map.block 33) λ o o_in.
+        kept (cell e.map.block 33 + o) λ it. omega (it, o_in, room.above, room.aside, within)
+
+    pub handed : Handed e start place owed v address u f at
+    handed = record {
+        called = record {
+          at = entered.here;
+          block_is = entered.same 7 omega refl ∙ left.block_at;
+          room = (omega (entered.stack, within), omega (entered.stack, end_is), entered.stack.2);
+          small = entered.small };
+        kind_is =
+          ap (λ a. half at.bytes a) (omega (room.above))
+          ∙ block_same room leaving f f noted address next at entered within 4 kind omega
+          ∙ load_bytes_alike (stored e.map.block leaving f noted) noted 4 (slot e.map.block kind)
+            (slot e.map.block kind)
+              (λ o o_in. stored_range e.map.block leaving kind 32 f noted (slot e.map.block kind + o) refl omega
+                (omega o_in))
+          ∙ load_bytes-store_bytes b 4 (slot e.map.block kind) v (omega v_small);
+        number_is = ap (λ a. word at.bytes a) (omega (room.above)) ∙ found zero omega omega;
+        end_is = end_is;
+        holds = record {
+          eleven = left.eleven;
+          registers = λ i i_in. registers i (omega i_in) ∙ left.registers i i_in;
+          frame = registers 10 omega ∙ left.frame ∙ ap (λ d. (reg u 10 + d) % 2 ^ 64) (sym distance);
+          meter =
+            ap (λ m. (m + owed + u.used) % 2 ^ 32) (ap (λ a. word at.bytes a) (omega (room.above))
+              ∙ found 12 omega omega)
+            ∙ left.meter;
+          stays =
+            subst (λ sp. Stays e.program e.tables e.map e.text place sp u at.bytes) (sym end_is)
+              (stays_same at.bytes room left.stays kept);
+          notes = notes_same e place u at.bytes room left.notes λ a away. kept a λ it. away (wider a it) };
+        saved = saved_same at.bytes room left.saved
+          (λ a on.
+            saves_same room leaving f f noted address next at entered within refl a on
+            ∙ store_bytes_outside b 4 (slot e.map.block kind) v a (omega (on, room.above)))
+          (λ a low high.
+            way_same room leaving f f noted address next at entered within refl a low high
+            ∙ store_bytes_outside b 4 (slot e.map.block kind) v a (omega (low, high, room.above, room.aside))) }
+      where
+        wider : (a : ℕ) → Touched e.map (f 4) a → Touched e.map e.map.top a
+        wider a (inl on) = inl (on.0, omega (on.1, within))
+        wider a (inr noted) = inr noted
+
+-- ## The thread
+
+-- The code runs on at `goes_on_at`, with the registers and the meter that the state block shows, and with its own
+-- stack.
+record Resumed (m : Map) (sp : ℕ) (b : ℕ → ℕ) (now : Cpu Real) : Type 0 where
+  here : rip now ≡ word b (goes_on_at m)
+  registers : (i : ℕ) → i < 11 → gpr now (home i) ≡ word b (cell m.block i)
+  meter : gpr now 5 ≡ half b (cell m.block 11)
+  block_is : gpr now 7 ≡ m.block
+  end : gpr now 4 ≡ sp
+  bytes : (a : ℕ) → now.bytes a ≡ b a
+
+mod _ {e : Setting} {goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ} (room : Room e.map) (origin : ℕ) where
+
+  -- the kind of a way out
+  pub notes_run : (v : ℕ) (rest : List Want) (end : ℕ) {f b : ℕ → ℕ} {pc : ℕ} {cpu : Cpu Real}
+      → v < 2 ^ 32
+      → Stands e.host e.image origin pc (note_kind v ∷ rest) end
+      → f 7 ≡ e.map.block
+      → Sees f b pc cpu
+      → ((mid : ℕ) (now : Cpu Real)
+          → Stands e.host e.image origin mid rest end
+          → Sees f (store_bytes b 4 (slot e.map.block kind) v) mid now
+          → Way e goal place now)
+      → Way e goal place cpu
+  notes_run v rest end {f} v_small code block sees later =
+      puts_const e.map.readable e.map.writable sees v (slot e.map.block kind) (mem (mem_at kind)) code.1
+        (names_slot room f kind block omega) v_small
+        (λ o o_in. room.own_open (slot e.map.block kind + o) (omega (room.above, o_in))) λ now it.
+          later code.0 now code.2 it
+
+  -- the stores and the call of the handler: the common part of all ways out with a number or a place in r11
+  pub leaves_run : (loaded_1 : InPlace e) (v address : ℕ) (rest : List Want) (end : ℕ) {start : Cpu Real}
+    {owed : ℕ} {u : State}
+      {f b : ℕ → ℕ} {pc : ℕ} {cpu : Cpu Real}
+      → v < 2 ^ 32
+      → address < 2 ^ 47
+      → Stands e.host e.image origin pc (saves leaving (asks_handler address rest)) end
+      → Left e start place owed u f b
+      → Sees f (store_bytes b 4 (slot e.map.block kind) v) pc cpu
+      → ((next : ℕ) (at : Cpu Real)
+          → Stands e.host e.image origin next (comes_back rest) end
+          → Entered address next f (behind_stores e.map.block v f b) at
+          → Handed e start place owed v address u f at
+          → Run e goal place at)
+      → Way e goal place cpu
+  leaves_run loaded_1 v address rest end {f = f} {b} v_small low code left sees later =
+      saves_run room origin leaving (asks_handler address rest) end refl left.block_at code sees λ _ _ mid it.
+        calls_run room origin address rest end low (inside loaded_1 left)
+          (stored_small e.map.block leaving f (store_bytes b 4 (slot e.map.block kind) v)
+            (store_bytes-lt b 4 (slot e.map.block kind) v left.small))
+          mid it λ next at code_2 entered.
+          arrived (later next at code_2 entered (handed loaded_1 left (fits sees) v address next at v_small entered))
+
+  -- the loads behind answer 0, and the jump
+  resumes : (end : ℕ) {f b : ℕ → ℕ} {pc : ℕ} {cpu : Cpu Real}
+      → Stands e.host e.image origin pc
+          (loads program_words (load_meter ∷ Want.Is (Mov true 11 (InMem (mem_at target)))
+            ∷ [ Want.Is (JmpReg 11) ])) end
+      → f 7 ≡ e.map.block
+      → ((a : ℕ) → b a < 256)
+      → word b (goes_on_at e.map) < 2 ^ 47
+      → Sees f b pc cpu
+      → ((now : Cpu Real) → Resumed e.map (f 4) b now → Run e goal place now)
+      → Way e goal place cpu
+  unfolding update
+  resumes end {f} {b} code block small low sees later =
+      loads_run room origin program_words
+        (load_meter ∷ Want.Is (Mov true 11 (InMem (mem_at target))) ∷ [ Want.Is (JmpReg 11) ]) end refl block
+          small code sees
+        λ _ _ c1 it1.
+        gets e.map.readable e.map.writable it1 Four 5 (slot e.map.block meter_word) (mem (mem_at meter_word)) c1.1
+          (names_slot room words meter_word block_1 omega) small (opens 4 meter_word omega) λ _ it2.
+        gets e.map.readable e.map.writable it2 Eight 11 (slot e.map.block target) (mem (mem_at target)) c1.2.1
+          (names_slot room (update words 5 (load_bytes b 4 (slot e.map.block meter_word))) target block_1 omega) small
+          (opens 8 target omega) λ _ it3.
+        jumps_register e.map.readable e.map.writable it3 11 (word b (goes_on_at e.map)) c1.2.2.1
+          (ap (λ a. word b a) (omega (room.above))) low λ now it.
+        arrived (later now (record {
+          here = it.here;
+          registers = λ i i_in.
+            let (there, who, not_5, not_11, few) = words_is i i_in in
+            it.regs (home i) few ∙ others (home i) not_5 not_11 ∙ found i i_in there who;
+          meter = it.regs 5 omega ∙ ap (λ a. half b a) (sym (cell_is 11));
+          block_is = it.regs 7 omega ∙ block_1;
+          end = it.regs 4 omega ∙ loaded_other e.map.block program_words b f 4 refl;
+          bytes = it.bytes }))
+    where
+      words : ℕ → ℕ
+      words = loaded e.map.block program_words b f
+      block_1 : words 7 ≡ e.map.block
+      block_1 = loaded_other e.map.block program_words b f 7 refl ∙ block
+      opens : (n o : ℕ) → o + n ≤ 55488 → (j : ℕ) → j < n → e.map.readable (slot e.map.block o + j) ≡ true
+      opens n o o_in j j_in = (room.block_open (slot e.map.block o + j) omega (omega (room.above, o_in, j_in))).0
+      cell_is : (i : ℕ) → cell e.map.block i ≡ slot e.map.block (55104 + 8 * i)
+      cell_is i = omega (room.above)
+      others : (n : ℕ)
+          → n ≢ 5
+          → n ≢ 11
+          → update (update words 5 (load_bytes b 4 (slot e.map.block meter_word))) 11
+            (word b (slot e.map.block target)) n
+            ≡ words n
+      others n not_5 not_11 = grind_qf (not_5, not_11)
+      found : (i : ℕ)
+          → i < 11
+          → (get_or program_words i nothing).1 ≡ 55104 + 8 * i
+          → (get_or program_words i nothing).0 ≡ home i
+          → words (home i) ≡ word b (cell e.map.block i)
+      found i i_in there who =
+          ap words (sym who) ∙ loaded_at e.map.block program_words b f refl i i_in
+          ∙ ap (λ o. word b (slot e.map.block o)) there ∙ ap (λ a. word b a) (sym (cell_is i))
+
+-- What the state block shows is what the entry contract asks for.
+at_entry : {e : Setting} {start : Cpu Real} {u : State} {new : ℕ → ℕ} {sp : ℕ} {at after now : Cpu Real}
+    → word at.bytes (code_stack e.map) ≡ sp
+    → (goes : GoesOn e u new at after)
+    → Saved e start after.bytes
+    → Resumed e.map sp after.bytes now
+    → AtEntry e start new goes.next now
+at_entry {e} {start} {new = new} {sp} {at} {after} {now} end_is goes saved it = record {
+    x = goes.x;
+    known = inl goes.known;
+    pc_is = goes.pc_is;
+    at = it.here ∙ goes.goes_on;
+    within = goes.some.1;
+    contract = record {
+      stays =
+        subst (λ b. Stays e.program e.tables e.map e.text new (gpr now 4) goes.next b) (sym same)
+          (subst (λ sp. Stays e.program e.tables e.map e.text new sp goes.next after.bytes)
+            (goes.stack_same ∙ end_is ∙ sym it.end) goes.holds.stays);
+      eleven = goes.holds.eleven;
+      registers = λ i i_in. it.registers i (omega i_in) ∙ goes.holds.registers i i_in;
+      frame =
+        it.registers 10 omega ∙ goes.holds.frame
+        ∙ ap (λ b. (reg goes.next 10 + word b (cell e.map.block 33)) % 2 ^ 64) (sym same);
+      block_at = it.block_is;
+      meter =
+        ap (λ m. (m + goes.x.owed + goes.next.used) % 2 ^ 32)
+          (it.meter ∙ lower_half after.bytes (cell e.map.block 11) goes.returned.small)
+        ∙ omega ∙ goes.holds.meter };
+    saved = subst (λ b. Saved e start b) (sym same) saved;
+    notes = subst (λ b. e.notes.Fit new goes.next b) (sym same) goes.holds.notes;
+    small = λ a. omega (it.bytes a, goes.returned.small a) }
+  where
+    same : now.bytes ≡ after.bytes
+    same = same_bytes it.bytes
+
+pub interprets : (e : Setting) → InPlace e → Placed e → Interprets e
+unfolding update
+interprets e loaded_1 placed goal start place u x cpu how pc_is at_leaving goes_on told = elim how [
+    | inl stop ↦
+        runs (notes_run room placed.origin 0 [ Want.Goes placed.slow_join ] placed.slow_is.0 omega placed.slow_is.1
+          left.block_at
+          (here stop.1) λ _ _ jump it.
+            jump_run room placed.origin placed.slow_join jump (omega (rest.1.ends)) it λ _ it2.
+              from_join 0 it2 omega λ at hands. inl (hands.kind_is, stop.0, hands.number_is ∙ stop.2))
+    | inr site ↦
+        runs (notes_run room placed.origin 1 [] (placed.origin + placed.slow_join) omega placed.missed_is left.block_at
+          (here site.1) λ _ now there it.
+            from_join 1 (record { here = it.here ∙ there; regs = it.regs; bytes = it.bytes }) omega λ at hands.
+              inr (hands.kind_is, site.0, hands.number_is ∙ site.2)) ]
+  where
+    contract : Contract e.program e.tables e.map e.text place e.budget x.owed (gpr cpu 4) u cpu
+    contract = at_leaving.contract
+    room : Room e.map
+    room = room_of e loaded_1 contract.stays.world
+    left : Left e start place x.owed u (gpr cpu) cpu.bytes
+    left = record {
+        stays = contract.stays;
+        eleven = contract.eleven;
+        registers = contract.registers;
+        frame = contract.frame;
+        block_at = contract.block_at;
+        meter = contract.meter;
+        saved = at_leaving.saved;
+        notes = at_leaving.notes;
+        small = at_leaving.small }
+    here : {pc : ℕ} → rip cpu ≡ pc → Sees (gpr cpu) cpu.bytes pc cpu
+    here at = record { here = at; regs = λ _ _. refl; bytes = λ _. refl }
+    rest : Stands e.host e.image placed.origin (placed.origin + placed.slow_join)
+      (slow_rest placed.fail e.handlers.slow)
+      placed.slow_rest_is.0
+    rest = placed.slow_rest_is.1
+    fail_low : placed.origin + placed.fail < 2 ^ 47
+    fail_low = omega (placed.fail_is.1.1.ends)
+    loads_all : List Want
+    loads_all = loads program_words (load_meter ∷ Want.Is (Mov true 11 (InMem (mem_at target)))
+      ∷ [ Want.Is (JmpReg 11) ])
+    from_join : (v : ℕ) {now : Cpu Real}
+        → Sees (gpr cpu) (store_bytes cpu.bytes 4 (slot e.map.block kind) v) (placed.origin + placed.slow_join) now
+        → v < 2 ^ 32
+        → ((at : Cpu Real)
+            → Handed e start place x.owed v e.handlers.slow u (gpr cpu) at
+            → ((half at.bytes (left_how e.map) ≡ 0) × Is x e.tables.stops × (word at.bytes (left_at e.map) ≡ x.name))
+                ⊎ ((half at.bytes (left_how e.map) ≡ 1)
+                    × Is x e.tables.sites
+                    × (word at.bytes (left_at e.map) ≡ e.map.start + x.name)))
+        → Way e goal place now
+    from_join v sees v_small known =
+        leaves_run room placed.origin loaded_1 v e.handlers.slow (unless placed.fail loads_all)
+          placed.slow_rest_is.0 v_small
+          loaded_1.handlers_low.1 rest left sees λ next at code entered hands.
+          slow u
+            (record {
+              called = hands.called;
+              x = x;
+              how = known at hands;
+              pc_is = pc_is;
+              near = at_leaving.near;
+              holds = hands.holds })
+            (λ new after goes.
+              let target_low : word after.bytes (goes_on_at e.map) < 2 ^ 47 =
+                omega (goes.goes_on, loaded_1.places_low goes.x (inl goes.known)) in
+              runs (goes_on_run {start = start} room placed.origin e.handlers.slow next placed.fail loads_all
+                placed.slow_rest_is.0
+                (inside loaded_1 left) fail_low code entered goes.returned goes.answer λ _ _ code_2 it.
+                resumes room placed.origin placed.slow_rest_is.0 code_2 left.block_at goes.returned.small target_low
+                  it λ now it2.
+                goes_on new goes.next now goes.leads goes.some.0
+                  (at_entry hands.end_is goes
+                    (saved_behind room (omega (entered.stack, inside loaded_1 left)) goes.returned hands.saved) it2)))
+            (λ after refuses.
+              runs (stops_run room placed.origin e.handlers.slow next placed.fail loads_all placed.slow_rest_is.0
+                (inside loaded_1 left) fail_low code entered placed.fail_is.0 u placed.fail_is.1 left.block_at
+                  hands.saved refuses
+                told))

@@ -1,0 +1,137 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A region check in the code of a program: how it is written there (`Stands`), the call of a shared routine (`Calls`),
+-- and what the checker knows behind it (`passed`).
+
+from Rattle.checker.specs.Walk use text_in
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Known use Settled
+from Rattle.checker.specs.Lemmas.HostJumps use FitsJump, target
+from Rattle.checker.specs.Lemmas.Lookup use limit_at
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Routines use more
+from Rattle.checker.specs.Sides use host_reg
+from Rattle.checker.specs.Terms use again, delta, is_op, node, var
+from Rattle.checker.specs.Theorem use Is, Leave, span
+from Rattle.checker.specs.Walk use Job, count
+from Rattle.checker.types use
+    Add, Alu, AluImm, And, Call, Cmp, Delta, GuestSide, HostSide, InMem, InReg, Jcc, Jmp, Jump, Lost, Mem, Mov, Movsxd,
+    Near, Rorx, Sub, Table
+from Rattle.vm.specs.Spec use sext
+from native.Bool use eqb, leb
+from native.List use get_or, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List
+from std.Path use ◌≡◌
+
+-- ## The code
+
+-- the guess for the page that r10 names, and the word c of the row that r10 names
+abbrev pub guess : Mem
+guess = record { base = 7; index = 10; scale = 2; disp = 124 }
+
+abbrev pub row : ℕ → Mem
+row c = record { base = 7; index = 10; scale = 0; disp = c }
+
+-- where a jump or a call over the distance d leads that ends at q
+abbrev pub leads : (q d : ℕ) → ℕ
+leads q d = (q + sext 32 d) % 2 ^ 64
+
+-- up to the distance of the address from the start of the row
+pub record Begins (code : List ℕ) (p q : ℕ) : Type 0 where
+  pub by : ℕ
+  pub p1 : ℕ
+  pub p2 : ℕ
+  pub p3 : ℕ
+  pub turns : Reads code p (Rorx 10 11 by) p1
+  pub cuts : Reads code p1 (AluImm And false (InReg 10) 4194303) p2
+  pub names : Reads code p2 (Movsxd 10 (InMem guess)) p3
+  pub takes : Reads code p3 (Alu Sub true 11 (InMem (row 0))) q
+
+-- the comparison with limit i, the jump to `cold` if the bytes do not fit, and the distance of the region
+pub record Compares (code : List ℕ) (p : ℕ) (stores : Bool) (i cold next : ℕ) : Type 0 where
+  pub i_in : i < 3
+  pub q : ℕ
+  pub r : ℕ
+  pub d : ℕ
+  pub d_in : d < 2 ^ 32
+  pub compares : Reads code p (Alu Cmp true 11 (InMem (row (limit_at stores i)))) q
+  pub jumps : Reads code q (Jcc X.Cond.Ae (Near d)) r
+  pub loads : Reads code r (Mov true 11 (InMem (row 8))) next
+  pub cold_is : leads r d ≡ cold
+
+-- A check of n bytes stands at p. For 1, 4 and 8 bytes a row has limits, for other numbers the last byte is looked up.
+pub data Stands (code : List ℕ) (p : ℕ) (stores : Bool) : (n cold next : ℕ) → Type 0 where
+  straight : {q i cold next : ℕ} → Begins code p q → Compares code q stores i cold next → Stands code p stores (span i) cold next
+  wide : {q r s v d cold next : ℕ}
+      → Begins code p q
+      → Reads code q (AluImm Add true (InReg 11) v) r
+      → Reads code r (Jcc X.Cond.B (Near d)) s
+      → Compares code s stores 0 cold next
+      → d < 2 ^ 32
+      → leads s d ≡ cold
+      → v < 2 ^ 31
+      → more (suc v) ≡ v
+      → Stands code p stores (suc v) cold next
+
+-- A call at p of the shared routine at `place`, and r is the return address: both as places, like the names in the
+-- tables.
+pub record Calls (job : Job) (p place r : ℕ) : Type 0 where
+  pub d : ℕ
+  pub d_in : d < 2 ^ 32
+  pub calls : Reads (text_in job).code p (Call d) r
+  pub place_is : ((text_in job).at + leads r d) % 2 ^ 64 ≡ place
+  pub place_in : place < (text_in job).far + length (text_in job).shared
+
+-- and the jump at r back to `next`
+pub record Comes_back (code : List ℕ) (r next : ℕ) : Type 0 where
+  pub to : Jump
+  pub s : ℕ
+  pub jumps : Reads code r (Jmp to) s
+  pub to_in : FitsJump to
+  pub next_is : target s to ≡ next
+
+-- ## The tables
+
+-- The table of region checks has the return address r, and what it says of it is true: the instruction of the program,
+-- the units that are paid too early, and where the registers of the program are.
+pub record Listed (job : Job) (r : ℕ) (h : HostSide) (g : GuestSide) : Type 0 where
+  pub site : Leave
+  pub is_in : Is site job.sites
+  pub name_is : site.name ≡ (text_in job).at + r
+  pub pc_is : site.pc ≡ g.pc
+  pub paid_is : h.paid ≡ g.ran + site.owed
+  pub small : site.owed < 2 ^ 24
+  pub few : g.ran ≤ count job
+  pub settled : Settled h g
+
+-- ## Behind a check
+
+-- a slot whose node is a distance that is still right
+abbrev pub lives : Table → (fresh n : ℕ) → Bool
+lives table fresh n = not (eqb n 0) && (leb fresh n && is_op (node table n).op Delta)
+
+-- One slot after the other, from slot i on: a distance that is right gets a new node for the same bytes, anything else
+-- is forgotten.
+unfoldable pub renewed : (left i fresh : ℕ) → Table → (slots : List ℕ) → Table × List ℕ
+renewed zero i fresh table slots = (table, slots)
+renewed (suc left) i fresh table slots =
+    cond (lives table fresh (get_or slots i 0))
+      (renewed left (suc i) fresh (again table (get_or slots i 0)).0 (set slots i (again table (get_or slots i 0)).1.node))
+      (renewed left (suc i) fresh table (set slots i 0))
+
+-- r11 held the address of n bytes. Now it is the distance of their region, and r10 anything. Before a store the region
+-- may have moved: older distances promise nothing any more, but the slots hold the new ones.
+abbrev pub passed : Table → HostSide → (n : ℕ) → (stores : Bool) → Table × HostSide
+passed table h n stores =
+    let one : Table × List ℕ = cond stores (renewed 15 0 h.fresh table h.slots) (table, h.slots) in
+    let two = delta one.0 (host_reg h 11) n stores in
+    let three = var two.0 0 in
+    (three.0,
+      record h {
+        regs = set (set h.regs 11 two.1) 10 three.1;
+        slots = one.1;
+        flags = Lost;
+        fresh = cond stores (length table.nodes) h.fresh })

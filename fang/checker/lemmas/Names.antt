@@ -1,0 +1,92 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the check gives at the end, `accepted`. One name has one entry in a list whose names go up (`up_one`), and in
+-- one where the name is the position (`named_one`).
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Known use AllEntries
+from Rattle.checker.specs.Lemmas.Roots use sound
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Prepared use Prepared
+from Rattle.checker.specs.Tested use Tested, Up, no_handler
+from Rattle.checker.specs.Theorem use Is, Leave, Low, Map, One, Sound, nowhere
+from Rattle.checker.specs.Walk use Handler, Job, handler, tables
+from native.Bool use eqb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or_irrel, length
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev name : List Leave → ℕ → ℕ
+name xs i = (get_or xs i nowhere).name
+
+climbs : (xs : List Leave) → Up xs → (i j k : ℕ) → j ≡ suc (k + i) → j < length xs → name xs i < name xs j
+climbs xs up i j zero is there =
+    let next : suc i ≡ j = omega is in
+    subst (λ n. name xs i < name xs n) next (up i (omega (is, there)))
+climbs xs up i j (suc k) is there =
+    let before = climbs xs up i (suc (k + i)) k refl (omega (is, there)) in
+    let last = up (suc (k + i)) (omega (is, there)) in
+    let next : suc (suc (k + i)) ≡ j = omega is in
+    subst (λ n. name xs i < name xs n) next (omega (before, last))
+
+rises : (xs : List Leave) → Up xs → (i j : ℕ) → i < j → j < length xs → name xs i < name xs j
+rises xs up i j less there = climbs xs up i j (j - suc i) (omega less) there
+
+pub up_one : (xs : List Leave) → Up xs → One xs
+up_one xs up i j i_in j_in same = by-bool (ltb i j)
+    (λ less. absurd (omega (same, rises xs up i j ((ltb-eq-true_iff i j).0 less) j_in)))
+    (λ more. by-bool (ltb j i)
+      (λ less. absurd (omega (same, rises xs up j i ((ltb-eq-true_iff j i).0 less) i_in)))
+      (λ none. omega ((ltb-eq-false_iff i j).0 more, (ltb-eq-false_iff j i).0 none)))
+
+pub named_one : (xs : List Leave) → ((i : ℕ) → i < length xs → name xs i ≡ i) → One xs
+named_one xs named i j i_in j_in same = sym (named i i_in) ∙ same ∙ named j j_in
+
+-- ## The places are low
+
+handler_low : (xs : List Handler) (key : ℕ)
+    → ((i : ℕ) → i < length xs → (get_or xs i no_handler).place < 2 ^ 47)
+    → handler xs key < 2 ^ 47
+handler_low [] key low = omega
+handler_low (x ∷ xs) key low =
+    let first : x.place < 2 ^ 47 = low zero omega in
+    let rest : handler xs key < 2 ^ 47 = handler_low xs key (λ i there. low (suc i) (omega there)) in
+    by-bool (eqb x.key key) (λ same. rw same first) (λ other. rw other rest)
+
+all_low : (job : Job) → Tested job → (m : Map) → m.start ≡ 0 → 8192 ≤ m.top → Low (tables job) m (text_in job)
+all_low job tested m zero_is stack = record {
+  code = omega (zero_is, tested.code_low);
+  shared = omega (zero_is, tested.shared_low);
+  system = λ key. omega (zero_is, handler_low job.system key tested.system_low);
+  stack = stack }
+
+-- so are the names in a table whose places lie in the code
+names_low : (job : Job) (xs : List Leave) (x : Leave)
+    → (text_in job).at + length (text_in job).code < 2 ^ 47
+    → ((i : ℕ) → i < length xs → name xs i ≤ (text_in job).at + length (text_in job).code)
+    → Is x xs
+    → x.name < 2 ^ 47
+names_low job xs x low near (i, i_in, is) =
+    omega (ap (λ y. y.name) (sym (get_or_irrel xs x nowhere i_in) ∙ is), near i i_in, low)
+
+-- ## The result of the check
+
+pub accepted : (job : Job)
+    → Prepared job
+    → AllEntries job
+    → Sound (program_in job) (text_in job) (tables job)
+      × One job.stops
+      × One job.sites
+      × One job.returns
+      × ((m : Map) → m.start ≡ 0 → 8192 ≤ m.top → Low (tables job) m (text_in job))
+      × ((x : Leave) → Is x job.enters ⊎ Is x job.returns → x.name < 2 ^ 47)
+accepted job ready entries =
+    let t = ready.tested in
+    (sound job t.enters_in entries, named_one job.stops t.stops_named, up_one job.sites t.sites_up,
+      up_one job.returns t.returns_up, all_low job t,
+      λ x known. elim known [
+          inl there ↦ names_low job job.enters x t.code_low t.enters_near there
+        | inr there ↦ names_low job job.returns x t.code_low t.returns_in there ])

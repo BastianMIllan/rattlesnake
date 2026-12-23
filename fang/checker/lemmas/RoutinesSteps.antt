@@ -1,0 +1,354 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One instruction of the shared routines, or a test and its jump, with the thread before and behind it: which
+-- register has another value then, and which bytes. All other registers and bytes are as before.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Insts use op, real, reg
+from Rattle.checker.specs.Lemmas.HostJumps use jcc_runs, target, tested
+from Rattle.checker.specs.Lemmas.HostNumbers use sign_is, signed_is
+from Rattle.checker.specs.Lemmas.HostRuns use sums, test_runs, test_zero
+from Rattle.checker.specs.Lemmas.Runs use one
+from Rattle.checker.specs.Lemmas.Stack use calls, returns, took, wrote
+from Rattle.checker.specs.Theorem use Goes, gpr, half, rip, word
+from Rattle.checker.types use And, Call, CallReg, Jcc, Near, Ret, Test
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.vm.specs.Spec use sext
+from Rattle.x64.specs.Exec use exec, goto
+use Rattle.x64.specs.Flags as F
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use alu_flags, holds
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is, sub_is
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, core_of, shows_its_core
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, store_bytes, update
+from RattleLemmas.Processor use at, set_flags, set_gpr, set_mem, store
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Widths use w64
+from RattleLemmas.Words use displace
+from native.Bits use bit_and_self
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, true
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What a step changes
+
+-- only register d
+pub record Only (d : ℕ) (cpu now : Cpu Real) : Type 0 where
+  pub same : (n : ℕ) → n < 16 → n ≢ d → gpr now n ≡ gpr cpu n
+  pub held : (a : ℕ) → now.bytes a ≡ cpu.bytes a
+
+-- no register, and the bytes are those of `bytes` then
+pub record Bytes (bytes : ℕ → ℕ) (cpu now : Cpu Real) : Type 0 where
+  pub same : (n : ℕ) → n < 16 → gpr now n ≡ gpr cpu n
+  pub held : (a : ℕ) → now.bytes a ≡ bytes a
+
+-- v lies on the stack, which ends at sp then
+pub record Down (sp v : ℕ) (cpu now : Cpu Real) : Type 0 where
+  pub same : (n : ℕ) → n < 16 → n ≢ 4 → gpr now n ≡ gpr cpu n
+  pub ends : gpr now 4 ≡ sp
+  pub held : (a : ℕ) → now.bytes a ≡ store_bytes cpu.bytes 8 sp v a
+
+-- register d has the word that lay at the end of the stack
+pub record Up (d sp : ℕ) (cpu now : Cpu Real) : Type 0 where
+  pub same : (n : ℕ) → n < 16 → n ≢ 4 → n ≢ d → gpr now n ≡ gpr cpu n
+  pub ends : gpr now 4 ≡ sp + 8
+  pub taken : gpr now d ≡ word cpu.bytes sp
+  pub held : (a : ℕ) → now.bytes a ≡ cpu.bytes a
+
+-- the thread as the model of numbers sees it, with its rights
+abbrev pub seen : Image → (readable writable : ℕ → Bool) → Cpu Real → Core
+seen image readable writable cpu = record (core_of cpu) { perm = permissions image (plain readable writable) }
+
+mod _ {host : Host} {image : Image} {readable writable : ℕ → Bool} {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ}
+    {cpu : Cpu Real} {pc next : ℕ} where
+
+  shown : rip cpu ≡ pc → Shows host view (core_of cpu) pc cpu
+  shown here = subst (λ y. Shows host view (core_of cpu) y cpu) here (shows_its_core host cpu)
+
+  -- ## One instruction
+
+  -- register d gets v
+  pub sets : {i : X.Inst} {to : ℕ} (d v : ℕ) (f : F.Flags)
+      → d < 16
+      → HasInst host image pc i next
+      → rip cpu ≡ pc
+      → exec i next (seen image readable writable cpu)
+        ≡ some (at to (set_gpr (set_flags (seen image readable writable cpu) f) d v))
+      → ((now : Cpu Real)
+          → rip now ≡ to
+          → Only d cpu now
+          → gpr now d ≡ v
+          → Goes host image (plain readable writable) gate Ask Back Goal place now)
+      → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+  sets d v f d_in code here ran later = one readable writable code (shown here) ran λ now shows.
+      later now shows.rip
+        (record {
+          same = λ n n_in other. shows.gpr n n_in ∙ update_other (gpr cpu) d v n other;
+          held = shows.bytes })
+        (shows.gpr d d_in ∙ update_same (gpr cpu) d v)
+
+  -- a store
+  pub writes : {i : X.Inst} (bytes : ℕ → ℕ)
+      → HasInst host image pc i next
+      → rip cpu ≡ pc
+      → exec i next (seen image readable writable cpu)
+        ≡ some (at next (set_mem (seen image readable writable cpu) bytes))
+      → ((now : Cpu Real)
+          → rip now ≡ next
+          → Bytes bytes cpu now
+          → Goes host image (plain readable writable) gate Ask Back Goal place now)
+      → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+  writes bytes code here ran later = one readable writable code (shown here) ran λ now shows.
+      later now shows.rip (record { same = shows.gpr; held = shows.bytes })
+
+  -- nothing but the place
+  pub goes_to : {i : X.Inst} {to : ℕ}
+      → HasInst host image pc i next
+      → rip cpu ≡ pc
+      → exec i next (seen image readable writable cpu) ≡ some (at to (seen image readable writable cpu))
+      → ((now : Cpu Real)
+          → rip now ≡ to
+          → Bytes cpu.bytes cpu now
+          → Goes host image (plain readable writable) gate Ask Back Goal place now)
+      → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+  goes_to code here ran later = one readable writable code (shown here) ran λ now shows.
+      later now shows.rip (record { same = shows.gpr; held = shows.bytes })
+
+  -- v goes on the stack: a push or a call
+  pub puts_down : {i : X.Inst} {to : ℕ} (sp v : ℕ)
+      → HasInst host image pc i next
+      → rip cpu ≡ pc
+      → exec i next (seen image readable writable cpu)
+        ≡ some (at to (wrote (core_of cpu) (permissions image (plain readable writable)) sp v))
+      → ((now : Cpu Real)
+          → rip now ≡ to
+          → Down sp v cpu now
+          → Goes host image (plain readable writable) gate Ask Back Goal place now)
+      → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+  puts_down sp v code here ran later = one readable writable code (shown here) ran λ now shows.
+      later now shows.rip (record {
+        same = λ n n_in other. shows.gpr n n_in ∙ update_other (gpr cpu) 4 sp n other;
+        ends = shows.gpr 4 omega ∙ update_same (gpr cpu) 4 sp;
+        held = shows.bytes })
+
+  -- register d gets the last word of the stack
+  pub takes_up : {i : X.Inst} {to : ℕ} (d sp : ℕ)
+      → d < 16
+      → d ≢ 4
+      → HasInst host image pc i next
+      → rip cpu ≡ pc
+      → exec i next (seen image readable writable cpu)
+        ≡ some (at to (took (core_of cpu) (permissions image (plain readable writable)) d sp))
+      → ((now : Cpu Real)
+          → rip now ≡ to
+          → Up d sp cpu now
+          → Goes host image (plain readable writable) gate Ask Back Goal place now)
+      → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+  takes_up d sp d_in not_4 code here ran later = one readable writable code (shown here) ran λ now shows.
+      let lower = update (gpr cpu) 4 (sp + 8) in
+      later now shows.rip (record {
+        same = λ n n_in other_4 other.
+          shows.gpr n n_in ∙ update_other lower d (word cpu.bytes sp) n other
+          ∙ update_other (gpr cpu) 4 (sp + 8) n other_4;
+        ends =
+          shows.gpr 4 omega ∙ update_other lower d (word cpu.bytes sp) 4 (λ e. not_4 (sym e))
+          ∙ update_same (gpr cpu) 4 (sp + 8);
+        taken = shows.gpr d d_in ∙ update_same lower d (word cpu.bytes sp);
+        held = shows.bytes })
+
+  -- ## A test and its jump
+
+  -- register d gets v, and the flags f decide where it goes on
+  pub sets_and_jumps : {last : ℕ} {i : X.Inst} {c : X.Cond} {far : ℕ} (d v : ℕ) (f : F.Flags) (way : Bool) (out : ℕ)
+      → d < 16
+      → HasInst host image pc i next
+      → HasInst host image next (real (Jcc c (Near far))) last
+      → rip cpu ≡ pc
+      → exec i next (seen image readable writable cpu)
+        ≡ some (at next (set_gpr (set_flags (seen image readable writable cpu) f) d v))
+      → holds c f ≡ some way
+      → far < 2 ^ 32
+      → target last (Near far) ≡ out
+      → out < 2 ^ 47
+      → ((now : Cpu Real)
+          → rip now ≡ cond way out last
+          → Only d cpu now
+          → gpr now d ≡ v
+          → Goes host image (plain readable writable) gate Ask Back Goal place now)
+      → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+  sets_and_jumps {last} {c} {far} d v f way out d_in code jumps here ran decides fits there low later =
+      one readable writable code (shown here) ran λ mid s1.
+      one readable writable jumps s1
+        (jcc_runs c (Near far) last
+          (record (set_gpr (set_flags (seen image readable writable cpu) f) d v) {
+            perm = permissions image (plain readable writable) })
+          way fits decides (λ _. subst (λ t. t < 2 ^ 47) (sym there) low)) λ now shows.
+        later now (shows.rip ∙ ap (λ t. cond way t last) there)
+          (record {
+            same = λ n n_in other. shows.gpr n n_in ∙ update_other (gpr cpu) d v n other;
+            held = shows.bytes })
+          (shows.gpr d d_in ∙ update_same (gpr cpu) d v)
+
+  -- the same without a register
+  pub tests_and_jumps : {last : ℕ} {i : X.Inst} {c : X.Cond} {far : ℕ} (f : F.Flags) (way : Bool) (out : ℕ)
+      → HasInst host image pc i next
+      → HasInst host image next (real (Jcc c (Near far))) last
+      → rip cpu ≡ pc
+      → exec i next (seen image readable writable cpu)
+        ≡ some (at next (set_flags (seen image readable writable cpu) f))
+      → holds c f ≡ some way
+      → far < 2 ^ 32
+      → target last (Near far) ≡ out
+      → out < 2 ^ 47
+      → ((now : Cpu Real)
+          → rip now ≡ cond way out last
+          → Bytes cpu.bytes cpu now
+          → Goes host image (plain readable writable) gate Ask Back Goal place now)
+      → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+  tests_and_jumps {last} {c} {far} f way out code jumps here ran decides fits there low later =
+      one readable writable code (shown here) ran λ mid s1.
+      one readable writable jumps s1
+        (jcc_runs c (Near far) last
+          (record (set_flags (seen image readable writable cpu) f) {
+            perm = permissions image (plain readable writable) })
+          way fits decides (λ _. subst (λ t. t < 2 ^ 47) (sym there) low)) λ now shows.
+        later now (shows.rip ∙ ap (λ t. cond way t last) there) (record { same = shows.gpr; held = shows.bytes })
+
+  -- test d, d; ret: where the call went on there is a jump that is taken if register d is 0
+  pub tests_and_returns : {behind_ret back last far : ℕ} (d sp out : ℕ)
+      → HasInst host image pc (real (Test true d d)) next
+      → HasInst host image next (real Ret) behind_ret
+      → HasInst host image back (real (Jcc X.Cond.E (Near far))) last
+      → rip cpu ≡ pc
+      → gpr cpu d < 2 ^ 64
+      → gpr cpu 4 ≡ sp
+      → sp + 8 < 2 ^ 64
+      → allowed can_read (permissions image (plain readable writable)) 8 sp ≡ true
+      → word cpu.bytes sp ≡ back
+      → back < 2 ^ 47
+      → far < 2 ^ 32
+      → target last (Near far) ≡ out
+      → out < 2 ^ 47
+      → ((now : Cpu Real)
+          → rip now ≡ cond (eqb (gpr cpu d) 0) out last
+          → Only 4 cpu now
+          → gpr now 4 ≡ sp + 8
+          → Goes host image (plain readable writable) gate Ask Back Goal place now)
+      → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+  tests_and_returns {behind_ret} {back} {last} {far} d sp out tests returns_it jumps here fits ends small may leads_back
+    back_in far_in there low later =
+      let flags = sums And true (gpr cpu d) (gpr cpu d) in
+      let rights = permissions image (plain readable writable) in
+      let same : bit_and (gpr cpu d) (gpr cpu d) ≡ gpr cpu d = bit_and_self (gpr cpu d) in
+      let decides : holds X.Cond.E flags ≡ some (eqb (gpr cpu d) 0) =
+          (tested flags (test_zero true (gpr cpu d) (gpr cpu d) fits fits ∙ ap (λ x. some (eqb x 0)) same)).0 in
+      one readable writable tests (shown here) (test_runs true d d next (seen image readable writable cpu)) λ n1 s1.
+      one readable writable returns_it s1
+        (returns behind_ret sp (set_flags (seen image readable writable cpu) flags) rights ends small may
+          (subst (λ v. v < 2 ^ 47) (sym leads_back) back_in)) λ n2 s2.
+      one readable writable jumps
+        (subst (λ y. Shows host view (set_gpr (set_flags (seen image readable writable cpu) flags) 4 (sp + 8)) y n2)
+          leads_back s2)
+        (jcc_runs X.Cond.E (Near far) last (set_gpr (set_flags (seen image readable writable cpu) flags) 4 (sp + 8))
+          (eqb (gpr cpu d) 0) far_in decides (λ _. subst (λ t. t < 2 ^ 47) (sym there) low)) λ now shows.
+      later now (shows.rip ∙ ap (λ t. cond (eqb (gpr cpu d) 0) t last) there)
+        (record {
+          same = λ n n_in other. shows.gpr n n_in ∙ update_other (gpr cpu) 4 (sp + 8) n other;
+          held = shows.bytes })
+        (shows.gpr 4 omega ∙ update_same (gpr cpu) 4 (sp + 8))
+
+-- ## Calls: the place behind the call goes on the stack, which ends at sp then
+
+pub call_runs : (d next sp : ℕ) (c : Core) (perm : ℕ → Permission)
+    → c.gpr 4 ≡ sp + 8
+    → sp + 8 < 2 ^ 64
+    → allowed can_write perm 8 sp ≡ true
+    → d < 2 ^ 32
+    → target next (Near d) < 2 ^ 47
+    → exec (real (Call d)) next (record c { perm = perm }) ≡ some (at (target next (Near d)) (wrote c perm sp next))
+call_runs d next sp c perm is small may fits low =
+    let same : displace next (signed 32 d) ≡ target next (Near d) = ap (λ z. (next + z) % 2 ^ 64) (signed_is d fits) in
+    calls (signed 32 d) next sp c perm is small may (subst (λ t. t < 2 ^ 47) (sym same) low)
+    ∙ ap (λ t. some (at t (wrote c perm sp next))) same
+
+-- a call of the place that register r holds
+pub call_to_runs : (r next sp : ℕ) (c : Core) (perm : ℕ → Permission)
+    → c.gpr 4 ≡ sp + 8
+    → sp + 8 < 2 ^ 64
+    → allowed can_write perm 8 sp ≡ true
+    → c.gpr r < 2 ^ 47
+    → exec (real (CallReg r)) next (record c { perm = perm }) ≡ some (at (c.gpr r) (wrote c perm sp next))
+unfolding exec
+call_to_runs r next sp c perm is small may low =
+    let lower : (c.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64 ≡ sp = omega (is, small) in
+    let is_low : ltb (c.gpr r) (2 ^ 47) ≡ true = grind_qf (low) in
+    ap (λ t. store (set_gpr (record c { perm = perm }) 4 t) 8 t next >>= goto (c.gpr r)) lower
+    ∙ ap (λ b. only_if b (wrote c perm sp next) >>= goto (c.gpr r)) may
+    ∙ ap (λ b. only_if b (at (c.gpr r) (wrote c perm sp next))) is_low
+
+-- ## Operands in memory
+
+pub sub_mem : (d next h : ℕ) (it : X.Mem) (c : Core)
+    → address c.gpr it ≡ h
+    → allowed can_read c.perm 8 h ≡ true
+    → word c.mem h < 2 ^ 64
+    → exec (op (X.Op.Alu X.AluOp.Sub X.Width.W64 (reg d) (X.Rm.Mem it))) next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Sub 0 w64 (c.gpr d) (word c.mem h))) d
+            ((c.gpr d + 2 ^ 64 - word c.mem h) % 2 ^ 64)))
+unfolding exec meaning perform
+sub_mem d next h it c there may fits =
+    rw (there, may)
+      (ap (λ v. some (at next (set_gpr (set_flags c (alu_flags X.AluOp.Sub 0 w64 (c.gpr d) (word c.mem h))) d v)))
+        (sub_is w64 (c.gpr d) (word c.mem h) fits))
+
+pub add_mem : (d next h : ℕ) (it : X.Mem) (c : Core)
+    → address c.gpr it ≡ h
+    → allowed can_read c.perm 8 h ≡ true
+    → exec (op (X.Op.Alu X.AluOp.Add X.Width.W64 (reg d) (X.Rm.Mem it))) next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Add 0 w64 (c.gpr d) (word c.mem h))) d
+            ((c.gpr d + word c.mem h) % 2 ^ 64)))
+unfolding exec meaning perform
+add_mem d next h it c there may =
+    rw (there, may)
+      (ap (λ v. some (at next (set_gpr (set_flags c (alu_flags X.AluOp.Add 0 w64 (c.gpr d) (word c.mem h))) d v)))
+        (add_is w64 (c.gpr d) (word c.mem h)))
+
+pub cmp_mem : (d next h : ℕ) (it : X.Mem) (c : Core)
+    → address c.gpr it ≡ h
+    → allowed can_read c.perm 8 h ≡ true
+    → exec (op (X.Op.Alu X.AluOp.Cmp X.Width.W64 (reg d) (X.Rm.Mem it))) next c
+      ≡ some (at next (set_flags c (alu_flags X.AluOp.Cmp 0 w64 (c.gpr d) (word c.mem h))))
+unfolding exec meaning perform
+cmp_mem d next h it c there may = rw (there, may) refl
+
+pub mov_mem : (d next h : ℕ) (it : X.Mem) (c : Core)
+    → address c.gpr it ≡ h
+    → allowed can_read c.perm 8 h ≡ true
+    → exec (op (X.Op.Mov X.Size.S64 (reg d) (X.Rm.Mem it))) next c ≡ some (at next (set_gpr c d (word c.mem h)))
+unfolding exec meaning perform
+mov_mem d next h it c there may = rw (there, may) refl
+
+-- a number of 32 bits with its sign
+pub movsxd_mem : (d next h : ℕ) (it : X.Mem) (c : Core)
+    → address c.gpr it ≡ h
+    → allowed can_read c.perm 4 h ≡ true
+    → exec (op (X.Op.Movsxd (reg d) (X.Rm.Mem it))) next c
+      ≡ some (at next (set_gpr c d (sext 32 (half c.mem h % 2 ^ 32))))
+unfolding exec meaning perform
+movsxd_mem d next h it c there may =
+    rw (there, may) (ap (λ v. some (at next (set_gpr c d v))) (sign_is (half c.mem h)))

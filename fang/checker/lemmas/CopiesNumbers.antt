@@ -1,0 +1,228 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bytes that are moved in pieces of any size: what a store of a loaded number writes, two pieces that overlap in the
+-- middle, and pieces one in front of the other. No processor is in it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Copies use Written, brought
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.x64.specs.Shuffles use broadcast_val
+from Rattle.x64_theory.specs.Lemmas.Shuffles use broadcast_law
+from RattleLemmas.Lanes use join_lanes, lanes
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike, store_bytes_inside, store_bytes_outside
+from RattleLemmas.Proofs.Numbers use mod-mul
+from RattleLemmas.Widths use w8
+from X86.Syntax.Operand use Length
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-div-eq-div-mul, one-le-pow, pow-suc, pow-succ'
+from std.Bool use cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The bytes of a loaded number
+
+pub byte_of_load : (bytes : ℕ → ℕ)
+    → ((a : ℕ) → bytes a < 256)
+    → (n h o : ℕ)
+    → o < n
+    → load_bytes bytes n h / 256 ^ o % 256 ≡ bytes (h + o)
+unfolding load_bytes
+byte_of_load bytes small zero h o never = absurd (omega (never))
+byte_of_load bytes small (suc n) h zero _ =
+    let same : h + 0 ≡ h = omega in
+    omega (small h) ∙ ap bytes (sym same)
+byte_of_load bytes small (suc n) h (suc o) o_in =
+    let rest = load_bytes bytes n (suc h) in
+    let first : (bytes h + 256 * rest) / 256 ≡ rest = omega (small h) in
+    let there : suc h + o ≡ h + suc o = omega in
+    ap (λ d. (bytes h + 256 * rest) / d % 256) (pow-succ' 256 o)
+    ∙ ap (λ q. q % 256) (sym (div-div-eq-div-mul (bytes h + 256 * rest) 256 (256 ^ o)))
+    ∙ ap (λ q. q / 256 ^ o % 256) first
+    ∙ byte_of_load bytes small n (suc h) o (omega (o_in))
+    ∙ ap bytes there
+
+-- ## One more piece
+
+pub nothing_yet : (before : ℕ → ℕ) (to : ℕ) (f : ℕ → ℕ) → Written before before to 0 f
+nothing_yet before to f = record {
+  inside = λ a low high. absurd (omega (low, high));
+  outside = λ a _. refl }
+
+-- s bytes at h, each the one that f has there, next to or over what is written already: the stretch from t on with n
+-- bytes grows to the one from `to` on with m bytes
+pub one_more : {before after f : ℕ → ℕ} {t n : ℕ} (s h v to m : ℕ)
+    → Written before after t n f
+    → ((o : ℕ) → o < s → v / 256 ^ o % 256 ≡ f (h + o))
+    → ((a : ℕ) → to ≤ a → a < to + m → ((h ≤ a) × (a < h + s)) ⊎ ((t ≤ a) × (a < t + n)))
+    → (to ≤ h) × (h + s ≤ to + m)
+    → (n ≡ 0) ⊎ ((to ≤ t) × (t + n ≤ to + m))
+    → Written before (store_bytes after s h v) to m f
+one_more {before} {after} {f} {t} {n} s h v to m was each covers new_in old_in = record {
+  inside = λ a low high. by-bool (leb h a && ltb a (h + s)) (newest a) λ not. older a low high not;
+  outside = λ a away.
+    let far : (a < h) ⊎ (h + s ≤ a) = grind_qf only (away, new_in) in
+    let far_too : (n ≡ 0) ⊎ (a < t) ⊎ (t + n ≤ a) = grind_qf only (away, old_in) in
+    store_bytes_outside after s h v a far ∙ kept a far_too }
+  where
+    newest : (a : ℕ) → (leb h a && ltb a (h + s)) ≡ true → store_bytes after s h v a ≡ f a
+    newest a is =
+        let low : h ≤ a = grind_qf only (is) in
+        let high : a < h + s = grind_qf only (is) in
+        let there : h + (a - h) ≡ a = omega (low) in
+        ap (store_bytes after s h v) (sym there)
+        ∙ store_bytes_inside after s h v (a - h) (omega (low, high))
+        ∙ each (a - h) (omega (low, high))
+        ∙ ap f there
+    older : (a : ℕ)
+        → to ≤ a
+        → a < to + m
+        → (leb h a && ltb a (h + s)) ≡ false
+        → store_bytes after s h v a ≡ f a
+    older a low high not =
+        let far : (a < h) ⊎ (h + s ≤ a) = grind_qf only (not) in
+        let old : (t ≤ a) × (a < t + n) = grind_qf only (covers a low high, far) in
+        store_bytes_outside after s h v a far ∙ was.inside a old.0 old.1
+    kept : (a : ℕ) → (n ≡ 0) ⊎ (a < t) ⊎ (t + n ≤ a) → after a ≡ before a
+    kept a (inl none) = was.outside a (by-bool (ltb a t) (λ lt. inl (grind lt)) λ ge. inr (grind_qf only (none, ge)))
+    kept a (inr far) = was.outside a far
+
+-- ## The pieces of a copy
+
+-- v is what the s bytes from h on shall be
+abbrev pub Spells : (s v h : ℕ) (f : ℕ → ℕ) → Type 0
+Spells s v h f = (o : ℕ) → o < s → v / 256 ^ o % 256 ≡ f (h + o)
+
+-- the first piece, which nothing is behind
+pub first_piece : {before f : ℕ → ℕ} (s v to : ℕ) → Spells s v to f → Written before (store_bytes before s to v) to s f
+first_piece {before} {f} s v to each =
+    one_more s to v to s (nothing_yet before to f) each (λ a low high. inl (low, high)) (omega, omega) (inl refl)
+
+-- a piece in front of what is written
+pub in_front : {before after f : ℕ → ℕ} {n : ℕ} (s v to : ℕ)
+    → Written before after (to + s) n f
+    → Spells s v to f
+    → Written before (store_bytes after s to v) to (s + n) f
+in_front {n} s v to was each =
+    one_more s to v to (s + n) was each (λ a low high. grind_qf only (low, high)) (omega, omega) (inr (omega, omega))
+
+-- the last s bytes of n, over what is written up to there or further
+pub at_the_end : {before after f : ℕ → ℕ} {m : ℕ} (s v to n : ℕ)
+    → Written before after to m f
+    → s ≤ n
+    → n ≤ m + s
+    → m ≤ n
+    → Spells s v (to + (n - s)) f
+    → Written before (store_bytes after s (to + (n - s)) v) to n f
+at_the_end {m} s v to n was fits reaches within each =
+    one_more s (to + (n - s)) v to n was each (λ a low high. grind_qf only (low, high, fits, reaches))
+      (omega, omega (fits)) (inr (omega, omega (within)))
+
+-- both ends of n bytes, which may overlap in the middle
+pub both_ends : {before f : ℕ → ℕ} (s v w to n : ℕ)
+    → s ≤ n
+    → n ≤ s + s
+    → Spells s v to f
+    → Spells s w (to + (n - s)) f
+    → Written before (store_bytes (store_bytes before s to v) s (to + (n - s)) w) to n f
+both_ends s v w to n fits reaches low high = at_the_end s w to n (first_piece s v to low) fits reaches fits high
+
+-- A number that was loaded from the source, where nothing has been written yet, is right at the same distance in the
+-- target.
+pub loaded_piece : {before now : ℕ → ℕ} (s to from h t : ℕ)
+    → (to ≤ t) × (h ≡ from + (t - to))
+    → ((a : ℕ) → before a < 256)
+    → ((a : ℕ) → h ≤ a → a < h + s → now a ≡ before a)
+    → Spells s (load_bytes now s h) t (brought before to from)
+loaded_piece {before} {now} s to from h t apart small same o o_in =
+    let as_it_was : load_bytes now s h ≡ load_bytes before s h =
+        load_bytes_alike now before s h h λ j j_in. same (h + j) omega (omega (j_in)) in
+    ap (λ v. v / 256 ^ o % 256) as_it_was ∙ byte_of_load before small s h o o_in ∙ ap before (omega (apart))
+
+pub still_small : {before after : ℕ → ℕ} {to from t m : ℕ}
+    → Written before after t m (brought before to from)
+    → ((a : ℕ) → before a < 256)
+    → (a : ℕ)
+    → after a < 256
+still_small {before} {after} {to} {from} {t} {m} was small a =
+    by-bool (leb t a && ltb a (t + m))
+      (λ is. subst⁻¹ (λ v. v < 256) (was.inside a (grind_qf only (is)) (grind_qf only (is))) (small (from + (a - to))))
+      (λ other. subst⁻¹ (λ v. v < 256) (was.outside a (grind_qf only (other))) (small a))
+
+-- ## The pieces of a fill
+
+-- the number of n bytes that are all c
+abbrev pub repeated : (n c : ℕ) → ℕ
+repeated zero _ = 0
+repeated (suc n) c = c + 256 * repeated n c
+
+pub byte_of_repeated : (n c o : ℕ) → c < 256 → o < n → repeated n c / 256 ^ o % 256 ≡ c
+byte_of_repeated zero c o small never = absurd (omega (never))
+byte_of_repeated (suc n) c zero small _ = omega (small)
+byte_of_repeated (suc n) c (suc o) small o_in =
+    let first : (c + 256 * repeated n c) / 256 ≡ repeated n c = omega (small) in
+    ap (λ d. (c + 256 * repeated n c) / d % 256) (pow-succ' 256 o)
+    ∙ ap (λ q. q % 256) (sym (div-div-eq-div-mul (c + 256 * repeated n c) 256 (256 ^ o)))
+    ∙ ap (λ q. q / 256 ^ o % 256) first
+    ∙ byte_of_repeated n c o small (omega (o_in))
+
+pub repeated-lt : (n c : ℕ) → c < 256 → repeated n c < 256 ^ n
+repeated-lt zero c small = omega
+repeated-lt (suc n) c small = omega (repeated-lt n c small, small, pow-suc 256 n)
+
+splits : (s v : ℕ) → v % 256 ^ suc s ≡ v / 256 % 256 ^ s * 256 + v % 256
+splits s v = ap (λ d. v % d) (pow-suc 256 s) ∙ mod-mul v (one-le-pow s 256 omega) omega
+
+-- the low bytes of a number are its own
+pub byte_of_low : (s v o : ℕ) → o < s → v % 256 ^ s / 256 ^ o % 256 ≡ v / 256 ^ o % 256
+byte_of_low zero v o never = absurd (omega (never))
+byte_of_low (suc s) v zero _ = omega (splits s v)
+byte_of_low (suc s) v (suc o) o_in =
+    let high : v % 256 ^ suc s / 256 ≡ v / 256 % 256 ^ s = omega (splits s v) in
+    ap (λ d. v % 256 ^ suc s / d % 256) (pow-succ' 256 o)
+    ∙ ap (λ q. q % 256) (sym (div-div-eq-div-mul (v % 256 ^ suc s) 256 (256 ^ o)))
+    ∙ ap (λ q. q / 256 ^ o % 256) high
+    ∙ byte_of_low s (v / 256) o (omega (o_in))
+    ∙ ap (λ q. q % 256) (div-div-eq-div-mul v 256 (256 ^ o))
+    ∙ ap (λ d. v / d % 256) (sym (pow-succ' 256 o))
+
+-- `vpbroadcastb` makes such a number.
+pub spread_is : (a : ℕ) → broadcast_val Length.v256 w8 a ≡ repeated 32 (a % 256)
+unfolding join_lanes lanes
+spread_is a = broadcast_law Length.v256 w8 a
+
+-- the s low bytes of it, as a piece of a fill with c
+pub filled_piece : (s c h : ℕ) → c < 256 → s ≤ 32 → Spells s (repeated 32 c % 256 ^ s) h (λ _. c)
+filled_piece s c h small fits o o_in =
+    byte_of_low s (repeated 32 c) o o_in ∙ byte_of_repeated 32 c o small (omega (o_in, fits))
+
+pub one_byte : (bytes : ℕ → ℕ) (h v a : ℕ) → store_bytes bytes 1 h v a ≡ cond (eqb a h) (v % 256) (bytes a)
+unfolding store_bytes
+one_byte bytes h v a =
+    by-bool (eqb a h)
+      (λ same.
+        let is : a ≡ h = grind (same) in
+        let first : a - h ≡ 0 = omega (is) in
+        rw (same, first) (grind_qf only (is)))
+      (λ other. rw other (grind_qf only (other)))
+
+-- One to three bytes are the first, the last and the one at n / 2.
+pub few_bytes : {before : ℕ → ℕ} (v to n : ℕ)
+    → 1 ≤ n
+    → n ≤ 3
+    → Written before (store_bytes (store_bytes (store_bytes before 1 to v) 1 (to + (n - 1)) v) 1 (to + n / 2) v) to n
+        (λ _. v % 256)
+few_bytes {before} v to n some few = record {
+  inside = λ a low high. all a ∙ grind_qf only (low, high, some, few);
+  outside = λ a away. all a ∙ grind_qf only (away, some, few) }
+  where
+    all : (a : ℕ)
+        → store_bytes (store_bytes (store_bytes before 1 to v) 1 (to + (n - 1)) v) 1 (to + n / 2) v a
+          ≡ cond (eqb a (to + n / 2)) (v % 256)
+              (cond (eqb a (to + (n - 1))) (v % 256) (cond (eqb a to) (v % 256) (before a)))
+    all a =
+        one_byte (store_bytes (store_bytes before 1 to v) 1 (to + (n - 1)) v) (to + n / 2) v a
+        ∙ ap (cond (eqb a (to + n / 2)) (v % 256)) (
+            one_byte (store_bytes before 1 to v) (to + (n - 1)) v a
+            ∙ ap (cond (eqb a (to + (n - 1))) (v % 256)) (one_byte before to v a))

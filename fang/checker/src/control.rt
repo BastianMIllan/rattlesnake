@@ -1,0 +1,320 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where the way goes: stops, tests that lead to a stop, the jumps of the program, and the way to another block.
+
+ghost { from Rattle.checker.specs.Walk use text_in };
+ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.checker.specs.Control use Lands, MayLeave, Reaches, Stands };
+ghost { from Rattle.checker.specs.Known use Ends, Leads, Settled };
+ghost { from Rattle.checker.specs.Lemmas.Ends use Arrives };
+ghost { use Rattle.checker.specs.Lemmas.HostJumps as jumps };
+ghost { from Rattle.checker.specs.Prepared use Prepared };
+ghost { from Rattle.checker.specs.Reading use Reads };
+ghost { from Rattle.checker.specs.Theorem use nowhere };
+ghost { from Rattle.checker.specs.Walk use Tree };
+ghost { from native.List use get_or, length };
+ghost { from std.Bool use Bool, cond };
+
+use crate::read::read;
+use crate::terms::constant;
+use crate::walk::{allowed, find_pc, settled, Job, Root, Tree, Waiting, Walk};
+use crate::{along, guest, Divisor, Flags, GuestSide, HostSide, Inst, Jump};
+use x64::Cond;
+
+/// The program runs up to its instruction `end`, or up to one that does more than to change registers.
+pub fn run(job: &Job, end: usize, w: &mut Walk)
+    requires { Prepared job.now }
+    ensures { (tree : Tree) (p : ℕ) → Leads job.now tree p w.old p w.new }
+{
+    along::run(job, end, w)
+}
+
+/// Brings the program to its instruction pc. True: the code can be left there.
+pub fn sync(job: &Job, pc: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    ensures {
+        result ≡ true
+        → ((tree : Tree) (p : ℕ) → Leads job.now tree p w.old p w.new)
+          × Settled w.new.h w.new.g
+          × (w.new.g.pc ≡ pc)
+    }
+{
+    along::sync(job, pc, w)
+}
+
+/// The program makes a jump without a condition. The machine code has no instruction for it.
+pub fn jump(job: &Job, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    ensures { result ≡ true → (tree : Tree) (p : ℕ) → Leads job.now tree p w.old p w.new }
+{
+    along::jump(job, w)
+}
+
+// ---- Jumps of the machine code
+
+/// The place where a jump leads whose text ends at the place `next`.
+fn lands(next: usize, to: Jump) -> Option<usize>
+    requires { next < 2 ^ 47 }
+    ensures { (there : ℕ) → result ≡ Option.some there → Lands next to there }
+{
+    match to {
+        Jump::Short(b) => {
+            if b < 1 << 7 { Some(next + b as usize) } else { (next + b as usize).checked_sub(1 << 8) }
+        }
+        Jump::Near(d) => {
+            if d < 1 << 31 { Some(next + d as usize) } else { (next + d as usize).checked_sub(1 << 32) }
+        }
+    }
+}
+
+/// The position where a jump leads whose text ends at position q, if that is in the code of the program.
+fn inside(job: &Job, q: usize, to: Jump) -> Option<usize>
+    requires { Prepared job.now }
+    requires { q ≤ length (text_in job.now).code }
+    ensures { (c : ℕ) → result ≡ Option.some c → Reaches job.now q to c }
+{
+    let text = &job.text;
+    let c = lands(text.at + q, to)?.checked_sub(text.at)?;
+    if c <= text.code.len() { Some(c) } else { None }
+}
+
+// ---- Stops
+
+/// The number of the stop at p, if there is one: `mov r11d, number` and a jump to one of the two routines that go on in
+/// the interpreter.
+fn stop_at(job: &Job, p: usize) -> Option<usize>
+    requires { Prepared job.now }
+    ensures { (n : ℕ) → result ≡ Option.some n → Stands job.now p n }
+{
+    let text = &job.text;
+    let Some((Inst::Const { dst: 11, value }, between)) = read(&text.code, p) else { return None };
+    let Some((Inst::Jmp(to), end)) = read(&text.code, between) else { return None };
+    let there = lands(text.at + end, to)?;
+    if value < job.stops.len() as u64 && (there == job.slow || there == job.finish) { Some(value as usize) } else { None }
+}
+
+/// Brings the program to the instruction of stop n. True: what is known there is what the stop says.
+fn leave(job: &Job, n: usize, w: &mut Walk) -> bool
+    requires ready { Prepared job.now }
+    requires listed { n < length job.now.stops }
+    ensures {
+        result ≡ true
+        → ((tree : Tree) (p : ℕ) → Leads job.now tree p w.old p w.new)
+          × MayLeave job.now (get_or job.now.stops n nowhere) w.new.h w.new.g
+    }
+{
+    let x = job.stops[n];
+    sync(job, x.pc, w)
+        && x.owed < 1 << 24
+        && w.g.ran <= (job.program.bytes.len() / 8) as u64
+        && w.h.paid == w.g.ran + x.owed
+}
+
+/// A stop at p, where the way ends.
+pub fn stub(job: &Job, p: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    ensures { result ≡ true → (tree : Tree) → Ends job.now tree p w.old w.new }
+{
+    match stop_at(job, p) {
+        Some(n) => leave(job, n, w),
+        None => false,
+    }
+}
+
+/// i jumps to a stop if the meter is below 0, or if a divisor is 0. Behind it the checker knows that it is not so.
+pub fn look(job: &Job, p: usize, i: Inst, q: usize, w: &mut Walk) -> bool
+    requires ready { Prepared job.now }
+    requires reads { Reads (text_in job.now).code p i q }
+    ensures { result ≡ true → (tree : Tree) → Leads job.now tree p w.old q w.new }
+{
+    let Inst::Jcc { cc, to } = i else { return false };
+    let Some(c) = inside(job, q, to) else { return false };
+    let Some(n) = stop_at(job, c) else { return false };
+    if !leave(job, n, w) {
+        return false;
+    }
+    match (cc, w.h.flags) {
+        (Cond::S, Flags::Metered) => {
+            w.h.tested = true;
+            true
+        }
+        (Cond::E, Flags::Compared(wide, a, b)) => {
+            w.h.divisor = Divisor::NotZero(wide, a);
+            b.same(constant(0))
+        }
+        _ => false,
+    }
+}
+
+// ---- The conditional jump of the program
+
+/// The condition with which the processor jumps in the other case.
+fn opposite(cc: Cond) -> Cond
+    ensures { result ≡ jumps.opposite cc }
+{
+    match cc {
+        Cond::O => Cond::No,
+        Cond::No => Cond::O,
+        Cond::B => Cond::Ae,
+        Cond::Ae => Cond::B,
+        Cond::E => Cond::Ne,
+        Cond::Ne => Cond::E,
+        Cond::Be => Cond::A,
+        Cond::A => Cond::Be,
+        Cond::S => Cond::Ns,
+        Cond::Ns => Cond::S,
+        Cond::P => Cond::Np,
+        Cond::Np => Cond::P,
+        Cond::L => Cond::Ge,
+        Cond::Ge => Cond::L,
+        Cond::Le => Cond::G,
+        Cond::G => Cond::Le,
+    }
+}
+
+/// Some(true): cc is the condition `own`. Some(false): it is the opposite one.
+fn polarity(cc: Cond, own: Cond) -> Option<bool>
+    ensures { (same : Bool) → result ≡ Option.some same → cc ≡ cond same own (jumps.opposite own) }
+{
+    if cc == own {
+        Some(true)
+    } else if cc == opposite(own) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether the same comparison is known.
+fn same_flags(a: Flags, b: Flags) -> bool
+    ensures { result ≡ true → a ≡ b }
+{
+    match (a, b) {
+        (Flags::Compared(w, x, y), Flags::Compared(v, s, t)) => (if w { v } else { !v }) && x.same(s) && y.same(t),
+        (Flags::Tested(w, x, y), Flags::Tested(v, s, t)) => (if w { v } else { !v }) && x.same(s) && y.same(t),
+        _ => false,
+    }
+}
+
+/// The conditional jump at which the program stands, and that of the machine code at p. Both ways are followed.
+pub fn branch(job: &Job, tree: Tree, p: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    ensures { result ≡ true → Ends job.now tree p w.old w.new }
+{
+    let Some(b) = guest::branch(job.program.v3, &job.program.bytes, &w.g) else { return false };
+    let Some((Inst::Jcc { cc, to }, q)) = read(&job.text.code, p) else { return false };
+    let Some(c) = inside(job, q, to) else { return false };
+    let Some(same) = polarity(cc, b.cc) else { return false };
+    if !same_flags(w.h.flags, b.want) {
+        return false;
+    }
+    let next = w.g.pc + 1;
+    w.g.ran += 1;
+    w.g.pc = if same { b.there } else { next };
+    if !edge(job, tree, c, w) {
+        return false;
+    }
+    w.g.pc = if same { next } else { b.there };
+    go(job, tree, q, w)
+}
+
+// ---- To another block
+
+/// The position where the block with this first instruction starts, as the tables say: `entry` is its entry, if it has
+/// one. No proof relies on it.
+fn start_of(job: &Job, entry: Option<usize>, pc: usize) -> Option<usize> {
+    if let Some(i) = entry {
+        return job.enters.get(i)?.name.checked_sub(job.text.at);
+    }
+    let mut low: usize = 0;
+    let mut high: usize = job.hints.len();
+    while low < high {
+        let i = low + (high - low) / 2;
+        let x = job.hints[i];
+        if x.pc == pc {
+            return x.start.checked_sub(job.text.at);
+        }
+        if x.pc < pc {
+            low = i + 1;
+        } else {
+            high = i;
+        }
+    }
+    None
+}
+
+/// Whether the way may end at p, which is entry i: what is known there is what the entry says.
+fn arrives(job: &Job, tree: Tree, p: usize, i: usize, h: &HostSide, g: &GuestSide) -> bool
+    requires ready { Prepared job.now }
+    requires listed { i < length job.now.enters }
+    ensures { result ≡ true → Arrives job.now tree ((text_in job.now).at + p) h.now g.now i }
+{
+    let x = job.enters[i];
+    let some = match tree.root {
+        Root::Behind => true,
+        _ => g.ran > 0,
+    };
+    some && x.pc == g.pc
+        && x.name >= job.text.at
+        && x.name - job.text.at == p
+        && g.ran <= (job.program.bytes.len() / 8) as u64
+        && h.paid >= g.ran
+        && h.paid - g.ran == x.owed
+        && settled(h, g)
+        && allowed(tree, h, g, x.pc)
+}
+
+/// A block starts at p, with the next instruction of the program. If it is an entry of the code, the way ends here. If
+/// not, it belongs to this tree and is put aside.
+fn meets(job: &Job, tree: Tree, p: usize, entry: Option<usize>, w: &mut Walk) -> bool
+    requires ready { Prepared job.now }
+    requires listed { (i : ℕ) → entry ≡ Option.some i → i < length job.now.enters }
+    ensures { result ≡ true → Ends job.now tree p w.old w.new }
+    ensures keeps { w.new.table ≡ w.old.table × w.new.h ≡ w.old.h × w.new.g ≡ w.old.g }
+{
+    match entry {
+        Some(i) => arrives(job, tree, p, i, &w.h, &w.g),
+        None => {
+            w.waiting.push(Waiting { place: p, count: w.table.nodes.len(), h: w.h, g: w.g });
+            true
+        }
+    }
+}
+
+/// The entry for the next instruction of the program, if there is one that owes nothing.
+fn entry_of(job: &Job, w: &Walk) -> Option<usize>
+    ensures { (i : ℕ) → result ≡ Option.some i → i < length job.now.enters }
+{
+    find_pc(&job.enters, 0, job.free, w.g.pc)
+}
+
+/// The block at p starts with the next instruction of the program.
+pub fn edge(job: &Job, tree: Tree, p: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    ensures { result ≡ true → Ends job.now tree p w.old w.new }
+    ensures keeps { w.new.table ≡ w.old.table × w.new.h ≡ w.old.h × w.new.g ≡ w.old.g }
+{
+    let entry = entry_of(job, w);
+    meets(job, tree, p, entry, w)
+}
+
+/// The program goes on with its next instruction, and the machine code at p: with a jump, a stop, or the next block
+/// itself.
+pub fn go(job: &Job, tree: Tree, p: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    ensures { result ≡ true → Ends job.now tree p w.old w.new }
+{
+    if w.g.pc >= job.program.bytes.len() / 8 {
+        return stub(job, p, w);
+    }
+    let entry = entry_of(job, w);
+    if start_of(job, entry, w.g.pc) == Some(p) {
+        return meets(job, tree, p, entry, w);
+    }
+    let Some((Inst::Jmp(to), q)) = read(&job.text.code, p) else { return false };
+    match inside(job, q, to) {
+        Some(c) => meets(job, tree, c, entry, w),
+        None => false,
+    }
+}

@@ -1,0 +1,239 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the walk over the code of a program works with: the job, which is fixed before it starts, and what is known at
+//! the place that it has reached. `specs/Walk.antt` and `specs/Known.antt` say what they mean.
+
+ghost { from Rattle.checker.specs.Walk use text_in };
+ghost { from Rattle.checker.specs.Known use Leads, Settled };
+ghost { from Rattle.checker.specs.Prepared use Prepared };
+ghost { from Rattle.checker.specs.Reading use Reads };
+ghost { from Rattle.checker.specs.Theorem use nowhere };
+ghost { from Rattle.checker.specs.Walk use Allowed, Tree };
+ghost { from native.List use get_or };
+
+use crate::{calls, checks, guest, host};
+use crate::{GuestSide, HostSide, Inst, Table, Value};
+use vm::Func;
+
+// ---- The job
+
+/// The program, as the interpreter `vm` runs it.
+pub struct Program<'a> {
+    pub v3: bool,
+    pub bytes: &'a [u8],
+    pub text: u64,
+    pub funcs: Vec<Func>,
+    pub sys: Vec<u64>,
+    /// Its read-only bytes, and their address.
+    pub constants: &'a [u8],
+    pub ro: u64,
+}
+
+/// The code of the program, and the routines that all programs share. `at` and `far` say where the two parts lie.
+/// These and all other places count from one origin.
+pub struct Text<'a> {
+    pub code: &'a [u8],
+    pub at: usize,
+    pub shared: &'a [u8],
+    pub far: usize,
+}
+
+/// A place where the code can be left or entered: how it is known (a number in r11, or the place itself), the
+/// instruction of the program there, and the units that the code has paid too early.
+#[derive(Clone, Copy)]
+pub struct Leave {
+    pub name: usize,
+    pub pc: usize,
+    pub owed: u64,
+}
+
+/// The place in front of the handler of a system call.
+#[derive(Clone, Copy)]
+pub struct Handler {
+    pub key: u64,
+    pub place: usize,
+}
+
+/// Where the compiler says that a block of the program lies in the code, and where its rare part does.
+#[derive(Clone, Copy)]
+pub struct Hint {
+    pub pc: usize,
+    pub start: usize,
+    pub end: usize,
+    pub rare: usize,
+    pub rare_end: usize,
+}
+
+/// All that is checked: the program, its code, and the tables of the compiler. The code is right if every entry of
+/// `enters` and `returns` is, and nobody has to believe the compiler: a wrong table makes the check fail.
+pub struct Job<'a> {
+    pub program: Program<'a>,
+    pub text: Text<'a>,
+    /// The stops, by number.
+    pub stops: Vec<Leave>,
+    /// Region checks that may find nothing, by return address.
+    pub sites: Vec<Leave>,
+    /// Where the code may be entered: the start of every tree, and then every call, exit and system call.
+    pub enters: Vec<Leave>,
+    /// Which of them are the first instruction of a function.
+    pub fronts: Vec<bool>,
+    /// The places behind calls and system calls.
+    pub returns: Vec<Leave>,
+    /// The entry code of every function, and its first instruction.
+    pub functions: Vec<Leave>,
+    pub system: Vec<Handler>,
+    /// The routines that the code jumps to when it is left, and the place behind the first call.
+    pub slow: usize,
+    pub finish: usize,
+    pub missed: usize,
+    pub undone: usize,
+    pub ended: usize,
+    /// The address of the handler for a first write.
+    pub first_write: usize,
+    /// The shared routines for region checks and for calls.
+    pub checks: checks::Routines,
+    pub calls: calls::Routines,
+    /// Only a help to find the way, no contract speaks of them: the blocks, and how many of `enters` owe nothing. Both
+    /// parts of `enters` go up by instruction.
+    pub hints: Vec<Hint>,
+    pub free: usize,
+    /// How many bytes from the start of the heap on the code may write without a check. No contract speaks of it.
+    pub heap_end: u32,
+}
+
+// ---- The walk
+
+/// What kind of entry a tree starts at.
+#[derive(Clone, Copy)]
+pub enum Root {
+    /// The first instruction of a function.
+    Front,
+    /// The place behind a call.
+    Behind,
+    Other,
+}
+
+/// What is fixed at the start of a tree.
+#[derive(Clone, Copy)]
+pub struct Tree {
+    pub root: Root,
+    pub pc: usize,
+}
+
+/// A place of the code that is left for later, with what is known there. `count` is the length of the table.
+#[derive(Clone, Copy)]
+pub struct Waiting {
+    pub place: usize,
+    pub count: usize,
+    pub h: HostSide,
+    pub g: GuestSide,
+}
+
+/// What is known at the place that the walk has reached, and the places that wait.
+pub struct Walk {
+    pub table: Table,
+    pub h: HostSide,
+    pub g: GuestSide,
+    pub waiting: Vec<Waiting>,
+}
+
+// ---- Small functions that all pieces use
+
+/// Where the list has an entry with this name. The search goes by the order of the names; if they are in none, it may
+/// find nothing.
+pub fn find(list: &[Leave], name: usize) -> Option<usize>
+    ensures { (i : ℕ) → result ≡ Option.some i → (i < length list.now) × ((get_or list.now i nowhere).name ≡ name) }
+{
+    let mut low: usize = 0;
+    let mut high: usize = list.len();
+    while low < high {
+        let i = low + (high - low) / 2;
+        let x = list[i];
+        if x.name == name {
+            return Some(i);
+        }
+        if x.name < name {
+            low = i + 1;
+        } else {
+            high = i;
+        }
+    }
+    None
+}
+
+/// Where the list has an entry for this instruction, from the position `from` on and before `to`. The search goes by
+/// the order of the instructions; if they are in none, it may find nothing.
+pub fn find_pc(list: &[Leave], from: usize, to: usize, pc: usize) -> Option<usize>
+    ensures { (i : ℕ) → result ≡ Option.some i → (i < length list.now) × ((get_or list.now i nowhere).pc ≡ pc) }
+{
+    let mut low: usize = from;
+    let mut high: usize = to;
+    if high > list.len() {
+        return None;
+    }
+    while low < high {
+        let i = low + (high - low) / 2;
+        let x = list[i];
+        if x.pc == pc {
+            return Some(i);
+        }
+        if x.pc < pc {
+            low = i + 1;
+        } else {
+            high = i;
+        }
+    }
+    None
+}
+
+/// Whether the registers of the program lie in those of the processor, r15 is the frame, and nothing is pushed.
+pub fn settled(h: &HostSide, g: &GuestSide) -> bool
+    ensures { result ≡ true → Settled h.now g.now }
+{
+    h.pushes == 0
+        && h.reg(15).same(Value { node: 3, plus: 0 })
+        && h.reg(0).same(g.reg(0))
+        && h.reg(6).same(g.reg(1))
+        && h.reg(2).same(g.reg(2))
+        && h.reg(1).same(g.reg(3))
+        && h.reg(8).same(g.reg(4))
+        && h.reg(9).same(g.reg(5))
+        && h.reg(3).same(g.reg(6))
+        && h.reg(13).same(g.reg(7))
+        && h.reg(14).same(g.reg(8))
+        && h.reg(12).same(g.reg(9))
+}
+
+/// Whether the units allow a way from here to an entry with the instruction `target`.
+pub fn allowed(tree: Tree, h: &HostSide, g: &GuestSide, target: usize) -> bool
+    ensures { result ≡ true → Allowed tree h.now g.now target }
+{
+    if h.tested {
+        return true;
+    }
+    match tree.root {
+        Root::Front => false,
+        Root::Behind => true,
+        Root::Other => target >= tree.pc && target - tree.pc >= g.ran as usize,
+    }
+}
+
+/// The machine code runs i, which only changes registers. If i does more, it is refused, and nothing changes.
+pub fn run_host(job: &Job, p: usize, i: Inst, q: usize, w: &mut Walk) -> bool
+    requires { Reads (text_in job.now).code p i q }
+    ensures { result ≡ true → (tree : Tree) → Leads job.now tree p w.old q w.new }
+    ensures { result ≡ false → w.new ≡ w.old }
+{
+    host::step(i, &mut w.table, &mut w.h)
+}
+
+/// The program runs its next instruction, if that only changes registers. If not, nothing changes.
+pub fn run_guest(job: &Job, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    ensures { result ≡ true → (tree : Tree) (p : ℕ) → Leads job.now tree p w.old p w.new }
+    ensures { result ≡ false → w.new ≡ w.old }
+{
+    let x = &job.program;
+    guest::step(x.ro, &x.constants, x.v3, &x.bytes, w.h.divisor, &mut w.table, &mut w.g)
+}

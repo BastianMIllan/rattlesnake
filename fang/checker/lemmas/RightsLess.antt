@@ -1,0 +1,223 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An instruction that may run with few rights may run with more, and does the same then. An attempt with many rights is
+-- one with few: the model promises less about it. The bytes that only the larger rights cover stay as they were: each
+-- store is granted by the smaller ones, and no two granted addresses are the same place in memory.
+
+from Prim.Native.Nat use ℕ
+from Rattle.x86_processor.specs.Instruction use
+    Answers, Attempt, GetsTo, Host, IsAllowed, IsGranted, IsSafe, MayRun, Progress, Registers as Real, Retries, Step,
+    Translates, after_fault, at_first, begins, continues, grants, left_by, physical, registers_of, retires
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleX86Process.Proofs.Memory use get-write_unwritten
+from X86.Base.Address use Contents, Loc, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Init use ◌∈◌
+from X86.Machine.Memory use RmwKind, StoreKind
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.Proofs.Bytes use Loc-place_loc
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use Access, AccessKind, Translation
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the second rights cover the first ones
+pub record Covers (r w r' w' : ℕ → Bool) : Type 0 where
+  pub reads : (a : ℕ) → r a ≡ true → r' a ≡ true
+  pub writes : (a : ℕ) → w a ≡ true → w' a ≡ true
+
+pub closed_too : {r w r' w' : ℕ → Bool} → Covers r w r' w' → (a : ℕ) → w' a ≡ false → w a ≡ false
+closed_too more a closed = grind_qf (more.writes a, closed)
+
+mod _ {host : Host} {image : Image} {r w r' w' : ℕ → Bool} (more : Covers r w r' w') where
+  -- ## What is granted
+
+  reads_too : (a : ℕ)
+      → grants image (plain r w) AccessKind.read a ≡ true
+      → grants image (plain r' w') AccessKind.read a ≡ true
+  reads_too a it = grind_qf (more.reads a, more.writes a, it)
+
+  granted_too : (kind : AccessKind) (a : ℕ)
+      → grants image (plain r w) kind a ≡ true
+      → grants image (plain r' w') kind a ≡ true
+  granted_too AccessKind.read a it = reads_too a it
+  granted_too AccessKind.write a it = more.writes a it
+  granted_too _ _ it = it
+
+  -- ## One attempt
+
+  mod _ {cpu : Cpu Real} (attempt : Attempt host image (plain r' w') cpu) where
+    abbrev less : Attempt host image (plain r w) cpu
+    less = record {
+      core = attempt.core;
+      start = attempt.start;
+      has_registers = attempt.has_registers;
+      resumes = attempt.resumes;
+      is_ordinary = attempt.is_ordinary;
+      may_page = attempt.may_page;
+      frame_of = attempt.frame_of;
+      contents = attempt.contents;
+      has_bytes = λ a it. attempt.has_bytes a (reads_too a it);
+      has_image = λ a n found inside.
+          let all = attempt.has_image a n found inside in (all.0, closed_too more a all.1);
+      has_no_aliases = λ a b has_a has_b. attempt.has_no_aliases a b (reads_too a has_a) (reads_too b has_b);
+    }
+
+    translates_less : (address : Bits 64) (access : Access) (found : Translation)
+        → Translates attempt address access found
+        → Translates less address access found
+    translates_less _ access (Translation.ok _) it = (λ granted. it.0 (granted_too access.kind _ granted), it.1)
+    translates_less _ access (Translation.pageFault _) it = λ granted. it (granted_too access.kind _ granted)
+    translates_less _ _ Translation.unmodelled never = never
+
+    answers_less :
+        {saved new_saved : Regs} {contents new_contents : Contents} {request : Req} {answer : Req-Ans request}
+        → Answers attempt saved contents request answer new_saved new_contents
+        → Answers less saved contents request answer new_saved new_contents
+    answers_less (Answers.picks it) = Answers.picks it
+    answers_less (Answers.chooses it) = Answers.chooses it
+    answers_less (Answers.translates {address} {access} {found} it) =
+        Answers.translates (translates_less address access found it)
+    answers_less Answers.fetches = Answers.fetches
+    answers_less Answers.loads = Answers.loads
+    answers_less Answers.stores = Answers.stores
+    answers_less Answers.modifies = Answers.modifies
+    answers_less Answers.fences = Answers.fences
+    answers_less Answers.saves = Answers.saves
+    answers_less Answers.flushes = Answers.flushes
+
+    gets_less : {now : Progress} → GetsTo attempt now → GetsTo less now
+    gets_less begins = begins
+    gets_less (continues earlier answer) = continues (gets_less earlier) (answers_less answer)
+
+    places_too : (kind : AccessKind) (loc : Loc) → IsGranted less kind loc → IsGranted attempt kind loc
+    places_too kind _ granted it member =
+        let (address, is_at, has) = granted it member in (address, is_at, granted_too kind address has)
+
+    allowed_too : (rest : Prog Regs) → IsAllowed less rest → IsAllowed attempt rest
+    allowed_too (Prog.exit (Exit.raise (Exception.pageFault _ access _))) it =
+        (granted_too access.kind _ it.0, it.1)
+    allowed_too (Prog.ask (Req.translate _ access) _) (inl it) =
+        inl (it.0, it.1, (it.2.0, granted_too access.kind _ it.2.1))
+    allowed_too (Prog.ask (Req.translate _ _) _) (inr it) = inr it
+    allowed_too (Prog.ask (Req.fetch loc) _) it = places_too AccessKind.execute loc it
+    allowed_too (Prog.ask (Req.load loc) _) it = places_too AccessKind.read loc it
+    allowed_too (Prog.ask (Req.store StoreKind.plain bytes) _) it = places_too AccessKind.write _ it
+    allowed_too (Prog.ask (Req.store StoreKind.string bytes) _) it = places_too AccessKind.write _ it
+    allowed_too (Prog.ask (Req.rmw RmwKind.lock loc _) _) it = places_too AccessKind.write loc it
+    allowed_too _ it = it
+
+    safe_too : (now : Progress) → IsSafe less now → IsSafe attempt now
+    safe_too now (control, allowed, _) = (control, allowed_too now.rest allowed, λ _ same. absurd cc)
+
+    -- ## The memory of the attempt
+
+    -- No store with the small rights goes to this place.
+    abbrev Untouched : PAddr → Type 0
+    Untouched it = (b : ℕ) → w b ≡ true → ¬ (physical attempt.frame_of b ≡ it)
+
+    one_answer : (it : PAddr)
+        → Untouched it
+        → {saved new_saved : Regs} {contents new_contents : Contents} {request : Req} {answer : Req-Ans request}
+          {next : Req-Ans request → Prog Regs}
+        → IsAllowed less (Prog.ask request next)
+        → Answers less saved contents request answer new_saved new_contents
+        → Table.get new_contents it ≡ Table.get contents it
+    one_answer it free allowed (Answers.stores {kind = StoreKind.nonTemporal}) = absurd allowed
+    one_answer it free {contents} allowed (Answers.stores {kind = StoreKind.plain} {bytes}) =
+        get-write_unwritten contents bytes it λ member.
+          let (b, is_at, may) = allowed it member in free b may is_at
+    one_answer it free {contents} allowed (Answers.stores {kind = StoreKind.string} {bytes}) =
+        get-write_unwritten contents bytes it λ member.
+          let (b, is_at, may) = allowed it member in free b may is_at
+    one_answer it free allowed (Answers.modifies {who = RmwKind.implicit}) = absurd allowed
+    one_answer it free {contents} allowed (Answers.modifies {who = RmwKind.lock} {loc} {f}) =
+        get-write_unwritten contents _ it λ member.
+          let (b, is_at, may) = allowed it (subst (λ l. it ∈ l) (Loc-place_loc loc _) member) in free b may is_at
+    one_answer _ _ _ (Answers.picks _) = refl
+    one_answer _ _ _ (Answers.chooses _) = refl
+    one_answer _ _ _ (Answers.translates _) = refl
+    one_answer _ _ _ Answers.fetches = refl
+    one_answer _ _ _ Answers.loads = refl
+    one_answer _ _ _ Answers.fences = refl
+    one_answer _ _ _ Answers.saves = refl
+    one_answer _ _ _ Answers.flushes = refl
+
+    mod _ (safe : (now : Progress) → GetsTo less now → IsSafe less now) where
+      untouched : (it : PAddr)
+          → Untouched it
+          → {now : Progress}
+          → GetsTo less now
+          → Table.get now.contents it ≡ Table.get attempt.contents it
+      untouched it free begins = refl
+      untouched it free (continues earlier answer) =
+          one_answer it free (safe _ earlier).1 answer ∙ untouched it free earlier
+
+      -- a byte that only the large rights cover
+      only_large : {now : Progress} (a : ℕ)
+          → w a ≡ false
+          → w' a ≡ true
+          → GetsTo less now
+          → Bits.toNat (Table.get now.contents (physical attempt.frame_of a)) ≡ cpu.bytes a
+      only_large a closed opened reached =
+          let mine : grants image (plain r' w') AccessKind.read a ≡ true = rw opened refl in
+          let free : Untouched (physical attempt.frame_of a) =
+            λ b may same.
+              let is_a = attempt.has_no_aliases b a (reads_too b (rw may refl)) mine same in
+              absurd (grind_qf (is_a, may, closed)) in
+          ap Bits.toNat (untouched (physical attempt.frame_of a) free reached) ∙ (attempt.has_bytes a mine).0
+
+      -- Both rights leave the same state behind.
+      same_left : {now : Progress} (after : Regs)
+          → GetsTo less now
+          → left_by less after now.contents ≡ left_by attempt after now.contents
+      same_left {now} after reached =
+          ap (λ (bytes : ℕ → ℕ). record { registers = registers_of after.user; bytes = bytes }) (fun_ext at_each)
+        where
+          at_each : (a : ℕ) → (left_by less after now.contents).bytes a ≡ (left_by attempt after now.contents).bytes a
+          at_each a = by (w a) (w' a) refl refl
+            where
+              by : (b b' : Bool)
+                  → w a ≡ b
+                  → w' a ≡ b'
+                  → (left_by less after now.contents).bytes a ≡ (left_by attempt after now.contents).bytes a
+              by true _ may _ = rw (may, more.writes a may) refl
+              by false false closed closed' = rw (closed, closed') refl
+              by false true closed may = rw (closed, may) (sym (only_large a closed may reached))
+
+  -- ## One instruction
+
+  mod _ {cpu : Cpu Real} (may : MayRun host image (plain r w) cpu) where
+    retries_less : {last : Cpu Real}
+        → Retries host image (plain r' w') cpu last
+        → Retries host image (plain r w) cpu last
+    unfolding MayRun
+    retries_less at_first = at_first
+    retries_less (after_fault attempt now earlier reached faults) =
+        let before = retries_less earlier in
+        subst (Retries host image (plain r w) cpu)
+          (same_left attempt (λ it. may.1 _ (less attempt) it before) now.saved (gets_less attempt reached))
+          (after_fault (less attempt) now before (gets_less attempt reached) faults)
+
+    pub may_run_more : MayRun host image (plain r' w') cpu
+    unfolding MayRun
+    may_run_more = (may.0,
+        λ last attempt now retried reached.
+          safe_too attempt now (may.1 last (less attempt) now (retries_less retried) (gets_less attempt reached)),
+        λ last retried. may.2 last (retries_less retried))
+
+    pub step_less : {after : Cpu Real}
+        → Step host image (plain r' w') cpu after
+        → Step host image (plain r w) cpu after
+    unfolding MayRun
+    step_less (retires attempt now after earlier reached ends) =
+        let before = retries_less earlier in
+        subst (Step host image (plain r w) cpu)
+          (same_left attempt (λ it. may.1 _ (less attempt) it before) after (gets_less attempt reached))
+          (retires (less attempt) now after before (gets_less attempt reached) ends)

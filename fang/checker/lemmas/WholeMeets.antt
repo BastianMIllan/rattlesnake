@@ -1,0 +1,299 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The answers with which a run goes on, `Answers` and `GoesOn`, can be given: whatever question the code asks, if the
+-- specification goes on and leaves memory as it is, there is a state of the thread that the contract allows. For the
+-- interpreter the open calls and the log are the same too, and the next instruction has an entry.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Access use alike_self
+from Rattle.checker.specs.Lemmas.Leaving use
+    Room, none_in, nothing, slot, stored, stored_at, stored_other, stored_range, stored_small
+from Rattle.checker.specs.Lemmas.LeavingCalls use
+    Touched, all_past, notes_same, room_of, stays_same, stored_saves, touched_open
+from Rattle.checker.specs.Lemmas.SpecSame use own
+from Rattle.checker.specs.Lemmas.Staying use stays_on
+from Rattle.checker.specs.Lemmas.WholeAnswers use answer_is, home_kept, returning, stack_is, word_small
+from Rattle.checker.specs.Lemmas.WholeThread use Alive
+from Rattle.checker.specs.Run use
+    Answers, AsksSlow, AsksSystem, Called, GoesOn, Growth, InPlace, Leads, Returned, Setting, SystemCalls, code_stack,
+    counted, no_step, one_step, other, resumed
+from Rattle.checker.specs.Theorem use Alike, Is, Leave, Program, Stays, cell, gpr, word
+from Rattle.vm.specs.Spec use fetch, k_log64, reg, step, syscall
+from Rattle.vm.types use LogWords, Running, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+use X86.Base.Table
+use X86.Proofs.Unfold
+from native.Bool use eqb, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_or, get_or-set-ne, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+small_cond : (b : Bool) {x y : ℕ} → x < 2 ^ 64 → y < 2 ^ 64 → cond b x y < 2 ^ 64
+small_cond true one two = one
+small_cond false one two = two
+
+first_or_later : (P : ℕ → Type 0) → P 0 → ((j : ℕ) → P (suc j)) → (i : ℕ) → P i
+first_or_later P first later zero = first
+first_or_later P first later (suc j) = later j
+
+-- ## A handler that writes some words of the state block and returns 0
+
+mod _ (e : Setting) (room : Room e.map) (cpu : Cpu Real) (list : List (ℕ × ℕ)) (f : ℕ → ℕ)
+    (past : all_past list ≡ true) where
+  abbrev written : ℕ → ℕ
+  written = stored e.map.block list f cpu.bytes
+
+  elsewhere : (sp a : ℕ) → (Touched e.map sp a → ⊥) → written a ≡ cpu.bytes a
+  elsewhere sp a away =
+      stored_other e.map.block list f cpu.bytes a room.above (grind_qf (past)) (grind (room.above, away))
+
+  -- a range into which no store goes
+  range : (low high n a : ℕ)
+      → none_in list low high ≡ true
+      → slot e.map.block low ≤ a
+      → a + n ≤ slot e.map.block high
+      → load_bytes written n a ≡ load_bytes cpu.bytes n a
+  range low high n a none from up_to =
+      load_bytes_alike written cpu.bytes n a a λ o o_in.
+        stored_range e.map.block list low high f cpu.bytes (a + o) none (omega from) (omega (up_to, o_in))
+
+  returned : {handler sp : ℕ}
+      → Called e.map handler sp cpu
+      → sp ≤ e.map.top
+      → Returned e.map cpu (returning cpu 0 written)
+  returned called low = record {
+    back =
+      (toNat-ofNat_of_lt 64 _ (word_small cpu.bytes called.small (gpr cpu 4)),
+        stack_is cpu 0 written (omega (called.room, low, (room.caller_open 0 omega).1)));
+    kept = home_kept cpu 0 written;
+    stack_kept = λ a from up_to.
+      stored_other e.map.block list f cpu.bytes a room.above (grind_qf (past))
+        (omega (room.above, room.aside, called.room, from, up_to));
+    saved_kept = stored_saves room list f cpu.bytes past;
+    small = stored_small e.map.block list f cpu.bytes called.small }
+
+  still_alive : Alive e cpu → Alive e (returning cpu 0 written)
+  still_alive alive = record {
+    copies_forward = alive.copies_forward;
+    has_bytes = stored_small e.map.block list f cpu.bytes alive.has_bytes;
+    is_mapped = alive.is_mapped;
+    has_image = λ a n is.
+      let before = alive.has_image a n is in
+      let closed : e.map.writable a ≡ false = before.1 in
+      let same : written a ≡ cpu.bytes a =
+          elsewhere e.map.top a λ it.
+            let never : e.map.writable a ≡ true = touched_open room a it in
+            absurd (grind_qf (closed, never)) in
+      (same ∙ before.0, before.1) }
+
+-- ## Behind a system call
+
+-- r0 in word 0 and the units that are left in word 11
+abbrev system_words : List (ℕ × ℕ)
+system_words = [ (0, 55104), (11, 55192) ]
+
+abbrev system_values : (r left : ℕ) → ℕ → ℕ
+system_values r left n = cond (eqb n 0) r left
+
+mod _ {e : Setting} (is_loaded : InPlace e) where
+
+  -- a system call sets r0 and no other register
+  others_as_before : {key : ℕ} {u next : State} (i : ℕ)
+      → e.Does key (counted u) (Running next)
+      → 0 < i
+      → reg next i ≡ reg u i
+  others_as_before {key} {u} {next} i does some =
+      let ((r, regs_are), _, _) = e.fair key (counted u) next does in
+      ap (λ regs. get_or regs i 0) regs_are ∙ get_or-set-ne u.regs 0 i r 0 (λ zero. omega (zero, some))
+
+  pub system_goes_on : {place : ℕ → ℕ} {key sp : ℕ} {u next : State} {cpu : Cpu Real}
+      → AsksSystem e place key sp u cpu
+      → Alive e cpu
+      → e.Does key (counted u) (Running next)
+      → next.used ≤ e.budget
+      → next.mem ≡ u.mem
+      → reg next 0 < 2 ^ 64
+      -- Rust can write down the log of the next state
+      → ((bytes : ℕ → ℕ) → e.notes.Fit place u bytes → e.notes.Fit place (resumed u next) bytes)
+      → (after : Cpu Real) × Answers e key sp u place cpu after × Alive e after
+  system_goes_on {place} {key} {sp} {u} {next} {cpu} asks alive does within mem_is small knows =
+      let room : Room e.map = room_of e is_loaded asks.stays.world in
+      let left : ℕ = e.budget - next.used in
+      let f : ℕ → ℕ = system_values (reg next 0) left in
+      let new : ℕ → ℕ = stored e.map.block system_words f cpu.bytes in
+      let few : (n : ℕ) → n < 16 → f n < 2 ^ 64 =
+          λ n _. small_cond (eqb n 0) small (omega (is_loaded.budget_small)) in
+      let there : (i : ℕ) → i < 2 → word new (slot e.map.block (get_or system_words i nothing).1)
+            ≡ f (get_or system_words i nothing).0 =
+          stored_at e.map.block system_words f cpu.bytes few refl in
+      let first : word new (cell e.map.block 0) ≡ reg next 0 =
+          ap (λ a. word new a) (omega (room.above)) ∙ there 0 omega in
+      let meter : word new (cell e.map.block 11) ≡ left =
+          ap (λ a. word new a) (omega (room.above)) ∙ there 1 omega in
+      let same : (n a : ℕ) → slot e.map.block 55112 ≤ a → a + n ≤ slot e.map.block 55192
+            → load_bytes new n a ≡ load_bytes cpu.bytes n a =
+          λ n a. range e room cpu system_words f refl 55112 55192 n a refl in
+      let rest : (n a : ℕ) → slot e.map.block 55200 ≤ a → a + n ≤ slot e.map.block 55488
+            → load_bytes new n a ≡ load_bytes cpu.bytes n a =
+          λ n a. range e room cpu system_words f refl 55200 55488 n a refl in
+      (returning cpu 0 new, record {
+          answer = omega (answer_is cpu 0 new omega);
+          returned = returned e room cpu system_words f refl asks.called (omega (asks.stays.stack));
+          next = next;
+          does = does;
+          within = within;
+          registers =
+            first_or_later (λ i. i < 6 → word new (cell e.map.block i) ≡ reg next i) (λ _. first) λ j j_in.
+              same 8 (cell e.map.block (suc j)) (omega (room.above)) (omega (room.above, j_in))
+              ∙ asks.arguments (suc j) omega j_in ∙ sym (others_as_before (suc j) does omega);
+          frame_kept = rest 8 (cell e.map.block 33) (omega (room.above)) (omega (room.above));
+          meter = omega (meter, within, is_loaded.budget_small);
+          stays =
+            stays_on u (resumed u next) mem_is (e.fair key (counted u) next does).1 (others_as_before 10 does omega)
+              (stays_same new room asks.stays (elsewhere e room cpu system_words f refl sp));
+          notes =
+            knows new
+              (notes_same e place u new room asks.notes (elsewhere e room cpu system_words f refl e.map.top)) },
+        still_alive e room cpu system_words f refl alive)
+
+-- ## Behind some instructions of the interpreter
+
+-- registers 0 to 9 in words 0 to 9, the units that are left in word 11, and the place where the code goes on
+abbrev slow_words : List (ℕ × ℕ)
+slow_words =
+    [ (0, 55104), (1, 55112), (2, 55120), (3, 55128), (4, 55136), (5, 55144), (6, 55152), (7, 55160), (8, 55168),
+      (9, 55176), (11, 55192), (12, 32) ]
+
+abbrev slow_values : (next : State) (left to : ℕ) → ℕ → ℕ
+slow_values next left to n = cond (ltb n 10) (reg next n) (cond (eqb n 11) left to)
+
+-- the first ten in the list
+in_list : (i : ℕ)
+    → i < 10
+    → ((get_or slow_words i nothing).1 ≡ 55104 + 8 * i) × ((get_or slow_words i nothing).0 ≡ i)
+in_list i i_in = grind
+
+slow_small : (next : State) (left to n : ℕ)
+    → ((i : ℕ) → i < 10 → reg next i < 2 ^ 64)
+    → left < 2 ^ 64
+    → to < 2 ^ 64
+    → slow_values next left to n < 2 ^ 64
+slow_small next left to n small one two = by (ltb n 10) refl
+  where
+    by : (b : Bool) → ltb n 10 ≡ b → cond b (reg next n) (cond (eqb n 11) left to) < 2 ^ 64
+    by true is = small n (grind_qf (is))
+    by false _ = small_cond (eqb n 11) one two
+
+mod _ {e : Setting} (is_loaded : InPlace e) where
+  pub slow_goes_on : {place : ℕ → ℕ} {u next : State} {cpu : Cpu Real} (x : Leave)
+      → AsksSlow e place u cpu
+      → Alive e cpu
+      → Is x e.tables.enters
+      → x.pc ≡ next.pc
+      → Leads e.program e.budget e.Does e.Grows u next
+      → u.used < next.used
+      → next.used + x.owed ≤ e.budget
+      → next.mem ≡ u.mem
+      → next.frames ≡ u.frames
+      → next.log ≡ u.log
+      → length next.regs ≡ 11
+      → reg next 10 ≡ reg u 10
+      → ((i : ℕ) → i < 10 → reg next i < 2 ^ 64)
+      → (after : Cpu Real) × GoesOn e u place cpu after × Alive e after
+  slow_goes_on {place} {u} {next} {cpu} x asks alive known pc_is leads some within mem_is frames_is log_is eleven tenth
+    small =
+      let was = asks.holds in
+      let room : Room e.map = room_of e is_loaded was.stays.world in
+      let left : ℕ = e.budget - x.owed - next.used in
+      let to : ℕ = e.map.start + x.name in
+      let to_low : to < 2 ^ 47 = is_loaded.places_low x (inl known) in
+      let f : ℕ → ℕ = slow_values next left to in
+      let new : ℕ → ℕ = stored e.map.block slow_words f cpu.bytes in
+      let few : (n : ℕ) → n < 16 → f n < 2 ^ 64 =
+          λ n _. slow_small next left to n small (omega is_loaded.budget_small) (omega to_low) in
+      let there : (i : ℕ) → i < 12 → word new (slot e.map.block (get_or slow_words i nothing).1)
+            ≡ f (get_or slow_words i nothing).0 =
+          stored_at e.map.block slow_words f cpu.bytes few refl in
+      let away : (sp a : ℕ) → (Touched e.map sp a → ⊥) → new a ≡ cpu.bytes a =
+          elsewhere e room cpu slow_words f refl in
+      let meter : word new (cell e.map.block 11) ≡ left =
+          ap (λ a. word new a) (omega (room.above)) ∙ there 10 omega in
+      let row : word new (cell e.map.block 10) ≡ word cpu.bytes (cell e.map.block 10) =
+          range e room cpu slow_words f refl 55184 55192 8 (cell e.map.block 10) refl (omega (room.above))
+            (omega (room.above)) in
+      let distance : word new (cell e.map.block 33) ≡ word cpu.bytes (cell e.map.block 33) =
+          range e room cpu slow_words f refl 55200 55488 8 (cell e.map.block 33) refl (omega (room.above))
+            (omega (room.above)) in
+      let stack : word new (code_stack e.map) ≡ word cpu.bytes (code_stack e.map) =
+          range e room cpu slow_words f refl 8 16 8 (code_stack e.map) refl omega omega in
+      (returning cpu 0 new, record {
+          answer = omega (answer_is cpu 0 new omega);
+          returned = returned e room cpu slow_words f refl asks.called (omega (was.stays.stack));
+          next = next;
+          leads = leads;
+          some = (some, omega (within));
+          x = x;
+          known = known;
+          pc_is = pc_is;
+          goes_on = ap (λ a. word new a) (omega (room.above)) ∙ there 11 omega;
+          stack_same = stack;
+          holds = record {
+            eleven = eleven;
+            registers = λ i i_in.
+              let (at, who) = in_list i i_in in
+              ap (λ a. word new a) (omega (at, room.above)) ∙ there i (omega i_in) ∙ ap f who
+              ∙ rw ((ltb-eq-true_iff i 10).1 i_in) refl;
+            frame =
+              row ∙ was.frame ∙ ap (λ r. (r + word cpu.bytes (cell e.map.block 33)) % 2 ^ 64) (sym tenth)
+              ∙ ap (λ d. (reg next 10 + d) % 2 ^ 64) (sym distance);
+            meter = omega (meter, within, is_loaded.budget_small);
+            stays =
+              subst (λ sp. Stays e.program e.tables e.map e.text place sp next new) (sym stack)
+                (stays_on u next mem_is frames_is tenth
+                  (stays_same new room was.stays (away (word cpu.bytes (code_stack e.map)))));
+            notes =
+              e.notes.lasts (notes_same e place u new room was.notes (away e.map.top))
+                (subst (λ mem. Alike u.mem mem) (sym mem_is) (alike_self u.mem)) log_is λ _ _. refl } },
+        still_alive e room cpu slow_words f refl alive)
+
+-- ## Where the specification goes on like this
+
+-- behind `sol_log_64_`
+pub log_64 : (budget : ℕ) (u : State)
+    → u.used + 101 ≤ budget
+    → (next : State)
+      × own budget k_log64 (counted u) (Running next)
+      × (next.used ≤ budget)
+      × (next.mem ≡ u.mem)
+unfolding syscall
+log_64 budget u enough =
+    let paid : leb (suc u.used + 100) budget ≡ true = (leb-eq-true_iff _ _).1 (omega (enough)) in
+    (record u {
+        regs = set u.regs 0 0;
+        used = suc u.used + 100;
+        log = u.log ++ [ LogWords (reg u 1) (reg u 2) (reg u 3) (reg u 4) (reg u 5) ] },
+      rw paid refl, omega (enough), refl)
+
+-- behind an instruction that jumps to itself, here the only one of its program
+pub goes_round : {p : Program} {budget : ℕ} {Does : SystemCalls} {Grows : Growth} (u : State)
+    → p.bytes ≡ [ 5, 0, 255, 255, 0, 0, 0, 0 ]
+    → u.pc ≡ 0
+    → u.used < budget
+    → Leads p budget Does Grows u (record u { pc = 0; used = suc u.used })
+unfolding step
+goes_round {p} {budget} u bytes_are first room =
+    let more : leb budget u.used ≡ false = (leb-eq-false_iff _ _).1 room in
+    one_step
+      (other
+        (λ _ key is.
+          let five : (fetch p.bytes u.pc).opc ≡ 5 = rw (bytes_are, first) refl in
+          absurd (omega (is.0, five)))
+        (rw (bytes_are, first, more) refl))
+      no_step

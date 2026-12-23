@@ -1,0 +1,121 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the checker knows at one place of the code, tied to the two machines: `Holds` to the registers and flags of
+-- the processor, `Follows` to the state of the specification. Both speak of the numbers `worth` of one run. What was
+-- pushed on the stack and what lies in the state block is memory and has relations of its own.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Insts use word_of
+from Rattle.checker.specs.Promises use In
+from Rattle.checker.specs.Terms use k
+from Rattle.checker.specs.Worth use number
+from Rattle.checker.types use
+    Compared, Divisor, Flags, GuestSide, HostSide, Lost, Metered, NoneSeen, NotZero, Table, Tested, Value
+from Rattle.vm.specs.Spec use reg
+from Rattle.vm.types use State
+use Rattle.x64.specs.Flags as F
+from Rattle.x64.specs.Values use alu_flags
+from RattleLemmas.Words use low_part
+from native.Bool use eqb, leb
+from native.List use get_or, length, set
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## The processor
+
+-- Register 4 is the stack, 5 the meter, 7 the state block. The others are known by a value.
+abbrev pub followed : ℕ → Bool
+followed r = not (eqb r 4) && (not (eqb r 5) && not (eqb r 7))
+
+abbrev pub host_reg : HostSide → ℕ → Value
+host_reg h r = get_or h.regs r (k 0)
+
+abbrev pub set_host : HostSide → ℕ → Value → HostSide
+set_host h r v = record h { regs = set h.regs r v }
+
+abbrev pub FlagsIn : Flags → Table → Type 0
+FlagsIn Lost table = Unit
+FlagsIn (Compared wide a b) table = In a table × In b table
+FlagsIn (Tested wide a b) table = In a table × In b table
+FlagsIn Metered table = Unit
+
+abbrev pub DivisorIn : Divisor → Table → Type 0
+DivisorIn NoneSeen table = Unit
+DivisorIn (NotZero wide v) table = In v table
+
+-- every value of the state is in the table
+pub record HostIn (table : Table) (h : HostSide) : Type 0 where
+  pub sixteen : length h.regs ≡ 16
+  pub regs_in : (r : ℕ) → r < 16 → In (host_reg h r) table
+  pub flags_in : FlagsIn h.flags table
+  pub divisor_in : DivisorIn h.divisor table
+  pub fifteen : length h.slots ≡ 15
+  pub slots_in : (i : ℕ) → i < 15 → get_or h.slots i 0 < length table.nodes
+  pub four : length h.pushed ≡ 4
+  pub pushed_in : (i : ℕ) → i < 4 → In (get_or h.pushed i (k 0)) table
+
+-- what is known of the flags f; `gpr` are the registers
+abbrev pub Tells : (worth : ℕ → ℕ) → (gpr : ℕ → ℕ) → (f : F.Flags) → Flags → Type 0
+Tells worth gpr f Lost = Unit
+Tells worth gpr f (Compared wide a b) =
+    f ≡ alu_flags X.AluOp.Cmp 0 (word_of wide) (low_part (word_of wide) (number worth a))
+          (low_part (word_of wide) (number worth b))
+Tells worth gpr f (Tested wide a b) =
+    f.zf ≡ some (eqb (low_part (word_of wide) (bit_and (number worth a) (number worth b))) 0)
+Tells worth gpr f Metered = f.sf ≡ some (leb (2 ^ 31) (gpr 5 % 2 ^ 32))
+
+abbrev pub Nonzero : (worth : ℕ → ℕ) → Divisor → Type 0
+Nonzero worth NoneSeen = Unit
+Nonzero worth (NotZero wide v) = low_part (word_of wide) (number worth v) ≢ 0
+
+-- `units` is what the meter held at the start of the tree.
+pub record Holds (units : ℕ) (h : HostSide) (worth : ℕ → ℕ) (gpr : ℕ → ℕ) (f : F.Flags) : Type 0 where
+  pub regs : (r : ℕ) → r < 16 → followed r ≡ true → gpr r ≡ number worth (host_reg h r)
+  pub flags : Tells worth gpr f h.flags
+  pub divisor : Nonzero worth h.divisor
+  pub meter : (gpr 5 + h.paid) % 2 ^ 32 ≡ units
+
+-- ## The program
+
+-- the text is a list of bytes, so an immediate is below 2 ^ 32 and an offset below 2 ^ 16
+abbrev pub AllBytes : (prog : List ℕ) → Type 0
+AllBytes prog = (j : ℕ) → get_or prog j 0 < 256
+
+abbrev pub guest_reg : GuestSide → ℕ → Value
+guest_reg g r = get_or g.regs r (k 0)
+
+abbrev pub set_guest : GuestSide → ℕ → Value → GuestSide
+set_guest g r v = record g { regs = set g.regs r v }
+
+pub record GuestIn (table : Table) (g : GuestSide) : Type 0 where
+  pub eleven : length g.regs ≡ 11
+  pub regs_in : (r : ℕ) → r < 11 → In (guest_reg g r) table
+
+-- `early` is the number of units that the program had used at the start of the tree.
+pub record Follows (early : ℕ) (g : GuestSide) (worth : ℕ → ℕ) (s : State) : Type 0 where
+  pub all : length s.regs ≡ 11
+  pub regs : (r : ℕ) → r < 11 → reg s r ≡ number worth (guest_reg g r)
+  pub place : s.pc ≡ g.pc
+  pub used : s.used ≡ early + g.ran
+
+-- ## What a step did
+
+-- A step in Rattle changes the table and one side in place and says whether it did: all of it, or nothing.
+abbrev pub done : {A B : Type 0} → Option (A × B) → A → B → A × B × Bool
+done (some r) a b = (r.0, r.1, true)
+done none a b = (a, b, false)
+
+-- ## Where both meet
+
+-- the register of the processor that holds register r of the program; r10 is held as a host address
+abbrev pub home : ℕ → ℕ
+home r = get_or [ 0, 6, 2, 1, 8, 9, 3, 13, 14, 12 ] r 15
+
+-- What the checker asks for at the start of every tree and wherever the code can be left.
+abbrev pub Agree : HostSide → GuestSide → Type 0
+Agree h g = (r : ℕ) → r < 10 → host_reg h (home r) ≡ guest_reg g r

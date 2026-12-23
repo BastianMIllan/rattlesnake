@@ -1,0 +1,186 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Runs` with the system calls of the specification itself, and with regions that never get longer, is `whole`: a run
+-- can have an outcome exactly if it is the one that the specification computes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.SpecCalls use Costs, costs
+from Rattle.checker.specs.Lemmas.SpecRuns use runs_from
+from Rattle.checker.specs.Lemmas.SpecStep use Out, grows_by_one, stepped, what_step
+from Rattle.checker.specs.Run use
+    Fair, Final, Growth, Leads, Once, Runs, SystemCalls, behind, counted, grows, no_step, one_step, other, system
+from Rattle.checker.specs.Theorem use Program, whole
+from Rattle.vm.specs.Spec use run_for, syscall, then
+from Rattle.vm.types use ExceededMaxInstructions, Exited, Faulted, Outcome, Running, State
+from native.List use set
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- what the specification does itself: the call, and r0 is 0 when it returns
+abbrev pub own : (budget : ℕ) → SystemCalls
+own budget key s o = then (syscall budget key s) (λ u. Running (record u { regs = set u.regs 0 0 })) ≡ o
+
+pub own_fair : (budget : ℕ) → Fair (own budget)
+own_fair budget key s u does = by (syscall budget key s) (costs budget key s) does
+  where
+    by : (o : Outcome)
+        → Costs s (s.used + 10) o
+        → then o (λ v. Running (record v { regs = set v.regs 0 0 })) ≡ Running u
+        → ((r : ℕ) × (u.regs ≡ set s.regs 0 r)) × (u.frames ≡ s.frames) × (s.used ≤ u.used)
+    by (Running v) paid is =
+        let same : record v { regs = set v.regs 0 0 } ≡ u = cc in
+        ((0, sym (ap (λ x. x.regs) same) ∙ ap (λ l. set l 0 0) paid.1), sym (ap (λ x. x.frames) same) ∙ paid.2,
+          subst (λ x. s.used ≤ x.used) same (omega (paid.0)))
+    by (Exited r v) paid is = absurd paid
+    by (Faulted f v) paid is = absurd cc
+
+-- no region gets longer
+abbrev pub Never : Growth → Type 0
+Never Grows = (s : State) (k : ℕ) (more : List ℕ) → Grows s k more → ⊥
+
+-- ## One step
+
+joined : (o : Outcome) (f g : State → Outcome) (h : State → State)
+    → ((u : State) → f u ≡ Running (h u))
+    → then (then o f) g ≡ then o (λ u. g (h u))
+joined (Running u) f g h is = ap (λ x. then x g) (is u)
+joined (Exited r u) f g h is = refl
+joined (Faulted k u) f g h is = refl
+
+mod _ {p : Program} {budget : ℕ} where
+  -- a system call, once in the words of `Once` and once in those of `step`
+  same_call : {s : State}
+      → (out : Out p budget s)
+      → then (then (syscall budget out.key (counted s)) (λ u. Running (record u { regs = set u.regs 0 0 })))
+          (behind p out.key s.pc)
+        ≡ stepped p budget s
+  same_call {s} out =
+      joined (syscall budget out.key (counted s)) (λ u. Running (record u { regs = set u.regs 0 0 }))
+        (behind p out.key s.pc) (λ u. record u { regs = set u.regs 0 0 }) (λ u. refl)
+      ∙ sym out.does
+
+  pub is_step : {Grows : Growth} {s : State} {o : Outcome}
+      → Never Grows
+      → Once p budget (own budget) Grows s o
+      → stepped p budget s ≡ o
+  is_step never (other _ is) = is
+  is_step {s = s} never (grows k more _ _ _ longer _) = absurd (never s k more longer)
+  is_step {s = s} never (system {o} key room is does) = elim (what_step p budget s) [
+    | inl over ↦ absurd (omega (over.0, room))
+    | inr (inl mine) ↦ absurd (mine.no_system key is)
+    | inr (inr out) ↦
+        let same : out.key ≡ key = sym (out.is.1) ∙ is.1 in
+        sym (same_call out)
+        ∙ ap (λ k.
+          then (then (syscall budget k (counted s)) (λ u. Running (record u { regs = set u.regs 0 0 })))
+            (behind p k s.pc))
+          same
+        ∙ ap (λ x. then x (behind p key s.pc)) does ]
+
+  pub from_step : {Grows : Growth} {s : State} {o : Outcome}
+      → stepped p budget s ≡ o
+      → Once p budget (own budget) Grows s o
+  from_step {Grows} {s} {o} is = elim (what_step p budget s) [
+    | inl over ↦ other (λ room. absurd (omega (over.0, room))) is
+    | inr (inl mine) ↦ other (λ _. mine.no_system) is
+    | inr (inr out) ↦
+        subst (Once p budget (own budget) Grows s) (same_call out ∙ is) (system out.key out.room out.is refl) ]
+
+-- ## The loop
+
+-- Only a step with units left goes on.
+room_left : {p : Program} {budget : ℕ} {s t : State} → stepped p budget s ≡ Running t → s.used < budget
+room_left {p} {budget} {s} {t} is = elim (what_step p budget s) [
+  | inl over ↦ absurd (never (sym over.1 ∙ is))
+  | inr (inl mine) ↦ mine.room
+  | inr (inr out) ↦ out.room ]
+  where
+    never : Faulted ExceededMaxInstructions s ≡ Running t → ⊥
+    never e = cc
+
+-- the loop of the specification with one instruction more than `fuel`
+abbrev loop : Program → (budget fuel : ℕ) → State → Outcome
+loop p budget fuel s = run_for p.v3 p.bytes p.text p.funcs p.sys budget (suc fuel) s
+
+goes_on : (p : Program) (budget fuel : ℕ) (o : Outcome) → Outcome
+goes_on p budget fuel o = elim o [
+    Running t ↦ run_for p.v3 p.bytes p.text p.funcs p.sys budget fuel t
+  | Exited r t ↦ Exited r t
+  | Faulted f t ↦ Faulted f t ]
+
+stays_final : (p : Program) (budget fuel : ℕ) (o : Outcome) → Final o → goes_on p budget fuel o ≡ o
+unfolding goes_on
+stays_final p budget fuel (Running t) final = absurd final
+stays_final p budget fuel (Exited r t) final = refl
+stays_final p budget fuel (Faulted f t) final = refl
+
+mod _ {p : Program} {budget : ℕ} where
+  unrolled : (fuel : ℕ) (s : State) → loop p budget fuel s ≡ goes_on p budget fuel (stepped p budget s)
+  unfolding goes_on
+  unrolled fuel s = refl
+
+  after_one : (fuel : ℕ) {s t : State}
+      → stepped p budget s ≡ Running t
+      → loop p budget fuel s ≡ run_for p.v3 p.bytes p.text p.funcs p.sys budget fuel t
+  unfolding goes_on
+  after_one fuel {s} is = unrolled fuel s ∙ ap (goes_on p budget fuel) is
+
+  to_loop : {Grows : Growth}
+      → Never Grows
+      → (fuel : ℕ) {s u : State} {o : Outcome}
+      → budget ≤ s.used + fuel
+      → Leads p budget (own budget) Grows s u
+      → Once p budget (own budget) Grows u o
+      → Final o
+      → loop p budget fuel s ≡ o
+  to_loop never fuel {s} {o = o} enough no_step ends final =
+      unrolled fuel s ∙ ap (goes_on p budget fuel) (is_step never ends) ∙ stays_final p budget fuel o final
+  to_loop never zero enough (one_step once more) ends final =
+      absurd (omega (enough, room_left (is_step never once)))
+  to_loop never (suc fuel) {s} enough (one_step {t = t} once more) ends final =
+      let is = is_step never once in
+      let grown : suc s.used ≤ t.used = (grows_by_one p budget s t is).0 in
+      after_one (suc fuel) is ∙ to_loop never fuel (omega (enough, grown)) more ends final
+
+  -- The first instruction ends the run, or there is a second one.
+  first_step : {Grows : Growth} (fuel : ℕ) (s : State) (o : Outcome)
+      → loop p budget fuel s ≡ o
+      → ((t : State) → stepped p budget s ≡ Running t → Runs p budget (own budget) Grows s o)
+      → Runs p budget (own budget) Grows s o
+  first_step {Grows} fuel s o is more = by (stepped p budget s) refl
+    where
+      ended : (last : Outcome) → stepped p budget s ≡ last → Final last → Runs p budget (own budget) Grows s o
+      ended last first over =
+          let same : last ≡ o =
+              sym (unrolled fuel s ∙ ap (goes_on p budget fuel) first ∙ stays_final p budget fuel last over) ∙ is in
+          record { last = s; leads = no_step; ends = from_step (first ∙ same); final = subst Final same over }
+      by : (first : Outcome) → stepped p budget s ≡ first → Runs p budget (own budget) Grows s o
+      by (Running t) first = more t first
+      by (Exited r t) first = ended (Exited r t) first tt
+      by (Faulted f t) first = ended (Faulted f t) first tt
+
+  from_loop : {Grows : Growth} (fuel : ℕ) (s : State) (o : Outcome)
+      → budget ≤ s.used + fuel
+      → loop p budget fuel s ≡ o
+      → Runs p budget (own budget) Grows s o
+  from_loop zero s o enough is = first_step zero s o is λ t first. absurd (omega (enough, room_left first))
+  from_loop (suc fuel) s o enough is = first_step (suc fuel) s o is λ t first.
+      let grown : suc s.used ≤ t.used = (grows_by_one p budget s t first).0 in
+      runs_from (one_step (from_step first) no_step)
+        (from_loop fuel t o (omega (enough, grown)) (sym (after_one (suc fuel) first) ∙ is))
+
+  -- ## The two are the same
+
+  pub runs_is_whole : {Grows : Growth} {s : State} {o : Outcome}
+      → Never Grows
+      → Runs p budget (own budget) Grows s o
+      → whole p budget s ≡ o
+  runs_is_whole never it = to_loop never budget omega it.leads it.ends it.final
+
+  -- The outcome that the specification computes is always one that a run can have.
+  pub whole_is_runs : {Grows : Growth} {s : State} {o : Outcome}
+      → whole p budget s ≡ o
+      → Runs p budget (own budget) Grows s o
+  whole_is_runs {s} {o} is = from_loop budget s o omega is

@@ -1,0 +1,488 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The processor's side of a call and of a return, instruction by instruction on the x86 model: `call`, four pushes and
+-- the step of r15 lead to `Pushed`; four pops, the step back and `ret` lead to `Popped`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Lemmas.Calls use Pushed
+from Rattle.checker.specs.Lemmas.Returns use Popped, spared
+from Rattle.checker.specs.Lemmas.Runs use one
+from Rattle.checker.specs.Insts use op
+from Rattle.checker.specs.Theorem use Goes, Leave, Map, gpr, rip, word
+from Rattle.x64.specs.Exec use exec, goto
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is, sub_is
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real, is_code
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_for, permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, store_bytes, update
+from RattleLemmas.Processor use at, load, set_flags, set_gpr, set_mem, store
+from RattleLemmas.Proofs.Memory use
+    load_bytes-store_bytes, load_bytes-store_bytes_apart, load_bytes_alike, store_bytes_outside, update_other,
+    update_same
+from RattleLemmas.Widths use w64
+from RattleLemmas.Words use displace
+use X86.Base.Table
+from X86.State.Regs use Gpr-ofNumber
+from X86.Std.BitVec use toNat_lt
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the instructions do
+
+-- v is written below the stack, which ends at sp then
+abbrev pub wrote : Core → (ℕ → Permission) → (sp v : ℕ) → Core
+wrote c perm sp v = set_mem (set_gpr (record c { perm = perm }) 4 sp) (store_bytes c.mem 8 sp v)
+
+-- register r gets what lies at sp, the end of the stack
+abbrev pub took : Core → (ℕ → Permission) → (r sp : ℕ) → Core
+took c perm r sp = set_gpr (set_gpr (record c { perm = perm }) 4 (sp + 8)) r (word c.mem sp)
+
+-- what `pop` makes of the word v that lay at t
+abbrev loaded : Core → (ℕ → Permission) → (t v : ℕ) → Option (ℕ × Core)
+loaded c perm t v = some (v, set_gpr (record c { perm = perm }) 4 ((t + 8) % 2 ^ 64))
+
+pub pushes : (r next sp : ℕ) (c : Core) (perm : ℕ → Permission)
+    → c.gpr 4 ≡ sp + 8
+    → sp + 8 < 2 ^ 64
+    → allowed can_write perm 8 sp ≡ true
+    → exec (X.Inst.Push (record { n = r })) next (record c { perm = perm })
+      ≡ some (at next (wrote c perm sp (c.gpr r)))
+unfolding exec
+pushes r next sp c perm is small may =
+    let lower : (c.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64 ≡ sp = omega (is, small) in
+    ap (λ t. store (set_gpr (record c { perm = perm }) 4 t) 8 t (c.gpr r) >>= λ d. some (at next d)) lower
+    ∙ ap (λ b. only_if b (wrote c perm sp (c.gpr r)) >>= λ d. some (at next d)) may
+
+pub calls : (z : ℤ) (next sp : ℕ) (c : Core) (perm : ℕ → Permission)
+    → c.gpr 4 ≡ sp + 8
+    → sp + 8 < 2 ^ 64
+    → allowed can_write perm 8 sp ≡ true
+    → displace next z < 2 ^ 47
+    → exec (X.Inst.Call z) next (record c { perm = perm }) ≡ some (at (displace next z) (wrote c perm sp next))
+unfolding exec
+calls z next sp c perm is small may low =
+    let lower : (c.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64 ≡ sp = omega (is, small) in
+    let is_low : ltb (displace next z) (2 ^ 47) ≡ true = grind_qf (low) in
+    ap (λ t. store (set_gpr (record c { perm = perm }) 4 t) 8 t next >>= goto (displace next z)) lower
+    ∙ ap (λ b. only_if b (wrote c perm sp next) >>= goto (displace next z)) may
+    ∙ ap (λ b. only_if b (at (displace next z) (wrote c perm sp next))) is_low
+
+pub pops : (r next sp : ℕ) (c : Core) (perm : ℕ → Permission)
+    → c.gpr 4 ≡ sp
+    → sp + 8 < 2 ^ 64
+    → allowed can_read perm 8 sp ≡ true
+    → exec (X.Inst.Pop (record { n = r })) next (record c { perm = perm }) ≡ some (at next (took c perm r sp))
+unfolding exec
+pops r next sp c perm is small may =
+    let higher : (sp + 8) % 2 ^ 64 ≡ sp + 8 = omega small in
+    ap (λ t.
+        (load (record c { perm = perm }) 8 t
+          >>= loaded c perm t)
+        >>= λ p. some (at next (set_gpr p.1 r p.0))) is
+    ∙ ap (λ b.
+        (only_if b (word c.mem sp)
+          >>= loaded c perm sp)
+        >>= λ p. some (at next (set_gpr p.1 r p.0))) may
+    ∙ ap (λ t. some (at next (set_gpr (set_gpr (record c { perm = perm }) 4 t) r (word c.mem sp)))) higher
+
+pub returns : (next sp : ℕ) (c : Core) (perm : ℕ → Permission)
+    → c.gpr 4 ≡ sp
+    → sp + 8 < 2 ^ 64
+    → allowed can_read perm 8 sp ≡ true
+    → word c.mem sp < 2 ^ 47
+    → exec X.Inst.Ret next (record c { perm = perm })
+      ≡ some (at (word c.mem sp) (set_gpr (record c { perm = perm }) 4 (sp + 8)))
+unfolding exec
+returns next sp c perm is small may low =
+    let higher : (sp + 8) % 2 ^ 64 ≡ sp + 8 = omega small in
+    let is_low : ltb (word c.mem sp) (2 ^ 47) ≡ true = grind_qf (low) in
+    ap (λ t.
+        (load (record c { perm = perm }) 8 t
+          >>= loaded c perm t)
+        >>= λ p. goto p.0 p.1) is
+    ∙ ap (λ b.
+        (only_if b (word c.mem sp)
+          >>= loaded c perm sp)
+        >>= λ p. goto p.0 p.1) may
+    ∙ ap (λ t. goto (word c.mem sp) (set_gpr (record c { perm = perm }) 4 t)) higher
+    ∙ ap (λ b. only_if b (at (word c.mem sp) (set_gpr (record c { perm = perm }) 4 (sp + 8)))) is_low
+
+-- r15 one frame up, and back
+abbrev pub frame_up : X.Inst
+frame_up = op (X.Op.AluImm X.AluOp.Add (X.Rm.Reg (record { n = 15 })) (X.Imm.I64 (pos 4096)))
+
+abbrev pub frame_down : X.Inst
+frame_down = op (X.Op.AluImm X.AluOp.Sub (X.Rm.Reg (record { n = 15 })) (X.Imm.I64 (pos 4096)))
+
+pub ups : (next : ℕ) (c : Core)
+    → exec frame_up next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Add 0 w64 (c.gpr 15) 4096)) 15 ((c.gpr 15 + 4096) % 2 ^ 64)))
+unfolding exec meaning perform
+ups next c =
+    ap (λ v. some (at next (set_gpr (set_flags c (alu_flags X.AluOp.Add 0 w64 (c.gpr 15) 4096)) 15 v)))
+      (add_is w64 (c.gpr 15) 4096)
+
+pub downs : (next : ℕ) (c : Core)
+    → exec frame_down next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Sub 0 w64 (c.gpr 15) 4096)) 15
+            ((c.gpr 15 + 2 ^ 64 - 4096) % 2 ^ 64)))
+unfolding exec meaning perform
+downs next c =
+    ap (λ v. some (at next (set_gpr (set_flags c (alu_flags X.AluOp.Sub 0 w64 (c.gpr 15) 4096)) 15 v)))
+      (sub_is w64 (c.gpr 15) 4096 omega)
+
+-- ## What the thread may do
+
+pub each_may : (test : Permission → Bool) (perm : ℕ → Permission) (n a : ℕ)
+    → ((o : ℕ) → o < n → test (perm (a + o)) ≡ true)
+    → allowed test perm n a ≡ true
+unfolding allowed
+each_may test perm zero a each = refl
+each_may test perm (suc n) a each =
+    let here : a + 0 ≡ a = omega in
+    let first : test (perm a) ≡ true = ap (λ x. test (perm x)) (sym here) ∙ each 0 omega in
+    let others : allowed test perm n (suc a) ≡ true =
+        each_may test perm n (suc a) λ o o_in.
+          let there : suc a + o ≡ a + suc o = omega in
+          ap (λ x. test (perm x)) there ∙ each (suc o) (omega o_in) in
+    ap (λ b. b && allowed test perm n (suc a)) first ∙ others
+
+pub readable_too : (w x : Bool) → can_read (permission_for w x true) ≡ true
+readable_too true _ = refl
+readable_too false true = refl
+readable_too false false = refl
+
+mod _ (image : Image) (readable writable : ℕ → Bool) (sp n : ℕ) where
+  may_write : ((o : ℕ) → o < n → writable (sp + o) ≡ true)
+      → (a : ℕ)
+      → sp ≤ a
+      → a + 8 ≤ sp + n
+      → allowed can_write (permissions image (plain readable writable)) 8 a ≡ true
+  may_write opens a low high =
+      each_may can_write (permissions image (plain readable writable)) 8 a λ o o_in.
+        let place : a + o ≡ sp + (a - sp + o) = omega low in
+        let is : writable (a + o) ≡ true =
+            ap (λ x. writable x) place ∙ opens (a - sp + o) (omega (low, high, o_in)) in
+        ap (λ b. can_write (permission_for b (is_code image (a + o)) (readable (a + o)))) is
+
+  may_read : ((o : ℕ) → o < n → readable (sp + o) ≡ true)
+      → (a : ℕ)
+      → sp ≤ a
+      → a + 8 ≤ sp + n
+      → allowed can_read (permissions image (plain readable writable)) 8 a ≡ true
+  may_read opens a low high =
+      each_may can_read (permissions image (plain readable writable)) 8 a λ o o_in.
+        let place : a + o ≡ sp + (a - sp + o) = omega low in
+        let is : readable (a + o) ≡ true =
+            ap (λ x. readable x) place ∙ opens (a - sp + o) (omega (low, high, o_in)) in
+        ap (λ b. can_read (permission_for (writable (a + o)) (is_code image (a + o)) b)) is
+        ∙ readable_too (writable (a + o)) (is_code image (a + o))
+
+-- ## A call
+
+-- The processor in the middle of a run of pushes, compared with `cpu` at its start. `new` is what they wrote, the last
+-- first.
+record Down (host : Host) (cpu : Cpu Real) (sp : ℕ) (new : List ℕ) (core : Core) (pc : ℕ) (now : Cpu Real) : Type 0
+  where
+  pub shown : Shows host view core pc now
+  pub same : (n : ℕ) → n < 16 → n ≢ 4 → core.gpr n ≡ gpr cpu n
+  pub ends : core.gpr 4 ≡ sp
+  pub outside : (a : ℕ) → (a < sp) ⊎ (sp + 8 * length new ≤ a) → core.mem a ≡ cpu.bytes a
+  pub holds : (j : ℕ) → j < length new → word core.mem (sp + 8 * j) ≡ get_or new j 0
+
+one_more : {host : Host} {cpu old now : Cpu Real} {sp above pc to v : ℕ} {new : List ℕ} {core : Core}
+    (perm : ℕ → Permission)
+    → Down host cpu above new core pc old
+    → above ≡ sp + 8
+    → v < 2 ^ 64
+    → Shows host view (wrote core perm sp v) to now
+    → Down host cpu sp (v ∷ new) (wrote core perm sp v) to now
+one_more {cpu} {sp} {above} {v} {new} {core} perm was here small shown = record {
+  shown = shown;
+  same = λ n n_in other. update_other core.gpr 4 sp n other ∙ was.same n n_in other;
+  ends = update_same core.gpr 4 sp;
+  outside = outside;
+  holds = holds }
+  where
+    outside : (a : ℕ) → (a < sp) ⊎ (sp + 8 * suc (length new) ≤ a) → store_bytes core.mem 8 sp v a ≡ cpu.bytes a
+    outside a (inl low) =
+        store_bytes_outside core.mem 8 sp v a (inl low) ∙ was.outside a (inl (omega (low, here)))
+    outside a (inr high) =
+        store_bytes_outside core.mem 8 sp v a (inr (omega high)) ∙ was.outside a (inr (omega (high, here)))
+    holds : (j : ℕ) → j < suc (length new) → word (store_bytes core.mem 8 sp v) (sp + 8 * j) ≡ get_or (v ∷ new) j 0
+    holds zero _ =
+        let at_sp : sp + 8 * 0 ≡ sp = omega in
+        ap (λ a. word (store_bytes core.mem 8 sp v) a) at_sp ∙ load_bytes-store_bytes core.mem 8 sp v (omega small)
+    holds (suc j) j_in =
+        let next : sp + 8 * suc j ≡ above + 8 * j = omega here in
+        load_bytes-store_bytes_apart core.mem 8 sp v 8 (sp + 8 * suc j) (inr omega)
+        ∙ ap (λ a. word core.mem a) next
+        ∙ was.holds j (omega j_in)
+
+in_64 : (cpu : Cpu Real) (n : ℕ) → gpr cpu n < 2 ^ 64
+in_64 cpu n = omega (toNat_lt (Table.get cpu.registers.gpr (Gpr-ofNumber n)))
+
+push_one : {host : Host} {image : Image} {cpu old : Cpu Real} {above pc next : ℕ} {new : List ℕ} {core : Core}
+    {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0} {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0}
+    {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ} (readable writable : ℕ → Bool) (r sp : ℕ)
+    → r < 16
+    → r ≢ 4
+    → HasInst host image pc (X.Inst.Push (record { n = r })) next
+    → Down host cpu above new core pc old
+    → above ≡ sp + 8
+    → sp + 8 < 2 ^ 64
+    → allowed can_write (permissions image (plain readable writable)) 8 sp ≡ true
+    → ((after : Core) (now : Cpu Real)
+        → Down host cpu sp (gpr cpu r ∷ new) after next now
+        → Goes host image (plain readable writable) gate Ask Back Goal place now)
+    → Goes host image (plain readable writable) gate Ask Back Goal place old
+push_one {host} {image} {cpu} {next} {new} {core} readable writable r sp r_in other code was here small may later =
+    one readable writable code was.shown
+      (pushes r next sp core (permissions image (plain readable writable)) (was.ends ∙ here) small may)
+      λ now shown.
+        later (wrote core (permissions image (plain readable writable)) sp (core.gpr r)) now
+          (subst
+            (λ v. Down host cpu sp (v ∷ new)
+              (wrote core (permissions image (plain readable writable)) sp (core.gpr r)) next now)
+            (was.same r r_in other)
+            (one_more (permissions image (plain readable writable)) was here fits shown))
+  where
+    fits : core.gpr r < 2 ^ 64
+    fits = omega (was.same r r_in other, in_64 cpu r)
+
+settled : {host : Host} {m : Map} {x : Leave} {cpu old now : Cpu Real} {sp next pc to : ℕ} {core after : Core}
+    → Down host cpu sp [ gpr cpu 12, gpr cpu 14, gpr cpu 13, gpr cpu 3, next ] core pc old
+    → Shows host view after to now
+    → after.gpr ≡ update core.gpr 15 ((core.gpr 15 + 4096) % 2 ^ 64)
+    → after.mem ≡ core.mem
+    → next ≡ m.start + x.name
+    → (gpr now 4 ≡ sp) × Pushed m sp x cpu now
+settled {cpu} {now} {sp} {next} {core} was shown gpr_is mem_is is_next = (
+  shown.gpr 4 omega ∙ ap (λ f. f 4) gpr_is
+  ∙ update_other core.gpr 15 ((core.gpr 15 + 4096) % 2 ^ 64) 4 (λ e. omega e) ∙ was.ends,
+  record {
+    same = λ n n_in not_4 not_15.
+      shown.gpr n n_in ∙ ap (λ f. f n) gpr_is
+      ∙ update_other core.gpr 15 ((core.gpr 15 + 4096) % 2 ^ 64) n not_15 ∙ was.same n n_in not_4;
+    up =
+      shown.gpr 15 omega ∙ ap (λ f. f 15) gpr_is
+      ∙ update_same core.gpr 15 ((core.gpr 15 + 4096) % 2 ^ 64)
+      ∙ ap (λ v. (v + 4096) % 2 ^ 64) (was.same 15 omega (λ e. omega e));
+    outside = outside;
+    ninth = nth 0 sp omega omega;
+    eighth = nth 1 (sp + 8) omega omega;
+    seventh = nth 2 (sp + 16) omega omega;
+    sixth = nth 3 (sp + 24) omega omega;
+    way = nth 4 (sp + 32) omega omega ∙ is_next })
+  where
+    there : (a : ℕ) → now.bytes a ≡ core.mem a
+    there a = shown.bytes a ∙ ap (λ f. f a) mem_is
+    nth : (j a : ℕ)
+        → a ≡ sp + 8 * j
+        → j < 5
+        → word now.bytes a ≡ get_or [ gpr cpu 12, gpr cpu 14, gpr cpu 13, gpr cpu 3, next ] j 0
+    nth j a here j_in =
+        load_bytes_alike now.bytes core.mem 8 a a (λ o _. there (a + o))
+        ∙ ap (λ a. word core.mem a) here
+        ∙ was.holds j j_in
+    outside : (a : ℕ) → (a < sp) ⊎ (sp + 40 ≤ a) → now.bytes a ≡ cpu.bytes a
+    outside a (inl low) = there a ∙ was.outside a (inl low)
+    outside a (inr high) =
+        let far : sp + 8 * 5 ≤ a = omega high in
+        there a ∙ was.outside a (inr far)
+
+-- `call`, four pushes and the step of r15, wherever they stand
+pub calls_down :
+    {host : Host} {image : Image} {m : Map} {x : Leave} {cpu : Cpu Real} {core : Core} {z : ℤ}
+    {pc next p1 p2 p3 p4 p5 : ℕ}
+    {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0} {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0}
+    {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ} (readable writable : ℕ → Bool) (sp : ℕ)
+    → HasInst host image pc (X.Inst.Call z) next
+    → HasInst host image (displace next z) (X.Inst.Push (record { n = 3 })) p1
+    → HasInst host image p1 (X.Inst.Push (record { n = 13 })) p2
+    → HasInst host image p2 (X.Inst.Push (record { n = 14 })) p3
+    → HasInst host image p3 (X.Inst.Push (record { n = 12 })) p4
+    → HasInst host image p4 frame_up p5
+    → next ≡ m.start + x.name
+    → displace next z < 2 ^ 47
+    → ((o : ℕ) → o < 40 → writable (sp + o) ≡ true)
+    → sp + 40 < 2 ^ 64
+    → gpr cpu 4 ≡ sp + 40
+    → Shows host view core pc cpu
+    → ((now : Cpu Real)
+        → rip now ≡ p5
+        → gpr now 4 ≡ sp
+        → Pushed m sp x cpu now
+        → Goes host image (plain readable writable) gate Ask Back Goal place now)
+    → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+calls_down {host} {image} {m} {x} {cpu} {core} {z} {pc} {next} {p5} readable writable sp i0 i1 i2 i3 i4 i5 is_next low
+  opens small here shown later =
+    one readable writable i0 shown
+      (calls z next (sp + 32) core (permissions image (plain readable writable)) (start.ends ∙ first) (omega small)
+        (may (sp + 32) omega omega) low)
+      λ n1 s1.
+    push_one readable writable 3 (sp + 24) omega (λ e. omega e) i1
+      (one_more (permissions image (plain readable writable)) start first (omega (i0.ends.1)) s1) omega (omega small)
+      (may (sp + 24) omega omega) λ c2 n2 d2.
+    push_one readable writable 13 (sp + 16) omega (λ e. omega e) i2 d2 omega (omega small) (may (sp + 16) omega omega)
+      λ c3 n3 d3.
+    push_one readable writable 14 (sp + 8) omega (λ e. omega e) i3 d3 omega (omega small) (may (sp + 8) omega omega)
+      λ c4 n4 d4.
+    push_one readable writable 12 sp omega (λ e. omega e) i4 d4 refl (omega small) (may sp omega omega) λ c5 n5 d5.
+    one readable writable i5 d5.shown (ups p5 (record c5 { perm = permissions image (plain readable writable) }))
+      λ n6 s6.
+    let done = settled {m = m} {x = x} d5 s6 refl refl is_next in
+    later n6 s6.rip done.0 done.1
+  where
+    may : (a : ℕ)
+        → sp ≤ a
+        → a + 8 ≤ sp + 40
+        → allowed can_write (permissions image (plain readable writable)) 8 a ≡ true
+    may = may_write image readable writable sp 40 opens
+    first : sp + 40 ≡ sp + 32 + 8
+    first = omega
+    start : Down host cpu (sp + 40) [] core pc cpu
+    start = record {
+      shown = shown;
+      same = λ n n_in _. sym (shown.gpr n n_in);
+      ends = sym (shown.gpr 4 omega) ∙ here;
+      outside = λ a _. sym (shown.bytes a);
+      holds = λ j j_in. let never : j < 0 = j_in in absurd (omega never) }
+
+-- ## A return
+
+abbrev popped_1 : Core → (ℕ → Permission) → (sp : ℕ) → Core
+popped_1 c perm sp = took c perm 12 sp
+
+abbrev popped_2 : Core → (ℕ → Permission) → (sp : ℕ) → Core
+popped_2 c perm sp = took (popped_1 c perm sp) perm 14 (sp + 8)
+
+abbrev popped_3 : Core → (ℕ → Permission) → (sp : ℕ) → Core
+popped_3 c perm sp = took (popped_2 c perm sp) perm 13 (sp + 16)
+
+abbrev popped_4 : Core → (ℕ → Permission) → (sp : ℕ) → Core
+popped_4 c perm sp = took (popped_3 c perm sp) perm 3 (sp + 24)
+
+abbrev popped_5 : Core → (ℕ → Permission) → (sp : ℕ) → Core
+popped_5 c perm sp =
+    set_gpr
+      (set_flags (record (popped_4 c perm sp) { perm = perm })
+        (alu_flags X.AluOp.Sub 0 w64 ((popped_4 c perm sp).gpr 15) 4096))
+      15 (((popped_4 c perm sp).gpr 15 + 2 ^ 64 - 4096) % 2 ^ 64)
+
+abbrev popped_6 : Core → (ℕ → Permission) → (sp : ℕ) → Core
+popped_6 c perm sp = set_gpr (record (popped_5 c perm sp) { perm = perm }) 4 (sp + 32 + 8)
+
+back_up : {host : Host} {cpu now : Cpu Real} {core : Core} {pc to : ℕ} (perm : ℕ → Permission) (sp : ℕ)
+    → Shows host view core pc cpu
+    → Shows host view (popped_6 core perm sp) to now
+    → (gpr now 4 ≡ sp + 40) × Popped sp cpu now
+unfolding update
+back_up {cpu} {now} {core} perm sp before after = (
+  after.gpr 4 omega ∙ last,
+  record {
+    same = same;
+    down = after.gpr 15 omega ∙ ap (λ v. (v + 2 ^ 64 - 4096) % 2 ^ 64) (sym (before.gpr 15 omega));
+    bytes_kept = fun_ext (λ a. after.bytes a ∙ sym (before.bytes a));
+    ninth = after.gpr 12 omega ∙ words sp;
+    eighth = after.gpr 14 omega ∙ words (sp + 8);
+    seventh = after.gpr 13 omega ∙ words (sp + 16);
+    sixth = after.gpr 3 omega ∙ words (sp + 24) })
+  where
+    last : sp + 32 + 8 ≡ sp + 40
+    last = omega
+    words : (a : ℕ) → word core.mem a ≡ word cpu.bytes a
+    words a = load_bytes_alike core.mem cpu.bytes 8 a a λ o _. sym (before.bytes (a + o))
+    same : (n : ℕ) → spared n ≡ true → gpr now n ≡ gpr cpu n
+    same zero _ = after.gpr 0 omega ∙ sym (before.gpr 0 omega)
+    same (suc zero) _ = after.gpr 1 omega ∙ sym (before.gpr 1 omega)
+    same (suc (suc zero)) _ = after.gpr 2 omega ∙ sym (before.gpr 2 omega)
+    same (suc (suc (suc zero))) never = absurd (false≢true never)
+    same (suc (suc (suc (suc zero)))) never = absurd (false≢true never)
+    same (suc (suc (suc (suc (suc zero))))) _ = after.gpr 5 omega ∙ sym (before.gpr 5 omega)
+    same (suc (suc (suc (suc (suc (suc zero)))))) _ = after.gpr 6 omega ∙ sym (before.gpr 6 omega)
+    same (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = after.gpr 7 omega ∙ sym (before.gpr 7 omega)
+    same (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = after.gpr 8 omega ∙ sym (before.gpr 8 omega)
+    same (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = after.gpr 9 omega ∙ sym (before.gpr 9 omega)
+    same (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ = after.gpr 10 omega ∙ sym (before.gpr 10 omega)
+    same (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ = after.gpr 11 omega ∙ sym (before.gpr 11 omega)
+    same (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) never = absurd (false≢true never)
+    same (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) never = absurd (false≢true never)
+    same (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) never = absurd (false≢true never)
+    same (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))) never = absurd (false≢true never)
+    same (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))))))))) never = absurd (false≢true never)
+
+-- four pops, the step back of r15 and `ret`, wherever they stand
+pub comes_up :
+    {host : Host} {image : Image} {cpu : Cpu Real} {core : Core} {pc p1 p2 p3 p4 p5 p6 : ℕ}
+    {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0} {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0}
+    {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ} (readable writable : ℕ → Bool) (sp : ℕ)
+    → HasInst host image pc (X.Inst.Pop (record { n = 12 })) p1
+    → HasInst host image p1 (X.Inst.Pop (record { n = 14 })) p2
+    → HasInst host image p2 (X.Inst.Pop (record { n = 13 })) p3
+    → HasInst host image p3 (X.Inst.Pop (record { n = 3 })) p4
+    → HasInst host image p4 frame_down p5
+    → HasInst host image p5 X.Inst.Ret p6
+    → ((o : ℕ) → o < 40 → readable (sp + o) ≡ true)
+    → sp + 40 < 2 ^ 64
+    → word cpu.bytes (sp + 32) < 2 ^ 47
+    → gpr cpu 4 ≡ sp
+    → Shows host view core pc cpu
+    → ((now : Cpu Real)
+        → rip now ≡ word cpu.bytes (sp + 32)
+        → gpr now 4 ≡ sp + 40
+        → Popped sp cpu now
+        → Goes host image (plain readable writable) gate Ask Back Goal place now)
+    → Goes host image (plain readable writable) gate Ask Back Goal place cpu
+unfolding update
+comes_up {host} {image} {cpu} {core} {p1} {p2} {p3} {p4} {p5} {p6} readable writable sp i1 i2 i3 i4 i5 i6 opens small
+  low here shown later =
+    one readable writable i1 shown (pops 12 p1 sp core perm (sym (shown.gpr 4 omega) ∙ here) (omega small)
+      (may sp omega omega)) λ n1 s1.
+    one readable writable i2 s1 (pops 14 p2 (sp + 8) (popped_1 core perm sp) perm refl (omega small)
+      (may (sp + 8) omega omega)) λ n2 s2.
+    one readable writable i3 s2 (pops 13 p3 (sp + 16) (popped_2 core perm sp) perm two (omega small)
+      (may (sp + 16) omega omega)) λ n3 s3.
+    one readable writable i4 s3 (pops 3 p4 (sp + 24) (popped_3 core perm sp) perm three (omega small)
+      (may (sp + 24) omega omega)) λ n4 s4.
+    one readable writable i5 s4 (downs p5 (record (popped_4 core perm sp) { perm = perm })) λ n5 s5.
+    one readable writable i6 s5 (returns p6 (sp + 32) (popped_5 core perm sp) perm four (omega small)
+      (may (sp + 32) omega omega) is_low) λ n6 s6.
+    let done = back_up perm sp shown s6 in
+    later n6 (s6.rip ∙ way) done.0 done.1
+  where
+    perm : ℕ → Permission
+    perm = permissions image (plain readable writable)
+    may : (a : ℕ)
+        → sp ≤ a
+        → a + 8 ≤ sp + 40
+        → allowed can_read (permissions image (plain readable writable)) 8 a ≡ true
+    may = may_read image readable writable sp 40 opens
+    two : sp + 8 + 8 ≡ sp + 16
+    two = omega
+    three : sp + 16 + 8 ≡ sp + 24
+    three = omega
+    four : sp + 24 + 8 ≡ sp + 32
+    four = omega
+    way : word core.mem (sp + 32) ≡ word cpu.bytes (sp + 32)
+    way = load_bytes_alike core.mem cpu.bytes 8 (sp + 32) (sp + 32) λ o _. sym (shown.bytes (sp + 32 + o))
+    is_low : word core.mem (sp + 32) < 2 ^ 47
+    is_low = omega (way, low)

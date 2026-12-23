@@ -1,0 +1,250 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The way back from a function of the program, seen from the entry contract: four pops, the step of r15 and `ret` on
+-- one side, the specification's `ret` on the other. If the contract holds in front of it and a call is open, it holds
+-- behind that call, and the return address is one that the tables name for the instruction there. `returns_stay` speaks
+-- of memory and frames alone.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Theorem use Contract, Is, Leave, Map, Program, Stays, Tables, Text, Way, cell, gpr, word
+from Rattle.vm.specs.Spec use noframe, reg
+from Rattle.vm.types use Frame, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+shorter : (xs : List Frame) (k : ℕ) → k ≤ length xs → length (take k xs) ≡ k
+shorter [] zero _ = refl
+shorter [] (suc _) never = absurd (grind never)
+shorter (_ ∷ _) zero _ = refl
+shorter (_ ∷ xs) (suc k) k_in = ap suc (shorter xs k (grind k_in))
+
+first_ones : (xs : List Frame) (k i : ℕ) → i < k → get_or (take k xs) i noframe ≡ get_or xs i noframe
+first_ones _ zero _ never = absurd (grind never)
+first_ones [] (suc _) _ _ = refl
+first_ones (_ ∷ _) (suc _) zero _ = refl
+first_ones (_ ∷ xs) (suc k) (suc i) i_in = first_ones xs k i (grind i_in)
+
+one_set : (xs : List ℕ) (d v i : ℕ) → d < length xs → get_or (set xs d v) i 0 ≡ cond (eqb i d) v (get_or xs i 0)
+one_set xs d v i d_in = by (eqb i d) refl
+  where
+    by : (b : Bool) → eqb i d ≡ b → get_or (set xs d v) i 0 ≡ cond (eqb i d) v (get_or xs i 0)
+    by true same =
+        ap (λ k. get_or (set xs d v) k 0) ((eqb-eq-true_iff i d).0 same)
+        ∙ get_or-set_same xs d v 0 d_in
+        ∙ ap (λ b. cond b v (get_or xs i 0)) (sym same)
+    by false other =
+        get_or-set-ne xs d i v 0 (λ e. (eqb-eq-false_iff i d).0 other (sym e))
+        ∙ ap (λ b. cond b v (get_or xs i 0)) (sym other)
+
+abbrev five : (xs : List ℕ) (a b c d e : ℕ) → List ℕ
+five xs a b c d e = set (set (set (set (set xs 6 a) 7 b) 8 c) 9 d) 10 e
+
+still : (xs : List ℕ) (a b c d e : ℕ) → length (five xs a b c d e) ≡ length xs
+still xs a b c d e =
+    length-set (set (set (set (set xs 6 a) 7 b) 8 c) 9 d) 10 e
+    ∙ length-set (set (set (set xs 6 a) 7 b) 8 c) 9 d
+    ∙ length-set (set (set xs 6 a) 7 b) 8 c
+    ∙ length-set (set xs 6 a) 7 b
+    ∙ length-set xs 6 a
+
+all_set : (xs : List ℕ) (a b c d e i : ℕ)
+    → length xs ≡ 11
+    → get_or (five xs a b c d e) i 0
+      ≡ cond (eqb i 10) e
+          (cond (eqb i 9) d (cond (eqb i 8) c (cond (eqb i 7) b (cond (eqb i 6) a (get_or xs i 0)))))
+all_set xs a b c d e i all =
+    one_set (set (set (set (set xs 6 a) 7 b) 8 c) 9 d) 10 e i (omega nine)
+    ∙ ap (λ v. cond (eqb i 10) e v)
+        (one_set (set (set (set xs 6 a) 7 b) 8 c) 9 d i (omega eight)
+        ∙ ap (λ v. cond (eqb i 9) d v)
+            (one_set (set (set xs 6 a) 7 b) 8 c i (omega seven)
+            ∙ ap (λ v. cond (eqb i 8) c v)
+                (one_set (set xs 6 a) 7 b i (omega six)
+                ∙ ap (λ v. cond (eqb i 7) b v) (one_set xs 6 a i (omega all)))))
+  where
+    six : length (set xs 6 a) ≡ 11
+    six = length-set xs 6 a ∙ all
+    seven : length (set (set xs 6 a) 7 b) ≡ 11
+    seven = length-set (set xs 6 a) 7 b ∙ six
+    eight : length (set (set (set xs 6 a) 7 b) 8 c) ≡ 11
+    eight = length-set (set (set xs 6 a) 7 b) 8 c ∙ seven
+    nine : length (set (set (set (set xs 6 a) 7 b) 8 c) 9 d) ≡ 11
+    nine = length-set (set (set (set xs 6 a) 7 b) 8 c) 9 d ∙ eight
+
+-- ## The specification
+
+abbrev pub newest_of : State → Frame
+newest_of s = get_or s.frames (length s.frames - 1) noframe
+
+abbrev pub returned : State → State
+returned s = record s {
+  regs =
+    five s.regs (newest_of s).r6 (newest_of s).r7 (newest_of s).r8 (newest_of s).r9 (newest_of s).fp;
+  frames = take (length s.frames - 1) s.frames;
+  pc = (newest_of s).ret;
+  used = suc s.used }
+
+pub value_of : (s : State) (i : ℕ)
+    → length s.regs ≡ 11
+    → reg (returned s) i
+      ≡ cond (eqb i 10) (newest_of s).fp
+          (cond (eqb i 9) (newest_of s).r9
+            (cond (eqb i 8) (newest_of s).r8
+              (cond (eqb i 7) (newest_of s).r7 (cond (eqb i 6) (newest_of s).r6 (reg s i)))))
+value_of s i eleven =
+    all_set s.regs (newest_of s).r6 (newest_of s).r7 (newest_of s).r8 (newest_of s).r9 (newest_of s).fp i eleven
+
+-- ## Memory and frames
+
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ}
+    (was : Stays p t m text place sp s bytes) (eleven : length s.regs ≡ 11) (some : 0 < length s.frames) where
+
+  count : length (take (length s.frames - 1) s.frames) ≡ length s.frames - 1
+  count = shorter s.frames (length s.frames - 1) omega
+
+  at_top : Way t m bytes (sp + 40 * 0) (newest_of s) × ((newest_of s).fp + 4096 * 1 ≡ reg s 10)
+  at_top =
+      let index : length s.frames - 1 - 0 ≡ length s.frames - 1 = omega in
+      subst
+        (λ k. Way t m bytes (sp + 40 * 0) (get_or s.frames k noframe)
+          × ((get_or s.frames k noframe).fp + 4096 * 1 ≡ reg s 10)) index (was.frames 0 some)
+
+  -- the frame of the call that ends
+  pub way : Way t m bytes sp (newest_of s)
+  way =
+      let here : sp + 40 * 0 ≡ sp = omega in
+      subst (λ at. Way t m bytes at (newest_of s)) here at_top.0
+
+  pub below : (newest_of s).fp + 4096 ≡ reg s 10
+  below = omega (at_top.1)
+
+  tenth : reg (returned s) 10 ≡ (newest_of s).fp
+  tenth = value_of s 10 eleven
+
+  last_is : word bytes (sp + 40 + 40 * length (take (length s.frames - 1) s.frames) + 32) ≡ m.start + t.ended
+  last_is =
+      let at : sp + 40 + 40 * length (take (length s.frames - 1) s.frames) + 32 ≡ sp + 40 * length s.frames + 32 =
+          omega (count, some) in
+      ap (λ a. word bytes a) at ∙ was.last
+
+  ways : (i : ℕ)
+      → i < length (take (length s.frames - 1) s.frames)
+      → let f = get_or (take (length s.frames - 1) s.frames)
+            (length (take (length s.frames - 1) s.frames) - 1 - i) noframe in
+        Way t m bytes (sp + 40 + 40 * i) f × (f.fp + 4096 * suc i ≡ reg (returned s) 10)
+  ways i i_in =
+      subst (λ f. Way t m bytes (sp + 40 + 40 * i) f × (f.fp + 4096 * suc i ≡ reg (returned s) 10)) (sym which)
+        (subst (λ at. Way t m bytes at old) here (was.frames (suc i) less).0, higher)
+    where
+      less : suc i < length s.frames
+      less = omega (i_in, count)
+      old : Frame
+      old = get_or s.frames (length s.frames - 1 - suc i) noframe
+      index : length (take (length s.frames - 1) s.frames) - 1 - i ≡ length s.frames - 1 - suc i
+      index = omega count
+      which : get_or (take (length s.frames - 1) s.frames) (length (take (length s.frames - 1) s.frames) - 1 - i) noframe
+          ≡ old
+      which =
+          ap (λ k. get_or (take (length s.frames - 1) s.frames) k noframe) index
+          ∙ first_ones s.frames (length s.frames - 1) (length s.frames - 1 - suc i) (omega less)
+      here : sp + 40 * suc i ≡ sp + 40 + 40 * i
+      here = omega
+      higher : old.fp + 4096 * suc i ≡ reg (returned s) 10
+      higher =
+          let before : old.fp + 4096 * suc (suc i) ≡ reg s 10 = (was.frames (suc i) less).1 in
+          omega (before, tenth, below)
+
+  pub returns_stay : Stays p t m text place (sp + 40) (returned s) bytes
+  returns_stay = record {
+    world = was.world;
+    depth = omega (count, was.depth);
+    deep = omega (tenth, below, was.deep, count, some);
+    stack = omega (was.stack, count, some);
+    last = last_is;
+    frames = ways;
+    functions = was.functions }
+
+  -- where `ret` goes
+  pub lands : (x : Leave) × Is x t.returns × (word bytes (sp + 32) ≡ m.start + x.name) × (x.pc ≡ (returned s).pc)
+  lands = (way.back, way.known, way.leads, way.goes_on)
+
+-- ## Both sides of a return
+
+-- the registers that the end of a function leaves alone: all but rbx, rsp, r12, r13, r14, r15
+abbrev pub spared : ℕ → Bool
+spared n =
+    get_or
+      [ true, true, true, false, false, true, true, true, true, true, true, true, false, false, false, false ] n false
+
+-- The processor behind `pop r12, r14, r13, rbx`, `sub r15, 4096` and `ret`; the stack began at sp.
+pub record Popped (sp : ℕ) (cpu next : Cpu Real) : Type 0 where
+  pub same : (n : ℕ) → spared n ≡ true → gpr next n ≡ gpr cpu n
+  pub down : gpr next 15 ≡ (gpr cpu 15 + 2 ^ 64 - 4096) % 2 ^ 64
+  pub bytes_kept : next.bytes ≡ cpu.bytes
+  pub ninth : gpr next 12 ≡ word cpu.bytes sp
+  pub eighth : gpr next 14 ≡ word cpu.bytes (sp + 8)
+  pub seventh : gpr next 13 ≡ word cpu.bytes (sp + 16)
+  pub sixth : gpr next 3 ≡ word cpu.bytes (sp + 24)
+
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {budget sp : ℕ} {s : State} {cpu : Cpu Real}
+    (next : Cpu Real) (was : Contract p t m text place budget 1 sp s cpu) (some : 0 < length s.frames)
+    (popped : Popped sp cpu next) where
+
+  own : Way t m cpu.bytes sp (newest_of s)
+  own = way was.stays was.eleven some
+
+  value : (i : ℕ)
+      → reg (returned s) i
+        ≡ cond (eqb i 10) (newest_of s).fp
+            (cond (eqb i 9) (newest_of s).r9
+              (cond (eqb i 8) (newest_of s).r8
+                (cond (eqb i 7) (newest_of s).r7 (cond (eqb i 6) (newest_of s).r6 (reg s i)))))
+  value i = value_of s i was.eleven
+
+  registers : (i : ℕ) → i < 10 → gpr next (home i) ≡ reg (returned s) i
+  registers zero _ = popped.same 0 refl ∙ was.registers 0 omega ∙ sym (value 0)
+  registers (suc zero) _ = popped.same 6 refl ∙ was.registers 1 omega ∙ sym (value 1)
+  registers (suc (suc zero)) _ = popped.same 2 refl ∙ was.registers 2 omega ∙ sym (value 2)
+  registers (suc (suc (suc zero))) _ = popped.same 1 refl ∙ was.registers 3 omega ∙ sym (value 3)
+  registers (suc (suc (suc (suc zero)))) _ = popped.same 8 refl ∙ was.registers 4 omega ∙ sym (value 4)
+  registers (suc (suc (suc (suc (suc zero))))) _ = popped.same 9 refl ∙ was.registers 5 omega ∙ sym (value 5)
+  registers (suc (suc (suc (suc (suc (suc zero)))))) _ = popped.sixth ∙ own.sixth ∙ sym (value 6)
+  registers (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = popped.seventh ∙ own.seventh ∙ sym (value 7)
+  registers (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = popped.eighth ∙ own.eighth ∙ sym (value 8)
+  registers (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = popped.ninth ∙ own.ninth ∙ sym (value 9)
+  registers (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))) never = absurd (omega never)
+
+  tenth_is : reg (returned s) 10 ≡ (newest_of s).fp
+  tenth_is = value 10
+
+  frame_is : gpr next 15 ≡ (reg (returned s) 10 + word next.bytes (cell m.block 33)) % 2 ^ 64
+  frame_is =
+      let delta : word next.bytes (cell m.block 33) ≡ word cpu.bytes (cell m.block 33) =
+          ap (λ b. word b (cell m.block 33)) popped.bytes_kept in
+      omega (popped.down, was.frame, tenth_is, below was.stays was.eleven some, delta)
+
+  meter_is : (gpr next 5 + 0 + suc s.used) % 2 ^ 32 ≡ budget
+  meter_is =
+      let same : gpr next 5 ≡ gpr cpu 5 = popped.same 5 refl in
+      omega (same, was.meter)
+
+  pub comes_back : Contract p t m text place budget 0 (sp + 40) (returned s) next
+  comes_back = record {
+    stays =
+      subst (λ b. Stays p t m text place (sp + 40) (returned s) b) (sym popped.bytes_kept)
+        (returns_stay was.stays was.eleven some);
+    eleven =
+      still s.regs (newest_of s).r6 (newest_of s).r7 (newest_of s).r8 (newest_of s).r9 (newest_of s).fp ∙ was.eleven;
+    registers = registers;
+    frame = frame_is;
+    block_at = popped.same 7 refl ∙ was.block_at;
+    meter = meter_is }

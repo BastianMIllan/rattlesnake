@@ -1,0 +1,131 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Several instructions of the program in a row: what the checker does with them (`run` and `sync`), what the
+-- specification does (`go`), and what ties both together (`Walked`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Claims use StateKept
+from Rattle.checker.specs.Guest use step
+from Rattle.checker.specs.Sides use AllBytes, DivisorIn, Follows, GuestIn, Nonzero, guest_reg, home, host_reg
+from Rattle.checker.specs.Terms use host_frame, same_value
+from Rattle.checker.specs.Worth use Far, Good, Grows, Same
+from Rattle.checker.types use Divisor, GuestSide, HostSide, Table
+from Rattle.vm.specs.Spec use find, le_bytes, region
+use Rattle.vm.specs.Spec as Spec
+from Rattle.vm.types use ExceededMaxInstructions, Exited, Faulted, Func, Outcome, Region, Running, State
+from native.Bool use all_below, eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## The read-only bytes of the program
+
+-- `constants` can be read from address `start` on, whichever region the specification finds there.
+pub record Reads (start : ℕ) (constants : List ℕ) (mem : List Region) : Type 0 where
+  pub bytes : AllBytes constants
+  pub ends : start + length constants ≤ 2 ^ 64
+  pub finds : (a n : ℕ)
+      → start ≤ a
+      → 0 < n
+      → a + n ≤ start + length constants
+      → (find mem a n < length mem)
+        × (le_bytes (region mem (find mem a n)).bytes (a - (region mem (find mem a n)).start) n
+          ≡ le_bytes constants (a - start) n)
+
+-- ## The checker
+
+-- Runs the program up to a place where `stop` holds, up to `end`, or up to an instruction that `step` does not take.
+-- `tries` only bounds the recursion.
+abbrev pub walk : (stop : GuestSide → Bool) → (tries start : ℕ) → (constants : List ℕ) → (v3 : Bool)
+    → (prog : List ℕ) → Divisor → (end : ℕ) → Table → GuestSide → Table × GuestSide
+walk stop zero start constants v3 prog d end t g = (t, g)
+walk stop (suc n) start constants v3 prog d end t g =
+    cond (stop g || leb end g.pc) (t, g)
+      (elim (step start constants v3 prog d t g) [
+          some r ↦ walk stop n start constants v3 prog d end r.0 r.1
+        | none ↦ (t, g) ])
+
+-- as far as possible
+abbrev pub run : (start : ℕ) → (constants : List ℕ) → (v3 : Bool) → (prog : List ℕ) → Divisor → (end : ℕ) → Table
+    → GuestSide → Table × GuestSide
+run start constants v3 prog d end t g = walk (λ _. false) (end - g.pc) start constants v3 prog d end t g
+
+-- To a place where `stop` holds: as far as possible, or else to the first one. The table keeps what the first try has
+-- added.
+abbrev pub sync : (stop : GuestSide → Bool) → (start : ℕ) → (constants : List ℕ) → (v3 : Bool) → (prog : List ℕ)
+    → Divisor → (end : ℕ) → Table → GuestSide → Option (Table × GuestSide)
+sync stop start constants v3 prog d end t g =
+    let r = run start constants v3 prog d end t g in
+    let q = walk stop (end - g.pc) start constants v3 prog d end r.0 g in
+    cond (stop r.1) (some r) (cond (stop q.1) (some q) none)
+
+-- where the code can be left: nothing was pushed, and the processor holds r0 to r10
+abbrev pub agrees : HostSide → GuestSide → Bool
+agrees h g =
+    eqb h.pushes 0
+    && (same_value (host_reg h 15) host_frame && all_below 10 (λ r. same_value (host_reg h (home r)) (guest_reg g r)))
+
+-- ## The specification
+
+-- k instructions
+abbrev pub go : (v3 : Bool) → (prog : List ℕ) → (text : ℕ) → List Func → (sys : List ℕ) → (budget k : ℕ) → State
+    → Outcome
+go v3 prog text funcs sys budget zero s = Running s
+go v3 prog text funcs sys budget (suc k) s = elim (Spec.step v3 prog text funcs sys budget s) [
+    Running t ↦ go v3 prog text funcs sys budget k t
+  | Exited r t ↦ Exited r t
+  | Faulted f t ↦ Faulted f t ]
+
+-- The run of the specification ends since its units are spent, however many steps it is allowed, if these are enough.
+abbrev pub Spends : (v3 : Bool) → (prog : List ℕ) → (text : ℕ) → List Func → (sys : List ℕ) → (budget : ℕ) → State
+    → Type 0
+Spends v3 prog text funcs sys budget s =
+    (steps : ℕ)
+    → budget < s.used + steps
+    → (u : State) × (Spec.run_for v3 prog text funcs sys budget steps s ≡ Faulted ExceededMaxInstructions u)
+
+-- ## Both
+
+-- In one run: from `table` and g the checker came to r, and the specification gets there in `count` instructions if
+-- the units last. `Mem` is what must be known of the memory of the program.
+pub record Walked (far : Far) (Mem : List Region → Type 0) (fresh : ℕ) (v3 : Bool) (prog : List ℕ) (d : Divisor)
+    (table : Table) (g : GuestSide) (worth : ℕ → ℕ) (r : Table × GuestSide) : Type 0 where
+  pub count : ℕ
+  pub ran_is : r.1.ran ≡ g.ran + count
+  -- r10 is never written
+  pub frame_is : guest_reg r.1 10 ≡ guest_reg g 10
+  pub grows : Grows table r.0
+  pub new : ℕ → ℕ
+  pub good : Good far fresh r.0.nodes new
+  pub same : Same (length table.nodes) worth new
+  pub is_in : GuestIn r.0 r.1
+  pub steps : (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget early : ℕ) (s : State)
+      → Mem s.mem
+      → Nonzero worth d
+      → Follows early g worth s
+      → s.used + count ≤ budget
+      → (after : State)
+        × (go v3 prog text funcs sys budget count s ≡ Running after)
+        × Follows early r.1 new after
+        × StateKept s after
+  -- if they do not last, it ends for that reason
+  pub spent : (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget early : ℕ) (s : State)
+      → Mem s.mem
+      → Nonzero worth d
+      → Follows early g worth s
+      → s.used ≤ budget
+      → budget < s.used + count
+      → Spends v3 prog text funcs sys budget s
+
+-- `does` is right wherever it starts.
+abbrev pub Walks : Far → (Mem : List Region → Type 0) → (fresh : ℕ) → (v3 : Bool) → (prog : List ℕ) → Divisor
+    → (does : Table → GuestSide → Table × GuestSide) → Type 0
+Walks far Mem fresh v3 prog d does =
+    (table : Table) (g : GuestSide) (worth : ℕ → ℕ)
+    → GuestIn table g
+    → DivisorIn d table
+    → Good far fresh table.nodes worth
+    → Walked far Mem fresh v3 prog d table g worth (does table g)

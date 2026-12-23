@@ -1,0 +1,154 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests that need no code: lengths, orders and ranges of the tables. Every table is read from its first row to its
+//! last. And the search for a shared routine.
+
+ghost { from Rattle.checker.specs.Tested use Shared, Tested, Up, no_handler };
+ghost { from Rattle.checker.specs.Theorem use nowhere };
+ghost { from native.List use get_or };
+
+use crate::checks::Routine;
+use crate::walk::{Handler, Job, Leave};
+
+/// All places lie below it.
+const LIMIT: usize = 1 << 47;
+
+/// The most instructions that a program may have.
+const LONGEST: usize = 1 << 23;
+
+/// The names go up from row to row.
+fn up(list: &[Leave]) -> bool
+    ensures { result ≡ true → Up list.now }
+{
+    let mut i = 1;
+    'rows: while i < list.len() {
+        if list[i].name <= list[i - 1].name {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The name of every row is its number.
+fn numbered(list: &[Leave]) -> bool
+    ensures { result ≡ true → (i : ℕ) → i < length list.now → (get_or list.now i nowhere).name ≡ i }
+{
+    let mut i = 0;
+    'rows: while i < list.len() {
+        if list[i].name != i {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Every row belongs to one of `count` instructions, or to the place behind the last one. Its own place is at most
+/// `end`.
+fn inside(list: &[Leave], count: usize, end: usize) -> bool
+    ensures there { result ≡ true → (i : ℕ) → i < length list.now → (get_or list.now i nowhere).pc ≤ count }
+    ensures near { result ≡ true → (i : ℕ) → i < length list.now → (get_or list.now i nowhere).name ≤ end }
+{
+    let mut i = 0;
+    'rows: while i < list.len() {
+        let x = list[i];
+        if x.pc > count || x.name > end {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Behind a call nothing is paid yet, and the place is at most `end`.
+fn behind(list: &[Leave], end: usize) -> bool
+    ensures free { result ≡ true → (i : ℕ) → i < length list.now → (get_or list.now i nowhere).owed ≡ 0 }
+    ensures near { result ≡ true → (i : ℕ) → i < length list.now → (get_or list.now i nowhere).name ≤ end }
+{
+    let mut i = 0;
+    'rows: while i < list.len() {
+        let x = list[i];
+        if x.owed != 0 || x.name > end {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The place in front of every handler is one that a jump can reach.
+fn handlers(list: &[Handler]) -> bool
+    ensures { result ≡ true → (i : ℕ) → i < length list.now → (get_or list.now i no_handler).place < 2 ^ 47 }
+{
+    let mut i = 0;
+    'rows: while i < list.len() {
+        if list[i].place >= LIMIT {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A part of the code with this place and length ends below the limit.
+fn low(place: usize, len: usize) -> bool
+    ensures { result ≡ true → place + len < 2 ^ 47 }
+{
+    place < LIMIT && len < LIMIT - place
+}
+
+/// The place is one in the shared code.
+fn shared(job: &Job, place: usize) -> bool
+    ensures { result ≡ true → Shared job.now place }
+{
+    place >= job.text.far && place - job.text.far < job.text.shared.len()
+}
+
+/// Tests what can be seen from the lengths and the tables alone. One look at each row, two at a return.
+pub fn tested(job: &Job) -> bool
+    ensures { result ≡ true → Tested job.now }
+{
+    let count = job.program.bytes.len() / 8;
+    let text = &job.text;
+    count <= LONGEST
+        && low(text.at, text.code.len())
+        && low(text.far, text.shared.len())
+        && handlers(&job.system)
+        && inside(&job.enters, count, text.at + text.code.len())
+        && behind(&job.returns, text.at + text.code.len())
+        && numbered(&job.stops)
+        && up(&job.sites)
+        && up(&job.returns)
+        && shared(job, job.slow)
+        && shared(job, job.finish)
+        && shared(job, job.missed)
+        && shared(job, job.undone)
+        && shared(job, job.ended)
+        && job.first_write < LIMIT
+}
+
+/// The number of the shared region check that starts at this place, if there is one. The search goes by the order of
+/// the places; if they are in none, it may find nothing.
+pub fn routine_at(job: &Job, place: usize) -> Option<usize> {
+    if !shared(job, place) {
+        return None;
+    }
+    let all: &[Routine] = &job.checks.all;
+    let mut low = 0;
+    let mut high = all.len();
+    'halves: while low < high {
+        let i = low + (high - low) / 2;
+        let x = all[i].place;
+        if x == place {
+            return Some(i);
+        }
+        if x < place {
+            low = i + 1;
+        } else {
+            high = i;
+        }
+    }
+    None
+}

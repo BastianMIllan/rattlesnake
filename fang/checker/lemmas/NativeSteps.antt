@@ -1,0 +1,238 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The middle of a native routine, up to its first write: since the call only rax, r10, r11 and some guesses in the
+-- table of regions have changed. From everywhere there it may give up, over its way out.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Accesses use may_load, may_store
+from Rattle.checker.specs.Lemmas.HostJumps use jmp_runs, target
+from Rattle.checker.specs.Lemmas.HostRuns use const_runs
+from Rattle.checker.specs.Lemmas.RoutinesGuess use noted, noted_open
+from Rattle.checker.specs.Lemmas.RoutinesSteps use Bytes, Only, goes_to, seen, sets
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Native use Allows, AsksNative, Declines, Line, Performs, Stands, Untouched, way
+from Rattle.checker.specs.Run use Setting
+from Rattle.checker.specs.Theorem use Goes, Is, Leave, Row, Stays, cell, gpr, rip, word
+from Rattle.checker.types use Near
+from Rattle.vm.types use State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use core_of
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Memory use allowed, can_read, can_write, store_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike, store_bytes-lt, store_bytes_outside
+from native.Bool use leb, ltb
+from std.Bool use false, false≢true, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Steps one after another
+
+pub only_on : {d : ℕ} {a b c : Cpu Real} → Only d a b → Only d b c → Only d a c
+only_on one two = record {
+  same = λ n n_in other. two.same n n_in other ∙ one.same n n_in other;
+  held = λ x. two.held x ∙ one.held x }
+
+pub only_still : {d : ℕ} {a b c : Cpu Real} → Only d a b → Bytes b.bytes b c → Only d a c
+only_still one two = record {
+  same = λ n n_in other. two.same n n_in ∙ one.same n n_in other;
+  held = λ x. two.held x ∙ one.held x }
+
+-- ## Where the routines are
+
+-- The code of a routine stands at place q and its way out at place `out`, both counted from `first`, where the first of
+-- the four ways out begins. The other lines hold for every program that is loaded.
+pub record Placed (e : Setting) (key first q out : ℕ) (code : List Line) : Type 0 where
+  pub low : first + 2 ^ 12 ≤ 2 ^ 47
+  pub starts : e.map.start + e.tables.system key ≡ first + q
+  pub code_is : Stands e.host e.image (first + q) code
+  pub far : ℕ
+  pub way_is : Stands e.host e.image (first + out) (way (e.handlers.function key) far)
+  pub far_in : far < 2 ^ 32
+  pub leads : target (first + out + 10 + 5) (Near far) ≡ e.map.start + e.sysr
+  pub function_in : e.handlers.function key < 2 ^ 64
+  pub sysr_low : e.map.start + e.sysr < 2 ^ 47
+  pub returns_low : (x : Leave) → Is x e.tables.returns → e.map.start + x.name < 2 ^ 47
+  pub budget_small : e.budget < 2 ^ 31
+  pub allows : Allows e key
+
+mod _ {e : Setting} {place : ℕ → ℕ} {key : ℕ} {x : Leave} {u : State} {cpu : Cpu Real}
+    (asks : AsksNative e place key x u cpu) where
+
+  -- ## Where the thread goes
+
+  abbrev pub Ends : (ℕ → ℕ) → Cpu Real → Type 0
+  Ends there after = (there ≡ place) × (Performs e place key x u cpu after ⊎ Declines e place key u cpu after)
+
+  -- it comes to one of the two ends
+  abbrev pub On : Cpu Real → Type 0
+  On now = Goes e.host e.image (plain e.map.readable e.map.writable) 0 (λ _ _. ⊥) (λ _ _ _ _. ⊥) Ends place now
+
+  -- ## What has not changed
+
+  -- the bytes that are no guesses
+  abbrev pub Else : ℕ → Type 0
+  Else a = (a < e.map.block + 124) ⊎ (e.map.block + 16777340 ≤ a)
+
+  pub record Memory (bytes : ℕ → ℕ) : Type 0 where
+    pub stays : Stays e.program e.tables e.map e.text place (gpr cpu 4 + 8) u bytes
+    pub opened : stays.world.is_open ≡ asks.contract.stays.world.is_open
+    pub small : (a : ℕ) → bytes a < 256
+    pub same : (a : ℕ) → Else a → bytes a ≡ cpu.bytes a
+
+  pub record Held (now : Cpu Real) : Type 0 where
+    pub same : (n : ℕ) → n < 16 → n ≢ 0 → n ≢ 10 → n ≢ 11 → gpr now n ≡ gpr cpu n
+    pub memory : Memory now.bytes
+
+  pub memory_start : Memory cpu.bytes
+  memory_start = record { stays = asks.contract.stays; opened = refl; small = asks.small; same = λ _ _. refl }
+
+  pub memory_on : {bytes new : ℕ → ℕ} → ((a : ℕ) → new a ≡ bytes a) → Memory bytes → Memory new
+  memory_on same it = subst Memory (sym (fun_ext same)) it
+
+  pub held_start : Held cpu
+  held_start = record { same = λ _ _ _ _ _. refl; memory = memory_start }
+
+  -- the registers that a routine may change
+  abbrev pub Scratch : ℕ → Type 0
+  Scratch d = (d ≡ 0) ⊎ (d ≡ 10) ⊎ (d ≡ 11)
+
+  not_free : {d : ℕ} (n : ℕ) → Scratch d → n ≢ 0 → n ≢ 10 → n ≢ 11 → n ≢ d
+  not_free n (inl is) not_0 not_10 not_11 = λ e. not_0 (e ∙ is)
+  not_free n (inr (inl is)) not_0 not_10 not_11 = λ e. not_10 (e ∙ is)
+  not_free n (inr (inr is)) not_0 not_10 not_11 = λ e. not_11 (e ∙ is)
+
+  pub held_only : {d : ℕ} {now next : Cpu Real} → Scratch d → Held now → Only d now next → Held next
+  held_only free it on = record {
+    same = λ n n_in not_0 not_10 not_11.
+      on.same n n_in (not_free n free not_0 not_10 not_11) ∙ it.same n n_in not_0 not_10 not_11;
+    memory = memory_on on.held it.memory }
+
+  pub held_still : {now next : Cpu Real} → Held now → Bytes now.bytes now next → Held next
+  held_still it on = record {
+    same = λ n n_in not_0 not_10 not_11. on.same n n_in ∙ it.same n n_in not_0 not_10 not_11;
+    memory = memory_on on.held it.memory }
+
+  -- the row that v names is the guess g from here on
+  pub memory_noted : {bytes : ℕ → ℕ} {row : ℕ} (g v : ℕ) (it : Memory bytes)
+      → g < 2 ^ 22
+      → Row e.map place it.stays.world.is_open u.mem bytes row
+      → e.map.block + v % 2 ^ 32 ≡ row + 2 ^ 32
+      → Memory (store_bytes bytes 4 (e.map.block + 124 + 4 * g) v)
+  memory_noted {bytes} g v it g_in is names = record {
+    stays = noted it.stays g v g_in is names;
+    opened = noted_open it.stays g v g_in is names ∙ it.opened;
+    small = store_bytes-lt bytes 4 (e.map.block + 124 + 4 * g) v it.small;
+    same = λ a else.
+      let far : (a < e.map.block + 124 + 4 * g) ⊎ (e.map.block + 124 + 4 * g + 4 ≤ a) = omega (else, g_in) in
+      store_bytes_outside bytes 4 (e.map.block + 124 + 4 * g) v a far ∙ it.same a else }
+
+  pub held_noted : {now next : Cpu Real} {row : ℕ} (g v : ℕ) (it : Held now)
+      → g < 2 ^ 22
+      → Row e.map place it.memory.stays.world.is_open u.mem now.bytes row
+      → e.map.block + v % 2 ^ 32 ≡ row + 2 ^ 32
+      → Bytes (store_bytes now.bytes 4 (e.map.block + 124 + 4 * g) v) now next
+      → Held next
+  held_noted g v it g_in is names on = record {
+    same = λ n n_in not_0 not_10 not_11. on.same n n_in ∙ it.same n n_in not_0 not_10 not_11;
+    memory = memory_on on.held (memory_noted g v it.memory g_in is names) }
+
+  -- ## The state block
+
+  mod _ {bytes : ℕ → ℕ} (it : Memory bytes) where
+    pub above : 55488 < e.map.block
+    above = it.stays.world.above
+
+    pub block_low : e.map.block < 2 ^ 47
+    block_low = (it.stays.world.block_open e.map.block omega omega).1
+
+    pub may_read_block : (n h : ℕ)
+        → e.map.block - 55488 ≤ h
+        → h + n ≤ e.map.block + 27263104
+        → allowed can_read (permissions e.image (plain e.map.readable e.map.writable)) n h ≡ true
+    may_read_block n h low high = may_load e.image e.map.readable e.map.writable n h λ o o_in.
+        (it.stays.world.block_open (h + o) (omega low) (omega (high, o_in))).0
+
+    -- the guess g
+    pub may_note : (g : ℕ)
+        → g < 2 ^ 22
+        → allowed can_write (permissions e.image (plain e.map.readable e.map.writable)) 4 (e.map.block + 124 + 4 * g)
+          ≡ true
+    may_note g g_in = may_store e.image e.map.readable e.map.writable 4 (e.map.block + 124 + 4 * g) λ o o_in.
+        let at : e.map.block + 124 + 4 * g + o ≡ e.map.block + 55612 - 55488 + (4 * g + o) = omega in
+        ap (λ a. e.map.writable a) at ∙ it.stays.world.own_open 6 (4 * g + o) omega (omega (g_in, o_in))
+
+    -- what may not be written holds no guess
+    pub closed_else : (a : ℕ) → e.map.writable a ≡ false → Else a
+    closed_else a closed = by-bool (leb (e.map.block + 124) a && ltb a (e.map.block + 16777340))
+        (λ so.
+          let low : e.map.block + 124 ≤ a = grind_qf (so) in
+          let high : a < e.map.block + 16777340 = grind_qf (so) in
+          let at : e.map.block + 55612 - 55488 + (a - (e.map.block + 124)) ≡ a = omega low in
+          let is_open : e.map.writable a ≡ true =
+              ap (λ a. e.map.writable a) (sym at)
+              ∙ it.stays.world.own_open 6 (a - (e.map.block + 124)) omega (omega (low, high)) in
+          absurd (false≢true (sym closed ∙ is_open)))
+        (λ not_so. let far : Else a = grind_qf (not_so) in far)
+
+    pub untouched : Untouched e.map cpu.bytes bytes
+    untouched a (inl closed) = it.same a (closed_else a closed)
+    untouched a (inr (inl front)) = it.same a (inl (omega front))
+    untouched a (inr (inr words)) = it.same a (inl (omega words))
+
+    -- the host stack lies elsewhere
+    pub stack_else : (a : ℕ) → gpr cpu 4 ≤ a → a < e.map.top → Else a
+    stack_else a low high = elim it.stays.world.aside [
+      | inl under ↦ inl (omega (under, high))
+      | inr over ↦ inr (omega (over, low, it.stays.stack, it.stays.depth)) ]
+
+    pub same_return : word bytes (gpr cpu 4) ≡ word cpu.bytes (gpr cpu 4)
+    same_return = load_bytes_alike bytes cpu.bytes 8 (gpr cpu 4) (gpr cpu 4) λ o o_in.
+        it.same (gpr cpu 4 + o) (stack_else (gpr cpu 4 + o) omega (omega (it.stays.stack, o_in)))
+
+    pub same_cell : (i : ℕ) → i < 40 → word bytes (cell e.map.block i) ≡ word cpu.bytes (cell e.map.block i)
+    same_cell i i_in = load_bytes_alike bytes cpu.bytes 8 (cell e.map.block i) (cell e.map.block i) λ o o_in.
+        it.same (cell e.map.block i + o) (inl (omega (above, i_in, o_in)))
+
+  -- ## Registers
+
+  mod _ {now : Cpu Real} (it : Held now) where
+    pub block_is : gpr now 7 ≡ e.map.block
+    block_is = it.same 7 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ asks.contract.block_at
+
+    pub count_is : gpr now 1 ≡ gpr cpu 1
+    count_is = it.same 1 omega (λ e. omega e) (λ e. omega e) (λ e. omega e)
+
+    pub ends_is : gpr now 4 ≡ gpr cpu 4
+    ends_is = it.same 4 omega (λ e. omega e) (λ e. omega e) (λ e. omega e)
+
+  -- ## Giving up
+
+  -- mov r10, function; jmp sysr
+  pub gives_up : {first q out : ℕ} {code : List Line} {now : Cpu Real}
+      → Placed e key first q out code
+      → Held now
+      → rip now ≡ first + out
+      → On now
+  gives_up {first} {out} {now} at it here =
+      let (loads, (jumps, _)) = at.way_is in
+      sets 10 (e.handlers.function key % 2 ^ 64) (core_of now).flags omega loads here
+        (const_runs 10 (e.handlers.function key) (first + out + 10) (seen e.image e.map.readable e.map.writable now))
+        λ mid at_mid on is.
+      let half_way = held_only (inr (inl refl)) it on in
+      goes_to jumps at_mid
+        (jmp_runs (Near at.far) (first + out + 10 + 5) (seen e.image e.map.readable e.map.writable mid) at.far_in
+          (subst (λ a. a < 2 ^ 47) (sym at.leads) at.sysr_low))
+        λ after at_after still.
+      let last = held_still half_way still in
+      Goes.arrived (refl, inr (record {
+        at = at_after ∙ at.leads;
+        function_is = still.same 10 omega ∙ is ∙ omega (at.function_in);
+        kept = λ n some n_in not_10 not_11. last.same n n_in (λ e. omega (e, some)) not_10 not_11;
+        back = same_return last.memory;
+        frame_kept = same_cell last.memory 33 omega;
+        stays = last.memory.stays;
+        untouched = untouched last.memory;
+        small = last.memory.small }))

@@ -1,0 +1,200 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An instruction of the specification that is no system call leaves the units, the log and the list of regions alone,
+-- but for bytes in them, and it is the same with every budget.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from Rattle.checker.specs.Lemmas.Access use alike_self
+from Rattle.checker.specs.Lemmas.Calls use frame_of
+from Rattle.checker.specs.Lemmas.Writes use by-bool, length-put
+from Rattle.checker.specs.Theorem use Alike, size
+from Rattle.vm.specs.Spec use
+    addr, after, apply, call_to, decode, execute, find, func, index, load, lookup, nowhere, push, put, reg, region, rel,
+    rel_ok, ret, store, syscall, then, width
+from Rattle.vm.types use
+    Alu32, Alu64, CallImm, CallOutsideTextSegment, CallReg, DivZero, Exit, Exited, Faulted, Func, Insn, Invalid, Jump,
+    Jump32, Kind, Lddw, Load, Outcome, Region, Res, Running, State, StoreImm, StoreReg, ToBe, ToLe, Unknown, Val
+from native.Bool use eqb, leb, ltb
+from native.List use get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## What an instruction leaves alone
+
+-- `used` counts the instruction before it runs, so it does not change any more.
+abbrev pub Quiet : State → Outcome → Type 0
+Quiet s (Running t) = (t.used ≡ s.used) × (t.log ≡ s.log) × Alike s.mem t.mem
+Quiet s (Exited r t) = (t.used ≡ s.used) × (t.log ≡ s.log) × Alike s.mem t.mem
+Quiet s (Faulted f t) = Unit
+
+quiet_cond : (s : State) (b : Bool) {x y : Outcome} → Quiet s x → Quiet s y → Quiet s (cond b x y)
+quiet_cond s true one other = one
+quiet_cond s false one other = other
+
+quiet_apply : (s : State) (r : ℕ) (res : Res) → Quiet s (apply s r res)
+quiet_apply s r (Val v) = (refl, refl, alike_self s.mem)
+quiet_apply s r DivZero = tt
+quiet_apply s r Invalid = tt
+
+quiet_load : (i : Insn) (s : State) → Quiet s (load i s)
+quiet_load i s =
+    quiet_cond s (ltb (find s.mem (addr (reg s i.src) i.off) (width i.opc)) (length s.mem))
+      (refl, refl, alike_self s.mem) tt
+
+-- one region has other bytes, as many as before
+other_bytes : (mem : List Region) (k : ℕ) (new : List ℕ)
+    → length new ≡ size mem k
+    → Alike mem (set mem k (record (region mem k) { bytes = new }))
+other_bytes mem k new long = (length-set mem k r, λ i i_in. by-bool (eqb k i) (here i i_in) (there i i_in))
+  where
+    r : Region
+    r = record (region mem k) { bytes = new }
+    here : (i : ℕ)
+        → i < length mem
+        → eqb k i ≡ true
+        → ((region (set mem k r) i).start ≡ (region mem i).start)
+          × (size (set mem k r) i ≡ size mem i)
+          × ((region (set mem k r) i).writable ≡ (region mem i).writable)
+    here i i_in same =
+        let k_is : k ≡ i = grind_qf (same) in
+        let it : region (set mem k r) i ≡ r =
+            ap (λ n. region (set mem k r) n) (sym k_is) ∙ get_or-set_same mem k r nowhere (omega (i_in, k_is)) in
+        (ap (λ x. x.start) it ∙ ap (λ n. (region mem n).start) k_is,
+          ap (λ x. length x.bytes) it ∙ long ∙ ap (λ n. size mem n) k_is,
+          ap (λ x. x.writable) it ∙ ap (λ n. (region mem n).writable) k_is)
+    there : (i : ℕ)
+        → i < length mem
+        → eqb k i ≡ false
+        → ((region (set mem k r) i).start ≡ (region mem i).start)
+          × (size (set mem k r) i ≡ size mem i)
+          × ((region (set mem k r) i).writable ≡ (region mem i).writable)
+    there i i_in other =
+        let it : region (set mem k r) i ≡ region mem i = get_or-set-ne mem k i r nowhere (grind_qf (other)) in
+        (ap (λ x. x.start) it, ap (λ x. length x.bytes) it, ap (λ x. x.writable) it)
+
+quiet_store : (i : Insn) (v : ℕ) (s : State) → Quiet s (store i v s)
+quiet_store i v s =
+    quiet_cond s (ltb k (length s.mem) && (region s.mem k).writable)
+      (refl, refl,
+        other_bytes s.mem k (put (region s.mem k).bytes (a - (region s.mem k).start) n v)
+          (length-put n (region s.mem k).bytes (a - (region s.mem k).start) v))
+      tt
+  where
+    a : ℕ
+    a = addr (reg s i.dst) i.off
+    n : ℕ
+    n = width i.opc
+    k : ℕ
+    k = find s.mem a n
+
+quiet_push : (s : State) → Quiet s (push s)
+quiet_push s =
+    quiet_cond s (eqb (length (s.frames ++ [ frame_of s ])) 64) tt (refl, refl, alike_self s.mem)
+
+pub quiet_call : (prog : List ℕ) (target : ℕ) (s : State) → Quiet s (call_to prog target s)
+quiet_call prog target s = by (push s) (quiet_push s)
+  where
+    by : (o : Outcome)
+        → Quiet s o
+        → Quiet s
+          (elim o [
+              Running u ↦ cond (leb (8 * suc target) (length prog)) (Running (record u { pc = target }))
+                            (Faulted CallOutsideTextSegment u)
+            | Exited r u ↦ Exited r u
+            | Faulted f u ↦ Faulted f u ])
+    by (Running u) it = quiet_cond s (leb (8 * suc target) (length prog)) it tt
+    by (Exited r u) it = it
+    by (Faulted f u) it = tt
+
+quiet_return : (s : State) → Quiet s (ret s)
+quiet_return s = quiet_cond s (eqb (length s.frames) 0) (refl, refl, alike_self s.mem) (refl, refl, alike_self s.mem)
+
+-- ## Which it is
+
+-- the test of `execute` for a system call
+abbrev pub is_call : Bool → List ℕ → Insn → Bool
+is_call v3 sys i = cond v3 (eqb i.src 0) true && ltb (index sys i.imm) (length sys)
+
+pub only_133 : (v3 : Bool) (c : ℕ) → decode v3 c ≡ CallImm → c ≡ 133
+only_133 v3 c is = grind (is)
+
+quiet_direct : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn)
+    (s : State)
+    → decode v3 i.opc ≡ CallImm
+    → is_call v3 sys i ≡ false
+    → Quiet s (execute v3 prog text funcs sys budget i s)
+quiet_direct true prog text funcs sys budget i s is other =
+    rw (is, other) (quiet_cond s (eqb i.src 1 && rel_ok prog s.pc i.imm) (quiet_call prog (rel s.pc i.imm) s) tt)
+quiet_direct false prog text funcs sys budget i s is other =
+    rw (is, other)
+      (quiet_cond s (ltb (lookup funcs i.imm) (length funcs))
+        (quiet_call prog (func funcs (lookup funcs i.imm)).pc s) tt)
+
+pub quiet_other : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn)
+    (s : State)
+    → (i.opc ≡ 133 → is_call v3 sys i ≡ false)
+    → Quiet s (execute v3 prog text funcs sys budget i s)
+quiet_other v3 prog text funcs sys budget i s other = by (decode v3 i.opc) refl
+  where
+    by : (kind : Kind) → decode v3 i.opc ≡ kind → Quiet s (execute v3 prog text funcs sys budget i s)
+    by (Alu32 op x) is = rw is (quiet_apply s i.dst _)
+    by (Alu64 op x) is = rw is (quiet_apply s i.dst _)
+    by ToLe is = rw is (quiet_apply s i.dst _)
+    by ToBe is = rw is (quiet_apply s i.dst _)
+    by Lddw is = rw is (refl, refl, alike_self s.mem)
+    by Load is = rw is (quiet_load i s)
+    by StoreImm is = rw is (quiet_store i _ s)
+    by StoreReg is = rw is (quiet_store i _ s)
+    by (Jump c x) is = rw is (refl, refl, alike_self s.mem)
+    by (Jump32 c x) is = rw is (refl, refl, alike_self s.mem)
+    by CallImm is = quiet_direct v3 prog text funcs sys budget i s is (other (only_133 v3 i.opc is))
+    by CallReg is = rw is (quiet_call prog _ s)
+    by Exit is = rw is (quiet_return s)
+    by Unknown is = rw is tt
+
+-- The budget is there for system calls only.
+any_budget_direct : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (one two : ℕ) (i : Insn)
+    (s : State)
+    → decode v3 i.opc ≡ CallImm
+    → is_call v3 sys i ≡ false
+    → execute v3 prog text funcs sys one i s ≡ execute v3 prog text funcs sys two i s
+any_budget_direct true prog text funcs sys one two i s is other = rw (is, other) refl
+any_budget_direct false prog text funcs sys one two i s is other = rw (is, other) refl
+
+pub any_budget : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (one two : ℕ) (i : Insn)
+    (s : State)
+    → (i.opc ≡ 133 → is_call v3 sys i ≡ false)
+    → execute v3 prog text funcs sys one i s ≡ execute v3 prog text funcs sys two i s
+any_budget v3 prog text funcs sys one two i s other = by (decode v3 i.opc) refl
+  where
+    by : (kind : Kind)
+        → decode v3 i.opc ≡ kind
+        → execute v3 prog text funcs sys one i s ≡ execute v3 prog text funcs sys two i s
+    by (Alu32 op x) is = rw is refl
+    by (Alu64 op x) is = rw is refl
+    by ToLe is = rw is refl
+    by ToBe is = rw is refl
+    by Lddw is = rw is refl
+    by Load is = rw is refl
+    by StoreImm is = rw is refl
+    by StoreReg is = rw is refl
+    by (Jump c x) is = rw is refl
+    by (Jump32 c x) is = rw is refl
+    by CallImm is = any_budget_direct v3 prog text funcs sys one two i s is (other (only_133 v3 i.opc is))
+    by CallReg is = rw is refl
+    by Exit is = rw is refl
+    by Unknown is = rw is refl
+
+-- a system call in the words of the specification: the call itself, r0 set to 0, and the way on
+pub executes_system : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn)
+    (s : State)
+    → i.opc ≡ 133
+    → is_call v3 sys i ≡ true
+    → execute v3 prog text funcs sys budget i s
+      ≡ then (syscall budget i.imm s) (λ u.
+        cond v3 (Running (record u { regs = set u.regs 0 0; pc = suc s.pc }))
+          (after prog funcs i.imm (record u { regs = set u.regs 0 0; pc = s.pc })))
+executes_system true prog text funcs sys budget i s is call = rw (is, call) refl
+executes_system false prog text funcs sys budget i s is call = rw (is, call) refl

@@ -1,0 +1,177 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is known behind a region check, whether the first look found the region or a shared routine did. `Behind` says
+-- what a check leaves as it was, and `known_behind` that all of `Known` holds again, for the table and the host side
+-- that `passed` gives.
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.checker.specs.Checks use passed
+from Rattle.checker.specs.Known use Known
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Lemmas.ChecksTable use Passed, alive, passed_right
+from Rattle.checker.specs.Lemmas.Sides use follows_later, guest_in_later, nonzero_later, number_later
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Sides use followed, host_reg
+from Rattle.checker.specs.Terms use k, node
+from Rattle.checker.specs.Theorem use Stays, cell, gpr, spill, word
+from Rattle.checker.specs.Walk use Job, Run, Tree, tables
+from Rattle.checker.specs.Worth use Far, Good, Spans, number
+from Rattle.checker.types use GuestSide, HostSide, Table
+from Rattle.vm.types use State
+from Rattle.x64.specs.State use Core
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+use X86.Base.Table
+from X86.State.Regs use Gpr-ofNumber
+from X86.Std.BitVec use toNat_lt
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_or, get_or-set-ne, length, set
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub fits : (cpu : Cpu Real) (n : ℕ) → gpr cpu n < 2 ^ 64
+fits cpu n = omega (toNat_lt (Table.get cpu.registers.gpr (Gpr-ofNumber n)))
+
+mod _ {job : Job} {tree : Tree} {p : ℕ} {table : Table} {h : HostSide} {g : GuestSide} (r : Run job) {place worth : ℕ → ℕ}
+    {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+    (known : Known job r tree p table h g place worth early units sp s core cpu) where
+
+  -- What a check of n bytes at the address a leaves behind it. `gprs` and `bytes` are the registers and the memory
+  -- then, and `new` the places of the regions: before a store one may have moved.
+  pub record Behind (stores : Bool) (a n : ℕ) (new gprs bytes : ℕ → ℕ) : Type 0 where
+    pub same : (m : ℕ) → m < 16 → m ≢ 10 → m ≢ 11 → gprs m ≡ gpr cpu m
+    pub stays : Stays (program_in job) (tables job) r.map (text_in job) new sp s bytes
+    pub small : (a : ℕ) → bytes a < 256
+    pub words_kept : (i : ℕ) → i < 40 → word bytes (cell r.map.block i) ≡ word cpu.bytes (cell r.map.block i)
+    -- a slot that held a distance holds one for the same bytes
+    pub slots : (i : ℕ) {right : Bool} {a n : ℕ}
+        → i < 15
+        → Checked place known.held.stays.world.is_open r.start.mem right a n (word cpu.bytes (cell r.map.block (spill i)))
+        → Checked new stays.world.is_open r.start.mem right a n (word bytes (cell r.map.block (spill i)))
+    pub still : stores ≡ false
+        → (new ≡ place)
+          × (stays.world.is_open ≡ known.held.stays.world.is_open)
+          × ((i : ℕ) → i < 15 → word bytes (cell r.map.block (spill i)) ≡ word cpu.bytes (cell r.map.block (spill i)))
+    -- r11 is the distance
+    pub found : Checked new stays.world.is_open r.start.mem stores a n (gprs 11)
+
+  mod _ {stores : Bool} {n q : ℕ} {new : ℕ → ℕ} {now : Core} {after : Cpu Real} (nothing : h.pushes ≡ 0)
+      (it : Behind stores (gpr cpu 11) n new (gpr after) after.bytes)
+      (shown : Shows r.host view now (r.map.start + q) after) where
+
+    abbrev old : Far
+    old = Checked place known.held.stays.world.is_open r.start.mem
+
+    abbrev far : Far
+    far = Checked new it.stays.world.is_open r.start.mem
+
+    abbrev slot : ℕ → ℕ
+    slot j = word after.bytes (cell r.map.block (spill j))
+
+    good_then : Good far (cond stores (length table.nodes) h.fresh) table.nodes worth
+    good_then = by stores refl
+      where
+        was : Good (Checked place known.held.stays.world.is_open r.start.mem) h.fresh table.nodes worth
+        was = known.held.good
+        by : (b : Bool)
+            → stores ≡ b
+            → Good (Checked new it.stays.world.is_open r.start.mem) (cond stores (length table.nodes) h.fresh) table.nodes worth
+        by true so = rw so (record {
+          five = was.five;
+          zero_is = was.zero_is;
+          frame_is = was.frame_is;
+          each = was.each;
+          spans = λ i late i_in. absurd (omega (late, i_in)) })
+        by false not_so =
+            let still = it.still not_so in
+            rw not_so (rw still.0 (rw still.1 was))
+
+    was_at : gpr cpu 11 ≡ number worth (host_reg h 11)
+    was_at = known.shown.gpr 11 omega ∙ known.holds.regs 11 omega refl
+
+    table_then : Passed far table worth slot (gpr after 10) (gpr after 11) (passed table h n stores)
+    table_then =
+        passed_right n stores known.host_in good_then
+          (λ j _. load_bytes-lt after.bytes it.small 8 (cell r.map.block (spill j)))
+          (λ not_so j j_in some. (it.still not_so).2 j j_in ∙ known.held.slots j j_in some)
+          (λ _ j j_in lively.
+            let told = alive table h.fresh (get_or h.slots j 0) lively in
+            it.slots j j_in
+              (subst (λ d. Spans old worth (node table (get_or h.slots j 0)) d) (sym (known.held.slots j j_in told.0))
+                (known.held.good.spans (get_or h.slots j 0) told.1 (known.host_in.slots_in j j_in) told.2)))
+          (gpr after 10) (gpr after 11) (fits after 10) (fits after 11)
+          (subst (λ a. Checked new it.stays.world.is_open r.start.mem stores a n (gpr after 11)) was_at it.found)
+
+    -- the registers that hold neither the address nor the row
+    others : (m : ℕ) → m ≢ 10 → m ≢ 11 → host_reg (passed table h n stores).1 m ≡ host_reg h m
+    others m not_10 not_11 =
+        get_or-set-ne (set h.regs 11 _) 10 m _ (k 0) (λ e. not_10 (sym e))
+        ∙ get_or-set-ne h.regs 11 m _ (k 0) (λ e. not_11 (sym e))
+
+    regs_then : (m : ℕ)
+        → m < 16
+        → followed m ≡ true
+        → now.gpr m ≡ number table_then.new (host_reg (passed table h n stores).1 m)
+    regs_then m m_in follows =
+        by-bool (eqb m 10)
+          (λ yes_10.
+            let ten : m ≡ 10 = (eqb-eq-true_iff m 10).0 yes_10 in
+            subst (λ m. now.gpr m ≡ number table_then.new (host_reg (passed table h n stores).1 m)) (sym ten)
+              (sym (shown.gpr 10 omega) ∙ sym table_then.ten_is))
+          (λ no_10. by-bool (eqb m 11)
+            (λ yes_11.
+              let eleven : m ≡ 11 = (eqb-eq-true_iff m 11).0 yes_11 in
+              subst (λ m. now.gpr m ≡ number table_then.new (host_reg (passed table h n stores).1 m)) (sym eleven)
+                (sym (shown.gpr 11 omega) ∙ sym table_then.eleven_is))
+            (λ no_11.
+              let not_10 = (eqb-eq-false_iff m 10).0 no_10 in
+              let not_11 = (eqb-eq-false_iff m 11).0 no_11 in
+              sym (shown.gpr m m_in) ∙ it.same m m_in not_10 not_11 ∙ known.shown.gpr m m_in
+              ∙ known.holds.regs m m_in follows
+              ∙ sym (number_later (length table.nodes) worth table_then.new (host_reg h m) table_then.same
+                  (known.host_in.regs_in m m_in))
+              ∙ sym (ap (number table_then.new) (others m not_10 not_11))))
+
+    -- a register that the check leaves alone
+    kept_reg : (m : ℕ) → m < 16 → m ≢ 10 → m ≢ 11 → now.gpr m ≡ core.gpr m
+    kept_reg m m_in not_10 not_11 =
+        sym (shown.gpr m m_in) ∙ it.same m m_in not_10 not_11 ∙ known.shown.gpr m m_in
+
+    pub known_behind : (then : ℕ → ℕ)
+        × Known job r tree q (passed table h n stores).0 (passed table h n stores).1 g new then early units sp s now after
+    known_behind =
+        let five = known.held.good.five in
+        (table_then.new, record {
+          shown = shown;
+          held = record {
+            stays = it.stays;
+            small = it.small;
+            alike = known.held.alike;
+            good = table_then.good;
+            frame = table_then.same 1 (omega five) ∙ known.held.frame;
+            offset = table_then.same 2 (omega five) ∙ known.held.offset ∙ sym (it.words_kept 33 omega);
+            heap = table_then.same 4 (omega five) ∙ known.held.heap ∙ sym (it.words_kept 34 omega);
+            slots = table_then.slots;
+            pushed = λ i i_in. absurd (omega (nothing, i_in)) };
+          host_in = table_then.host_in;
+          guest_in = guest_in_later table (passed table h n stores).0 g table_then.grows known.guest_in;
+          holds = record {
+            regs = regs_then;
+            flags = tt;
+            divisor =
+              nonzero_later table worth table_then.new h.divisor table_then.same known.host_in.divisor_in known.holds.divisor;
+            meter = ap (λ a. (a + h.paid) % 2 ^ 32) (kept_reg 5 omega (λ e. omega e) (λ e. omega e)) ∙ known.holds.meter };
+          follows = follows_later early table g worth table_then.new s table_then.same known.guest_in known.follows;
+          stack_is = ap (λ a. a + 8 * h.pushes) (kept_reg 4 omega (λ e. omega e) (λ e. omega e)) ∙ known.stack_is;
+          block_is = kept_reg 7 omega (λ e. omega e) (λ e. omega e) ∙ known.block_is;
+          reached = known.reached;
+          meter = known.meter;
+          bound = known.bound;
+          tested = known.tested;
+          later = known.later })

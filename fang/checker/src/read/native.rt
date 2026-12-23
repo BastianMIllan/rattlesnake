@@ -1,0 +1,200 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The instructions of the checker in the types of the encoder.
+
+ghost {
+  from Rattle.checker.specs.Insts use
+    Fits, FitsPlace, arith, imm, imm_of, in_reg, jump, mem, op, place, real, reg, scale, shift_by, shift_kind, size_of,
+    width, width_of
+};
+
+use machine::{Reg, Scale, Width};
+use x64::{Coding, Imm, Op, Rel, Rm, ThreeOp, UnaryOp, WideOp};
+
+use crate::{Arith, Inst, Jump, Mem, Place, ShiftKind, Size};
+
+fn reg(r: u8) -> Reg
+    ensures { result ≡ reg r }
+{
+    Reg { n: r as u32 }
+}
+
+fn in_reg(r: u8) -> Rm
+    ensures { result ≡ in_reg r }
+{
+    Rm::Reg { reg: reg(r) }
+}
+
+fn size_of(wide: bool) -> machine::Size
+    ensures { result ≡ size_of wide }
+{
+    if wide { machine::Size::S64 } else { machine::Size::S32 }
+}
+
+fn width_of(wide: bool) -> Width
+    ensures { result ≡ width_of wide }
+{
+    if wide { Width::W64 } else { Width::W32 }
+}
+
+fn width(size: Size) -> Width
+    ensures { result ≡ width size }
+{
+    match size {
+        Size::One => Width::W8,
+        Size::Two => Width::W16,
+        Size::Four => Width::W32,
+        Size::Eight => Width::W64,
+    }
+}
+
+fn scale(s: u8) -> Scale
+    ensures { result ≡ scale s }
+{
+    match s {
+        0 => Scale::X1,
+        1 => Scale::X2,
+        2 => Scale::X4,
+        _ => Scale::X8,
+    }
+}
+
+fn mem(m: Mem) -> x64::Mem
+    ensures { result ≡ mem m }
+    ensures fits { m.disp < 2 ^ 32 }
+{
+    let (base, disp) = (reg(m.base), m.disp.cast_signed());
+    if m.index == 16 {
+        x64::Mem::Base { base, disp }
+    } else {
+        x64::Mem::Indexed { base, index: reg(m.index), scale: scale(m.scale), disp }
+    }
+}
+
+fn place(p: Place) -> Rm
+    ensures { result ≡ place p }
+    ensures fits { FitsPlace p }
+{
+    match p {
+        Place::InReg(r) => in_reg(r),
+        Place::InMem(m) => Rm::Mem { mem: mem(m) },
+    }
+}
+
+fn arith(it: Arith) -> x64::AluOp
+    ensures { result ≡ arith it }
+{
+    match it {
+        Arith::Add => x64::AluOp::Add,
+        Arith::Or => x64::AluOp::Or,
+        Arith::And => x64::AluOp::And,
+        Arith::Sub => x64::AluOp::Sub,
+        Arith::Xor => x64::AluOp::Xor,
+        Arith::Cmp => x64::AluOp::Cmp,
+    }
+}
+
+fn shift_kind(it: ShiftKind) -> x64::ShiftOp
+    ensures { result ≡ shift_kind it }
+{
+    match it {
+        ShiftKind::Shl => x64::ShiftOp::Shl,
+        ShiftKind::Shr => x64::ShiftOp::Shr,
+        ShiftKind::Sar => x64::ShiftOp::Sar,
+    }
+}
+
+fn shift_by(it: ShiftKind) -> ThreeOp
+    ensures { result ≡ shift_by it }
+{
+    match it {
+        ShiftKind::Shl => ThreeOp::Shlx,
+        ShiftKind::Shr => ThreeOp::Shrx,
+        ShiftKind::Sar => ThreeOp::Sarx,
+    }
+}
+
+/// `None` if the constant has more bytes than the operation.
+fn imm(size: Size, value: u32) -> Option<Imm>
+    ensures { (it : _) → result ≡ Option.some it → it ≡ imm size value }
+{
+    match size {
+        Size::One if value < 0x100 => Some(Imm::I8 { bits: value as u8 }),
+        Size::Two if value < 0x10000 => Some(Imm::I16 { bits: value as u16 }),
+        Size::Four => Some(Imm::I32 { bits: value }),
+        Size::Eight => Some(Imm::I64 { value: value.cast_signed() }),
+        _ => None,
+    }
+}
+
+fn imm_of(wide: bool, value: u32) -> Imm
+    ensures { result ≡ imm_of wide value }
+{
+    if wide { Imm::I64 { value: value.cast_signed() } } else { Imm::I32 { bits: value } }
+}
+
+fn jump(to: Jump) -> Rel
+    ensures { result ≡ jump to }
+{
+    match to {
+        Jump::Short(by) => Rel::Short { by: by.cast_signed() },
+        Jump::Near(by) => Rel::Near { by: by.cast_signed() },
+    }
+}
+
+fn op(it: Op) -> x64::Inst
+    ensures { result ≡ op it }
+{
+    x64::Inst::Op { coding: Coding::Plain, op: it }
+}
+
+pub fn native(i: Inst) -> Option<x64::Inst>
+    ensures { (it : _) → result ≡ Option.some it → it ≡ real i }
+    ensures fits { (it : _) → result ≡ Option.some it → Fits i }
+{
+    Some(match i {
+        Inst::Mov { wide, dst, src } => op(Op::Mov { s: size_of(wide), dst: reg(dst), src: place(src) }),
+        Inst::Const { dst, value } => op(Op::Const { dst: reg(dst), value }),
+        Inst::Store { size, dst, src } => op(Op::Store { w: width(size), dst: mem(dst), src: reg(src) }),
+        Inst::StoreImm { size, dst, value } => op(Op::StoreImm { dst: mem(dst), imm: imm(size, value)? }),
+        Inst::Movzx { size, dst, src } => op(Op::Movzx { from: size, dst: reg(dst), src: place(src) }),
+        Inst::Movsxd { dst, src } => op(Op::Movsxd { dst: reg(dst), src: place(src) }),
+        Inst::Lea { dst, src } => op(Op::Lea { s: machine::Size::S64, dst: reg(dst), src: mem(src) }),
+        Inst::Alu { op: it, wide, dst, src } => {
+            op(Op::Alu { op: arith(it), w: width_of(wide), dst: reg(dst), src: place(src) })
+        }
+        Inst::AluTo { op: it, wide, dst, src } => {
+            op(Op::AluTo { op: arith(it), w: width_of(wide), dst: place(dst), src: reg(src) })
+        }
+        Inst::AluImm { op: it, wide, dst, value } => {
+            op(Op::AluImm { op: arith(it), dst: place(dst), imm: imm_of(wide, value) })
+        }
+        Inst::Test { wide, a, b } => op(Op::Test { w: width_of(wide), a: in_reg(a), b: reg(b) }),
+        Inst::TestImm { size, a, value } => op(Op::TestImm { a: in_reg(a), imm: imm(size, value)? }),
+        Inst::Neg { wide, dst } => op(Op::Unary { op: UnaryOp::Neg, w: width_of(wide), dst: in_reg(dst) }),
+        Inst::Swap { wide, dst } => op(Op::Unary { op: UnaryOp::Swap, w: width_of(wide), dst: in_reg(dst) }),
+        Inst::Shift { op: it, wide, dst, by } => {
+            op(Op::Shift { op: shift_kind(it), s: size_of(wide), dst: in_reg(dst), count: by })
+        }
+        Inst::Imul { wide, dst, src } => op(Op::Imul { s: size_of(wide), dst: reg(dst), src: in_reg(src) }),
+        Inst::ImulImm { wide, dst, src, value } => {
+            op(Op::ImulImm { s: size_of(wide), dst: reg(dst), src: in_reg(src), imm: value.cast_signed() })
+        }
+        Inst::Div { wide, by } => op(Op::Wide { op: WideOp::Div, s: size_of(wide), src: in_reg(by) }),
+        Inst::Shx { op: it, wide, dst, src, by } => {
+            op(Op::Three { op: shift_by(it), s: size_of(wide), dst: reg(dst), src: in_reg(src), by: reg(by) })
+        }
+        Inst::Rorx { dst, src, by } => {
+            op(Op::Rorx { s: machine::Size::S64, dst: reg(dst), src: in_reg(src), count: by })
+        }
+        Inst::Push(r) => x64::Inst::Push { src: reg(r) },
+        Inst::Pop(r) => x64::Inst::Pop { dst: reg(r) },
+        Inst::Ret => x64::Inst::Ret,
+        Inst::Jcc { cc, to } => x64::Inst::Jcc { cond: cc, to: jump(to) },
+        Inst::Jmp(to) => x64::Inst::Jmp { to: jump(to) },
+        Inst::JmpReg(r) => x64::Inst::JmpTo { target: reg(r) },
+        Inst::Call(to) => x64::Inst::Call { by: to.cast_signed() },
+        Inst::CallReg(r) => x64::Inst::CallTo { target: reg(r) },
+    })
+}

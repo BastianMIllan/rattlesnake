@@ -1,0 +1,546 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two loops of `memcmp` on the x86 model. The first one passes 8 equal bytes at a time, the second one goes on byte
+-- by byte from the same place and finds the first difference.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Compares use Always, Comparing, Jumping
+from Rattle.checker.specs.Insts use jump, mem, real
+from Rattle.checker.specs.Lemmas.Accesses use address_is, loads_at, may_load
+from Rattle.checker.specs.Lemmas.ComparesLists use differ, differ_here, differ_none, differ_past
+from Rattle.checker.specs.Lemmas.ComparesNumbers use fewer, none_left, same_bytes, unequal, unlike
+from Rattle.checker.specs.Lemmas.Runs use jumps, leaps, one
+from Rattle.checker.specs.Native use at_reg
+from Rattle.checker.specs.Theorem use Goes, word
+from Rattle.checker.types use Add, Alu, AluImm, Cmp, Eight, InMem, InReg, Mem, One, Sub, Test, Xor
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use alu_flags, alu_val, holds
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is, sub_is, xor_same
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst
+use Rattle.x86_processor.specs.Lemmas.Rows as Rows
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use Permission, allowed, can_read, load_bytes, update
+from RattleLemmas.Processor use at, set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use load_bytes-lt, load_bytes_alike, update_other
+from RattleLemmas.Widths use of_ℤ, w32, w64
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, false, not, true
+from std.List use [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the instructions do
+
+-- cmp d, k in 32 bits
+pub compares_small : (d k next : ℕ) (c : Core)
+    → exec (real (AluImm Cmp false (InReg d) k)) next c
+      ≡ some (at next (set_flags c (alu_flags X.AluOp.Cmp 0 w32 (c.gpr d % 2 ^ 32) (k % 2 ^ 32))))
+unfolding exec meaning perform
+compares_small d k next c = refl
+
+-- sub d, k in 32 bits
+counts_down : (d k next : ℕ) (c : Core)
+    → exec (real (AluImm Sub false (InReg d) k)) next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Sub 0 w32 (c.gpr d % 2 ^ 32) (k % 2 ^ 32))) d
+            (alu_val X.AluOp.Sub 0 w32 (c.gpr d % 2 ^ 32) (k % 2 ^ 32))))
+unfolding exec meaning perform
+counts_down d k next c = refl
+
+tests : (d next : ℕ) (c : Core)
+    → exec (real (Test false d d)) next c
+      ≡ some (at next (set_flags c (alu_flags X.AluOp.And 0 w32 (c.gpr d % 2 ^ 32) (c.gpr d % 2 ^ 32))))
+unfolding exec meaning perform
+tests d next c = refl
+
+subtracts : (d s next : ℕ) (c : Core)
+    → exec (real (Alu Sub false d (InReg s))) next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Sub 0 w32 (c.gpr d % 2 ^ 32) (c.gpr s % 2 ^ 32))) d
+            (alu_val X.AluOp.Sub 0 w32 (c.gpr d % 2 ^ 32) (c.gpr s % 2 ^ 32))))
+unfolding exec meaning perform
+subtracts d s next c = refl
+
+clears : (d next : ℕ) (c : Core)
+    → exec (real (Alu Xor false d (InReg d))) next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Xor 0 w32 (c.gpr d % 2 ^ 32) (c.gpr d % 2 ^ 32))) d
+            (alu_val X.AluOp.Xor 0 w32 (c.gpr d % 2 ^ 32) (c.gpr d % 2 ^ 32))))
+unfolding exec meaning perform
+clears d next c = refl
+
+-- cmp d, [..]
+pub compares : (d next : ℕ) (it : Mem) (c : Core)
+    → allowed can_read c.perm 8 (address c.gpr (mem it)) ≡ true
+    → exec (real (Alu Cmp true d (InMem it))) next c
+      ≡ some (at next (set_flags c (alu_flags X.AluOp.Cmp 0 w64 (c.gpr d) (word c.mem (address c.gpr (mem it))))))
+unfolding exec meaning perform
+compares d next it c may = rw may refl
+
+-- add d, k in 64 bits
+adds : (d k next : ℕ) (c : Core)
+    → k < 2 ^ 31
+    → exec (real (AluImm Add true (InReg d) k)) next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Add 0 w64 (c.gpr d) k)) d (alu_val X.AluOp.Add 0 w64 (c.gpr d) k)))
+unfolding exec meaning perform
+adds d k next c k_in =
+    let plain_k : of_ℤ w64 (signed 32 k) % 2 ^ 64 ≡ k = grind_qf (k_in) in
+    ap (λ j. some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Add 0 w64 (c.gpr d) j)) d (alu_val X.AluOp.Add 0 w64 (c.gpr d) j))))
+      plain_k
+
+-- ## What stays
+
+-- the registers that the comparison leaves alone: all but rax, rcx, rdx, r10 and r11
+abbrev pub apart : ℕ → Bool
+apart n = eqb (get_or [ 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1 ] n 0) 0
+
+pub record Around (g bytes gpr mem : ℕ → ℕ) : Type 0 where
+  pub same : (n : ℕ) → apart n ≡ true → gpr n ≡ g n
+  pub held : (a : ℕ) → mem a ≡ bytes a
+
+sets : {g bytes gpr mem : ℕ → ℕ} (d v : ℕ)
+    → apart d ≡ false
+    → Around g bytes gpr mem
+    → Around g bytes (update gpr d v) mem
+sets {gpr} d v one_of was = record {
+  same = λ n far. update_other gpr d v n (λ e. grind (e, one_of, far)) ∙ was.same n far;
+  held = was.held }
+
+-- the n bytes at p may be read
+pub record Open (readable : ℕ → Bool) (p n : ℕ) : Type 0 where
+  pub low : (o : ℕ) → o < n → p + o < 2 ^ 47
+  pub may : (o : ℕ) → o < n → readable (p + o) ≡ true
+
+later_open : {readable : ℕ → Bool} {p : ℕ} (s r : ℕ) → s ≤ r → Open readable p r → Open readable (p + s) (r - s)
+later_open {readable} {p} s r some_left was = record {
+  low = λ o o_in. omega (was.low (s + o) (omega (o_in, some_left)));
+  may = λ o o_in.
+    let there : p + s + o ≡ p + (s + o) = omega in
+    ap (λ a. readable a) there ∙ was.may (s + o) (omega (o_in, some_left)) }
+
+-- in front of a turn: the next two places, the number of bytes that are left, and what stays
+pub record Turn (g bytes : ℕ → ℕ) (core : Core) (p q r : ℕ) : Type 0 where
+  pub first : core.gpr 0 ≡ p
+  pub second : core.gpr 11 ≡ q
+  pub left : core.gpr 1 ≡ r
+  pub around : Around g bytes core.gpr core.mem
+
+only_one : (bytes : ℕ → ℕ) (p q : ℕ) → bytes p ≡ bytes q → (o : ℕ) → o < 1 → bytes (p + o) ≡ bytes (q + o)
+only_one bytes p q same o o_in =
+    let p_is : p + o ≡ p = omega o_in in
+    let q_is : q ≡ q + o = omega o_in in
+    ap bytes p_is ∙ same ∙ ap bytes q_is
+
+-- ## One turn
+
+one_byte : (bytes : ℕ → ℕ) (h : ℕ) → load_bytes bytes 1 h ≡ bytes h
+unfolding load_bytes
+one_byte bytes h = omega
+
+-- the place that [r] names
+at_reg_is : (g : ℕ → ℕ) (r h : ℕ) → g r ≡ h → h < 2 ^ 47 → address g (mem (at_reg r)) ≡ h
+at_reg_is g r h is low = address_is g (at_reg r) omega ∙ omega (is, low)
+
+mod _ {host : Host} {image : Image} {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+    {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ}
+    (readable writable : ℕ → Bool) where
+
+  abbrev perm : ℕ → Permission
+  perm = permissions image (plain readable writable)
+
+  abbrev Thread : Cpu Real → Type 0
+  Thread cpu = Goes host image (plain readable writable) gate Ask Back Goal place cpu
+
+  pub branch : {pc next to : ℕ} {core : Core} {cpu : Cpu Real} {k : X.Cond} (way : Bool)
+      → Jumping host image pc k next to
+      → Rows.Shows host view core pc cpu
+      → holds k core.flags ≡ some way
+      → to < 2 ^ 47
+      → (way ≡ true → (now : Cpu Real) → Rows.Shows host view (record core { perm = perm }) to now → Thread now)
+      → (way ≡ false → (now : Cpu Real) → Rows.Shows host view (record core { perm = perm }) next now → Thread now)
+      → Thread cpu
+  branch {next} {core} {k} true (j, code, leads) shown is low jumped _ =
+      one readable writable code shown
+        (leaps k (jump j) next (record core { perm = perm }) true is (subst (λ x. x < 2 ^ 47) (sym leads) low))
+        λ now s. jumped refl now (subst (λ x. Rows.Shows host view (record core { perm = perm }) x now) leads s)
+  branch {next} {core} {k} false (j, code, leads) shown is low _ stayed =
+      one readable writable code shown
+        (leaps k (jump j) next (record core { perm = perm }) false is (subst (λ x. x < 2 ^ 47) (sym leads) low))
+        λ now s. stayed refl now s
+
+  -- s bytes on, behind them, and back to the head of the loop
+  stepped : {pc p1 p2 p3 p4 to : ℕ} {g bytes : ℕ → ℕ} {core : Core} {cpu : Cpu Real} (s p q r : ℕ)
+      → HasInst host image pc (real (AluImm Add true (InReg 0) s)) p1
+      → HasInst host image p1 (real (AluImm Add true (InReg 11) s)) p2
+      → HasInst host image p2 (real (AluImm Sub false (InReg 1) s)) p3
+      → Always host image p3 p4 to
+      → to < 2 ^ 47
+      → s < 2 ^ 31
+      → s ≤ r
+      → r < 2 ^ 32
+      → p + s < 2 ^ 64
+      → q + s < 2 ^ 64
+      → Rows.Shows host view core pc cpu
+      → Turn g bytes core p q r
+      → ((after : Core) (now : Cpu Real)
+          → Rows.Shows host view after to now
+          → Turn g bytes after (p + s) (q + s) (r - s)
+          → Thread now)
+      → Thread cpu
+  unfolding update
+  stepped {p1} {p2} {p3} {p4} {to} {g} {bytes} {core} s p q r add_p add_q sub_r (j, back, leads) low s_in some_left r_in
+    p_in q_in shown turn later =
+      one readable writable add_p shown (adds 0 s p1 (record core { perm = perm }) s_in) λ n1 s1.
+      one readable writable add_q s1 (adds 11 s p2 (record core_1 { perm = perm }) s_in) λ n2 s2.
+      one readable writable sub_r s2 (counts_down 1 s p3 (record core_2 { perm = perm })) λ n3 s3.
+      one readable writable back s3
+        (jumps (jump j) p4 (record core_3 { perm = perm }) (subst (λ x. x < 2 ^ 47) (sym leads) low)) λ n4 s4.
+      later (record core_3 { perm = perm }) n4
+        (subst (λ x. Rows.Shows host view (record core_3 { perm = perm }) x n4) leads s4)
+        (record {
+          first = add_is w64 (core.gpr 0) s ∙ omega (turn.first, p_in);
+          second = add_is w64 (core.gpr 11) s ∙ omega (turn.second, q_in);
+          left =
+            sub_is w32 (core.gpr 1 % 2 ^ 32) (s % 2 ^ 32) omega ∙ omega (turn.left, s_in, some_left, r_in);
+          around =
+            sets 1 (alu_val X.AluOp.Sub 0 w32 (core.gpr 1 % 2 ^ 32) (s % 2 ^ 32)) refl
+              (sets 11 (alu_val X.AluOp.Add 0 w64 (core.gpr 11) s) refl
+                (sets 0 (alu_val X.AluOp.Add 0 w64 (core.gpr 0) s) refl turn.around)) })
+    where
+      core_1 : Core
+      core_1 =
+          set_gpr (set_flags (record core { perm = perm }) (alu_flags X.AluOp.Add 0 w64 (core.gpr 0) s)) 0
+            (alu_val X.AluOp.Add 0 w64 (core.gpr 0) s)
+      core_2 : Core
+      core_2 =
+          set_gpr (set_flags (record core_1 { perm = perm }) (alu_flags X.AluOp.Add 0 w64 (core.gpr 11) s)) 11
+            (alu_val X.AluOp.Add 0 w64 (core.gpr 11) s)
+      core_3 : Core
+      core_3 =
+          set_gpr
+            (set_flags (record core_2 { perm = perm })
+              (alu_flags X.AluOp.Sub 0 w32 (core.gpr 1 % 2 ^ 32) (s % 2 ^ 32)))
+            1 (alu_val X.AluOp.Sub 0 w32 (core.gpr 1 % 2 ^ 32) (s % 2 ^ 32))
+
+  mod _ {at : ℕ → ℕ} (code : Comparing host image at) {g bytes : ℕ → ℕ} (small : (a : ℕ) → bytes a < 256) where
+
+    -- ## Byte by byte
+
+    -- r10 and rdx get the next two bytes
+    two_bytes : {core : Core} {cpu : Cpu Real} (p q r : ℕ)
+        → 0 < r
+        → Open readable p r
+        → Open readable q r
+        → Rows.Shows host view core (at 13) cpu
+        → Turn g bytes core p q r
+        → ((after : Core) (now : Cpu Real)
+            → Rows.Shows host view after (at 15) now
+            → after.gpr 10 ≡ bytes p
+            → after.gpr 2 ≡ bytes q
+            → Turn g bytes after p q r
+            → Thread now)
+        → Thread cpu
+    unfolding update
+    two_bytes {core} {cpu} p q r some_left open_p open_q shown turn later =
+        loads_at readable writable One (mem (at_reg 0)) p shown
+          (at_reg_is core.gpr 0 p turn.first (first_low p open_p)) 10
+          code.i13 (low_bytes cpu core shown.bytes turn.around) (first_may p open_p) λ n1 s1.
+        loads_at readable writable One (mem (at_reg 11)) q s1
+          (at_reg_is (core_1 (load_bytes cpu.bytes 1 p)).gpr 11 q turn.second (first_low q open_q)) 2
+          code.i14 (low_bytes n1 (core_1 (load_bytes cpu.bytes 1 p)) s1.bytes (around_1 (load_bytes cpu.bytes 1 p)))
+          (first_may q open_q) λ n2 s2.
+        later (set_gpr (record (core_1 (load_bytes cpu.bytes 1 p)) { perm = perm }) 2 (load_bytes n1.bytes 1 q)) n2 s2
+          (one_byte cpu.bytes p ∙ shown.bytes p ∙ turn.around.held p)
+          (one_byte n1.bytes q ∙ s1.bytes q ∙ turn.around.held q)
+          (record {
+            first = turn.first;
+            second = turn.second;
+            left = turn.left;
+            around = sets 2 (load_bytes n1.bytes 1 q) refl (around_1 (load_bytes cpu.bytes 1 p)) })
+      where
+        core_1 : ℕ → Core
+        core_1 x = set_gpr (record core { perm = perm }) 10 x
+        around_1 : (x : ℕ) → Around g bytes (core_1 x).gpr (core_1 x).mem
+        around_1 x = sets 10 x refl turn.around
+        first_low : (a : ℕ) → Open readable a r → a < 2 ^ 47
+        first_low a it = omega (it.low 0 some_left)
+        first_may : (a : ℕ) → Open readable a r → (o : ℕ) → o < 1 → readable (a + o) ≡ true
+        first_may a it o o_in = it.may o (omega (o_in, some_left))
+        low_bytes : (now : Cpu Real) (c : Core)
+            → ((a : ℕ) → now.bytes a ≡ c.mem a)
+            → Around g bytes c.gpr c.mem
+            → (a : ℕ)
+            → now.bytes a < 256
+        low_bytes now c same it a = subst (λ b. b < 256) (sym (same a ∙ it.held a)) (small a)
+
+    -- their difference, and out of the loop if there is one
+    one_compared : {core : Core} {cpu : Cpu Real} (p q r : ℕ)
+        → Rows.Shows host view core (at 15) cpu
+        → core.gpr 10 ≡ bytes p
+        → core.gpr 2 ≡ bytes q
+        → Turn g bytes core p q r
+        → (bytes p ≢ bytes q
+            → (after : Core) (now : Cpu Real)
+            → Rows.Shows host view after (at 22) now
+            → after.gpr 10 ≡ (bytes p + 2 ^ 32 - bytes q) % 2 ^ 32
+            → Around g bytes after.gpr after.mem
+            → Thread now)
+        → (bytes p ≡ bytes q
+            → (after : Core) (now : Cpu Real)
+            → Rows.Shows host view after (at 17) now
+            → Turn g bytes after p q r
+            → Thread now)
+        → Thread cpu
+    unfolding update
+    one_compared {core} p q r shown x_is y_is turn other same =
+        one readable writable code.i15 shown (subtracts 10 2 (at 16) (record core { perm = perm })) λ n1 s1.
+        branch (not (eqb x y)) code.i16 s1 (unlike x y omega omega) code.i21.ends.1
+          (λ is n2 s2.
+            other (λ e. grind_qf (is, x_is, y_is, e)) (record core_1 { perm = perm }) n2 s2
+              (sub_is w32 x y omega ∙ omega (x_is, y_is, small p, small q)) around_1)
+          λ is n2 s2.
+            same (alike is) (record core_1 { perm = perm }) n2 s2
+              (record { first = turn.first; second = turn.second; left = turn.left; around = around_1 })
+      where
+        x : ℕ
+        x = core.gpr 10 % 2 ^ 32
+        y : ℕ
+        y = core.gpr 2 % 2 ^ 32
+        core_1 : Core
+        core_1 =
+            set_gpr (set_flags (record core { perm = perm }) (alu_flags X.AluOp.Sub 0 w32 x y)) 10
+              (alu_val X.AluOp.Sub 0 w32 x y)
+        around_1 : Around g bytes core_1.gpr core_1.mem
+        around_1 = sets 10 (alu_val X.AluOp.Sub 0 w32 x y) refl turn.around
+        alike : not (eqb x y) ≡ false → bytes p ≡ bytes q
+        alike is =
+            let words : x ≡ y = grind_qf (is) in
+            omega (words, x_is, y_is, small p, small q)
+
+    -- one turn of the loop: the end, a difference, or two equal bytes
+    single_turn : {core : Core} {cpu : Cpu Real} (p q r : ℕ)
+        → r < 2 ^ 32
+        → Open readable p r
+        → Open readable q r
+        → Rows.Shows host view core (at 11) cpu
+        → Turn g bytes core p q r
+        → ((after : Core) (now : Cpu Real)
+            → Rows.Shows host view after (at 22) now
+            → after.gpr 10 ≡ differ bytes p q r
+            → Around g bytes after.gpr after.mem
+            → Thread now)
+        → (0 < r
+            → bytes p ≡ bytes q
+            → (after : Core) (now : Cpu Real)
+            → Rows.Shows host view after (at 11) now
+            → Turn g bytes after (p + 1) (q + 1) (r - 1)
+            → Thread now)
+        → Thread cpu
+    unfolding update
+    single_turn {core} p q r r_in open_p open_q shown turn found again =
+        one readable writable code.i11 shown (tests 1 (at 12) (record core { perm = perm })) λ n1 s1.
+        branch (eqb left 0) code.i12 s1 (none_left left omega) code.i20.1.ends.1
+          (λ is n2 s2.
+            let none : r ≡ 0 = none_is is in
+            one readable writable code.i21 s2 (clears 10 (at 22) (record core_1 { perm = perm })) λ n3 s3.
+            found
+              (set_gpr (set_flags (record core_1 { perm = perm }) (alu_flags X.AluOp.Xor 0 w32 old old)) 10
+                (alu_val X.AluOp.Xor 0 w32 old old))
+              n3 s3
+              (xor_same w32 old ∙ sym (differ_none bytes p q) ∙ ap (λ n. differ bytes p q n) (sym none))
+              (sets 10 (alu_val X.AluOp.Xor 0 w32 old old) refl turn.around))
+          λ is n2 s2.
+            let some_left : 0 < r = some_is is in
+            two_bytes p q r some_left open_p open_q s2 turn_1 λ c3 n3 s3 x_is y_is turn_3.
+            one_compared p q r s3 x_is y_is turn_3
+              (λ other c4 n4 s4 value around. found c4 n4 s4 (value ∙ first_differs some_left other) around)
+              λ same c4 n4 s4 turn_4.
+                stepped 1 p q r code.i17 code.i18 code.i19 code.i20 code.i10.1.ends.1 omega (omega some_left) r_in
+                  (omega (open_p.low 0 some_left)) (omega (open_q.low 0 some_left)) s4 turn_4 (again some_left same)
+      where
+        left : ℕ
+        left = core.gpr 1 % 2 ^ 32
+        old : ℕ
+        old = core.gpr 10 % 2 ^ 32
+        core_1 : Core
+        core_1 = set_flags (record core { perm = perm }) (alu_flags X.AluOp.And 0 w32 left left)
+        turn_1 : Turn g bytes (record core_1 { perm = perm }) p q r
+        turn_1 = record { first = turn.first; second = turn.second; left = turn.left; around = turn.around }
+        none_is : eqb left 0 ≡ true → r ≡ 0
+        none_is is =
+            let zero_is : left ≡ 0 = grind_qf (is) in
+            omega (zero_is, turn.left, r_in)
+        some_is : eqb left 0 ≡ false → 0 < r
+        some_is is =
+            let other : left ≢ 0 = λ e. grind_qf (is, e) in
+            omega (other, turn.left, r_in)
+        first_differs : 0 < r → bytes p ≢ bytes q → (bytes p + 2 ^ 32 - bytes q) % 2 ^ 32 ≡ differ bytes p q r
+        first_differs some_left other =
+            let r_is : suc (r - 1) ≡ r = omega some_left in
+            sym (differ_here bytes p q (r - 1) other) ∙ ap (λ n. differ bytes p q n) r_is
+
+    -- `found` is the place behind both loops: r10 has the result there
+    singles : (most : ℕ) {core : Core} {cpu : Cpu Real} (p q r : ℕ)
+        → r ≤ most
+        → r < 2 ^ 32
+        → Open readable p r
+        → Open readable q r
+        → Rows.Shows host view core (at 11) cpu
+        → Turn g bytes core p q r
+        → ((after : Core) (now : Cpu Real)
+            → Rows.Shows host view after (at 22) now
+            → after.gpr 10 ≡ differ bytes p q r
+            → Around g bytes after.gpr after.mem
+            → Thread now)
+        → Thread cpu
+    singles zero p q r few r_in open_p open_q shown turn found =
+        single_turn p q r r_in open_p open_q shown turn found λ some_left _ _ _ _ _. absurd (omega (few, some_left))
+    singles (suc most) p q r few r_in open_p open_q shown turn found =
+        single_turn p q r r_in open_p open_q shown turn found λ some_left same c1 n1 s1 turn_1.
+          singles most (p + 1) (q + 1) (r - 1) (omega few) (omega r_in) (later_open 1 r (omega some_left) open_p)
+            (later_open 1 r (omega some_left) open_q) s1 turn_1 λ c2 n2 s2 value around.
+          found c2 n2 s2 (value ∙ sym (differ_past bytes 1 p q r (omega some_left) (only_one bytes p q same))) around
+
+    -- ## 8 bytes at a time
+
+    eight_compared : {core : Core} {cpu : Cpu Real} (p q r : ℕ)
+        → 8 ≤ r
+        → Open readable p r
+        → Open readable q r
+        → Rows.Shows host view core (at 4) cpu
+        → Turn g bytes core p q r
+        → ((after : Core) (now : Cpu Real)
+            → Rows.Shows host view after (at 11) now
+            → Turn g bytes after p q r
+            → Thread now)
+        → (((o : ℕ) → o < 8 → bytes (p + o) ≡ bytes (q + o))
+            → (after : Core) (now : Cpu Real)
+            → Rows.Shows host view after (at 7) now
+            → Turn g bytes after p q r
+            → Thread now)
+        → Thread cpu
+    unfolding update
+    eight_compared {core} {cpu} p q r some_left open_p open_q shown turn other same =
+        loads_at readable writable Eight (mem (at_reg 0)) p shown
+          (at_reg_is core.gpr 0 p turn.first (first_low p open_p)) 10
+          code.i4 (λ a. subst (λ b. b < 256) (sym (shown.bytes a ∙ turn.around.held a)) (small a)) (first_may p open_p)
+          λ n1 s1.
+        one readable writable code.i5 s1 (compares 10 (at 6) (at_reg 11) (record core_1 { perm = perm }) may_q) λ n2 s2.
+        branch (not (eqb x y)) code.i6 s2 (unequal x y x_in y_in) code.i10.1.ends.1
+          (λ _ n3 s3. other (record core_2 { perm = perm }) n3 s3 turn_2)
+          λ is n3 s3. same (alike is) (record core_2 { perm = perm }) n3 s3 turn_2
+      where
+        first_low : (a : ℕ) → Open readable a r → a < 2 ^ 47
+        first_low a it = omega (it.low 0 (omega some_left))
+        first_may : (a : ℕ) → Open readable a r → (o : ℕ) → o < 8 → readable (a + o) ≡ true
+        first_may a it o o_in = it.may o (omega (o_in, some_left))
+        q_is : address core.gpr (mem (at_reg 11)) ≡ q
+        q_is = at_reg_is core.gpr 11 q turn.second (first_low q open_q)
+        may_q : allowed can_read perm 8 (address core.gpr (mem (at_reg 11))) ≡ true
+        may_q = ap (λ a. allowed can_read perm 8 a) q_is ∙ may_load image readable writable 8 q (first_may q open_q)
+        x : ℕ
+        x = load_bytes cpu.bytes 8 p
+        y : ℕ
+        y = word core.mem (address core.gpr (mem (at_reg 11)))
+        x_is : x ≡ load_bytes bytes 8 p
+        x_is = load_bytes_alike cpu.bytes bytes 8 p p λ o _. shown.bytes (p + o) ∙ turn.around.held (p + o)
+        y_is : y ≡ load_bytes bytes 8 q
+        y_is =
+            ap (λ a. word core.mem a) q_is ∙ load_bytes_alike core.mem bytes 8 q q λ o _. turn.around.held (q + o)
+        x_in : x < 2 ^ 64
+        x_in = subst (λ v. v < 2 ^ 64) (sym x_is) (load_bytes-lt bytes small 8 p)
+        y_in : y < 2 ^ 64
+        y_in = subst (λ v. v < 2 ^ 64) (sym y_is) (load_bytes-lt bytes small 8 q)
+        alike : not (eqb x y) ≡ false → (o : ℕ) → o < 8 → bytes (p + o) ≡ bytes (q + o)
+        alike is =
+            let words : x ≡ y = grind_qf (is) in
+            same_bytes 8 bytes p q small (sym x_is ∙ words ∙ y_is)
+        core_1 : Core
+        core_1 = set_gpr (record core { perm = perm }) 10 x
+        core_2 : Core
+        core_2 = set_flags (record core_1 { perm = perm }) (alu_flags X.AluOp.Cmp 0 w64 x y)
+        turn_2 : Turn g bytes (record core_2 { perm = perm }) p q r
+        turn_2 = record {
+          first = turn.first;
+          second = turn.second;
+          left = turn.left;
+          around = sets 10 x refl turn.around }
+
+    -- one turn of the loop: on to the single bytes, or 8 equal bytes
+    eight_turn : {core : Core} {cpu : Cpu Real} (p q r : ℕ)
+        → r < 2 ^ 32
+        → Open readable p r
+        → Open readable q r
+        → Rows.Shows host view core (at 2) cpu
+        → Turn g bytes core p q r
+        → ((after : Core) (now : Cpu Real)
+            → Rows.Shows host view after (at 11) now
+            → Turn g bytes after p q r
+            → Thread now)
+        → (8 ≤ r
+            → ((o : ℕ) → o < 8 → bytes (p + o) ≡ bytes (q + o))
+            → (after : Core) (now : Cpu Real)
+            → Rows.Shows host view after (at 2) now
+            → Turn g bytes after (p + 8) (q + 8) (r - 8)
+            → Thread now)
+        → Thread cpu
+    eight_turn {core} p q r r_in open_p open_q shown turn single again =
+        one readable writable code.i2 shown (compares_small 1 8 (at 3) (record core { perm = perm })) λ n1 s1.
+        branch (ltb left 8) code.i3 s1 (fewer left 8 omega omega) code.i10.1.ends.1
+          (λ _ n2 s2. single (record core_1 { perm = perm }) n2 s2 turn_1)
+          λ is n2 s2.
+            let some_left : 8 ≤ r = some_is is in
+            eight_compared p q r some_left open_p open_q s2 turn_1 single λ same c3 n3 s3 turn_3.
+            stepped 8 p q r code.i7 code.i8 code.i9 code.i10 code.i1.ends.1 omega some_left r_in
+              (omega (open_p.low 0 (omega some_left))) (omega (open_q.low 0 (omega some_left))) s3 turn_3
+              (again some_left same)
+      where
+        left : ℕ
+        left = core.gpr 1 % 2 ^ 32
+        core_1 : Core
+        core_1 = set_flags (record core { perm = perm }) (alu_flags X.AluOp.Cmp 0 w32 left (8 % 2 ^ 32))
+        turn_1 : Turn g bytes (record core_1 { perm = perm }) p q r
+        turn_1 = record { first = turn.first; second = turn.second; left = turn.left; around = turn.around }
+        some_is : ltb left 8 ≡ false → 8 ≤ r
+        some_is is =
+            let more : 8 ≤ left = grind_qf (is) in
+            omega (more, turn.left, r_in)
+
+    -- both loops
+    pub finds_difference : (most : ℕ) {core : Core} {cpu : Cpu Real} (p q r : ℕ)
+        → r ≤ most
+        → r < 2 ^ 32
+        → Open readable p r
+        → Open readable q r
+        → Rows.Shows host view core (at 2) cpu
+        → Turn g bytes core p q r
+        → ((after : Core) (now : Cpu Real)
+            → Rows.Shows host view after (at 22) now
+            → after.gpr 10 ≡ differ bytes p q r
+            → Around g bytes after.gpr after.mem
+            → Thread now)
+        → Thread cpu
+    finds_difference zero p q r few r_in open_p open_q shown turn found =
+        eight_turn p q r r_in open_p open_q shown turn
+          (λ c1 n1 s1 turn_1. singles r p q r omega r_in open_p open_q s1 turn_1 found)
+          λ some_left _ _ _ _ _. absurd (omega (few, some_left))
+    finds_difference (suc most) p q r few r_in open_p open_q shown turn found =
+        eight_turn p q r r_in open_p open_q shown turn
+          (λ c1 n1 s1 turn_1. singles r p q r omega r_in open_p open_q s1 turn_1 found)
+          λ some_left same c1 n1 s1 turn_1.
+            finds_difference most (p + 8) (q + 8) (r - 8) (omega (few, some_left)) (omega r_in)
+              (later_open 8 r some_left open_p) (later_open 8 r some_left open_q) s1 turn_1 λ c2 n2 s2 value around.
+            found c2 n2 s2 (value ∙ sym (differ_past bytes 8 p q r some_left same)) around

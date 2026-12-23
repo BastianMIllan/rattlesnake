@@ -1,0 +1,537 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Instructions of the machine code that touch memory. Outside of a region check these are: a load or a store of the
+//! program, a word of the state block, and a value that is kept on the host stack for a while.
+//!
+//! The small functions return what their twins in `specs/Memory.antt` return.
+
+ghost { from Rattle.checker.specs.Walk use text_in };
+ghost { from Prim.Native.Nat use ℕ };
+ghost { from native.List use get_or };
+ghost { from std.Option use some };
+ghost { use Rattle.checker.specs.Guest as guest };
+ghost { use Rattle.checker.specs.Host as host };
+ghost { from Rattle.checker.specs.Known use Leads };
+ghost { from Rattle.checker.specs.Lemmas.Accesses use const_of, count_of };
+ghost { use Rattle.checker.specs.Memory as twin };
+ghost { from Rattle.checker.specs.Prepared use Prepared };
+ghost { from Rattle.checker.specs.Reading use Reads };
+ghost { use Rattle.checker.specs.Sides as sides };
+ghost { use Rattle.checker.specs.Terms as terms };
+ghost { from Rattle.checker.specs.Walk use Tree };
+ghost { use Rattle.vm.specs.Spec as sbpf };
+
+use crate::control::run;
+use crate::terms::constant;
+use crate::walk::{run_guest, Job, Walk};
+use crate::{Arith, Flags, GuestSide, HostSide, Inst, Mem, Op, Place, Size, Table, Value};
+use vm::{decode, fetch, sext16, sext32, width, Insn, Kind};
+
+/// An instruction that reads memory: `size` bytes at `from`. Register `to` gets the number, or the result of an
+/// operation with it.
+#[derive(Clone, Copy)]
+pub struct Load {
+    pub size: Size,
+    pub from: Mem,
+    pub to: u8,
+    pub op: Option<Arith>,
+    pub wide: bool,
+}
+
+// ---- Small functions
+
+/// A register that is known by a value.
+#[inline]
+fn is_known(r: u8) -> bool
+    ensures { result ≡ host.is_known r }
+{
+    r < 16 && (r != 4 && (r != 5 && r != 7))
+}
+
+/// A constant of 32 bits with its sign.
+#[inline]
+fn signed(v: u32) -> u64
+    ensures { result ≡ sbpf.sext 32 v }
+{
+    if v < 1 << 31 { v as u64 } else { v as u64 + (u64::MAX << 32) }
+}
+
+/// The bytes of an access.
+#[inline]
+fn count(size: Size) -> u64
+    ensures { result ≡ count_of size }
+{
+    match size {
+        Size::One => 1,
+        Size::Two => 2,
+        Size::Four => 4,
+        Size::Eight => 8,
+    }
+}
+
+/// The number that a store of a constant writes.
+#[inline]
+fn stored_constant(size: Size, v: u32) -> u64
+    ensures { result ≡ const_of size v }
+{
+    match size {
+        Size::Eight => signed(v),
+        _ => v as u64,
+    }
+}
+
+/// Where i reads, and what becomes of the number.
+fn load_of(i: Inst) -> Option<Load>
+    ensures { result ≡ twin.load_of i }
+{
+    match i {
+        Inst::Mov { wide, dst, src: Place::InMem(m) } => {
+            let size = if wide { Size::Eight } else { Size::Four };
+            Some(Load { size, from: m, to: dst, op: None, wide })
+        }
+        Inst::Movzx { size: x64::Narrow::N8, dst, src: Place::InMem(m) } => {
+            Some(Load { size: Size::One, from: m, to: dst, op: None, wide: false })
+        }
+        Inst::Movzx { size: x64::Narrow::N16, dst, src: Place::InMem(m) } => {
+            Some(Load { size: Size::Two, from: m, to: dst, op: None, wide: false })
+        }
+        Inst::Alu { op: Arith::Cmp, .. } => None,
+        Inst::Alu { op, wide, dst, src: Place::InMem(m) } => {
+            let size = if wide { Size::Eight } else { Size::Four };
+            Some(Load { size, from: m, to: dst, op: Some(op), wide })
+        }
+        _ => None,
+    }
+}
+
+/// Register d gets v, and the flags stay.
+#[inline]
+fn set(h: &mut HostSide, d: u8, v: Value)
+    ensures { h.new ≡ sides.set_host h.old d v }
+{
+    if d < 16 {
+        h.regs[d as usize] = v;
+    }
+}
+
+/// Register r of the program gets v, and the program goes on with the next instruction.
+#[inline]
+fn next_with(g: &mut GuestSide, r: u64, v: Value)
+    requires { g.old.ran < 2 ^ 32 × g.old.pc < 2 ^ 62 }
+    ensures { g.new ≡ twin.went (sides.set_guest g.old r v) }
+{
+    if r < 11 {
+        g.regs[r as usize] = v;
+    }
+    g.pc += 1;
+    g.ran += 1;
+}
+
+/// Register d gets the number that b stands for, or the result of the operation with it.
+fn takes(op: Option<Arith>, wide: bool, d: u8, b: Value, t: &mut Table, h: &mut HostSide)
+    ensures { (t.new, h.new) ≡ twin.takes op wide d b t.old h.old }
+{
+    let a = h.reg(d);
+    let Some(op) = op else {
+        set(h, d, b);
+        return;
+    };
+    let v = match op {
+        Arith::Add => t.add(wide, a, b),
+        Arith::Or => t.disj(wide, a, b),
+        Arith::And => t.conj(wide, a, b),
+        Arith::Sub => t.sub(wide, a, b),
+        Arith::Xor => t.xor(wide, a, b),
+        Arith::Cmp => {
+            h.flags = Flags::Compared(wide, a, b);
+            return;
+        }
+    };
+    set(h, d, v);
+    h.flags = Flags::Lost;
+}
+
+// ---- Where an operand points
+
+/// Node `by` is a distance, and the n bytes at a lie in its span.
+fn covers(t: &Table, fresh: usize, by: usize, a: Value, n: u64, stores: bool) -> bool
+    ensures { result ≡ twin.covers t.now fresh by a n stores }
+{
+    let f = t.node(by);
+    let into = a.less(f.a.plus).plus;
+    fresh <= by
+        && (f.op.is(Op::Delta)
+            && (a.node == f.a.node
+                && (into as u128 + n as u128 <= f.b.plus as u128 && (!stores || f.b.node == 1))))
+}
+
+#[inline]
+fn guarded(t: &Table, h: &HostSide, by: usize, a: Value, n: u64, stores: bool) -> Option<Value>
+    ensures { result ≡ twin.guarded t.now h.now by a n stores }
+{
+    if covers(t, h.fresh, by, a, n, stores) { Some(a) } else { None }
+}
+
+/// The frame of the program: 4096 bytes below r10. c is a number with a sign.
+#[inline]
+fn in_frame(c: u64, n: u64) -> Option<Value>
+    ensures { result ≡ twin.in_frame c n }
+{
+    if c >= u64::MAX - 4095 && c as u128 + n as u128 <= 1 << 64 { Some(Value { node: 1, plus: c }) } else { None }
+}
+
+/// The first 32 KB of the heap.
+#[inline]
+fn in_heap(c: u64, n: u64) -> Option<Value>
+    ensures { result ≡ twin.in_heap c n }
+{
+    if c as u128 + n as u128 <= 32768 { Some(constant((3 << 32) + c)) } else { None }
+}
+
+/// An operand without an index, which b stands for.
+fn direct(t: &Table, h: &HostSide, b: Value, n: u64, stores: bool) -> Option<Value>
+    ensures { result ≡ twin.direct t.now h.now b n stores }
+{
+    if b.node == 3 {
+        return in_frame(b.plus, n);
+    }
+    if b.node == 4 {
+        return in_heap(b.plus, n);
+    }
+    let x = t.node(b.node);
+    if x.op.is(Op::At) { guarded(t, h, x.a.node, x.b.plus(b.plus).plus(x.a.plus), n, stores) } else { None }
+}
+
+/// The address of the program that the operand stands for, if its n bytes are known to lie in one region.
+fn aim(t: &Table, h: &HostSide, m: Mem, n: u64, stores: bool) -> Option<Value>
+    ensures { result ≡ twin.aim t.now h.now m n stores }
+{
+    if !is_known(m.base) {
+        return None;
+    }
+    let base = h.reg(m.base);
+    let b = base.plus(signed(m.disp));
+    if m.index == 16 {
+        return direct(t, h, b, n, stores);
+    }
+    if is_known(m.index) && m.scale == 0 {
+        guarded(t, h, base.node, h.reg(m.index).plus(b.plus), n, stores)
+    } else {
+        None
+    }
+}
+
+// ---- The next access of the program
+
+/// Whether the next instruction is inside the program and can be counted.
+#[inline]
+fn is_here(prog: &[u8], g: &GuestSide) -> bool
+    ensures { result ≡ guest.is_here prog.now g.now }
+{
+    8 * (g.pc as u128) < prog.len() as u128 && g.ran < 1 << 32
+}
+
+#[inline]
+fn is_load(kind: Kind) -> bool
+    ensures { result ≡ twin.is_load kind }
+{
+    match kind {
+        Kind::Load => true,
+        _ => false,
+    }
+}
+
+/// What a store writes.
+#[inline]
+fn stored(kind: Kind, i: Insn, g: &GuestSide) -> Option<Value>
+    requires { i.imm < 2 ^ 32 }
+    ensures { result ≡ twin.stored kind i g.now }
+{
+    match kind {
+        Kind::StoreReg => Some(g.reg(i.src)),
+        Kind::StoreImm => Some(constant(sext32(i.imm))),
+        _ => None,
+    }
+}
+
+/// The next instruction loads n bytes at a.
+fn loads_next(v3: bool, prog: &[u8], g: &GuestSide, a: Value, n: u64) -> bool
+    ensures { result ≡ twin.loads_next v3 prog.now g.now a n }
+{
+    if !is_here(prog, g) {
+        return false;
+    }
+    let i = fetch(prog, g.pc as u64);
+    (i.dst <= 9 && i.src <= 10)
+        && (is_load(decode(v3, i.opc)) && (width(i.opc) == n && g.reg(i.src).plus(sext16(i.off)).same(a)))
+}
+
+/// A value whose low bytes are those of v.
+#[inline]
+fn cut(size: Size, v: Value) -> Value
+    ensures { result ≡ twin.cut size v }
+{
+    if !v.is_const() {
+        return v;
+    }
+    match size {
+        Size::One => constant(v.plus % (1 << 8)),
+        Size::Two => constant(v.plus % (1 << 16)),
+        Size::Four => constant(v.plus % (1 << 32)),
+        Size::Eight => v,
+    }
+}
+
+/// The next instruction writes the low bytes of v at a.
+fn stores_next(v3: bool, prog: &[u8], g: &GuestSide, a: Value, size: Size, v: Value) -> bool
+    ensures { result ≡ twin.stores_next v3 prog.now g.now a size v }
+{
+    if !is_here(prog, g) {
+        return false;
+    }
+    let i = fetch(prog, g.pc as u64);
+    let same = match stored(decode(v3, i.opc), i, g) {
+        Some(w) => cut(size, v).same(cut(size, w)),
+        None => false,
+    };
+    (i.dst <= 10 && i.src <= 10)
+        && (width(i.opc) == count(size) && (g.reg(i.dst).plus(sext16(i.off)).same(a) && same))
+}
+
+// ---- One step of both sides
+
+/// How many bytes `[rdi + disp]` lies above the lowest word of the state block.
+#[inline]
+fn place_of(disp: u32) -> u64
+    ensures { result ≡ twin.place_of disp }
+{
+    (disp as u64 + 384) % (1 << 32)
+}
+
+/// The slot that is word i, or 15.
+#[inline]
+fn slot_of(i: u64) -> usize
+    ensures { result ≡ twin.slot_of i }
+{
+    if i >= 40 && i < 48 {
+        (i - 40) as usize
+    } else if i >= 56 && i < 63 {
+        (i - 48) as usize
+    } else {
+        15
+    }
+}
+
+#[inline]
+fn slot(h: &HostSide, j: usize) -> usize
+    ensures { result ≡ get_or h.now.slots j 0 }
+{
+    if j < 15 { h.slots[j] } else { 0 }
+}
+
+/// Value number j of those that were pushed.
+#[inline]
+fn value_pushed(h: &HostSide, j: usize) -> Value
+    ensures { result ≡ get_or h.now.pushed j (terms.k 0) }
+{
+    if j < 4 { h.pushed[j] } else { constant(0) }
+}
+
+/// The node that word i of the state block is worth, or 0.
+fn node_of(h: &HostSide, i: u64) -> usize
+    ensures { result ≡ twin.node_of h.now i }
+{
+    if i == 33 {
+        return 2;
+    }
+    if i == 34 {
+        return 4;
+    }
+    slot(h, slot_of(i))
+}
+
+#[inline]
+fn is_word(m: Mem) -> bool
+    ensures { result ≡ twin.is_word m }
+{
+    m.base == 7 && (m.index == 16 && place_of(m.disp) % 8 == 0)
+}
+
+/// A load of the program, by the machine code and by the program. Both get one new node for the number.
+fn load(job: &Job, l: Load, w: &mut Walk) -> bool
+    ensures { result ≡ true → twin.load job.now l w.old ≡ some w.new }
+{
+    let n = count(l.size);
+    let Some(a) = aim(&w.table, &w.h, l.from, n, false) else { return false };
+    let prog: &[u8] = &job.program.bytes;
+    if !(is_known(l.to) && loads_next(job.program.v3, prog, &w.g, a, n)) {
+        return false;
+    }
+    let to = fetch(prog, w.g.pc as u64).dst;
+    let v = w.table.var(n);
+    takes(l.op, l.wide, l.to, v, &mut w.table, &mut w.h);
+    next_with(&mut w.g, to, v);
+    true
+}
+
+/// Whether a store of n bytes at a stays below `heap_end`, if its address is a constant in the first 32 KB of the heap.
+/// The engine clears the heap up to there before the next program gets it. The contracts do not need this test.
+fn in_time(heap_end: u32, a: Value, n: u64) -> bool {
+    let start: u64 = 3 << 32;
+    !a.is_const() || a.plus < start || a.plus >= start + 32768 || a.plus as u128 + n as u128 <= (start + heap_end as u64) as u128
+}
+
+/// A store of the program. The machine code writes the low bytes of v.
+fn store(job: &Job, size: Size, to: Mem, v: Value, w: &mut Walk) -> bool
+    ensures { result ≡ true → twin.store job.now size to v w.old ≡ some w.new }
+{
+    let Some(a) = aim(&w.table, &w.h, to, count(size), true) else { return false };
+    let prog: &[u8] = &job.program.bytes;
+    if !(w.h.pushes <= 4 && stores_next(job.program.v3, prog, &w.g, a, size, v)) {
+        return false;
+    }
+    if !in_time(job.heap_end, a, count(size)) {
+        return false;
+    }
+    w.g.pc += 1;
+    w.g.ran += 1;
+    true
+}
+
+/// A word of the state block whose number is known.
+fn load_word(l: Load, w: &mut Walk) -> bool
+    ensures { result ≡ true → twin.load_word l w.old ≡ some w.new }
+{
+    let n = node_of(&w.h, place_of(l.from.disp) / 8);
+    if !(is_known(l.to) && (is_word(l.from) && (count(l.size) == 8 && n != 0))) {
+        return false;
+    }
+    takes(l.op, l.wide, l.to, Value { node: n, plus: 0 }, &mut w.table, &mut w.h);
+    true
+}
+
+/// The value of register r is kept in a slot.
+fn store_word(to: Mem, r: u8, w: &mut Walk) -> bool
+    ensures { result ≡ true → twin.store_word to r w.old ≡ some w.new }
+{
+    let v = w.h.reg(r);
+    let j = slot_of(place_of(to.disp) / 8);
+    if !(is_known(r) && (is_word(to) && (j < 15 && (w.h.pushes <= 4 && v.plus == 0)))) {
+        return false;
+    }
+    w.h.slots[j] = v.node;
+    true
+}
+
+fn pushed(r: u8, w: &mut Walk) -> bool
+    ensures { result ≡ true → twin.pushed r w.old ≡ some w.new }
+{
+    let v = w.h.reg(r);
+    let n = w.h.pushes;
+    if !(is_known(r) && n < 4) {
+        return false;
+    }
+    w.h.pushed[n] = v;
+    w.h.pushes = n + 1;
+    true
+}
+
+fn popped(r: u8, w: &mut Walk) -> bool
+    ensures { result ≡ true → twin.popped r w.old ≡ some w.new }
+{
+    let n = w.h.pushes;
+    if !(is_known(r) && (0 < n && n <= 4)) {
+        return false;
+    }
+    let v = value_pushed(&w.h, n - 1);
+    w.h.pushes = n - 1;
+    set(&mut w.h, r, v);
+    true
+}
+
+// ---- One instruction of the machine code
+
+/// The program runs up to its next access. A load of n bytes at a stays, even if the number is known: the machine code
+/// makes it too.
+fn approach(job: &Job, a: Value, n: u64, w: &mut Walk)
+    requires { Prepared job.now }
+    ensures { (tree : Tree) (p : ℕ) → Leads job.now tree p w.old p w.new }
+{
+    let mut left: usize = job.program.bytes.len() / 8;
+    while left > 0 {
+        let same = a.is_const() && loads_next(job.program.v3, &job.program.bytes, &w.g, a, n);
+        if same || !run_guest(job, w) {
+            return;
+        }
+        left -= 1;
+    }
+}
+
+/// i is the load l of the program.
+fn load_access(job: &Job, p: usize, i: Inst, l: Load, q: usize, w: &mut Walk) -> bool
+    requires ready { Prepared job.now }
+    requires reads { Reads (text_in job.now).code p i q }
+    requires loads { twin.load_of i ≡ some l }
+    ensures { result ≡ true → (tree : Tree) → Leads job.now tree p w.old q w.new }
+{
+    let n = count(l.size);
+    let Some(a) = aim(&w.table, &w.h, l.from, n, false) else { return false };
+    approach(job, a, n, w);
+    load(job, l, w)
+}
+
+/// i loads or stores in the memory of the program. The program runs to its next access, and that must be the same one:
+/// address, size, direction and value.
+pub fn access(job: &Job, p: usize, i: Inst, q: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    requires { Reads (text_in job.now).code p i q }
+    ensures { result ≡ true → (tree : Tree) → Leads job.now tree p w.old q w.new }
+{
+    if let Some(l) = load_of(i) {
+        return load_access(job, p, i, l, q, w);
+    }
+    match i {
+        Inst::Store { size, dst, src } => {
+            if !is_known(src) {
+                return false;
+            }
+            run(job, usize::MAX, w);
+            let v = w.h.reg(src);
+            store(job, size, dst, v, w)
+        }
+        Inst::StoreImm { size, dst, value } => {
+            run(job, usize::MAX, w);
+            store(job, size, dst, constant(stored_constant(size, value)), w)
+        }
+        _ => false,
+    }
+}
+
+/// i reads a word of the state block that the checker knows, or keeps a value in a slot.
+pub fn word(job: &Job, p: usize, i: Inst, q: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    requires { Reads (text_in job.now).code p i q }
+    ensures { result ≡ true → (tree : Tree) → Leads job.now tree p w.old q w.new }
+{
+    if let Some(l) = load_of(i) {
+        return load_word(l, w);
+    }
+    match i {
+        Inst::Store { size: Size::Eight, dst, src } => store_word(dst, src, w),
+        _ => false,
+    }
+}
+
+/// i is a `push` or a `pop` above the frames.
+pub fn stack(job: &Job, p: usize, i: Inst, q: usize, w: &mut Walk) -> bool
+    requires { Prepared job.now }
+    requires { Reads (text_in job.now).code p i q }
+    ensures { result ≡ true → (tree : Tree) → Leads job.now tree p w.old q w.new }
+{
+    match i {
+        Inst::Push(r) => pushed(r, w),
+        Inst::Pop(r) => popped(r, w),
+        _ => false,
+    }
+}

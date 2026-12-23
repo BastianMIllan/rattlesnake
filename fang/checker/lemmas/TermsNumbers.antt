@@ -1,0 +1,323 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operations of the table on numbers: how large their results are, that those on 32 bits see only the low halves of
+-- their operands, and the rules by which the table says a result in another way.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Numbers use calc, pick, shift_op
+from Rattle.checker.specs.Terms use is_short
+from Rattle.checker.types use
+    Add32, Add64, And32, And64, At, Delta, Div32, Div64, Mul32, Mul64, Neg32, Neg64, Op, Or32, Or64, Rem32, Rem64,
+    Sar, Sar32, Sar64, Sext32, ShiftKind, Shl, Shl32, Shl64, Shr, Shr32, Shr64, Sub32, Sub64, Swap16, Swap32, Swap64,
+    Var, Xor32, Xor64
+from Rattle.vm.specs.Spec use bswap, sar, sext
+from native.Bits use
+    bit_and-le_left, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and_assoc, bit_or-lt-two-pow,
+    bit_xor-lt-two-pow, bit_xor_self, digit_laws, eq_of_test_bit-eq, two-pow-le-two-pow, two-pow-lt-two-pow,
+    two-pow-pos
+from native.Bool use ltb
+from native.Nat use
+    div-le_self, div-one, mod-eq_of_lt, mod-le, mod-lt, mod-mod, mul-le-mul_right, mul-mod, pow-add
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Sizes
+
+quotient_small : (n m w : ℕ) → n < w → n / m < w
+quotient_small n m w small = omega (div-le_self n m)
+
+remainder_small : (n m w : ℕ) → n < w → n % m < w
+remainder_small n m w small = omega (mod-le n m)
+
+sar_small : (w x k : ℕ) → x < 2 ^ w → sar w x k < 2 ^ w
+sar_small w x k small = by (ltb x (2 ^ (w - 1)))
+  where
+    by : (b : Bool) → cond b (x / 2 ^ k) ((x / 2 ^ k + (2 ^ w - 2 ^ (w - k))) % 2 ^ w) < 2 ^ w
+    by true = quotient_small x (2 ^ k) (2 ^ w) small
+    by false = mod-lt _ (two-pow-pos w)
+
+pub sext_small : (x : ℕ) → x < 2 ^ 32 → sext 32 x < 2 ^ 64
+sext_small x small = by (ltb x (2 ^ 31))
+  where
+    by : (b : Bool) → cond b x (x + (2 ^ 64 - 2 ^ 32)) < 2 ^ 64
+    by true = omega
+    by false = omega
+
+bswap_small : (n x : ℕ) → bswap n x < 2 ^ (8 * n)
+bswap_small zero x = omega
+bswap_small (suc n) x =
+    let last : bswap n (x / 256) < 2 ^ (8 * n) = bswap_small n (x / 256) in
+    let first : x % 256 * 2 ^ (8 * n) ≤ 255 * 2 ^ (8 * n) = mul-le-mul_right (2 ^ (8 * n)) omega in
+    let longer : 8 * suc n ≡ 8 * n + 8 = omega in
+    let whole : 2 ^ (8 * suc n) ≡ 2 ^ (8 * n) * 256 = ap (λ m. 2 ^ m) longer ∙ pow-add 2 (8 * n) 8 in
+    omega (last, first, whole)
+
+-- the bound of what an operation gives
+abbrev pub bound : (short : Bool) → ℕ
+bound short = cond short (2 ^ 32) (2 ^ 64)
+
+cut_fits : (x w : ℕ) → 0 < w → x % w < w
+cut_fits x w some = omega
+
+half_fits : (x : ℕ) → x % 2 ^ 32 < 2 ^ 32
+half_fits x = omega
+
+pub calc_small : (op : Op) (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → calc op a b < bound (is_short op)
+calc_small Var a b _ _ = omega
+calc_small Delta a b _ _ = omega
+calc_small At a b _ _ = cut_fits (a + b) (2 ^ 64) omega
+calc_small Add64 a b _ _ = cut_fits (a + b) (2 ^ 64) omega
+calc_small Sub64 a b _ _ = cut_fits (a + 2 ^ 64 - b) (2 ^ 64) omega
+calc_small Mul64 a b _ _ = cut_fits (a * b) (2 ^ 64) omega
+calc_small And64 a b one _ = omega (bit_and-le_left a b, one)
+calc_small Or64 a b one two = bit_or-lt-two-pow 64 a b one two
+calc_small Xor64 a b one two = bit_xor-lt-two-pow 64 a b one two
+calc_small Shl64 a b _ _ = cut_fits (a * 2 ^ (b % 64)) (2 ^ 64) omega
+calc_small Shr64 a b one _ = quotient_small a (2 ^ (b % 64)) (2 ^ 64) one
+calc_small Sar64 a b one _ = sar_small 64 a (b % 64) one
+calc_small Div64 a b one _ = quotient_small a b (2 ^ 64) one
+calc_small Rem64 a b one _ = remainder_small a b (2 ^ 64) one
+calc_small Neg64 a b _ _ = cut_fits (2 ^ 64 - a) (2 ^ 64) omega
+calc_small Swap64 a b _ _ = bswap_small 8 a
+calc_small Add32 a b _ _ = half_fits (a + b)
+calc_small Sub32 a b _ _ = half_fits (a % 2 ^ 32 + 2 ^ 32 - b % 2 ^ 32)
+calc_small Mul32 a b _ _ = half_fits (a * b)
+calc_small And32 a b _ _ = omega (bit_and-le_left (a % 2 ^ 32) (b % 2 ^ 32), half_fits a)
+calc_small Or32 a b _ _ = bit_or-lt-two-pow 32 (a % 2 ^ 32) (b % 2 ^ 32) (half_fits a) (half_fits b)
+calc_small Xor32 a b _ _ = bit_xor-lt-two-pow 32 (a % 2 ^ 32) (b % 2 ^ 32) (half_fits a) (half_fits b)
+calc_small Shl32 a b _ _ = half_fits (a % 2 ^ 32 * 2 ^ (b % 32))
+calc_small Shr32 a b _ _ = quotient_small (a % 2 ^ 32) (2 ^ (b % 32)) (2 ^ 32) (half_fits a)
+calc_small Sar32 a b _ _ = sar_small 32 (a % 2 ^ 32) (b % 32) (half_fits a)
+calc_small Div32 a b _ _ = quotient_small (a % 2 ^ 32) (b % 2 ^ 32) (2 ^ 32) (half_fits a)
+calc_small Rem32 a b _ _ = remainder_small (a % 2 ^ 32) (b % 2 ^ 32) (2 ^ 32) (half_fits a)
+calc_small Neg32 a b _ _ = half_fits (2 ^ 32 - a % 2 ^ 32)
+calc_small Swap32 a b _ _ = bswap_small 4 a
+calc_small Swap16 a b _ _ = omega (bswap_small 2 a)
+calc_small Sext32 a b _ _ = sext_small (a % 2 ^ 32) (half_fits a)
+
+within : (short : Bool) (x : ℕ) → x < bound short → x < 2 ^ 64
+within true x small = omega
+within false x small = small
+
+pub calc_fits : (op : Op) (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → calc op a b < 2 ^ 64
+calc_fits op a b one two = within (is_short op) (calc op a b) (calc_small op a b one two)
+
+pub calc_short : (op : Op) (a b : ℕ) → is_short op ≡ true → a < 2 ^ 64 → b < 2 ^ 64 → calc op a b < 2 ^ 32
+calc_short op a b short one two = rw (sym (ap bound short)) (calc_small op a b one two)
+
+-- ## Low halves
+
+-- an operation that sees only the low halves
+abbrev pub LowOnly : Op → Type 0
+LowOnly op = (a b : ℕ) → calc op (a % 2 ^ 32) (b % 2 ^ 32) ≡ calc op a b
+
+two_halves : (f : ℕ → ℕ → ℕ) (a b : ℕ)
+    → f (a % 2 ^ 32 % 2 ^ 32) (b % 2 ^ 32 % 2 ^ 32) ≡ f (a % 2 ^ 32) (b % 2 ^ 32)
+two_halves f a b =
+    ap (λ x. f x (b % 2 ^ 32 % 2 ^ 32)) (mod-mod a (2 ^ 32)) ∙ ap (f (a % 2 ^ 32)) (mod-mod b (2 ^ 32))
+
+pub add32_low : LowOnly Add32
+add32_low a b = omega
+
+pub sub32_low : LowOnly Sub32
+sub32_low a b = two_halves (λ x y. (x + 2 ^ 32 - y) % 2 ^ 32) a b
+
+pub mul32_low : LowOnly Mul32
+mul32_low a b = sym (mul-mod a b (2 ^ 32))
+
+pub or32_low : LowOnly Or32
+or32_low a b = two_halves bit_or a b
+
+pub xor32_low : LowOnly Xor32
+xor32_low a b = two_halves bit_xor a b
+
+pub div32_low : LowOnly Div32
+div32_low a b = two_halves (λ x y. x / y) a b
+
+pub rem32_low : LowOnly Rem32
+rem32_low a b = two_halves (λ x y. x % y) a b
+
+-- ## Constants added and taken
+
+-- In these rules z is the number of node 0, and c and d are the constants of two values.
+
+pub whole : (z x : ℕ) → z ≡ 0 → x < 2 ^ 64 → (z + x) % 2 ^ 64 ≡ x
+whole z x _zero _small = omega
+
+pub plus_is : (n c z d : ℕ)
+    → z ≡ 0
+    → (n + (c + d) % 2 ^ 64) % 2 ^ 64 ≡ ((n + c) % 2 ^ 64 + (z + d) % 2 ^ 64) % 2 ^ 64
+plus_is n c z d _zero = omega
+
+pub plus_first : (z c n d : ℕ)
+    → z ≡ 0
+    → (n + (d + c) % 2 ^ 64) % 2 ^ 64 ≡ ((z + c) % 2 ^ 64 + (n + d) % 2 ^ 64) % 2 ^ 64
+plus_first z c n d _zero = omega
+
+-- the constant parts of two values may be added at the end
+pub apart_plus : (m n c d : ℕ)
+    → (((m + 0) % 2 ^ 64 + (n + 0) % 2 ^ 64) % 2 ^ 64 + (c + d) % 2 ^ 64) % 2 ^ 64
+      ≡ ((m + c) % 2 ^ 64 + (n + d) % 2 ^ 64) % 2 ^ 64
+apart_plus m n c d = omega
+
+pub less_is : (n c z d : ℕ)
+    → z ≡ 0
+    → (n + (c + 2 ^ 64 - d % 2 ^ 64) % 2 ^ 64) % 2 ^ 64
+      ≡ ((n + c) % 2 ^ 64 + 2 ^ 64 - (z + d) % 2 ^ 64) % 2 ^ 64
+less_is n c z d _zero = omega
+
+-- two values with the same node
+pub apart_is : (z n m c d : ℕ)
+    → z ≡ 0
+    → n ≡ m
+    → (z + (c + 2 ^ 64 - d % 2 ^ 64) % 2 ^ 64) % 2 ^ 64
+      ≡ ((n + c) % 2 ^ 64 + 2 ^ 64 - (m + d) % 2 ^ 64) % 2 ^ 64
+apart_is z n m c d _zero _same = omega
+
+-- frame + distance - distance
+pub frame_less : (host fp dist c d : ℕ)
+    → dist < 2 ^ 64
+    → d ≡ 0
+    → host ≡ (fp + dist) % 2 ^ 64
+    → (fp + (0 + c) % 2 ^ 64) % 2 ^ 64 ≡ ((host + c) % 2 ^ 64 + 2 ^ 64 - (dist + d) % 2 ^ 64) % 2 ^ 64
+frame_less host fp dist c d _small _none _is = omega
+
+-- the same behind another distance: region + (frame + distance) - distance
+pub at_less : (host fp dist sum region c d : ℕ)
+    → dist < 2 ^ 64
+    → d ≡ 0
+    → host ≡ (fp + dist) % 2 ^ 64
+    → sum ≡ (region + (host + 0) % 2 ^ 64) % 2 ^ 64
+    → ((region + (fp + 0) % 2 ^ 64) % 2 ^ 64 + c) % 2 ^ 64
+      ≡ ((sum + c) % 2 ^ 64 + 2 ^ 64 - (dist + d) % 2 ^ 64) % 2 ^ 64
+at_less host fp dist sum region c d _small _none _is _sum = omega
+
+-- ## Masks
+
+-- a mask of a mask
+pub nested : (x a b : ℕ) → bit_and x (bit_and a b % 2 ^ 64) ≡ bit_and (bit_and x (a % 2 ^ 64)) (b % 2 ^ 64)
+nested x a b = ap (bit_and x) (bit_and-mod-two-pow 64 a b) ∙ sym (bit_and_assoc x (a % 2 ^ 64) (b % 2 ^ 64))
+
+-- the low half of a number below 2 ^ 32
+pub short_and : (x : ℕ) → x < 2 ^ 32 → x ≡ bit_and x 4294967295
+short_and x small = sym (bit_and-two-pow-sub-one 32 x ∙ mod-eq_of_lt small)
+
+pub half_and : (x : ℕ) → bit_and x 4294967295 ≡ x % 2 ^ 32
+half_and x = bit_and-two-pow-sub-one 32 x
+
+-- 32-bit and with a constant
+pub low_and : (x c : ℕ) → bit_and x (c % 2 ^ 32) ≡ bit_and (x % 2 ^ 32) (c % 2 ^ 32)
+low_and x c = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub itself : (wide : Bool) (x : ℕ) → 0 ≡ calc (pick wide Xor64 Xor32) x x
+itself true x = sym (bit_xor_self x)
+itself false x = sym (bit_xor_self (x % 2 ^ 32))
+
+-- ## Shifts
+
+abbrev pub width : (wide : Bool) → ℕ
+width wide = cond wide 64 32
+
+-- only the count modulo the width counts
+pub same_count : (s : ShiftKind) (wide : Bool) (x n m : ℕ)
+    → n % width wide ≡ m % width wide
+    → calc (shift_op s wide) x n ≡ calc (shift_op s wide) x m
+same_count Shl true x n m same = ap (λ i. x * 2 ^ i % 2 ^ 64) same
+same_count Shl false x n m same = ap (λ i. x % 2 ^ 32 * 2 ^ i % 2 ^ 32) same
+same_count Shr true x n m same = ap (λ i. x / 2 ^ i) same
+same_count Shr false x n m same = ap (λ i. x % 2 ^ 32 / 2 ^ i) same
+same_count Sar true x n m same = ap (sar 64 x) same
+same_count Sar false x n m same = ap (sar 32 (x % 2 ^ 32)) same
+
+pub same_half : (s : ShiftKind) (x y n : ℕ)
+    → x % 2 ^ 32 ≡ y % 2 ^ 32
+    → calc (shift_op s false) x n ≡ calc (shift_op s false) y n
+same_half Shl x y n same = ap (λ m. m * 2 ^ (n % 32) % 2 ^ 32) same
+same_half Shr x y n same = ap (λ m. m / 2 ^ (n % 32)) same
+same_half Sar x y n same = ap (λ m. sar 32 m (n % 32)) same
+
+sar_none : (w x : ℕ) → x < 2 ^ w → sar w x 0 ≡ x
+sar_none w x small = by (ltb x (2 ^ (w - 1)))
+  where
+    by : (b : Bool) → cond b (x / 1) ((x / 1 + (2 ^ w - 2 ^ (w - 0))) % 2 ^ w) ≡ x
+    by true = div-one x
+    by false =
+        let none : w - 0 ≡ w = omega in
+        let same : x / 1 + (2 ^ w - 2 ^ (w - 0)) ≡ x = rw none omega in
+        ap (λ m. m % 2 ^ w) same ∙ mod-eq_of_lt small
+
+shift_zero : (s : ShiftKind) (x : ℕ) → x < 2 ^ 64 → calc (shift_op s true) x 0 ≡ x
+shift_zero Shl x small = omega
+shift_zero Shr x small = omega
+shift_zero Sar x small = sar_none 64 x small
+
+shift_zero_low : (s : ShiftKind) (x : ℕ) → calc (shift_op s false) x 0 ≡ x % 2 ^ 32
+shift_zero_low Shl x = omega
+shift_zero_low Shr x = omega
+shift_zero_low Sar x = sar_none 32 (x % 2 ^ 32) (half_fits x)
+
+pub shift_none : (s : ShiftKind) (x n : ℕ) → x < 2 ^ 64 → n % 64 ≡ 0 → x ≡ calc (shift_op s true) x n
+shift_none s x n small none = sym (same_count s true x n 0 none ∙ shift_zero s x small)
+
+pub shift_none_low : (s : ShiftKind) (x n : ℕ) → n % 32 ≡ 0 → x % 2 ^ 32 ≡ calc (shift_op s false) x n
+shift_none_low s x n none = sym (same_count s false x n 0 none ∙ shift_zero_low s x)
+
+-- shl n, shr n
+pub mask_ones : (x n : ℕ) → bit_and x ((2 ^ 64 - 1) / 2 ^ n) ≡ x * 2 ^ n % 2 ^ 64 / 2 ^ n
+mask_ones x n = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+-- shl 32, sar 32
+pub sign : (x : ℕ) → sext 32 (x % 2 ^ 32) ≡ sar 64 (x * 2 ^ 32 % 2 ^ 64) 32
+sign x = by (ltb (x % 2 ^ 32) (2 ^ 31)) refl
+  where
+    by : (b : Bool) → ltb (x % 2 ^ 32) (2 ^ 31) ≡ b → sext 32 (x % 2 ^ 32) ≡ sar 64 (x * 2 ^ 32 % 2 ^ 64) 32
+    by true is = grind_qf
+    by false is = grind_qf
+
+-- swap 4 bytes, shr 16
+swap_top : (x : ℕ) → bswap 4 x / 2 ^ 16 ≡ bswap 2 x
+swap_top x = omega
+
+pub swap_half : (x : ℕ) → bswap 2 x ≡ bswap 4 x % 2 ^ 32 / 2 ^ 16
+swap_half x = sym (ap (λ m. m / 2 ^ 16) (mod-eq_of_lt (bswap_small 4 x)) ∙ swap_top x)
+
+-- ## Powers of two as divisors
+
+power_early : (z : ℕ) → 2 ^ z < 2 ^ 32 → z < 32
+power_early z small =
+    let cases : (z < 32) ⊎ (32 ≤ z) = omega in
+    elim cases [ inl early ↦ early | inr late ↦ omega (two-pow-le-two-pow 32 z late, small) ]
+
+pub rest_is : (x z : ℕ) → z < 64 → bit_and x ((2 ^ z - 1) % 2 ^ 64) ≡ x % (2 ^ z % 2 ^ 64)
+rest_is x z small =
+    let fits : 2 ^ z < 2 ^ 64 = two-pow-lt-two-pow z 64 small in
+    ap (bit_and x) (mod-eq_of_lt omega) ∙ bit_and-two-pow-sub-one z x ∙ ap (λ m. x % m) (sym (mod-eq_of_lt fits))
+
+rest_low : (x z : ℕ) → z < 32 → bit_and x (2 ^ z - 1) ≡ x % 2 ^ 32 % 2 ^ z
+rest_low x z _small = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub rest_half : (x z : ℕ)
+    → 2 ^ z < 2 ^ 32
+    → bit_and x ((2 ^ z - 1) % 2 ^ 64) ≡ x % 2 ^ 32 % (2 ^ z % 2 ^ 64 % 2 ^ 32)
+rest_half x z small =
+    let same : 2 ^ z % 2 ^ 64 % 2 ^ 32 ≡ 2 ^ z = omega in
+    ap (bit_and x) (mod-eq_of_lt omega)
+    ∙ rest_low x z (power_early z small)
+    ∙ ap (λ m. x % 2 ^ 32 % m) (sym same)
+
+pub quotient_is : (x z : ℕ) → z < 64 → x / 2 ^ (z % 2 ^ 64 % 64) ≡ x / (2 ^ z % 2 ^ 64)
+quotient_is x z small =
+    let fits : 2 ^ z < 2 ^ 64 = two-pow-lt-two-pow z 64 small in
+    let same : z % 2 ^ 64 % 64 ≡ z = omega in
+    ap (λ i. x / 2 ^ i) same ∙ ap (λ m. x / m) (sym (mod-eq_of_lt fits))
+
+pub quotient_half : (x z : ℕ)
+    → 2 ^ z < 2 ^ 32
+    → x % 2 ^ 32 / 2 ^ (z % 2 ^ 64 % 32) ≡ x % 2 ^ 32 / (2 ^ z % 2 ^ 64 % 2 ^ 32)
+quotient_half x z small =
+    let early : z < 32 = power_early z small in
+    let count : z % 2 ^ 64 % 32 ≡ z = omega in
+    let same : 2 ^ z % 2 ^ 64 % 2 ^ 32 ≡ 2 ^ z = omega in
+    ap (λ i. x % 2 ^ 32 / 2 ^ i) count ∙ ap (λ m. x % 2 ^ 32 / m) (sym same)

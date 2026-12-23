@@ -1,0 +1,190 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the walk knows at a place of the code, `Known`, and what it proves of the place, `From`: from there on it goes
+-- right. The functions of the walk promise `Leads` or `Ends`, which speak of `From` and nothing else.
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Sides use Agree, Follows, GuestIn, Holds, HostIn, guest_reg, host_reg
+from Rattle.checker.specs.Terms use back, frame, free, host_frame, k
+from Rattle.checker.specs.Theorem use Alike, Leave, Stays, cell, spill, word
+from Rattle.checker.specs.Walk use
+    Bound, Job, Later, Reached, Right, Root, Run, Tree, Waiting, Walk, count, enter, return, root_of, tables
+from Rattle.checker.specs.Worth use Far, Good, Grows, number
+from Rattle.checker.types use GuestSide, HostSide, Lost, Node, NoneSeen, Table, Value
+from Rattle.vm.specs.Spec use reg
+from Rattle.vm.types use State
+from Rattle.x64.specs.State use Core
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu
+from native.List use get_or, length, replicate
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## Memory
+
+-- Everything that is known about memory: what the entry contract says, and what the table, the slots and the pushed
+-- values say. `sp` is where the frames of the open calls begin on the host stack.
+pub record Held (job : Job) (r : Run job) (place : ℕ → ℕ) (table : Table) (h : HostSide) (worth : ℕ → ℕ) (sp : ℕ)
+    (s : State) (bytes : ℕ → ℕ) : Type 0 where
+  pub stays : Stays (program_in job) (tables job) r.map (text_in job) place sp s bytes
+  pub small : (a : ℕ) → bytes a < 256
+  -- the regions of the run, only their bytes may have changed
+  pub alike : Alike r.start.mem s.mem
+  -- a distance leads into a region where it lies now
+  pub good : Good (Checked place stays.world.is_open r.start.mem) h.fresh table.nodes worth
+  -- the fixed nodes: r10 of the program, the distance of the stack, and where the heap lies
+  pub frame : worth 1 ≡ reg s 10
+  pub offset : worth 2 ≡ word bytes (cell r.map.block 33)
+  pub heap : worth 4 ≡ word bytes (cell r.map.block 34)
+  pub slots : (i : ℕ)
+      → i < 15
+      → get_or h.slots i 0 ≢ 0
+      → word bytes (cell r.map.block (spill i)) ≡ worth (get_or h.slots i 0)
+  -- the first value that was pushed lies right below the frames
+  pub pushed : (i : ℕ) → i < h.pushes → word bytes (sp - 8 * suc i) ≡ number worth (get_or h.pushed i (k 0))
+
+-- ## Everything that is known in front of the instruction at p
+
+-- Like all places of the statement, p counts from the origin of the map: the byte at position i of the code of the
+-- program lies at the place `(text_in job).at + i`, and that of the shared code at `(text_in job).far + i`. `worth` are
+-- the numbers of the nodes, `early` the units that the program had used at the start of the tree, `units` what the
+-- meter was worth then, s the program, `core` and `cpu` the processor.
+pub record Known (job : Job) (r : Run job) (tree : Tree) (p : ℕ) (table : Table) (h : HostSide) (g : GuestSide)
+    (place : ℕ → ℕ) (worth : ℕ → ℕ) (early units sp : ℕ) (s : State) (core : Core) (cpu : Cpu Real) : Type 0 where
+  pub shown : Shows r.host view core (r.map.start + p) cpu
+  pub held : Held job r place table h worth sp s cpu.bytes
+  pub host_in : HostIn table h
+  pub guest_in : GuestIn table g
+  pub holds : Holds units h worth core.gpr core.flags
+  pub follows : Follows early g worth s
+  pub stack_is : core.gpr 4 + 8 * h.pushes ≡ sp
+  pub block_is : core.gpr 7 ≡ r.map.block
+  pub reached : Reached (program_in job) r.start s
+  pub meter : (units + early) % 2 ^ 32 ≡ r.budget
+  pub bound : Bound r.budget (count job) (length s.frames) tree.root tree.pc early
+  pub tested : h.tested ≡ true → early ≤ r.budget
+  pub later : Later job r tree early
+
+-- What the checker asks for wherever a tree ends or the code is left: nothing is pushed, r15 is the frame as a host
+-- address, and r0 to r9 lie in the registers of the processor that are theirs.
+pub record Settled (h : HostSide) (g : GuestSide) : Type 0 where
+  pub pushes : h.pushes ≡ 0
+  pub frame : host_reg h 15 ≡ host_frame
+  pub agree : Agree h g
+
+-- ## What the walk proves
+
+-- In every run in which this is known at p it goes right from there on.
+pub record From (job : Job) (tree : Tree) (p : ℕ) (table : Table) (h : HostSide) (g : GuestSide) : Type 0 where
+  pub goes : (r : Run job) {place : ℕ → ℕ} {worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+      → Known job r tree p table h g place worth early units sp s core cpu
+      → Right job r place cpu
+
+-- ## The start of a tree
+
+abbrev pub nth : ℕ → Value
+nth n = record { node = n; plus = 0 }
+
+-- the five fixed nodes, and one for each register of the processor
+abbrev pub plain_nodes : List Node
+plain_nodes = replicate 21 free
+
+-- only the nodes of a table matter, not how it finds them again
+abbrev pub plain_table : Table
+plain_table = record { nodes = plain_nodes; heads = []; links = [] }
+
+-- At an entry that owes these units nothing is known but where the registers of the program lie.
+abbrev pub plain_host : (owed : ℕ) → HostSide
+plain_host owed = record {
+  regs = [
+    nth 5, nth 6, nth 7, nth 8, nth 9, nth 10, nth 11, nth 12, nth 13, nth 14, nth 15, nth 16, nth 17, nth 18, nth 19,
+    host_frame ];
+  slots = replicate 15 0;
+  pushed = replicate 4 (k 0);
+  pushes = 0;
+  flags = Lost;
+  divisor = NoneSeen;
+  paid = owed;
+  tested = false;
+  fresh = 21 }
+
+abbrev pub plain_guest : (pc : ℕ) → GuestSide
+plain_guest pc = record {
+  regs = [ nth 5, nth 11, nth 7, nth 6, nth 13, nth 14, nth 8, nth 18, nth 19, nth 17, frame ];
+  pc = pc;
+  ran = 0 }
+
+-- An entry x is right: from its place on it goes right, whatever the registers hold.
+abbrev pub Entry : Job → Root → Leave → Type 0
+Entry job root x = From job (record { root = root; pc = x.pc }) x.name plain_table (plain_host x.owed) (plain_guest x.pc)
+
+-- what the check has shown when it accepts
+pub record AllEntries (job : Job) : Type 0 where
+  pub enters : (i : ℕ) → i < length job.enters → Entry job (root_of job i) (enter job i)
+  pub returns : (i : ℕ) → i < length job.returns → Entry job Root.Behind (return job i)
+
+-- ## What the checker itself keeps up
+
+-- a distance that promises nothing
+abbrev pub Anything : Far
+Anything stores a n d = Unit
+
+-- Both sides speak of nodes that are in the table, there are numbers for all of them, and r10 of the program is its
+-- node. The functions need this to add nodes and nothing else, so they may take it as given and have to keep it.
+pub record Inside (table : Table) (h : HostSide) (g : GuestSide) : Type 0 where
+  pub worth : ℕ → ℕ
+  pub good : Good Anything h.fresh table.nodes worth
+  pub host_in : HostIn table h
+  pub guest_in : GuestIn table g
+  pub tenth : guest_reg g 10 ≡ frame
+
+-- ## What waits
+
+-- the same as `From` for places of the code that wait; the table was as long as each of them says
+abbrev pub Waits : (job : Job) → Tree → Table → List Waiting → Type 0
+Waits job tree table [] = Unit
+Waits job tree table (x ∷ xs) =
+    From job tree ((text_in job).at + x.place) (back table x.count) x.h x.g × Waits job tree table xs
+
+abbrev pub AllInside : Table → List Waiting → Type 0
+AllInside table [] = Unit
+AllInside table (x ∷ xs) = Inside (back table x.count) x.h x.g × AllInside table xs
+
+-- their lengths go up, from `low` to `high`
+abbrev pub Rising : (low : ℕ) → List Waiting → (high : ℕ) → Type 0
+Rising low [] high = low ≤ high
+Rising low (x ∷ xs) high = (low ≤ x.count) × Rising x.count xs high
+
+-- ## What the functions of the walk promise
+
+-- The walk goes on from `old` to `new`: nodes and waiting places are only added, and if all is right at the added
+-- places and `Rest` holds, then `Here` holds.
+pub record Opens (job : Job) (tree : Tree) (old new : Walk) (Rest Here : Type 0) : Type 0 where
+  pub nodes : Grows old.table new.table
+  pub places : List Waiting
+  pub added : new.waiting ≡ old.waiting ++ places
+  pub rising : Rising (length old.table.nodes) places (length new.table.nodes)
+  pub inside : AllInside new.table places
+  pub goes : Waits job tree new.table places → Rest → Here
+
+-- p is a position in the code of the program
+abbrev pub At : (job : Job) → Tree → (p : ℕ) → Walk → Type 0
+At job tree p w = From job tree ((text_in job).at + p) w.table w.h w.g
+
+abbrev pub Kept : Walk → Type 0
+Kept w = Inside w.table w.h w.g
+
+-- from p in the state `old` to q in the state `new`: if it goes right from there on, then from here
+abbrev pub Leads : (job : Job) → Tree → (p : ℕ) → (old : Walk) → (q : ℕ) → (new : Walk) → Type 0
+Leads job tree p old q new = Kept old → Kept new × Opens job tree old new (At job tree q new) (At job tree p old)
+
+-- the way ends: nothing is left to show for p but the added places
+abbrev pub Ends : (job : Job) → Tree → (p : ℕ) → (old new : Walk) → Type 0
+Ends job tree p old new = Kept old → Opens job tree old new Unit (At job tree p old)

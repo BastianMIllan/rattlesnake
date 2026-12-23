@@ -1,0 +1,386 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions of the code for calls, one by one: each takes the thread from one state of the processor to the
+-- next, and `After` says what the registers and the memory are there.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Insts use mem, real
+from Rattle.checker.specs.Lemmas.Accesses use loads_is, may_load, may_store, signed_word, stores_is
+from Rattle.checker.specs.Lemmas.HostJumps use FitsJump, compared, jcc_runs, jmp_runs, says, target, tested
+from Rattle.checker.specs.Lemmas.HostRuns use alu_imm_runs, shift_runs, sums, test_runs, test_zero
+from Rattle.checker.specs.Lemmas.Known use Part, found
+from Rattle.checker.specs.Lemmas.Lookup use moves
+from Rattle.checker.specs.Lemmas.Runs use jumps_to, one
+from Rattle.checker.specs.Lemmas.Stack use calls, pops, pushes, returns
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Theorem use gpr, half, rip, word
+from Rattle.checker.specs.Walk use Job, Right, Run
+from Rattle.checker.types use
+    Add, Alu, AluImm, And, Call, Cmp, Eight, Four, InMem, InReg, Inst, Jcc, Jmp, JmpReg, Jump, Mem, Mov, Near, Pop, Push,
+    Ret, Shift, Short, Shr, Store, Sub, Test
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.vm.specs.Spec use sext
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use alu_flags, holds
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is, sub_is
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use core_of, shows_its_core
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, store_bytes, update
+from RattleLemmas.Processor use at, set_flags, set_gpr, set_mem
+from RattleLemmas.Widths use w64
+from RattleLemmas.Words use displace
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from X86.Std.BitVec use toNat_lt
+use X86.Base.Table
+from X86.State.Regs use Gpr-ofNumber
+from native.Bits use bit_and_self
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub in_64 : (cpu : Cpu Real) (n : ℕ) → gpr cpu n < 2 ^ 64
+in_64 cpu n = omega (toNat_lt (Table.get cpu.registers.gpr (Gpr-ofNumber n)))
+
+-- ## Operations with a word of memory
+
+raises : (m : Mem) (next : ℕ) (c : Core)
+    → allowed can_read c.perm 8 (address c.gpr (mem m)) ≡ true
+    → allowed can_write c.perm 8 (address c.gpr (mem m)) ≡ true
+    → exec (real (AluImm Add true (InMem m) 4096)) next c
+      ≡ some (at next (
+          set_mem (set_flags c (alu_flags X.AluOp.Add 0 w64 (word c.mem (address c.gpr (mem m))) 4096))
+            (store_bytes c.mem 8 (address c.gpr (mem m)) ((word c.mem (address c.gpr (mem m)) + 4096) % 2 ^ 64))))
+unfolding exec meaning perform
+raises m next c may_read may_write =
+    let a = address c.gpr (mem m) in
+    rw (may_read, may_write)
+      (ap (λ v. some (at next (
+          set_mem (set_flags c (alu_flags X.AluOp.Add 0 w64 (word c.mem a) 4096)) (store_bytes c.mem 8 a v))))
+        (add_is w64 (word c.mem a) 4096))
+
+takes : (d : ℕ) (m : Mem) (next : ℕ) (c : Core)
+    → allowed can_read c.perm 8 (address c.gpr (mem m)) ≡ true
+    → word c.mem (address c.gpr (mem m)) < 2 ^ 64
+    → exec (real (Alu Sub true d (InMem m))) next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Sub 0 w64 (c.gpr d) (word c.mem (address c.gpr (mem m))))) d
+            ((c.gpr d + 2 ^ 64 - word c.mem (address c.gpr (mem m))) % 2 ^ 64)))
+unfolding exec meaning perform
+takes d m next c may small =
+    let v = word c.mem (address c.gpr (mem m)) in
+    rw may
+      (ap (λ x. some (at next (set_gpr (set_flags c (alu_flags X.AluOp.Sub 0 w64 (c.gpr d) v)) d x)))
+        (sub_is w64 (c.gpr d) v small))
+
+adds : (d : ℕ) (m : Mem) (next : ℕ) (c : Core)
+    → allowed can_read c.perm 8 (address c.gpr (mem m)) ≡ true
+    → exec (real (Alu Add true d (InMem m))) next c
+      ≡ some (at next (
+          set_gpr (set_flags c (alu_flags X.AluOp.Add 0 w64 (c.gpr d) (word c.mem (address c.gpr (mem m))))) d
+            ((c.gpr d + word c.mem (address c.gpr (mem m))) % 2 ^ 64)))
+unfolding exec meaning perform
+adds d m next c may =
+    let v = word c.mem (address c.gpr (mem m)) in
+    rw may
+      (ap (λ x. some (at next (set_gpr (set_flags c (alu_flags X.AluOp.Add 0 w64 (c.gpr d) v)) d x)))
+        (add_is w64 (c.gpr d) v))
+
+compares : (d : ℕ) (m : Mem) (next : ℕ) (c : Core)
+    → allowed can_read c.perm 8 (address c.gpr (mem m)) ≡ true
+    → exec (real (Alu Cmp true d (InMem m))) next c
+      ≡ some (at next (set_flags c (alu_flags X.AluOp.Cmp 0 w64 (c.gpr d) (word c.mem (address c.gpr (mem m))))))
+unfolding exec meaning perform
+compares d m next c may = rw may refl
+
+-- ## Places
+
+not_negative : (v : ℕ) → v < 2 ^ 31 → sext 32 v ≡ v
+not_negative v small = grind_qf only small
+
+-- a jump leads there wherever the origin lies
+pub from_start : (start next there : ℕ) (to : Jump)
+    → target next to ≡ there
+    → start + there < 2 ^ 47
+    → target (start + next) to ≡ start + there
+from_start start next there (Short b) is low = omega (is, low)
+from_start start next there (Near d) is low = omega (is, low)
+
+-- ## One instruction
+
+-- The processor stands at pc, its registers are g and the memory is `mem`.
+pub record After (now : Cpu Real) (pc : ℕ) (g mem : ℕ → ℕ) : Type 0 where
+  pub at : rip now ≡ pc
+  pub regs : (n : ℕ) → n < 16 → gpr now n ≡ g n
+  pub bytes : (a : ℕ) → now.bytes a ≡ mem a
+
+mod _ {job : Job} (r : Run job) {place : ℕ → ℕ} {base p q : ℕ} {code : List ℕ} (part : Part job base code) {cpu : Cpu Real}
+    (here : rip cpu ≡ r.map.start + (base + p)) where
+
+  abbrev next : ℕ
+  next = r.map.start + (base + q)
+
+  abbrev Then : (pc : ℕ) (g mem : ℕ → ℕ) → Type 0
+  Then pc g mem = (now : Cpu Real) → After now pc g mem → Right job r place now
+
+  abbrev rights : ℕ → Permission
+  rights = permissions r.image (plain r.map.readable r.map.writable)
+
+  abbrev core : Core
+  core = record (core_of cpu) { perm = rights }
+
+  does : {i : Inst} {to : ℕ} {after : Core}
+      → Reads code p i q
+      → exec (real i) next core ≡ some (at to after)
+      → Then to after.gpr after.mem
+      → Right job r place cpu
+  does reads ran then =
+      one r.map.readable r.map.writable (found r part reads)
+        (subst (λ a. Shows r.host view (core_of cpu) a cpu) here (shows_its_core r.host cpu)) ran λ now shown.
+          then now (record { at = shown.rip; regs = shown.gpr; bytes = shown.bytes })
+
+  -- ### The stack
+
+  mod _ (sp : ℕ) (small : sp + 8 < 2 ^ 64) where
+
+    pub pushing : (n : ℕ)
+        → Reads code p (Push n) q
+        → gpr cpu 4 ≡ sp + 8
+        → ((o : ℕ) → o < 8 → r.map.writable (sp + o) ≡ true)
+        → Then next (update (gpr cpu) 4 sp) (store_bytes cpu.bytes 8 sp (gpr cpu n))
+        → Right job r place cpu
+    pushing n reads ends opens =
+        does reads
+          (pushes n next sp (core_of cpu) rights ends small (may_store r.image r.map.readable r.map.writable 8 sp opens))
+
+    pub calling : (d there : ℕ)
+        → Reads code p (Call d) q
+        → d < 2 ^ 32
+        → (base + q + sext 32 d) % 2 ^ 64 ≡ there
+        → r.map.start + there < 2 ^ 47
+        → gpr cpu 4 ≡ sp + 8
+        → ((o : ℕ) → o < 8 → r.map.writable (sp + o) ≡ true)
+        → Then (r.map.start + there) (update (gpr cpu) 4 sp) (store_bytes cpu.bytes 8 sp next)
+        → Right job r place cpu
+    calling d there reads small_d leads low ends opens then =
+        let to_there : displace next (signed 32 d) ≡ r.map.start + there =
+            ap (λ v. (next + v) % 2 ^ 64) (signed_word d small_d) ∙ omega (leads, low) in
+        does reads
+          (calls (signed 32 d) next sp (core_of cpu) rights ends small
+            (may_store r.image r.map.readable r.map.writable 8 sp opens) (omega (to_there, low))) λ now after.
+          then now (record { at = after.at ∙ to_there; regs = after.regs; bytes = after.bytes })
+
+    pub popping : (n : ℕ)
+        → Reads code p (Pop n) q
+        → gpr cpu 4 ≡ sp
+        → ((o : ℕ) → o < 8 → r.map.readable (sp + o) ≡ true)
+        → Then next (update (update (gpr cpu) 4 (sp + 8)) n (word cpu.bytes sp)) cpu.bytes
+        → Right job r place cpu
+    popping n reads ends opens =
+        does reads
+          (pops n next sp (core_of cpu) rights ends small (may_load r.image r.map.readable r.map.writable 8 sp opens))
+
+    pub returning : Reads code p Ret q
+        → gpr cpu 4 ≡ sp
+        → ((o : ℕ) → o < 8 → r.map.readable (sp + o) ≡ true)
+        → word cpu.bytes sp < 2 ^ 47
+        → Then (word cpu.bytes sp) (update (gpr cpu) 4 (sp + 8)) cpu.bytes
+        → Right job r place cpu
+    returning reads ends opens low =
+        does reads
+          (returns next sp (core_of cpu) rights ends small (may_load r.image r.map.readable r.map.writable 8 sp opens) low)
+
+  -- ### Registers
+
+  mod _ (d v : ℕ) (small : v < 2 ^ 31) where
+
+    pub adding : Reads code p (AluImm Add true (InReg d) v) q
+        → Then next (update (gpr cpu) d ((gpr cpu d + v) % 2 ^ 64)) cpu.bytes
+        → Right job r place cpu
+    adding reads then =
+        does reads (alu_imm_runs Add true d v next core (λ e. absurd cc) (omega small) (in_64 cpu d)) λ now after.
+          then now
+            (subst (λ x. After now next (update (gpr cpu) d ((gpr cpu d + x) % 2 ^ 64)) cpu.bytes) (not_negative v small)
+              after)
+
+    pub taking : Reads code p (AluImm Sub true (InReg d) v) q
+        → Then next (update (gpr cpu) d ((gpr cpu d + 2 ^ 64 - v) % 2 ^ 64)) cpu.bytes
+        → Right job r place cpu
+    taking reads then =
+        does reads (alu_imm_runs Sub true d v next core (λ e. absurd cc) (omega small) (in_64 cpu d)) λ now after.
+          then now
+            (subst (λ x. After now next (update (gpr cpu) d ((gpr cpu d + 2 ^ 64 - x) % 2 ^ 64)) cpu.bytes)
+              (not_negative v small) after)
+
+  pub eighth : (d : ℕ)
+      → Reads code p (Shift Shr true d 3) q
+      → Then next (update (gpr cpu) d (gpr cpu d / 8)) cpu.bytes
+      → Right job r place cpu
+  eighth d reads = does reads (shift_runs Shr true d 3 next core (in_64 cpu d))
+
+  -- ### Jumps
+
+  pub jumping : (to : Jump) (there : ℕ)
+      → Reads code p (Jmp to) q
+      → FitsJump to
+      → target (base + q) to ≡ there
+      → r.map.start + there < 2 ^ 47
+      → Then (r.map.start + there) (gpr cpu) cpu.bytes
+      → Right job r place cpu
+  jumping to there reads fits leads low then =
+      let there_is = from_start r.map.start (base + q) there to leads low in
+      does reads (jmp_runs to next core fits (omega (there_is, low))) λ now after.
+        then now (record { at = after.at ∙ there_is; regs = after.regs; bytes = after.bytes })
+
+  pub jumping_to : (n : ℕ)
+      → Reads code p (JmpReg n) q
+      → gpr cpu n < 2 ^ 47
+      → Then (gpr cpu n) (gpr cpu) cpu.bytes
+      → Right job r place cpu
+  jumping_to n reads low = does reads (jumps_to n next core low)
+
+  -- ### Words of memory
+
+  mod _ (m : Mem) (h : ℕ) (at_is : address (gpr cpu) (mem m) ≡ h) where
+
+    may : ((o : ℕ) → o < 8 → r.map.readable (h + o) ≡ true) → allowed can_read rights 8 (address (gpr cpu) (mem m)) ≡ true
+    may opens =
+        ap (λ y. allowed can_read rights 8 y) at_is ∙ may_load r.image r.map.readable r.map.writable 8 h opens
+
+    may_too : ((o : ℕ) → o < 8 → r.map.writable (h + o) ≡ true)
+        → allowed can_write rights 8 (address (gpr cpu) (mem m)) ≡ true
+    may_too opens =
+        ap (λ y. allowed can_write rights 8 y) at_is ∙ may_store r.image r.map.readable r.map.writable 8 h opens
+
+    pub storing : (n : ℕ)
+        → Reads code p (Store Eight m n) q
+        → ((o : ℕ) → o < 8 → r.map.writable (h + o) ≡ true)
+        → Then next (gpr cpu) (store_bytes cpu.bytes 8 h (gpr cpu n))
+        → Right job r place cpu
+    storing n reads opens =
+        does reads
+          (stores_is Eight n next (mem m) core (may_too opens)
+            ∙ ap (λ a. some (at next (set_mem core (store_bytes cpu.bytes 8 a (gpr cpu n))))) at_is)
+
+    pub raising : Reads code p (AluImm Add true (InMem m) 4096) q
+        → ((o : ℕ) → o < 8 → r.map.readable (h + o) ≡ true)
+        → ((o : ℕ) → o < 8 → r.map.writable (h + o) ≡ true)
+        → Then next (gpr cpu) (store_bytes cpu.bytes 8 h ((word cpu.bytes h + 4096) % 2 ^ 64))
+        → Right job r place cpu
+    raising reads opens opens_too =
+        does reads
+          (raises m next core (may opens) (may_too opens_too)
+            ∙ ap (λ a. some (at next (
+                set_mem (set_flags core (alu_flags X.AluOp.Add 0 w64 (word cpu.bytes a) 4096))
+                  (store_bytes cpu.bytes 8 a ((word cpu.bytes a + 4096) % 2 ^ 64))))) at_is)
+
+    -- the lower half of a register: the upper half becomes 0
+    pub loading_half : (d : ℕ)
+        → ((o : ℕ) → o < 4 → r.map.readable (h + o) ≡ true)
+        → ((a : ℕ) → cpu.bytes a < 256)
+        → Reads code p (Mov false d (InMem m)) q
+        → Then next (update (gpr cpu) d (half cpu.bytes h)) cpu.bytes
+        → Right job r place cpu
+    loading_half d opens small reads =
+        does reads
+          (loads_is Four d next (mem m) core
+            (ap (λ y. allowed can_read rights 4 y) at_is ∙ may_load r.image r.map.readable r.map.writable 4 h opens)
+            small
+            ∙ ap (λ a. some (at next (set_gpr core d (half cpu.bytes a)))) at_is)
+
+    mod _ (d : ℕ) (opens : (o : ℕ) → o < 8 → r.map.readable (h + o) ≡ true) where
+
+      pub loading : Reads code p (Mov true d (InMem m)) q
+          → Then next (update (gpr cpu) d (word cpu.bytes h)) cpu.bytes
+          → Right job r place cpu
+      loading reads =
+          does reads
+            (moves d next (mem m) core (may opens)
+              ∙ ap (λ a. some (at next (set_gpr core d (word cpu.bytes a)))) at_is)
+
+      pub joining : Reads code p (Alu Add true d (InMem m)) q
+          → Then next (update (gpr cpu) d ((gpr cpu d + word cpu.bytes h) % 2 ^ 64)) cpu.bytes
+          → Right job r place cpu
+      joining reads =
+          does reads
+            (adds d m next core (may opens)
+              ∙ ap (λ a. some (at next (
+                  set_gpr (set_flags core (alu_flags X.AluOp.Add 0 w64 (gpr cpu d) (word cpu.bytes a))) d
+                    ((gpr cpu d + word cpu.bytes a) % 2 ^ 64)))) at_is)
+
+      mod _ (small : (a : ℕ) → cpu.bytes a < 256) where
+
+        value_in : (a : ℕ) → word cpu.bytes a < 2 ^ 64
+        value_in a = load_bytes-lt cpu.bytes small 8 a
+
+        pub leaving_out : Reads code p (Alu Sub true d (InMem m)) q
+            → Then next (update (gpr cpu) d ((gpr cpu d + 2 ^ 64 - word cpu.bytes h) % 2 ^ 64)) cpu.bytes
+            → Right job r place cpu
+        leaving_out reads =
+            does reads
+              (takes d m next core (may opens) (value_in (address (gpr cpu) (mem m)))
+                ∙ ap (λ a. some (at next (
+                    set_gpr (set_flags core (alu_flags X.AluOp.Sub 0 w64 (gpr cpu d) (word cpu.bytes a))) d
+                      ((gpr cpu d + 2 ^ 64 - word cpu.bytes a) % 2 ^ 64)))) at_is)
+
+        -- cmp d, [m] and a jump: `way` says whether it is taken
+        pub comparing : (cc : X.Cond) (to : Jump) (e there : ℕ) (way : Bool)
+            → Reads code p (Alu Cmp true d (InMem m)) q
+            → Reads code q (Jcc cc to) e
+            → says cc w64 (gpr cpu d) (word cpu.bytes h) ≡ some way
+            → FitsJump to
+            → target (base + e) to ≡ there
+            → r.map.start + there < 2 ^ 47
+            → Then (cond way (r.map.start + there) (r.map.start + (base + e))) (gpr cpu) cpu.bytes
+            → Right job r place cpu
+        comparing cc to e there way reads reads_too is fits leads low then =
+            let there_is = from_start r.map.start (base + e) there to leads low in
+            one r.map.readable r.map.writable (found r part reads)
+              (subst (λ a. Shows r.host view (core_of cpu) a cpu) here (shows_its_core r.host cpu))
+              (compares d m next core (may opens)) λ between shown.
+            one r.map.readable r.map.writable (found r part reads_too) shown
+              (jcc_runs cc to (r.map.start + (base + e)) _ way fits
+                (ap (λ a. holds cc (alu_flags X.AluOp.Cmp 0 w64 (gpr cpu d) (word cpu.bytes a))) at_is
+                  ∙ compared cc true (gpr cpu d) (word cpu.bytes h) (in_64 cpu d) (value_in h) ∙ is)
+                λ _. omega (there_is, low)) λ now after.
+              then now (record {
+                at = after.rip ∙ ap (λ a. cond way a (r.map.start + (base + e))) there_is;
+                regs = after.gpr;
+                bytes = after.bytes })
+
+  -- test d, d and je
+  pub testing : (d : ℕ) (to : Jump) (e there : ℕ) (way : Bool)
+      → Reads code p (Test false d d) q
+      → Reads code q (Jcc X.Cond.E to) e
+      → eqb (gpr cpu d % 2 ^ 32) 0 ≡ way
+      → FitsJump to
+      → target (base + e) to ≡ there
+      → r.map.start + there < 2 ^ 47
+      → Then (cond way (r.map.start + there) (r.map.start + (base + e))) (gpr cpu) cpu.bytes
+      → Right job r place cpu
+  testing d to e there way reads reads_too is fits leads low then =
+      let there_is = from_start r.map.start (base + e) there to leads low in
+      let v = gpr cpu d in
+      let zero : (sums And false v v).zf ≡ some way =
+          test_zero false v v omega omega
+          ∙ ap (λ x. some (eqb (x % 2 ^ 32) 0)) (bit_and_self v) ∙ ap some is in
+      one r.map.readable r.map.writable (found r part reads)
+        (subst (λ a. Shows r.host view (core_of cpu) a cpu) here (shows_its_core r.host cpu))
+        (test_runs false d d next core) λ between shown.
+      one r.map.readable r.map.writable (found r part reads_too) shown
+        (jcc_runs X.Cond.E to (r.map.start + (base + e)) _ way fits ((tested (sums And false v v) zero).0)
+          λ _. omega (there_is, low)) λ now after.
+        then now (record {
+          at = after.rip ∙ ap (λ a. cond way a (r.map.start + (base + e))) there_is;
+          regs = after.gpr;
+          bytes = after.bytes })

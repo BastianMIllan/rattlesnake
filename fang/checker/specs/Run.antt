@@ -1,0 +1,454 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A whole run. Rust calls the routine `entry` with a prepared state block. The code of the program runs; now and then
+-- it is left for a handler, a function in Rust, and entered again. At the end the thread comes back to Rust, and there
+-- is an outcome that the specification gives. `FromCall` says this for all handlers that keep their contracts.
+-- Definitions only, there is no proof here.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembly_theory.specs.Follows use HasBytes, IsVersion3
+from Rattle.checker.specs.Theorem use
+    Alike, Asked, Is, Leave, Low, Map, Moved, Program, Stays, Tables, Text, World, cell, gpr, half, is_system, rip,
+    word
+from Rattle.vm.specs.Spec use after, fetch, index, reg, region, step, then
+from Rattle.vm.types use AccessViolation, ExceededMaxInstructions, Exited, Faulted, Outcome, Running, State
+from Rattle.x86_processor.specs.Instruction use Host, MayRun, Registers as Real, Step
+from RattleFunction.Processor use Cpu, Image, plain
+from native.Bool use eqb
+from native.List use get_or, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## The specification, with any system calls, and with regions that may get longer
+
+-- What system calls may do: from a key and the state in which the call is counted to an outcome. `syscall` of the
+-- specification is one example, those of the runtime are another.
+abbrev pub SystemCalls : Type 1
+SystemCalls = (key : ℕ) → State → Outcome → Type 0
+
+-- One that returns has changed nothing but r0, the memory, the log and the units.
+abbrev pub Fair : SystemCalls → Type 0
+Fair Does = (key : ℕ) (s u : State)
+    → Does key s (Running u)
+    → ((r : ℕ) × (u.regs ≡ set s.regs 0 r)) × (u.frames ≡ s.frames) × (s.used ≤ u.used)
+
+-- the instruction at pc is a system call with this key, by the test of `execute`
+abbrev pub calls_system : Program → (pc key : ℕ) → Type 0
+calls_system p pc key =
+    ((fetch p.bytes pc).opc ≡ 133)
+    × ((fetch p.bytes pc).imm ≡ key)
+    × (cond p.v3 (eqb (fetch p.bytes pc).src 0) true ≡ true)
+    × (index p.sys key < length p.sys)
+
+-- What Rust may do at a store that no region holds: make region k of this state longer by some bytes. That is how the
+-- data of an account grow into the room that is kept free behind them.
+abbrev pub Growth : Type 1
+Growth = State → (k : ℕ) → (more : List ℕ) → Type 0
+
+abbrev pub longer : State → (k : ℕ) → (more : List ℕ) → State
+longer s k more =
+    record s { mem = set s.mem k (record (region s.mem k) { bytes = (region s.mem k).bytes ++ more }) }
+
+abbrev pub counted : State → State
+counted s = record s { used = suc s.used }
+
+-- behind a system call the next instruction follows, or in version 0 a function that has the same key
+abbrev pub behind : Program → (key pc : ℕ) → State → Outcome
+behind p key pc u = cond p.v3 (Running (record u { pc = suc pc })) (after p.bytes p.funcs key (record u { pc = pc }))
+
+-- One instruction: a system call as `Does` says, everything else as `step` says, also the end of the units. Where
+-- `step` stops at a store that no region holds, there is one more way: a region gets longer, as `Grows` says, and
+-- `step` does the same store with this region.
+pub data Once (p : Program) (budget : ℕ) (Does : SystemCalls) (Grows : Growth) (s : State) : Outcome → Type 0 where
+  other : {o : Outcome}
+      → (s.used < budget → (key : ℕ) → calls_system p s.pc key → ⊥)
+      → step p.v3 p.bytes p.text p.funcs p.sys budget s ≡ o
+      → Once p budget Does Grows s o
+  system : {o : Outcome} (key : ℕ)
+      → s.used < budget
+      → calls_system p s.pc key
+      → Does key (counted s) o
+      → Once p budget Does Grows s (then o (behind p key s.pc))
+  grows : {t : State} (k : ℕ) (more : List ℕ) (a n : ℕ)
+      → step p.v3 p.bytes p.text p.funcs p.sys budget s ≡ Faulted (AccessViolation true a n) (counted s)
+      → Grows s k more
+      → step p.v3 p.bytes p.text p.funcs p.sys budget (longer s k more) ≡ Running t
+      → Once p budget Does Grows s (Running t)
+
+-- some instructions, or none
+pub data Leads (p : Program) (budget : ℕ) (Does : SystemCalls) (Grows : Growth) : State → State → Type 0 where
+  no_step : {s : State} → Leads p budget Does Grows s s
+  one_step : {s t u : State}
+      → Once p budget Does Grows s (Running t)
+      → Leads p budget Does Grows t u
+      → Leads p budget Does Grows s u
+
+abbrev pub Final : Outcome → Type 0
+Final (Running s) = ⊥
+Final (Exited r s) = Unit
+Final (Faulted f s) = Unit
+
+-- The run from s can have this outcome.
+pub record Runs (p : Program) (budget : ℕ) (Does : SystemCalls) (Grows : Growth) (s : State) (outcome : Outcome) : Type 0
+  where
+  pub last : State
+  pub leads : Leads p budget Does Grows s last
+  pub ends : Once p budget Does Grows last outcome
+  pub final : Final outcome
+
+-- ## Rust's side
+
+-- What Rust keeps for itself about a run, where the code cannot write: which regions there are and where they lie, the
+-- log, and at the end the outcome. How it does that is its own matter.
+pub record Notes (m : Map) : Type 1 where
+  -- the notes fit this state, whose regions lie at these places, and no outcome is told yet
+  pub Fit : (place : ℕ → ℕ) → State → (bytes : ℕ → ℕ) → Type 0
+  -- this outcome is told
+  pub Told : Outcome → (bytes : ℕ → ℕ) → Type 0
+  -- Rust sees which of the two it is.
+  pub distinct : {place : ℕ → ℕ} {s : State} {o : Outcome} {bytes : ℕ → ℕ} → Fit place s bytes → Told o bytes → ⊥
+  -- Notes that fit go on to fit while the code runs: it changes neither the log nor the list of regions, only bytes of
+  -- regions.
+  pub lasts : {place : ℕ → ℕ} {s u : State} {before after : ℕ → ℕ}
+      → Fit place s before
+      → Alike s.mem u.mem
+      → u.log ≡ s.log
+      → ((a : ℕ) → m.writable a ≡ false → after a ≡ before a)
+      → Fit place u after
+
+-- The handlers, by their addresses. That of the handler for a first write to a shared region is `first` in `Tables`.
+pub record Handlers : Type 0 where
+  pub sys : ℕ     -- does a system call
+  pub slow : ℕ    -- interprets the program up to an entry of the code
+  pub finish : ℕ  -- interprets it to its end
+  -- the function that is registered for a key, which `sys` gets in rsi
+  pub function : (key : ℕ) → ℕ
+  -- the system calls that have a routine of their own in the shared code: they copy, fill or compare memory
+  pub native : (key : ℕ) → Bool
+  -- for every other one a small piece of code, which puts the function into r10 and goes to the common routine
+  pub piece : (key : ℕ) → List ℕ
+
+-- all that does not change during a run
+pub record Setting : Type 1 where
+  pub host : Host
+  pub image : Image
+  pub program : Program
+  pub text : Text
+  pub tables : Tables
+  pub map : Map
+  pub budget : ℕ
+  pub entry : ℕ  -- the routine that Rust calls,
+  pub sysr : ℕ   -- and the one that all system calls share, but for the native ones: by their places in the code
+  pub handlers : Handlers
+  pub Does : SystemCalls
+  pub fair : Fair Does
+  pub Grows : Growth
+  pub notes : Notes map
+
+-- ## The state block when the code is left
+
+-- The five words at its front: the stack pointer of Rust, that of the program, a place in the code or a number, the way
+-- in which the code was left, and where it goes on
+abbrev pub rust_stack : Map → ℕ
+rust_stack m = m.block - 55488
+
+abbrev pub code_stack : Map → ℕ
+code_stack m = m.block - 55480
+
+abbrev pub left_at : Map → ℕ
+left_at m = m.block - 55472
+
+abbrev pub left_how : Map → ℕ
+left_how m = m.block - 55464
+
+abbrev pub goes_on_at : Map → ℕ
+goes_on_at m = m.block - 55456
+
+-- what `entry` saves for the way back: the stack pointer of Rust, and rbx, rbp, r12 to r15 in words 12 to 17
+abbrev pub Saves : Map → ℕ → Type 0
+Saves m a =
+    ((m.block - 55488 ≤ a) × (a < m.block - 55480))
+    ⊎ ((cell m.block 12 ≤ a) × (a < cell m.block 18))
+
+-- the units that are left, without the `owed` ones that are paid too early, in word 11 as a number of 32 bits
+abbrev pub Meter : (e : Setting) (owed : ℕ) (u : State) (bytes : ℕ → ℕ) → Type 0
+Meter e owed u bytes = (word bytes (cell e.map.block 11) + owed + u.used) % 2 ^ 32 ≡ e.budget
+
+-- a state of the specification: its registers in words 0 to 10, r10 as a host address, and the rest as the code has it
+pub record Holds (e : Setting) (place : ℕ → ℕ) (owed : ℕ) (u : State) (bytes : ℕ → ℕ) : Type 0 where
+  pub eleven : length u.regs ≡ 11
+  pub registers : (i : ℕ) → i < 10 → word bytes (cell e.map.block i) ≡ reg u i
+  pub frame : word bytes (cell e.map.block 10) ≡ (reg u 10 + word bytes (cell e.map.block 33)) % 2 ^ 64
+  pub meter : Meter e owed u bytes
+  pub stays : Stays e.program e.tables e.map e.text place (word bytes (code_stack e.map)) u bytes
+  pub notes : e.notes.Fit place u bytes
+
+-- ## The contracts of the handlers: what is the same for all
+
+-- A handler is called as every function in C: the stack is aligned, with the address of the return on top. rdi is the
+-- state block. The frames of the program, from sp on, lie above.
+pub record Called (m : Map) (handler sp : ℕ) (cpu : Cpu Real) : Type 0 where
+  pub at : rip cpu ≡ handler
+  pub block_is : gpr cpu 7 ≡ m.block
+  pub room : (m.top - 8192 ≤ gpr cpu 4) × (gpr cpu 4 < sp) × (gpr cpu 4 % 16 ≡ 8)
+  pub small : (a : ℕ) → cpu.bytes a < 256
+
+-- It returns, and keeps what a function in C has to keep: rbx, rbp, r12 to r15, and the stack of its callers, here up
+-- to the address of the return to Rust. And it leaves alone what `entry` has saved.
+pub record Returned (m : Map) (before after : Cpu Real) : Type 0 where
+  pub back : (rip after ≡ word before.bytes (gpr before 4)) × (gpr after 4 ≡ gpr before 4 + 8)
+  pub kept : (n : ℕ)
+      → ◌≡◌ {A = ℕ} (get_or [ 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 ] n 0) 1
+      → gpr after n ≡ gpr before n
+  pub stack_kept : (a : ℕ) → gpr before 4 + 8 ≤ a → a < m.top + 8 → after.bytes a ≡ before.bytes a
+  pub saved_kept : (a : ℕ) → Saves m a → after.bytes a ≡ before.bytes a
+  pub small : (a : ℕ) → after.bytes a < 256
+
+-- The outcome of a run that has come to u is told. If the units did not last up to u, the outcome is that they are used
+-- up; of the state in which that happened only the log is known, it is that of u.
+abbrev pub Tells : (e : Setting) (u : State) (bytes : ℕ → ℕ) → Type 0
+Tells e u bytes =
+    ((u.used < e.budget) × (o : Outcome) × Runs e.program e.budget e.Does e.Grows u o × e.notes.Told o bytes)
+    ⊎ ((e.budget ≤ u.used)
+        × ((v : State) → v.log ≡ u.log → e.notes.Told (Faulted ExceededMaxInstructions v) bytes))
+
+pub record Over (e : Setting) (u : State) (before after : Cpu Real) : Type 0 where
+  pub returned : Returned e.map before after
+  pub told : Tells e u after.bytes
+
+-- ## The contracts, one by one
+
+-- **The interpreter up to the next entry.** The code was left at a stop, or at a region check that found nothing: the
+-- handler finds the instruction and the units that are owed in the tables.
+pub record AsksSlow (e : Setting) (place : ℕ → ℕ) (u : State) (cpu : Cpu Real) : Type 0 where
+  pub called : Called e.map e.handlers.slow (word cpu.bytes (code_stack e.map)) cpu
+  pub x : Leave
+  pub how :
+      ((half cpu.bytes (left_how e.map) ≡ 0) × Is x e.tables.stops × (word cpu.bytes (left_at e.map) ≡ x.name))
+      ⊎ ((half cpu.bytes (left_how e.map) ≡ 1)
+          × Is x e.tables.sites
+          × (word cpu.bytes (left_at e.map) ≡ e.map.start + x.name))
+  pub pc_is : x.pc ≡ u.pc
+  pub near : u.used + x.owed ≤ e.budget + 2 ^ 31
+  pub holds : Holds e place x.owed u cpu.bytes
+
+-- The answer 0: some instructions were done, in the same function, and the code goes on at an entry.
+pub record GoesOn (e : Setting) (u : State) (new : ℕ → ℕ) (before after : Cpu Real) : Type 0 where
+  pub answer : gpr after 0 % 2 ^ 32 ≡ 0
+  pub returned : Returned e.map before after
+  pub next : State
+  pub leads : Leads e.program e.budget e.Does e.Grows u next
+  pub some : (u.used < next.used) × (next.used ≤ e.budget)
+  pub x : Leave
+  pub known : Is x e.tables.enters
+  pub pc_is : x.pc ≡ next.pc
+  pub goes_on : word after.bytes (goes_on_at e.map) ≡ e.map.start + x.name
+  pub stack_same : word after.bytes (code_stack e.map) ≡ word before.bytes (code_stack e.map)
+  pub holds : Holds e new x.owed next after.bytes
+
+-- **The interpreter to the end.** Also from a call that the code does not make itself. Then the place is that behind
+-- the call.
+pub record AsksFinish (e : Setting) (place : ℕ → ℕ) (u : State) (cpu : Cpu Real) : Type 0 where
+  pub called : Called e.map e.handlers.finish (word cpu.bytes (code_stack e.map)) cpu
+  pub x : Leave
+  pub owed : ℕ
+  pub how :
+      ((half cpu.bytes (left_how e.map) ≡ 2)
+        × Is x e.tables.stops
+        × (word cpu.bytes (left_at e.map) ≡ x.name)
+        × (x.pc ≡ u.pc)
+        × (x.owed ≡ owed))
+      ⊎ ((half cpu.bytes (left_how e.map) ≡ 3)
+          × Is x e.tables.returns
+          × (word cpu.bytes (left_at e.map) ≡ e.map.start + x.name)
+          × (x.pc ≡ suc u.pc)
+          × (owed ≡ 1))
+  pub near : u.used + owed ≤ e.budget + 2 ^ 31
+  pub holds : Holds e place owed u cpu.bytes
+
+-- **A system call.** Its arguments are in words 1 to 5, the function that is registered for it in rsi. The other
+-- registers of the program are only in those that the handler keeps.
+pub record AsksSystem (e : Setting) (place : ℕ → ℕ) (key sp : ℕ) (u : State) (cpu : Cpu Real) : Type 0 where
+  pub called : Called e.map e.handlers.sys sp cpu
+  pub function_is : gpr cpu 6 ≡ e.handlers.function key
+  pub is : is_system e.program u.pc key
+  pub x : Leave
+  pub known : Is x e.tables.returns
+  pub pc_is : x.pc ≡ suc u.pc
+  pub at : word cpu.bytes (left_at e.map) ≡ e.map.start + x.name
+  pub eleven : length u.regs ≡ 11
+  pub arguments : (i : ℕ) → 0 < i → i < 6 → word cpu.bytes (cell e.map.block i) ≡ reg u i
+  pub meter : Meter e 1 u cpu.bytes
+  pub near : u.used < e.budget + 2 ^ 31
+  pub stays : Stays e.program e.tables e.map e.text place sp u cpu.bytes
+  pub notes : e.notes.Fit place u cpu.bytes
+
+-- the state behind a system call at u
+abbrev pub resumed : (u next : State) → State
+resumed u next = record next { pc = suc u.pc }
+
+-- The answer 0: the call is done, and the program goes on behind it.
+pub record Answers (e : Setting) (key sp : ℕ) (u : State) (new : ℕ → ℕ) (before after : Cpu Real) : Type 0 where
+  pub answer : gpr after 0 % 2 ^ 32 ≡ 0
+  pub returned : Returned e.map before after
+  pub next : State
+  pub does : e.Does key (counted u) (Running next)
+  pub within : next.used ≤ e.budget
+  pub registers : (i : ℕ) → i < 6 → word after.bytes (cell e.map.block i) ≡ reg next i
+  -- the stack of the program stays where it is: r15 keeps its value
+  pub frame_kept : word after.bytes (cell e.map.block 33) ≡ word before.bytes (cell e.map.block 33)
+  pub meter : Meter e 0 next after.bytes
+  pub stays : Stays e.program e.tables e.map e.text new sp (resumed u next) after.bytes
+  pub notes : e.notes.Fit new (resumed u next) after.bytes
+
+-- any other answer of these two: the run is over
+pub record Refuses (e : Setting) (u : State) (before after : Cpu Real) : Type 0 where
+  pub answer : gpr after 0 % 2 ^ 32 ≢ 0
+  pub over : Over e u before after
+
+-- **The first write to a shared region**: as `Moved` says. Besides, what `entry` has saved and the way back to Rust
+-- stay.
+pub record Opens (e : Setting) (u : State) (old new : ℕ → ℕ) (before after : Cpu Real) : Type 0 where
+  pub moved : Moved e.program e.map e.text u.mem old new before after
+  pub saved_kept : (a : ℕ) → Saves e.map a → after.bytes a ≡ before.bytes a
+  pub way_kept : (a : ℕ) → e.map.top ≤ a → a < e.map.top + 8 → after.bytes a ≡ before.bytes a
+  pub notes : e.notes.Fit new u after.bytes
+
+-- ## A run
+
+-- A thread on the x86 model that gets to a goal, whatever the model leaves open and whatever the handlers do within
+-- their contracts: like `Goes`, with one case for each handler. `place` says where the regions lie; a handler may move
+-- them.
+pub data Run (e : Setting) (Goal : (place : ℕ → ℕ) → Cpu Real → Type 0) : (place : ℕ → ℕ) → Cpu Real → Type 0 where
+  done : {place : ℕ → ℕ} {cpu : Cpu Real} → Goal place cpu → Run e Goal place cpu
+  instruction : {place : ℕ → ℕ} {cpu : Cpu Real}
+      → MayRun e.host e.image (plain e.map.readable e.map.writable) cpu
+      → ((after : Cpu Real)
+          → Step e.host e.image (plain e.map.readable e.map.writable) cpu after
+          → Run e Goal place after)
+      → Run e Goal place cpu
+  slow : {place : ℕ → ℕ} {cpu : Cpu Real} (u : State)
+      → AsksSlow e place u cpu
+      → ((new : ℕ → ℕ) (after : Cpu Real) → GoesOn e u new cpu after → Run e Goal new after)
+      → ((after : Cpu Real) → Refuses e u cpu after → Run e Goal place after)
+      → Run e Goal place cpu
+  finish : {place : ℕ → ℕ} {cpu : Cpu Real} (u : State)
+      → AsksFinish e place u cpu
+      → ((after : Cpu Real) → Over e u cpu after → Run e Goal place after)
+      → Run e Goal place cpu
+  system : {place : ℕ → ℕ} {cpu : Cpu Real} (key sp : ℕ) (u : State)
+      → AsksSystem e place key sp u cpu
+      → ((new : ℕ → ℕ) (after : Cpu Real) → Answers e key sp u new cpu after → Run e Goal new after)
+      → ((after : Cpu Real) → Refuses e u cpu after → Run e Goal place after)
+      → Run e Goal place cpu
+  first : {place : ℕ → ℕ} {cpu : Cpu Real} (u : State)
+      → rip cpu ≡ e.tables.first
+      → Asked e.program e.map e.text u.mem place cpu
+      → e.notes.Fit place u cpu.bytes
+      → ((a : ℕ) → cpu.bytes a < 256)
+      → ((new : ℕ → ℕ) (after : Cpu Real) → Opens e u place new cpu after → Run e Goal new after)
+      → Run e Goal place cpu
+
+-- ## Before and after the run
+
+-- What the lemmas about runs suppose. Most of it follows from what the checker has read: `right_rows` in
+-- lemmas/Engine.antt. What is left for Rust to do stands in Engine.antt, `Loaded` and `Ready`.
+
+-- What does not depend on the state of the program: the code is in memory, and tables, addresses and rights are in
+-- order.
+pub record InPlace (e : Setting) : Type 0 where
+  pub version : IsVersion3 e.host
+  pub code : HasBytes e.image (e.map.start + e.text.at) e.text.code
+  pub shared : HasBytes e.image (e.map.start + e.text.far) e.text.shared
+  pub pieces : (key : ℕ)
+      → index e.program.sys key < length e.program.sys
+      → e.handlers.native key ≡ false
+      → HasBytes e.image (e.map.start + e.tables.system key) (e.handlers.piece key)
+        × ((j : ℕ)
+            → j < length (e.handlers.piece key)
+            → e.map.writable (e.map.start + e.tables.system key + j) ≡ false)
+  pub low : Low e.tables e.map e.text
+  pub handlers_low : (e.handlers.sys < 2 ^ 47) × (e.handlers.slow < 2 ^ 47) × (e.handlers.finish < 2 ^ 47)
+  pub budget_small : e.budget < 2 ^ 31
+  pub places_low : (x : Leave) → Is x e.tables.enters ⊎ Is x e.tables.returns → e.map.start + x.name < 2 ^ 47
+  -- behind a call or a system call no unit is owed
+  pub nothing_owed : (x : Leave) → Is x e.tables.returns → x.owed ≡ 0
+  -- the routines may write the five words at the front of the state block, and words 0 to 17
+  pub front_open : (a : ℕ) → rust_stack e.map ≤ a → a < rust_stack e.map + 40 → e.map.writable a ≡ true
+  pub words_open : (a : ℕ) → cell e.map.block 0 ≤ a → a < cell e.map.block 18 → e.map.writable a ≡ true
+  -- nobody but Rust may write the address of the return, which lies on top of the stack
+  pub way_back : (i : ℕ)
+      → i < 8
+      → (e.map.readable (e.map.top + i) ≡ true)
+        × (e.map.writable (e.map.top + i) ≡ false)
+        × (e.map.top + i < 2 ^ 47)
+
+-- Rust calls `entry` for a program that starts in s, with its regions at `place`.
+pub record AtCall (e : Setting) (place : ℕ → ℕ) (s : State) (cpu : Cpu Real) : Type 0 where
+  pub at : rip cpu ≡ e.map.start + e.entry
+  pub block_is : gpr cpu 7 ≡ e.map.block
+  -- the address of the return lies on top of the stack
+  pub stack_is : gpr cpu 4 ≡ e.map.top
+  pub way_low : word cpu.bytes e.map.top < 2 ^ 47
+  -- the start of the program: no call is open, and the stack pointer is that of the first frame
+  pub no_calls : s.frames ≡ []
+  pub tenth : reg s 10 ≡ 2 ^ 33 + 4096
+  pub eleven : length s.regs ≡ 11
+  pub within : s.used ≤ e.budget
+  -- registers and units in words 0 to 11 of the state block, and in word 29 the place of the entry for the first
+  -- instruction
+  pub registers : (i : ℕ) → i < 10 → word cpu.bytes (cell e.map.block i) ≡ reg s i
+  pub frame : word cpu.bytes (cell e.map.block 10) ≡ (reg s 10 + word cpu.bytes (cell e.map.block 33)) % 2 ^ 64
+  pub meter : Meter e 0 s cpu.bytes
+  pub x : Leave
+  pub known : Is x e.tables.enters
+  pub starts : (x.pc ≡ s.pc) × (x.owed ≡ 0) × (word cpu.bytes (cell e.map.block 29) ≡ e.map.start + x.name)
+  -- memory, and the table for calls through a register, as `Stays` says
+  pub world : World e.program e.map e.text place s.mem cpu.bytes
+  pub functions : (i : ℕ)
+      → i < length e.program.bytes / 8
+      → (half cpu.bytes (e.map.table + 4 * i) ≡ 0)
+        ⊎ ((y : Leave)
+            × Is y e.tables.functions
+            × (e.text.at + half cpu.bytes (e.map.table + 4 * i) ≡ y.name)
+            × (y.pc ≡ i))
+  pub notes : e.notes.Fit place s cpu.bytes
+  pub small : (a : ℕ) → cpu.bytes a < 256
+
+-- The thread is back in Rust behind the call of `entry`, as from a function in C.
+pub record InRust (e : Setting) (start cpu : Cpu Real) : Type 0 where
+  pub back : (rip cpu ≡ word start.bytes e.map.top) × (gpr cpu 4 ≡ e.map.top + 8)
+  pub kept : (n : ℕ)
+      → ◌≡◌ {A = ℕ} (get_or [ 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 ] n 0) 1
+      → gpr cpu n ≡ gpr start n
+  pub small : (a : ℕ) → cpu.bytes a < 256
+
+-- How Rust learns the outcome: a handler has told it, or nothing is told and the state block shows it. Then the meter
+-- in word 11 is a number of 32 bits with a sign. If it is not below 0, it is what is left of the units, and the program
+-- has ended with r0 in word 0. If it is below 0, the units are used up.
+pub data Shows (e : Setting) (place : ℕ → ℕ) (bytes : ℕ → ℕ) : Outcome → Type 0 where
+  told : {o : Outcome} → e.notes.Told o bytes → Shows e place bytes o
+  ended : {r : ℕ} {u : State}
+      → e.notes.Fit place u bytes
+      → word bytes (cell e.map.block 0) ≡ r
+      → word bytes (cell e.map.block 11) % 2 ^ 32 + u.used ≡ e.budget
+      → World e.program e.map e.text place u.mem bytes
+      → Shows e place bytes (Exited r u)
+  used_up : {v : State}
+      → e.notes.Fit place v bytes
+      → 2 ^ 31 ≤ word bytes (cell e.map.block 11) % 2 ^ 32
+      → Shows e place bytes (Faulted ExceededMaxInstructions v)
+
+pub record Done (e : Setting) (s : State) (start : Cpu Real) (place : ℕ → ℕ) (cpu : Cpu Real) : Type 0 where
+  pub in_rust : InRust e start cpu
+  pub outcome : Outcome
+  pub runs : Runs e.program e.budget e.Does e.Grows s outcome
+  pub shows : Shows e place cpu.bytes outcome
+
+-- The sentence about whole runs: called with a prepared state block, `entry` comes back with an outcome of the
+-- specification.
+abbrev pub FromCall : Setting → Type 0
+FromCall e = (place : ℕ → ℕ) (s : State) (cpu : Cpu Real) → AtCall e place s cpu → Run e (Done e s cpu) place cpu

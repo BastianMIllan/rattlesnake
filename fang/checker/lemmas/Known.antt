@@ -1,0 +1,258 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps of the two sides, lifted to `From`: if it goes right behind an instruction, then also in front of it.
+-- `by_host` takes what `HostRight` promises for an instruction of the machine code, `by_guest` what `GuestRight`
+-- promises for one of the program.
+
+from Rattle.checker.specs.Walk use program_in, text_in
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembly_theory.specs.Follows use HasBytes
+from Rattle.checker.specs.Claims use GuestRight, HostRight, Went
+from Rattle.checker.specs.Insts use real
+from Rattle.checker.specs.Known use From, Held, Known
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Lemmas.Sides use follows_later, guest_in_later, holds_later, host_in_later, number_later
+from Rattle.checker.specs.Lemmas.Trace use one_more
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Promises use In
+from Rattle.checker.specs.Reading use Reads
+from Rattle.checker.specs.Sides use AllBytes, HostIn, guest_reg
+from Rattle.checker.specs.Terms use frame, k
+from Rattle.checker.specs.Theorem use Stays, steps
+from Rattle.checker.specs.Walk use Job, Right, Run, Tree, tables
+from Rattle.checker.specs.Worth use Far, Good, Same, number
+from Rattle.checker.types use Divisor, GuestSide, HostSide, Inst, Table
+from Rattle.vm.specs.Spec use reg, step
+from Rattle.vm.types use Region, Running, State
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, executes
+from RattleFunction.Processor use Cpu, plain
+from native.Bool use leb-eq-false_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use ext_get_or, get_or, get_or-eq_default, length
+from std.Bool use Bool
+from std.List use List
+from std.Option use Option, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What is known of memory
+
+-- a value that was pushed is in the table
+pub pushed_in : (table : Table) (h : HostSide) (i : ℕ)
+    → 5 ≤ length table.nodes
+    → HostIn table h
+    → In (get_or h.pushed i (k 0)) table
+pushed_in table h i five ins = by-bool (ltb i 4)
+    (λ less. ins.pushed_in i ((ltb-eq-true_iff i 4).0 less))
+    (λ more.
+      let none : get_or h.pushed i (k 0) ≡ k 0 =
+          get_or-eq_default h.pushed (k 0) (omega (ins.four, (ltb-eq-false_iff i 4).0 more)) in
+      subst (λ v. In v table) (sym none) (omega five))
+
+-- The table grew, and the slots and the pushed values are the same.
+pub held_later : {job : Job} {r : Run job} {place : ℕ → ℕ} {worth : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ}
+    (table more : Table) (h u : HostSide) (new : ℕ → ℕ) (held : Held job r place table h worth sp s bytes)
+    → HostIn table h
+    → Same (length table.nodes) worth new
+    → u.slots ≡ h.slots
+    → u.pushes ≡ h.pushes
+    → u.pushed ≡ h.pushed
+    → Good (Checked place held.stays.world.is_open r.start.mem) u.fresh more.nodes new
+    → Held job r place more u new sp s bytes
+held_later {r} {worth} {sp} {bytes} table more h u new held ins same slots pushes pushed good =
+    let five = held.good.five in
+    record {
+      stays = held.stays;
+      small = held.small;
+      alike = held.alike;
+      good = good;
+      frame = same 1 (omega five) ∙ held.frame;
+      offset = same 2 (omega five) ∙ held.offset;
+      heap = same 4 (omega five) ∙ held.heap;
+      slots = λ i i_in some.
+        let is = ap (λ l. get_or l i 0) slots in
+        held.slots i i_in (λ none. some (is ∙ none)) ∙ sym (same (get_or h.slots i 0) (ins.slots_in i i_in))
+        ∙ sym (ap new is);
+      pushed = λ i i_in.
+        let is = ap (λ l. get_or l i (k 0)) pushed in
+        held.pushed i (subst (λ n. i < n) pushes i_in)
+        ∙ sym (number_later (length table.nodes) worth new (get_or h.pushed i (k 0)) same (pushed_in table h i five ins))
+        ∙ sym (ap (number new) is) }
+
+-- the program changed registers only, and not r10
+pub held_state : {job : Job} {r : Run job} {place : ℕ → ℕ} {table : Table} {h : HostSide} {worth : ℕ → ℕ} {sp : ℕ}
+    {s : State} {bytes : ℕ → ℕ} (regs : List ℕ) (pc used : ℕ)
+    → get_or regs 10 0 ≡ reg s 10
+    → Held job r place table h worth sp s bytes
+    → Held job r place table h worth sp (record s { regs = regs; pc = pc; used = used }) bytes
+held_state regs pc used tenth held = record {
+  stays = record {
+    world = held.stays.world;
+    depth = held.stays.depth;
+    deep = tenth ∙ held.stays.deep;
+    stack = held.stays.stack;
+    last = held.stays.last;
+    frames = λ i i_in. ((held.stays.frames i i_in).0, (held.stays.frames i i_in).1 ∙ sym tenth);
+    functions = held.stays.functions };
+  small = held.small;
+  alike = held.alike;
+  good = held.good;
+  frame = held.frame ∙ sym tenth;
+  offset = held.offset;
+  heap = held.heap;
+  slots = held.slots;
+  pushed = held.pushed }
+
+-- ## An instruction of the machine code
+
+-- one of the two parts of the machine code, and the place where it lies
+abbrev pub Part : Job → (base : ℕ) → (code : List ℕ) → Type 0
+Part job base code = (r : Run job) → HasBytes r.image (r.map.start + base) code
+
+pub own : {job : Job} → Part job (text_in job).at (text_in job).code
+own r = r.has_code
+
+pub shared : {job : Job} → Part job (text_in job).far (text_in job).shared
+shared r = r.has_shared
+
+-- The processor finds there what was read.
+pub found : {job : Job} {base p q : ℕ} {code : List ℕ} {i : Inst} (run : Run job)
+    → Part job base code
+    → Reads code p i q
+    → HasInst run.host run.image (run.map.start + (base + p)) (real i) (run.map.start + (base + q))
+found {job} {base} {p} {q} {code} {i} run part reads =
+    let start = run.map.start in
+    let here : start + base + p ≡ start + (base + p) = omega in
+    let next : start + base + q ≡ start + (base + q) = omega in
+    subst (λ b. HasInst run.host run.image (start + (base + p)) (real i) b) next
+      (subst (λ a. HasInst run.host run.image a (real i) (start + base + q)) here
+        (reads.finds run.host run.image (start + base) run.recent (part run)))
+
+mod _ {job : Job} {tree : Tree} {base p q : ℕ} {code : List ℕ} {h : HostSide} {g : GuestSide} (part : Part job base code)
+    (table : Table) (i : Inst) (does : Table → HostSide → Option (Table × HostSide)) (r : Table × HostSide)
+    (right : (far : Far) → HostRight far i does) (reads : Reads code p i q) (is : does table h ≡ some r)
+    (then : From job tree (base + q) r.0 r.1 g) where
+
+  host_on : (run : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+      → Known job run tree (base + p) table h g place worth early units sp s core cpu
+      → Right job run place cpu
+  host_on run {place} {worth} {early} {units} {sp} {s} {core} {cpu} known =
+      let far : Far = Checked place known.held.stays.world.is_open run.start.mem in
+      let rights = plain run.map.readable run.map.writable in
+      let account = right far reads.fits table h r known.host_in is in
+      let it = account.2 h.fresh worth known.held.good in
+      let now =
+          it.steps units (run.map.start + (base + q)) (record core { perm = permissions run.image rights })
+            known.holds in
+      let ran = executes rights (found run part reads) known.shown tt now.runs in
+      steps ran.0 λ after step.
+        let shown = ran.1 after step in
+        let bytes : cpu.bytes ≡ after.bytes =
+            fun_ext (λ a. known.shown.bytes a ∙ sym (ap (λ m. m a) now.kept.mem) ∙ sym (shown.bytes a)) in
+        then.goes run (record {
+          shown = shown;
+          held = subst (λ b. Held job run place r.0 r.1 it.new sp s b) bytes
+            (held_later table r.0 h r.1 it.new known.held known.host_in it.same (ap (λ u. u.slots) account.1)
+              (ap (λ u. u.pushes) account.1) (ap (λ u. u.pushed) account.1)
+              (subst (λ f. Good far f r.0.nodes it.new) (sym (ap (λ u. u.fresh) account.1)) it.good));
+          host_in = it.is_in;
+          guest_in = guest_in_later table r.0 g account.0 known.guest_in;
+          holds = now.holds;
+          follows = follows_later early table g worth it.new s it.same known.guest_in known.follows;
+          stack_is =
+            ap (λ n. now.after.gpr 4 + 8 * n) (ap (λ u. u.pushes) account.1) ∙ ap (λ a. a + 8 * h.pushes) now.kept.stack
+            ∙ known.stack_is;
+          block_is = now.kept.block ∙ known.block_is;
+          reached = known.reached;
+          meter = known.meter;
+          bound = known.bound;
+          tested = λ yes. known.tested (sym (ap (λ u. u.tested) account.1) ∙ yes);
+          later = known.later })
+
+  pub by_host : From job tree (base + p) table h g
+  by_host = record { goes = host_on }
+
+-- ## An instruction of the program
+
+same_state : (a b : State)
+    → a.regs ≡ b.regs
+    → a.pc ≡ b.pc
+    → a.used ≡ b.used
+    → a.mem ≡ b.mem
+    → a.frames ≡ b.frames
+    → a.log ≡ b.log
+    → a ≡ b
+same_state a b regs pc used mem frames log =
+    ap (λ x. record a { regs = x }) regs ∙ ap (λ x. record a { regs = b.regs; pc = x }) pc
+    ∙ ap (λ x. record a { regs = b.regs; pc = b.pc; used = x }) used
+    ∙ ap (λ x. record a { regs = b.regs; pc = b.pc; used = b.used; mem = x }) mem
+    ∙ ap (λ x. record a { regs = b.regs; pc = b.pc; used = b.used; mem = b.mem; frames = x }) frames
+    ∙ ap (λ x. record b { log = x }) log
+
+-- the state after the instruction, whatever the budget is
+abbrev after_step : State → (regs : List ℕ) (pc used : ℕ) → State
+after_step s regs pc used = record s { regs = regs; pc = pc; used = used }
+
+mod _ {job : Job} {tree : Tree} {p : ℕ} {h : HostSide} {g : GuestSide} (Mem : List Region → Type 0) (table : Table)
+    (does : (v3 : Bool) → (prog : List ℕ) → Divisor → Table → GuestSide → Option (Table × GuestSide))
+    (r : Table × GuestSide) (right : (far : Far) → GuestRight far Mem does) (bytes : AllBytes (program_in job).bytes)
+    (memory : (run : Run job) (place : ℕ → ℕ) (sp : ℕ) (s : State) (bytes : ℕ → ℕ)
+        → Stays (program_in job) (tables job) run.map (text_in job) place sp s bytes
+        → Mem s.mem)
+    (is : does (program_in job).v3 (program_in job).bytes h.divisor table g ≡ some r) (one : r.1.ran ≡ suc g.ran)
+    (tenth : guest_reg r.1 10 ≡ frame) (then : From job tree p r.0 h r.1) where
+
+  guest_on : (run : Run job) {place worth : ℕ → ℕ} {early units sp : ℕ} {s : State} {core : Core} {cpu : Cpu Real}
+      → Known job run tree p table h g place worth early units sp s core cpu
+      → Right job run place cpu
+  guest_on run {place} {worth} {early} {units} {sp} {s} {core} {cpu} known =
+      let far : Far = Checked place known.held.stays.world.is_open run.start.mem in
+      let prog = (program_in job) in
+      let it = right far prog.v3 prog.bytes h.divisor table g r bytes known.guest_in is h.fresh worth known.held.good in
+      let at : (big : ℕ) → s.used < big → Went prog.v3 prog.bytes prog.text prog.funcs prog.sys big early r.1 it.new s =
+          λ big room.
+          it.steps prog.text prog.funcs prog.sys big early s (memory run place sp s cpu.bytes known.held.stays) known.holds.divisor
+            known.follows ((leb-eq-false_iff big s.used).1 room) in
+      let now = at (suc s.used) omega in
+      let u = after_step s now.after.regs now.after.pc now.after.used in
+      let same : (big : ℕ) (room : s.used < big) → (at big room).after ≡ u =
+          λ big room.
+          let one = at big room in
+          same_state one.after u
+            (ext_get_or 0 one.after.regs now.after.regs (one.follows.all ∙ sym now.follows.all) λ n n_in.
+              let low : n < 11 = omega (n_in, one.follows.all) in
+              one.follows.regs n low ∙ sym (now.follows.regs n low))
+            (one.follows.place ∙ sym now.follows.place) (one.follows.used ∙ sym now.follows.used) one.kept.mem
+            one.kept.frames one.kept.log in
+      let fixed_node : number it.new frame ≡ worth 1 =
+          let small : worth 1 < 2 ^ 64 = (known.held.good.each 1 (omega known.held.good.five)).1.0 in
+          ap (λ n. (n + 0) % 2 ^ 64) (it.same 1 (omega known.held.good.five)) ∙ omega small in
+      let tenth_is : reg now.after 10 ≡ reg s 10 =
+          now.follows.regs 10 omega ∙ ap (number it.new) tenth ∙ fixed_node ∙ known.held.frame in
+      then.goes run (record {
+        shown = known.shown;
+        held =
+          held_state now.after.regs now.after.pc now.after.used tenth_is
+            (held_later table r.0 h h it.new known.held known.host_in it.same refl refl refl it.good);
+        host_in = host_in_later table r.0 h it.grows known.host_in;
+        guest_in = it.is_in;
+        holds = holds_later units table h worth it.new core.gpr core.flags it.same known.host_in known.holds;
+        follows = record {
+          all = now.follows.all;
+          regs = now.follows.regs;
+          place = now.follows.place;
+          used = now.follows.used };
+        stack_is = known.stack_is;
+        block_is = known.block_is;
+        reached = one_more known.reached (record {
+          runs = λ big room. (at big room).runs ∙ ap Running (same big room);
+          counts = omega (now.follows.used, one, known.follows.used) });
+        meter = known.meter;
+        bound = known.bound;
+        tested = known.tested;
+        later = known.later })
+
+  pub by_guest : From job tree p table h g
+  by_guest = record { goes = guest_on }

@@ -1,0 +1,238 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The arithmetic of the program on values: `alu_right` for the operations on 64 and 32 bits, `to_le_right` and
+-- `to_be_right` for the two that name an order of bytes. Of the table only its promises are used.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.checker.specs.Guest use alu, has_result, not_zero, to_be, to_le, was_seen
+from Rattle.checker.specs.Lemmas.Sides use grows_up
+from Rattle.checker.specs.Lemmas.Terms use both, same_value_is
+from Rattle.checker.specs.Numbers use cut
+from Rattle.checker.specs.Promises use In, Promises
+from Rattle.checker.specs.Sides use Nonzero
+from Rattle.checker.specs.Terms use and64, is_const, k, sext32, swap, zext32
+from Rattle.checker.specs.Worth use Far, Gave, Gives, Good, Grows, Same, number
+from Rattle.checker.types use Divisor, Eight, Four, NoneSeen, NotZero, Sar, Shl, Shr, Table, Two, Value
+from Rattle.vm.specs.Spec use alu32_op, alu64_op, be_op, bswap, le_op, sar, sext
+from Rattle.vm.types use
+    Add, AluOp, And, Arsh, Div, Invalid, Lsh, Mod, Mov, Mul, Neg, Or, Res, Rsh, Sub, Val, Xor
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use length
+from native.Nat use mod-mod, mul-mod-mod
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], append-nil, append_assoc, ◌++◌
+from std.Option use none, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## No operation of the table, or two in a row
+
+-- a value that is there already
+pub already : {far : Far} (table : Table) (v : Value) (x : (ℕ → ℕ) → ℕ)
+    → In v table
+    → ((worth : ℕ → ℕ) → worth 0 ≡ 0 → number worth v ≡ x worth)
+    → Gives far table (table, v) x
+already table v x v_in is =
+    (([], sym (append-nil table.nodes)), λ fresh worth good. record {
+      new = worth;
+      good = good;
+      same = λ _ _. refl;
+      is_in = v_in;
+      is = is worth good.zero_is })
+
+pub grows_twice : (one two three : Table) → Grows one two → Grows two three → Grows one three
+grows_twice one two three first second =
+    (first.0 ++ second.0, second.1 ∙ ap (λ l. l ++ second.0) first.1 ∙ append_assoc one.nodes first.0 second.0)
+
+pub same_twice : (one two : Table) (worth new last : ℕ → ℕ)
+    → Grows one two
+    → Same (length one.nodes) worth new
+    → Same (length two.nodes) new last
+    → Same (length one.nodes) worth last
+same_twice one two worth new last grows first second =
+    λ i old. second i (omega (old, grows_up one two grows)) ∙ first i old
+
+-- ## What is shown of an instruction
+
+-- In every run the value of r is the number that the specification finds, if d is worth what it says.
+abbrev pub Right : Far → Divisor → Table → (r : Table × Value) → (found : (ℕ → ℕ) → Res) → Type 0
+Right far d t r found =
+    (fresh : ℕ) (worth : ℕ → ℕ)
+    → Good far fresh t.nodes worth
+    → (x : ℕ) × Grows t r.0 × Gave far fresh t worth r x × (Nonzero worth d → found worth ≡ Val x)
+
+pub right : {far : Far} {d : Divisor} {t : Table} {r : Table × Value} {found : (ℕ → ℕ) → Res} (x : (ℕ → ℕ) → ℕ)
+    → Gives far t r x
+    → ((worth : ℕ → ℕ) → worth 0 ≡ 0 → Nonzero worth d → found worth ≡ Val (x worth))
+    → Right far d t r found
+right x gives same = λ fresh worth good. (x worth, gives.0, gives.1 fresh worth good, same worth good.zero_is)
+
+pub right_of : {far : Far} {d : Divisor} {t : Table} {q r : Table × Value} {found : (ℕ → ℕ) → Res}
+    → Right far d t q found
+    → some q ≡ some r
+    → Right far d t r found
+right_of {far} {d} {t} {found = found} it same = subst (λ r. Right far d t r found) (some_inj.0 same) it
+
+-- ## A divisor that passes the test is not 0
+
+constant_divisor : (wide : Bool) (b : Value) (worth : ℕ → ℕ)
+    → worth 0 ≡ 0
+    → (is_const b && not (eqb (cond wide (b.plus % 2 ^ 64) (b.plus % 2 ^ 32)) 0)) ≡ true
+    → eqb (cut wide (number worth b)) 0 ≡ false
+constant_divisor true b worth zero_is it = grind (zero_is, it)
+constant_divisor false b worth zero_is it = grind (zero_is, it)
+
+seen : (d : Divisor) (wide : Bool) (b : Value) (worth : ℕ → ℕ)
+    → was_seen d wide b ≡ true
+    → Nonzero worth d
+    → eqb (cut wide (number worth b)) 0 ≡ false
+seen NoneSeen wide b worth it _ = absurd (grind it)
+seen (NotZero true u) true b worth it nonzero =
+    subst (λ v. eqb (number worth v) 0 ≡ false) (same_value_is u b it)
+      ((eqb-eq-false_iff (number worth u) 0).1 nonzero)
+seen (NotZero false u) false b worth it nonzero =
+    subst (λ v. eqb (number worth v % 2 ^ 32) 0 ≡ false) (same_value_is u b it)
+      ((eqb-eq-false_iff (number worth u % 2 ^ 32) 0).1 nonzero)
+seen (NotZero true u) false b worth it _ = absurd (grind it)
+seen (NotZero false u) true b worth it _ = absurd (grind it)
+
+not_zero_is : (d : Divisor) (x wide : Bool) (b : Value) (worth : ℕ → ℕ)
+    → not_zero d x wide b ≡ true
+    → worth 0 ≡ 0
+    → Nonzero worth d
+    → eqb (cut wide (number worth b)) 0 ≡ false
+not_zero_is d x wide b worth it zero_is nonzero = by _ refl it
+  where
+    by : (c : Bool)
+        → (is_const b && not (eqb (cond wide (b.plus % 2 ^ 64) (b.plus % 2 ^ 32)) 0)) ≡ c
+        → (c || x && was_seen d wide b) ≡ true
+        → eqb (cut wide (number worth b)) 0 ≡ false
+    by true is _ = constant_divisor wide b worth zero_is is
+    by false _ it = seen d wide b worth (both x (was_seen d wide b) it).1 nonzero
+
+-- ## Arithmetic
+
+-- an operation of the specification on 64 or 32 bits
+abbrev pub operation : (wide : Bool) → AluOp → (a b : ℕ) → Res
+operation wide op a b = cond wide (alu64_op op a b) (alu32_op op a b)
+
+-- On 32 bits only the lower half of the second operand counts.
+pub narrow : (op : AluOp) (a b c : ℕ) → b % 2 ^ 32 ≡ c % 2 ^ 32 → alu32_op op a b ≡ alu32_op op a c
+narrow Add a b c same = ap (λ m. Val (sext 32 m)) {x = (a + b) % 2 ^ 32} {y = (a + c) % 2 ^ 32} (omega same)
+narrow Sub a b c same = rw same refl
+narrow Mul a b c same =
+    ap (λ m. Val (sext 32 m))
+      (sym (mul-mod-mod a b (2 ^ 32)) ∙ ap (λ m. a * m % 2 ^ 32) same ∙ mul-mod-mod a c (2 ^ 32))
+narrow Div a b c same = rw same refl
+narrow Or a b c same = rw same refl
+narrow And a b c same = rw same refl
+narrow Lsh a b c same = ap (λ m. Val (a % 2 ^ 32 * 2 ^ m % 2 ^ 32)) (omega same)
+narrow Rsh a b c same = ap (λ m. Val (a % 2 ^ 32 / 2 ^ m)) (omega same)
+narrow Neg a b c _ = refl
+narrow Mod a b c same = rw same refl
+narrow Xor a b c same = rw same refl
+narrow Mov a b c same = rw same refl
+narrow Arsh a b c same = ap (λ m. Val (sar 32 (a % 2 ^ 32) m)) (omega same)
+
+-- the sign of a result of 32 bits
+signs : {far : Far} {d : Divisor} (p : Promises far) (t : Table) (r : Table × Value) (y : (ℕ → ℕ) → ℕ)
+    → Gives far t r (λ worth. y worth % 2 ^ 32)
+    → Right far d t (sext32 r.0 r.1) (λ worth. Val (sext 32 (y worth % 2 ^ 32)))
+signs p t r y gives fresh worth good =
+    let one = gives.1 fresh worth good in
+    let next = p.sext32_right r.0 r.1 one.is_in in
+    let two = next.1 fresh one.new one.good in
+    let q = sext32 r.0 r.1 in
+    (sext 32 (y worth % 2 ^ 32), grows_twice t r.0 q.0 gives.0 next.0, record {
+      new = two.new;
+      good = two.good;
+      same = same_twice t r.0 worth one.new two.new gives.0 one.same two.same;
+      is_in = two.is_in;
+      is = two.is ∙ ap (λ m. sext 32 (m % 2 ^ 32)) one.is ∙ ap (sext 32) (mod-mod (y worth) (2 ^ 32)) }, λ _. refl)
+
+pub alu_right : {far : Far} (p : Promises far) (op : AluOp) (wide x : Bool) (d : Divisor) (t : Table) (a b : Value)
+    → In a t
+    → In b t
+    → has_result op d x wide b ≡ true
+    → Right far d t (alu op wide t a b) (λ worth. operation wide op (number worth a) (number worth b))
+alu_right p Add true x d t a b a_in b_in _ = right _ (p.add_right true t a b a_in b_in) λ _ _ _. refl
+alu_right p Add false x d t a b a_in b_in _ =
+    signs p t _ (λ worth. number worth a + number worth b) (p.add_right false t a b a_in b_in)
+alu_right p Sub true x d t a b a_in b_in _ = right _ (p.sub_right true t a b a_in b_in) λ _ _ _. refl
+alu_right p Sub false x d t a b a_in b_in _ =
+    signs p t _ (λ worth. number worth a % 2 ^ 32 + 2 ^ 32 - number worth b % 2 ^ 32)
+      (p.sub_right false t a b a_in b_in)
+alu_right p Mul true x d t a b a_in b_in _ = right _ (p.mul_right true t a b a_in b_in) λ _ _ _. refl
+alu_right p Mul false x d t a b a_in b_in _ =
+    signs p t _ (λ worth. number worth a * number worth b) (p.mul_right false t a b a_in b_in)
+alu_right p Div true x d t a b a_in b_in ok =
+    right _ (p.div_right true false t a b a_in b_in) λ worth zero_is nonzero.
+      rw (not_zero_is d x true b worth ok zero_is nonzero) refl
+alu_right p Div false x d t a b a_in b_in ok =
+    right _ (p.div_right false false t a b a_in b_in) λ worth zero_is nonzero.
+      rw (not_zero_is d x false b worth ok zero_is nonzero) refl
+alu_right p Or true x d t a b a_in b_in _ = right _ (p.or_right true t a b a_in b_in) λ _ _ _. refl
+alu_right p Or false x d t a b a_in b_in _ = right _ (p.or_right false t a b a_in b_in) λ _ _ _. refl
+alu_right p And true x d t a b a_in b_in _ = right _ (p.and_right true t a b a_in b_in) λ _ _ _. refl
+alu_right p And false x d t a b a_in b_in _ = right _ (p.and_right false t a b a_in b_in) λ _ _ _. refl
+alu_right p Lsh true x d t a b a_in b_in _ = right _ (p.shift_right Shl true t a b a_in b_in) λ _ _ _. refl
+alu_right p Lsh false x d t a b a_in b_in _ = right _ (p.shift_right Shl false t a b a_in b_in) λ _ _ _. refl
+alu_right p Rsh true x d t a b a_in b_in _ = right _ (p.shift_right Shr true t a b a_in b_in) λ _ _ _. refl
+alu_right p Rsh false x d t a b a_in b_in _ = right _ (p.shift_right Shr false t a b a_in b_in) λ _ _ _. refl
+alu_right p Neg true x d t a b a_in _ _ = right _ (p.neg_right true t a a_in) λ _ _ _. refl
+alu_right p Neg false x d t a b a_in _ _ = right _ (p.neg_right false t a a_in) λ _ _ _. refl
+alu_right p Mod true x d t a b a_in b_in ok =
+    right _ (p.div_right true true t a b a_in b_in) λ worth zero_is nonzero.
+      rw (not_zero_is d x true b worth ok zero_is nonzero) refl
+alu_right p Mod false x d t a b a_in b_in ok =
+    right _ (p.div_right false true t a b a_in b_in) λ worth zero_is nonzero.
+      rw (not_zero_is d x false b worth ok zero_is nonzero) refl
+alu_right p Xor true x d t a b a_in b_in _ = right _ (p.xor_right true t a b a_in b_in) λ _ _ _. refl
+alu_right p Xor false x d t a b a_in b_in _ = right _ (p.xor_right false t a b a_in b_in) λ _ _ _. refl
+alu_right p Mov true x d t a b _ b_in _ =
+    right (λ worth. number worth b) (already t b _ b_in λ _ _. refl) λ _ _ _. refl
+alu_right p Mov false x d t a b _ b_in _ = right _ (p.zext32_right t b b_in) λ _ _ _. refl
+alu_right p Arsh true x d t a b a_in b_in _ = right _ (p.shift_right Sar true t a b a_in b_in) λ _ _ _. refl
+alu_right p Arsh false x d t a b a_in b_in _ = right _ (p.shift_right Sar false t a b a_in b_in) λ _ _ _. refl
+
+-- ## The order of the bytes
+
+pub to_le_right : {far : Far} (p : Promises far) (d : Divisor) (t : Table) (size : ℕ) (a : Value) (r : Table × Value)
+    → In a t
+    → to_le t size a ≡ some r
+    → Right far d t r (λ worth. le_op size (number worth a))
+to_le_right {far} p d t size a r a_in is = by (eqb size 16) (eqb size 32) (eqb size 64) is
+  where
+    by : (two four eight : Bool)
+        → cond two (some (and64 t a (k 65535))) (cond four (some (zext32 t a)) (cond eight (some (t, a)) none))
+          ≡ some r
+        → Right far d t r
+            (λ worth. cond two (Val (number worth a % 2 ^ 16))
+              (cond four (Val (number worth a % 2 ^ 32)) (cond eight (Val (number worth a)) Invalid)))
+    by true _ _ given =
+        right_of
+          (right _ (p.and64_right t a (k 65535) a_in (omega a_in)) λ worth zero_is _.
+            ap Val (rw zero_is (sym (bit_and-two-pow-sub-one 16 (number worth a)))))
+          given
+    by false true _ given = right_of (right _ (p.zext32_right t a a_in) λ _ _ _. refl) given
+    by false false true given =
+        right_of (right (λ worth. number worth a) (already t a _ a_in λ _ _. refl) λ _ _ _. refl) given
+    by false false false given = absurd (grind given)
+
+pub to_be_right : {far : Far} (p : Promises far) (d : Divisor) (t : Table) (size : ℕ) (a : Value) (r : Table × Value)
+    → In a t
+    → to_be t size a ≡ some r
+    → Right far d t r (λ worth. be_op size (number worth a))
+to_be_right {far} p d t size a r a_in is = by (eqb size 16) (eqb size 32) (eqb size 64) is
+  where
+    by : (two four eight : Bool)
+        → cond two (some (swap t Two a)) (cond four (some (swap t Four a)) (cond eight (some (swap t Eight a)) none))
+          ≡ some r
+        → Right far d t r
+            (λ worth. cond two (Val (bswap 2 (number worth a)))
+              (cond four (Val (bswap 4 (number worth a))) (cond eight (Val (bswap 8 (number worth a))) Invalid)))
+    by true _ _ given = right_of (right _ (p.swap_right Two t a a_in) λ _ _ _. refl) given
+    by false true _ given = right_of (right _ (p.swap_right Four t a a_in) λ _ _ _. refl) given
+    by false false true given = right_of (right _ (p.swap_right Eight t a a_in) λ _ _ _. refl) given
+    by false false false given = absurd (grind given)

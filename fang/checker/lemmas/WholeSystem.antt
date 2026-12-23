@@ -1,0 +1,120 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A system call in a whole run: a native routine does it, or it declines and the common routine calls the handler, or
+-- the piece of code for this key goes there at once. In the end the program goes on behind the call, or the run is
+-- over.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.checker.specs.Around use AtEntry, AtSystem, Saved
+from Rattle.checker.specs.Lemmas.Access use alike_self
+from Rattle.checker.specs.Lemmas.Rights use saved_lasts
+from Rattle.checker.specs.Native use Declines, Performs, Untouched
+from Rattle.checker.specs.Run use
+    Growth, InPlace, Leads, Once, Setting, SystemCalls, counted, no_step, one_step, resumed, system
+from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Theorem use Is, Leave, Program, gpr, is_system
+from Rattle.vm.specs.Spec use after as further, lookup, reg
+from Rattle.vm.types use Func, Running, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## In the specification
+
+goes_further : (v3 : Bool) (prog : List ℕ) (funcs : List Func) (key pc : ℕ) (u : State)
+    → cond v3 true (leb (length funcs) (lookup funcs key)) ≡ true
+    → cond v3 (Running (record u { pc = suc pc })) (further prog funcs key (record u { pc = pc }))
+      ≡ Running (record u { pc = suc pc })
+goes_further true prog funcs key pc u alone = refl
+goes_further false prog funcs key pc u alone =
+    let no : ltb (lookup funcs key) (length funcs) ≡ false =
+        (ltb-eq-false_iff _ _).1 ((leb-eq-true_iff _ _).0 alone) in
+    rw no refl
+
+-- A system call that returns is one instruction of the specification.
+pub done_once : {p : Program} {budget key : ℕ} {Does : SystemCalls} {Grows : Growth} {u next : State}
+    → is_system p u.pc key
+    → u.used < budget
+    → Does key (counted u) (Running next)
+    → Leads p budget Does Grows u (resumed u next)
+done_once {p} {budget} {key} {Does} {Grows} {u} {next} is room does =
+    one_step
+      (subst (Once p budget Does Grows u) (goes_further p.v3 p.bytes p.funcs key u.pc next is.4)
+        (system key room (is.0, is.1, is.2, is.3) does))
+      no_step
+
+-- ## In the code
+
+-- Registers 1 to 9 of the program lie in registers that a native routine keeps when it declines.
+keeps_home : (i : ℕ) → 0 < i → i < 10 → (0 < home i) × (home i < 16) × (home i ≢ 10) × (home i ≢ 11)
+keeps_home i above below = grind
+
+mod _ {e : Setting} (loaded : InPlace e) {start : Cpu Real} where
+  -- What nobody touches is as before: what `entry` has saved, and the way back to Rust.
+  saved_still : {before after : ℕ → ℕ}
+      → 55488 < e.map.block
+      → Untouched e.map before after
+      → Saved e start before
+      → Saved e start after
+  saved_still above same =
+      saved_lasts above λ a guarded. elim guarded [
+        | inl saves ↦ same a (inr saves)
+        | inr way ↦
+            let closed = (loaded.way_back (a - e.map.top) (omega (way.0, way.1))).1 in
+            let there : e.map.top + (a - e.map.top) ≡ a = omega (way.0) in
+            same a (inl (subst (λ b. e.map.writable b ≡ false) there closed)) ]
+
+  -- behind a call that a native routine has done
+  pub performed : {place : ℕ → ℕ} {key : ℕ} {x : Leave} {u : State} {cpu after : Cpu Real}
+      → 55488 < e.map.block
+      → Is x e.tables.returns
+      → x.pc ≡ suc u.pc
+      → Saved e start cpu.bytes
+      → (it : Performs e place key x u cpu after)
+      → AtEntry e start place (resumed u it.next) after
+  performed {x = x} above known pc_is saved it =
+      let none : x.owed ≡ 0 = loaded.nothing_owed x known in
+      record {
+        x = x;
+        known = inr (known, none);
+        pc_is = pc_is;
+        at = it.back.0;
+        within = it.within;
+        contract = rw none it.contract;
+        saved = saved_still above it.untouched saved;
+        notes = it.notes;
+        small = it.small }
+
+  -- in front of the common routine, when a native one has declined
+  pub declined : {place : ℕ → ℕ} {key : ℕ} {x : Leave} {u : State} {cpu after : Cpu Real}
+      → AtSystem e start place key x u cpu
+      → Declines e place key u cpu after
+      → AtSystem e start place key x u after
+  declined {u = u} {cpu = cpu} {after = after} here it =
+      let stack_same : gpr after 4 ≡ gpr cpu 4 = it.kept 4 omega omega (λ no. omega (no)) (λ no. omega (no)) in
+      record {
+        is = here.is;
+        known = here.known;
+        pc_is = here.pc_is;
+        back = rw stack_same (it.back ∙ here.back);
+        near = here.near;
+        stays = rw stack_same it.stays;
+        eleven = here.eleven;
+        registers = λ i above below.
+          let its = keeps_home i above below in
+          it.kept (home i) its.0 its.1 its.2 its.3 ∙ here.registers i above below;
+        frame =
+          it.kept 15 omega omega (λ no. omega (no)) (λ no. omega (no))
+          ∙ here.frame
+          ∙ ap (λ w. (reg u 10 + w) % 2 ^ 64) (sym it.frame_kept);
+        block_at = it.kept 7 omega omega (λ no. omega (no)) (λ no. omega (no)) ∙ here.block_at;
+        meter = rw (it.kept 5 omega omega (λ no. omega (no)) (λ no. omega (no))) here.meter;
+        saved = saved_still here.stays.world.above it.untouched here.saved;
+        notes = e.notes.lasts here.notes (alike_self u.mem) refl λ a closed. it.untouched a (inl closed);
+        small = it.small }

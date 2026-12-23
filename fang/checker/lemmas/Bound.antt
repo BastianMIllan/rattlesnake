@@ -1,0 +1,101 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every way from one tree to the next keeps the bounds on the units: an edge, a call and an exit, from all three kinds
+-- of roots.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Walk use Allowed, Bound, Root, Tree
+from Rattle.checker.types use GuestSide, HostSide
+from native.Nat use mul-le-mul_left, mul-suc
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- ## The product, as much of it as is needed
+
+one_less : (n depth : ℕ) → depth < 65 → n * (65 - depth) ≡ n * (65 - suc depth) + n
+one_less n depth low =
+    let is : 65 - depth ≡ suc (65 - suc depth) = omega low in
+    ap (λ m. n * m) is ∙ mul-suc n (65 - suc depth)
+
+pub twice : (n depth : ℕ) → depth < 64 → n + n ≤ n * (65 - depth)
+twice n depth low =
+    let some : n * 2 ≤ n * (65 - depth) = mul-le-mul_left n (omega low) in
+    omega some
+
+most : (n depth : ℕ) → n * (65 - depth) ≤ 65 * n
+most n depth =
+    let all : n * (65 - depth) ≤ n * 65 = mul-le-mul_left n omega in
+    omega all
+
+-- ## The start of a run
+
+pub starts : (budget n depth : ℕ) (root : Root) (pc used : ℕ)
+    → used ≤ budget
+    → depth < 64
+    → pc ≤ n
+    → Bound budget n depth root pc used
+starts budget n depth Root.Front pc used within low pc_in = omega within
+starts budget n depth Root.Behind pc used within low pc_in = omega (within, twice n depth low)
+starts budget n depth Root.Other pc used within low pc_in = (omega within, pc_in)
+
+-- ## Edges, calls and exits
+
+-- the units never get further than this
+pub near : (budget n depth : ℕ) (root : Root) (pc used : ℕ)
+    → Bound budget n depth root pc used
+    → used ≤ budget + 131 * n
+near budget n depth Root.Front pc used was = was
+near budget n depth Root.Behind pc used was = omega (was, most n depth)
+near budget n depth Root.Other pc used was = omega (was.0, was.1, most n depth)
+
+-- `ran` instructions behind the start of the tree, in front of the instruction `target`
+abbrev Way : Root → (tested : Bool) → (pc ran target : ℕ) → Type 0
+Way root tested pc ran target =
+    (tested ≡ true) ⊎ ((root ≡ Root.Behind) ⊎ ((root ≡ Root.Other) × (pc + ran ≤ target)))
+
+here : (budget n depth : ℕ) (root : Root) (tested : Bool) (pc ran target early : ℕ)
+    → Bound budget n depth root pc early
+    → (tested ≡ true → early ≤ budget)
+    → depth < 64
+    → ran ≤ n
+    → Way root tested pc ran target
+    → early + ran ≤ budget + 2 * (n * (65 - depth)) + target
+here budget n depth root tested pc ran target early was seen low ran_in (inl looked) =
+    omega (seen looked, ran_in, twice n depth low)
+here budget n depth Root.Behind tested pc ran target early was seen low ran_in (inr (inl _)) = omega (was, ran_in)
+here budget n depth Root.Other tested pc ran target early was seen low ran_in (inr (inr on)) = omega (was.0, on.1)
+here budget n depth Root.Front tested pc ran target early was seen low ran_in (inr (inl other)) = absurd cc
+here budget n depth Root.Front tested pc ran target early was seen low ran_in (inr (inr on)) =
+    let other = on.0 in
+    absurd cc
+here budget n depth Root.Behind tested pc ran target early was seen low ran_in (inr (inr on)) = omega (was, ran_in)
+here budget n depth Root.Other tested pc ran target early was seen low ran_in (inr (inl other)) = absurd cc
+
+mod _ {budget n depth early target : ℕ} {tree : Tree} {h : HostSide} {g : GuestSide}
+    (was : Bound budget n depth tree.root tree.pc early) (seen : h.tested ≡ true → early ≤ budget) (low : depth < 64)
+    (way : Allowed tree h g target) where
+
+  so_far : g.ran ≤ n → early + g.ran ≤ budget + 2 * (n * (65 - depth)) + target
+  so_far ran_in = here budget n depth tree.root h.tested tree.pc g.ran target early was seen low ran_in way
+
+  -- to one of `enters`, with the same open calls
+  pub enters : (front : Bool) → g.ran ≤ n → target ≤ n → Bound budget n depth (cond front Root.Front Root.Other) target (early + g.ran)
+  enters true ran_in target_in = omega (so_far ran_in, target_in, most n depth)
+  enters false ran_in target_in = (so_far ran_in, target_in)
+
+  -- the call at `target`, to the first instruction of a function
+  pub calls : (pc : ℕ) → g.ran < n → target < n → Bound budget n (suc depth) Root.Front pc (suc (early + g.ran))
+  calls pc ran_in target_in = omega (so_far (omega ran_in), target_in, most n depth)
+
+  -- the exit at `target`, to the place behind the call: one open call less
+  pub exits : (before pc : ℕ)
+      → depth ≡ suc before
+      → g.ran < n
+      → target < n
+      → Bound budget n before Root.Behind pc (suc (early + g.ran))
+  exits before pc one ran_in target_in =
+      let more : n * (65 - before) ≡ n * (65 - depth) + n =
+          one_less n before (omega (one, low)) ∙ ap (λ d. n * (65 - d) + n) (omega one) in
+      omega (so_far (omega ran_in), target_in, more)

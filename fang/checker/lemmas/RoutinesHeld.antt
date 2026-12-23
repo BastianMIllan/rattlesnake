@@ -1,0 +1,279 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which bytes a routine changes: the host stack below its return address, in the state block the size and the
+-- registers of a first write, and the guesses. So everything that holds at every place of the code holds in the
+-- middle of it too, and what `Kept` asks for at its end.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Lemmas.Own use Free
+from Rattle.checker.specs.Lemmas.RoutinesGuess use noted, noted_open
+from Rattle.checker.specs.Lemmas.RoutinesRow use Looked
+from Rattle.checker.specs.Lemmas.RoutinesSteps use Only
+from Rattle.checker.specs.Lemmas.Spaces use code_stores, code_stores_open, spill_is
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Routines use Around, Called, Kept
+from Rattle.checker.specs.Theorem use Map, Row, Stays, cell, gpr, spill, word
+from Rattle.vm.types use State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use store_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike, store_bytes-lt, store_bytes_outside
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The bytes
+
+-- what a routine writes for itself, if its return address lies at `end`
+abbrev pub Mine : Map → (end : ℕ) → ℕ → Type 0
+Mine m end a =
+    ((m.top - 8192 ≤ a) × (a < end))
+    ⊎ ((m.block - 55464 ≤ a) × (a < m.block - 55456))
+    ⊎ ((m.block - 55440 ≤ a) × (a < m.block - 55336))
+
+abbrev pub Guess : Map → ℕ → Type 0
+Guess m a = (m.block + 124 ≤ a) × (a < m.block + 16777340)
+
+-- a store changes the bytes that it writes
+store_else : (P : ℕ → Type 0) (bytes : ℕ → ℕ) (n h v : ℕ)
+    → ((o : ℕ) → o < n → P (h + o))
+    → (a : ℕ)
+    → (P a → ⊥)
+    → store_bytes bytes n h v a ≡ bytes a
+store_else P bytes n h v there a away = by-bool (leb h a && ltb a (h + n))
+    (λ so.
+      let low : h ≤ a = grind_qf (so) in
+      let high : a < h + n = grind_qf (so) in
+      let at : h + (a - h) ≡ a = omega low in
+      absurd (away (subst P at (there (a - h) (omega (low, high))))))
+    (λ not_so.
+      let far : (a < h) ⊎ (h + n ≤ a) = grind_qf (not_so) in
+      store_bytes_outside bytes n h v a far)
+
+-- ## In the middle of a routine
+
+mod _ {shared : List ℕ} {far : ℕ} {r : Around shared far} {place : ℕ → ℕ} {sp : ℕ} {s : State} {before : Cpu Real}
+    (was : Called r place sp s before) where
+
+  pub record Held (bytes : ℕ → ℕ) : Type 0 where
+    pub stays : Stays r.program r.tables r.map r.text place sp s bytes
+    pub opened : stays.world.is_open ≡ was.stays.world.is_open
+    pub small : (a : ℕ) → bytes a < 256
+    pub same : (a : ℕ)
+        → (Mine r.map (gpr before 4) a → ⊥)
+        → (Guess r.map a → ⊥)
+        → bytes a ≡ before.bytes a
+
+  pub held_start : Held before.bytes
+  held_start = record { stays = was.stays; opened = refl; small = was.small; same = λ _ _ _. refl }
+
+  pub held_on : {bytes new : ℕ → ℕ} → Held bytes → ((a : ℕ) → new a ≡ bytes a) → Held new
+  held_on it same = subst Held (sym (fun_ext same)) it
+
+  pub free : (a : ℕ) → Mine r.map (gpr before 4) a → Free r.map sp a
+  free a (inl on) = inl (on.0, omega (on.1, was.room))
+  free a (inr (inl kept)) = inr (inl kept)
+  free a (inr (inr kept)) = inr (inr (inl kept))
+
+  pub held_own : {bytes : ℕ → ℕ} (n h v : ℕ)
+      → Held bytes
+      → ((o : ℕ) → o < n → Mine r.map (gpr before 4) (h + o))
+      → Held (store_bytes bytes n h v)
+  held_own {bytes} n h v it mine = record {
+    stays = code_stores n h v it.stays (λ o o_in. free (h + o) (mine o o_in));
+    opened = code_stores_open n h v it.stays (λ o o_in. free (h + o) (mine o o_in)) ∙ it.opened;
+    small = store_bytes-lt bytes n h v it.small;
+    same = λ a not_mine no_guess.
+      store_else (Mine r.map (gpr before 4)) bytes n h v mine a not_mine ∙ it.same a not_mine no_guess }
+
+  pub held_guess : {bytes : ℕ → ℕ} {row : ℕ} (g v : ℕ) (it : Held bytes)
+      → g < 2 ^ 22
+      → Row r.map place it.stays.world.is_open s.mem bytes row
+      → r.map.block + v % 2 ^ 32 ≡ row + 2 ^ 32
+      → Held (store_bytes bytes 4 (r.map.block + 124 + 4 * g) v)
+  held_guess {bytes} g v it g_in is names = record {
+    stays = noted it.stays g v g_in is names;
+    opened = noted_open it.stays g v g_in is names ∙ it.opened;
+    small = store_bytes-lt bytes 4 (r.map.block + 124 + 4 * g) v it.small;
+    same = λ a not_mine no_guess.
+      store_else (Guess r.map) bytes 4 (r.map.block + 124 + 4 * g) v (λ o o_in. (omega, omega (g_in, o_in))) a no_guess
+      ∙ it.same a not_mine no_guess }
+
+  -- ## What stays
+
+  -- the stack from the return address on
+  mod _ {bytes : ℕ → ℕ} (it : Held bytes) where
+    aside : (r.map.top ≤ r.map.block - 55488) ⊎ (r.map.block + 27263104 ≤ r.map.top - 8192)
+    aside = was.stays.world.aside
+
+    above : 55488 < r.map.block
+    above = was.stays.world.above
+
+    pub held_stack : (a : ℕ) → gpr before 4 ≤ a → a < r.map.top → bytes a ≡ before.bytes a
+    held_stack a low high = it.same a not_mine no_guess
+      where
+        not_mine : Mine r.map (gpr before 4) a → ⊥
+        not_mine (inl on) = omega (on, low)
+        not_mine (inr (inl kept)) = elim aside [
+          | inl under ↦ omega (kept, under, high, above)
+          | inr over ↦ omega (kept, over, low, was.room) ]
+        not_mine (inr (inr kept)) = elim aside [
+          | inl under ↦ omega (kept, under, high, above)
+          | inr over ↦ omega (kept, over, low, was.room) ]
+        no_guess : Guess r.map a → ⊥
+        no_guess is = elim aside [
+          | inl under ↦ omega (is, under, high)
+          | inr over ↦ omega (is, over, low, was.room) ]
+
+    below_top : gpr before 4 + 8 ≤ r.map.top
+    below_top = omega (was.room, was.stays.stack)
+
+    -- the words of the state block from the rows up to the guesses
+    held_block : (a : ℕ) → r.map.block - 40064 ≤ a → a < r.map.block + 124 → bytes a ≡ before.bytes a
+    held_block a low high = it.same a not_mine (λ is. omega (is, high))
+      where
+        not_mine : Mine r.map (gpr before 4) a → ⊥
+        not_mine (inl on) = elim aside [
+          | inl under ↦ omega (on, under, low, below_top)
+          | inr over ↦ omega (on, over, high) ]
+        not_mine (inr (inl kept)) = omega (kept, low, above)
+        not_mine (inr (inr kept)) = omega (kept, low, above)
+
+    pub held_word : (a : ℕ) → r.map.block - 40064 ≤ a → a + 8 ≤ r.map.block + 124 → word bytes a ≡ word before.bytes a
+    held_word a low high = load_bytes_alike bytes before.bytes 8 a a λ o o_in.
+        held_block (a + o) (omega low) (omega (high, o_in))
+
+    pub held_cell : (i : ℕ) → i < 40 → word bytes (cell r.map.block i) ≡ word before.bytes (cell r.map.block i)
+    held_cell i i_in = held_word (cell r.map.block i) (omega above) (omega (above, i_in))
+
+    pub held_slot : (i : ℕ)
+        → i < 15
+        → word bytes (cell r.map.block (spill i)) ≡ word before.bytes (cell r.map.block (spill i))
+    held_slot i i_in = elim (spill_is i i_in) [
+      | inl is ↦ held_word (cell r.map.block (spill i)) (omega (is, above)) (omega (is, above))
+      | inr is ↦ held_word (cell r.map.block (spill i)) (omega (is, above)) (omega (is, above, i_in)) ]
+
+    pub held_return : word bytes (gpr before 4) ≡ word before.bytes (gpr before 4)
+    held_return = load_bytes_alike bytes before.bytes 8 (gpr before 4) (gpr before 4) λ o o_in.
+        held_stack (gpr before 4 + o) omega (omega (below_top, o_in))
+
+  -- ## At the end
+
+  abbrev pub Regs : Cpu Real → Type 0
+  Regs cpu = (n : ℕ) → n < 16 → n ≢ 4 → n ≢ 10 → n ≢ 11 → gpr cpu n ≡ gpr before n
+
+  -- what `Kept` says of the memory
+  pub record Keeps (stores : Bool) (new bytes : ℕ → ℕ) : Type 0 where
+    pub stays : Stays r.program r.tables r.map r.text new sp s bytes
+    pub small : (a : ℕ) → bytes a < 256
+    pub stack_kept : (a : ℕ) → gpr before 4 ≤ a → a < r.map.top → bytes a ≡ before.bytes a
+    pub words_kept : (i : ℕ) → i < 40 → word bytes (cell r.map.block i) ≡ word before.bytes (cell r.map.block i)
+    pub slots : (i : ℕ) {right : Bool} {a n : ℕ}
+        → i < 15
+        → Checked place was.stays.world.is_open r.first right a n (word before.bytes (cell r.map.block (spill i)))
+        → Checked new stays.world.is_open r.first right a n (word bytes (cell r.map.block (spill i)))
+    pub still : stores ≡ false
+        → (new ≡ place)
+          × (stays.world.is_open ≡ was.stays.world.is_open)
+          × ((i : ℕ)
+              → i < 15
+              → word bytes (cell r.map.block (spill i)) ≡ word before.bytes (cell r.map.block (spill i)))
+
+  -- nothing has moved
+  pub held_keeps : {bytes : ℕ → ℕ} (stores : Bool) → Held bytes → Keeps stores place bytes
+  held_keeps {bytes} stores it = record {
+    stays = it.stays;
+    small = it.small;
+    stack_kept = held_stack it;
+    words_kept = held_cell it;
+    slots = λ i {right} {a} {n} i_in c.
+      subst (λ o. Checked place o r.first right a n (word bytes (cell r.map.block (spill i)))) (sym it.opened)
+        (subst (λ v. Checked place was.stays.world.is_open r.first right a n v) (sym (held_slot it i i_in)) c);
+    still = λ _. (refl, it.opened, held_slot it) }
+
+  pub keeps_opened : {bytes : ℕ → ℕ} (stores : Bool) (it : Held bytes)
+      → (held_keeps stores it).stays.world.is_open ≡ was.stays.world.is_open
+  unfolding held_keeps
+  keeps_opened stores it = it.opened
+
+  -- the memory, with a distance that is right in it
+  abbrev pub Found : (stores : Bool) (a n d : ℕ) (new bytes : ℕ → ℕ) → Type 0
+  Found stores a n d new bytes =
+      (k : Keeps stores new bytes) × Checked new k.stays.world.is_open r.first stores a n d
+
+  abbrev pub kept_by : {new : ℕ → ℕ} {now : Cpu Real} (stores : Bool)
+      → Keeps stores new now.bytes
+      → Regs now
+      → gpr now 4 ≡ gpr before 4 + 8
+      → Kept was stores new now
+  kept_by stores it regs up = record {
+    same = regs;
+    popped = up;
+    stays = it.stays;
+    small = it.small;
+    stack_kept = it.stack_kept;
+    words_kept = it.words_kept;
+    slots = it.slots;
+    still = it.still }
+
+  -- ## Two places in the middle
+
+  -- all registers but r10 and r11 are as they were
+  pub record Here (cpu : Cpu Real) : Type 0 where
+    pub same : (n : ℕ) → n < 16 → n ≢ 10 → n ≢ 11 → gpr cpu n ≡ gpr before n
+    pub held : Held cpu.bytes
+
+  -- the same but rax, which is the number of a page, and lies on the stack
+  pub record Paged (page : ℕ) (cpu : Cpu Real) : Type 0 where
+    pub same : (n : ℕ) → n < 16 → n ≢ 0 → n ≢ 4 → n ≢ 10 → n ≢ 11 → gpr cpu n ≡ gpr before n
+    pub lower : gpr cpu 4 + 8 ≡ gpr before 4
+    pub page_at : gpr cpu 0 ≡ page
+    pub pushed : word cpu.bytes (gpr cpu 4) ≡ gpr before 0
+    pub held : Held cpu.bytes
+
+  -- both stay so behind steps that change r10 or r11 only
+  abbrev pub Scratch : ℕ → Type 0
+  Scratch d = (d ≡ 10) ⊎ (d ≡ 11)
+
+  not_free : {d : ℕ} (n : ℕ) → Scratch d → n ≢ 10 → n ≢ 11 → n ≢ d
+  not_free n (inl is) not_10 not_11 = λ e. not_10 (e ∙ is)
+  not_free n (inr is) not_10 not_11 = λ e. not_11 (e ∙ is)
+
+  pub here_on : {d : ℕ} {cpu now : Cpu Real} → Scratch d → Here cpu → Only d cpu now → Here now
+  here_on free it on = record {
+    same = λ n n_in not_10 not_11. on.same n n_in (not_free n free not_10 not_11) ∙ it.same n n_in not_10 not_11;
+    held = held_on it.held on.held }
+
+  pub paged_on : {d page : ℕ} {cpu now : Cpu Real} → Scratch d → Paged page cpu → Only d cpu now → Paged page now
+  paged_on {d} {page} {cpu} {now} free it on =
+      let ends : gpr now 4 ≡ gpr cpu 4 = on.same 4 omega (not_free 4 free (λ e. omega e) (λ e. omega e)) in
+      record {
+        same = λ n n_in not_0 not_4 not_10 not_11.
+          on.same n n_in (not_free n free not_10 not_11) ∙ it.same n n_in not_0 not_4 not_10 not_11;
+        lower = omega (ends, it.lower);
+        page_at = on.same 0 omega (not_free 0 free (λ e. omega e) (λ e. omega e)) ∙ it.page_at;
+        pushed =
+          load_bytes_alike now.bytes cpu.bytes 8 (gpr now 4) (gpr cpu 4)
+            (λ o _. on.held (gpr now 4 + o) ∙ ap (λ x. cpu.bytes (x + o)) ends)
+          ∙ it.pushed;
+        held = held_on it.held on.held }
+
+  pub block_here : {cpu : Cpu Real} → Here cpu → gpr cpu 7 ≡ r.map.block
+  block_here it = it.same 7 omega (λ e. omega e) (λ e. omega e) ∙ was.block_at
+
+  pub ends_here : {cpu : Cpu Real} → Here cpu → gpr cpu 4 ≡ gpr before 4
+  ends_here it = it.same 4 omega (λ e. omega e) (λ e. omega e)
+
+  pub block_paged : {page : ℕ} {cpu : Cpu Real} → Paged page cpu → gpr cpu 7 ≡ r.map.block
+  block_paged it = it.same 7 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ was.block_at
+
+  -- a row that the code may look at
+  abbrev pub See : (bytes : ℕ → ℕ) (row : ℕ) → Type 0
+  See bytes row = Looked r.map place was.stays.world.is_open s.mem bytes row
+
+  pub see_on : {bytes new : ℕ → ℕ} {row : ℕ} → ((x : ℕ) → new x ≡ bytes x) → See bytes row → See new row
+  see_on {row} same it = subst (λ b. See b row) (sym (fun_ext same)) it

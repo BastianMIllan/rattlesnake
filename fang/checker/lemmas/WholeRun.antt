@@ -1,0 +1,224 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The whole run, from the call of `entry` to the return to Rust. It is put together from three things: `Sound` about
+-- the code of the program, one sentence about each fixed and each native routine, and the contracts of the handlers,
+-- which are in the type of `Run`. The code runs from an entry until it is left. A routine brings the thread to a later
+-- entry, where more units are used, or back to Rust. So the run is an induction on the units that are left.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Around use AtEntry, AtLeaving, AtSystem, Routines, Saved
+from Rattle.checker.specs.Lemmas.Access use alike_back, alike_join
+from Rattle.checker.specs.Lemmas.Native use native_called
+from Rattle.checker.specs.Lemmas.Rights use code_runs
+from Rattle.checker.specs.Lemmas.SpecRuns use
+    Stretch, exits, go_stretch, leads, leads_on, no_less, runs_from, same_log, same_regions
+from Rattle.checker.specs.Lemmas.SpecStep use ends_plainly, stepped
+from Rattle.checker.specs.Lemmas.WholeEnds use is_told, runs_out
+from Rattle.checker.specs.Lemmas.WholeSystem use declined, done_once, performed
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Native use NativesRight
+from Rattle.checker.specs.Run use
+    Done, FromCall, InPlace, InRust, Leads, Run, Setting, Tells, done, ended, no_step, resumed, used_up
+from Rattle.checker.specs.Theorem use
+    Alike, Contract, Left, Sound, World, ends, gpr, late, leaves, rip, spent
+from Rattle.vm.types use ExceededMaxInstructions, Exited, Faulted, Running, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {e : Setting} (sound : Sound e.program e.text e.tables) (loaded : InPlace e) (routines : Routines e)
+    (natives : NativesRight e) where
+  -- One round: from an entry to a later one, or back to Rust. `first` is the state at the call of `entry`, s the one at
+  -- this entry.
+  mod _ (first s : State) (start : Cpu Real) (before : Leads e.program e.budget e.Does e.Grows first s)
+      (within : s.used ≤ e.budget)
+      (again : (place : ℕ → ℕ) (v : State) (cpu : Cpu Real)
+          → Leads e.program e.budget e.Does e.Grows first v
+          → s.used < v.used
+          → AtEntry e start place v cpu
+          → Run e (Done e first start) place cpu) where
+    -- The code was left in state u, `sp` is where the frames begin.
+    was_left : (place : ℕ → ℕ) (u : State) (owed sp : ℕ) (cpu : Cpu Real)
+        → Stretch e.program s u
+        → Left e.program e.tables e.map.start u.pc owed sp cpu
+        → AtLeaving e start place owed sp u cpu
+        → Run e (Done e first start) place cpu
+    was_left place u owed sp cpu way left here = elim left [
+      | inl (x, known, at, name_is, pc_is, owed_is, sp_is) ↦
+          let there : AtLeaving e start place x.owed (gpr cpu 4) u cpu =
+              subst (λ n. AtLeaving e start place n (gpr cpu 4) u cpu) (sym owed_is)
+                (subst (λ n. AtLeaving e start place owed n u cpu) (sym sp_is) here) in
+          elim at [
+            | inl slow ↦
+                routines.interprets (Done e first start) start place u x cpu (inl (known, slow, name_is)) pc_is there on
+                  told
+            | inr finish ↦
+                routines.finishes (Done e first start) start place u x cpu known finish name_is pc_is there told ]
+      | inr (inl (x, known, at, name_is, pc_is, owed_is, sp_is)) ↦
+          let there : AtLeaving e start place x.owed (gpr cpu 4) u cpu =
+              subst (λ n. AtLeaving e start place n (gpr cpu 4) u cpu) (sym owed_is)
+                (subst (λ n. AtLeaving e start place owed n u cpu) (sym sp_is) here) in
+          routines.interprets (Done e first start) start place u x cpu (inr (known, at, name_is)) pc_is there on told
+      | inr (inr (inl (x, known, at, back_is, pc_is, owed_is, sp_is))) ↦
+          let there : AtLeaving e start place 1 (gpr cpu 4 + 8) u cpu =
+              subst (λ n. AtLeaving e start place n (gpr cpu 4 + 8) u cpu) owed_is
+                (subst (λ n. AtLeaving e start place owed n u cpu) (sym sp_is) here) in
+          routines.undone (Done e first start) start place u x cpu known at back_is pc_is there told
+      | inr (inr (inr (key, x, is, known, at, back_is, pc_is, owed_is, sp_is))) ↦
+          let there : AtLeaving e start place 1 (gpr cpu 4 + 8) u cpu =
+              subst (λ n. AtLeaving e start place n (gpr cpu 4 + 8) u cpu) owed_is
+                (subst (λ n. AtLeaving e start place owed n u cpu) (sym sp_is) here) in
+          let c = there.contract in
+          let near : u.used < e.budget + 2 ^ 31 = omega (there.near) in
+          let front : AtSystem e start place key x u cpu = record {
+              is = is;
+              known = known;
+              pc_is = pc_is;
+              back = back_is;
+              near = near;
+              stays = c.stays;
+              eleven = c.eleven;
+              registers = λ i _ below. c.registers i below;
+              frame = c.frame;
+              block_at = c.block_at;
+              meter = c.meter;
+              saved = there.saved;
+              notes = there.notes;
+              small = there.small } in
+          let behind : (new : ℕ → ℕ) (next : State) (after : Cpu Real)
+              → e.Does key (record u { used = suc u.used }) (Running next)
+              → AtEntry e start new (resumed u next) after
+              → Run e (Done e first start) new after = λ new next after does entry.
+              let more : suc u.used ≤ next.used = (e.fair key (record u { used = suc u.used }) next does).2 in
+              let room : u.used < e.budget = omega (more, entry.within) in
+              again new (resumed u next) after
+                (leads_on before (leads_on (leads way (omega (room))) (done_once is room does)))
+                (omega (more, no_less way))
+                entry in
+          by-bool (e.handlers.native key)
+            (λ native.
+              native_called key x u (natives key is.3 native) (record {
+                  at = at;
+                  native = native;
+                  is = is;
+                  known = known;
+                  pc_is = pc_is;
+                  back = back_is;
+                  near = near;
+                  contract = c;
+                  notes = there.notes;
+                  small = there.small })
+                (λ after it.
+                  behind place it.next after it.does
+                    (performed loaded c.stays.world.above known pc_is there.saved it))
+                (λ after it.
+                  routines.calls_out (Done e first start) start place key x u after (inr (it.at, it.function_is))
+                    (declined loaded front it) behind told))
+            (λ other.
+              routines.calls_out (Done e first start) start place key x u cpu (inl (at, other)) front behind told) ]
+      where
+        on : (new : ℕ → ℕ) (v : State) (after : Cpu Real)
+            → Leads e.program e.budget e.Does e.Grows u v
+            → u.used < v.used
+            → AtEntry e start new v after
+            → Run e (Done e first start) new after
+        on new v after more some entry =
+            again new v after (leads_on before (leads_on (leads way (omega (some, entry.within))) more))
+              (omega (some, no_less way)) entry
+        told : (after : Cpu Real)
+            → InRust e start after
+            → Tells e u after.bytes
+            → Run e (Done e first start) place after
+        told after back tells = done (is_told start before within place u after way back tells)
+
+    -- The program came to its end in the code, one instruction behind `last`. `big` is the budget with which it gets
+    -- there.
+    has_ended : (place : ℕ → ℕ) (big r : ℕ) (last u : State) (cpu : Cpu Real)
+        → Stretch e.program s last
+        → stepped e.program big last ≡ Exited r u
+        → rip cpu ≡ e.map.start + e.tables.ended
+        → (gpr cpu 4 ≡ e.map.top) × (gpr cpu 7 ≡ e.map.block)
+        → (gpr cpu 0 ≡ r) × ((gpr cpu 5 + u.used) % 2 ^ 32 ≡ e.budget)
+        → World e.program e.map e.text place u.mem cpu.bytes
+        → Saved e start cpu.bytes
+        → e.notes.Fit place s cpu.bytes
+        → ((a : ℕ) → cpu.bytes a < 256)
+        → (big ≡ e.budget) ⊎ ((e.budget < u.used) × (u.used ≤ e.budget + 2 ^ 31))
+        → Run e (Done e first start) place cpu
+    has_ended place big r last u cpu way final at stack shown world saved notes small units =
+        let it = ends_plainly e.program big last r u final in
+        let same : Alike s.mem u.mem = alike_join (same_regions way) it.alike in
+        routines.leaves (Done e first start) start place r u cpu at stack shown world saved
+          (e.notes.lasts notes same (it.log ∙ same_log way) λ a _. refl) small
+          λ after back zero meter there fit. elim units [
+            | inl lasted ↦
+                let ends : stepped e.program e.budget last ≡ Exited r u =
+                    subst (λ b. stepped e.program b last ≡ Exited r u) lasted final in
+                let own = ends_plainly e.program e.budget last r u ends in
+                done (record {
+                  in_rust = back;
+                  outcome = Exited r u;
+                  runs = runs_from (leads_on before (leads way (omega (own.room)))) (exits ends);
+                  shows = ended fit zero (omega (meter, own.room, own.counts, loaded.budget_small)) there })
+            | inr (over, near) ↦
+                let out = runs_out {e = e} start before within way (omega (over, it.counts)) in
+                done (record {
+                  in_rust = back;
+                  outcome = Faulted ExceededMaxInstructions out.0;
+                  runs = out.2;
+                  shows =
+                    used_up
+                      (e.notes.lasts fit (alike_join (alike_back same) (same_regions out.1))
+                        (same_log out.1 ∙ sym (same_log way) ∙ sym it.log) λ a _. refl)
+                      (omega (meter, over, near, loaded.budget_small)) }) ]
+
+    one_round : (place : ℕ → ℕ) (cpu : Cpu Real)
+        → AtEntry e start place s cpu
+        → Run e (Done e first start) place cpu
+    one_round place cpu here =
+        code_runs sound loaded (Done e first start) start place s cpu here λ there now over saved notes small.
+          let left_in : (u : State) (owed sp : ℕ)
+              → Stretch e.program s u
+              → u.used + owed ≤ e.budget + 2 ^ 31
+              → Left e.program e.tables e.map.start u.pc owed sp now
+              → Contract e.program e.tables e.map e.text there e.budget owed sp u now
+              → Run e (Done e first start) there now = λ u owed sp way near left contract.
+              was_left there u owed sp now way left (record {
+                near = near;
+                contract = contract;
+                saved = saved;
+                notes = e.notes.lasts notes (same_regions way) (same_log way) λ a _. refl;
+                small = small }) in
+          elim over [
+            | leaves k u owed sp ran counts near left contract ↦
+                left_in u owed sp (go_stretch e.program e.budget k s u ran counts) near left contract
+            | spent big k u v owed sp _ _ near ran counts left contract ↦
+                left_in u owed sp (go_stretch e.program big k s u ran counts) near left contract
+            | ends k r last u _ ran counts final at stack shown world ↦
+                has_ended there e.budget r last u now (go_stretch e.program e.budget k s last ran counts) final at stack
+                  shown world saved notes small (inl refl)
+            | late big k r last u v _ over near ran counts final at stack shown world ↦
+                has_ended there big r last u now (go_stretch e.program big k s last ran counts) final at stack
+                  shown world saved notes small (inr (over, near)) ]
+
+  -- `left` bounds the units that are left.
+  rounds : (left : ℕ) (first s : State) (start : Cpu Real) (place : ℕ → ℕ) (cpu : Cpu Real)
+      → e.budget ≤ s.used + left
+      → Leads e.program e.budget e.Does e.Grows first s
+      → AtEntry e start place s cpu
+      → Run e (Done e first start) place cpu
+  rounds zero first s start place cpu enough before here =
+      one_round first s start before here.within
+        (λ new v after _ more entry. absurd (omega (enough, more, entry.within))) place cpu here
+  rounds (suc left) first s start place cpu enough before here =
+      one_round first s start before here.within
+        (λ new v after leads more entry. rounds left first v start new after (omega (enough, more)) leads entry)
+        place cpu here
+
+  -- Called with a prepared state block, `entry` comes back to Rust with an outcome of the specification.
+  pub whole_run : FromCall e
+  whole_run place s cpu ready =
+      routines.enters (Done e s cpu) place s cpu ready λ after entry.
+        rounds e.budget s s cpu place after omega no_step entry

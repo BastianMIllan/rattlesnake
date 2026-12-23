@@ -1,0 +1,122 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The processor's load and store of n bytes through a checked address are those of the specification, and after a store
+-- the entry contract holds again.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Stores use alike, renewed, replaced, replaced_open
+from Rattle.checker.specs.Theorem use Alike, Map, Program, Text, World, size
+from Rattle.vm.specs.Spec use byte_at, le_bytes, put, region
+from Rattle.vm.types use Region
+from RattleLemmas.Memory use load_bytes, store_bytes
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from native.Nat use div-div-eq-div-mul, pow-add, pow-suc
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub by-bool : {P : Type 0} (b : Bool) → (b ≡ true → P) → (b ≡ false → P) → P
+by-bool true t _ = t refl
+by-bool false _ f = f refl
+
+pub length-put : (n : ℕ) (b : List ℕ) (k v : ℕ) → length (put b k n v) ≡ length b
+length-put zero _ _ _ = refl
+length-put (suc n) b k v = length-put n (set b k (v % 256)) (suc k) (v / 256) ∙ length-set b k (v % 256)
+
+-- The bytes that `put` leaves: v's, little-endian, from k on.
+pub get_or-put : (n : ℕ) (b : List ℕ) (k v i : ℕ)
+    → k + n ≤ length b
+    → get_or (put b k n v) i 0 ≡ cond (leb k i && ltb i (k + n)) (v / 2 ^ (8 * (i - k)) % 256) (get_or b i 0)
+get_or-put zero b k v i _ = by-bool (leb k i) (λ le. grind (le)) (λ gt. grind (gt))
+get_or-put (suc n) b k v i fits =
+    let b' = set b k (v % 256) in
+    let len : length b' ≡ length b = length-set b k (v % 256) in
+    let ih = get_or-put n b' (suc k) (v / 256) i (omega (len, fits)) in
+    by-bool (ltb k i)
+      (λ lt.
+        let ki : k < i = grind (lt) in
+        let ne_fact : get_or b' i 0 ≡ get_or b i 0 = get_or-set-ne b k i (v % 256) 0 (λ e. omega (e, ki)) in
+        let step : v / 256 / 2 ^ (8 * (i - suc k)) ≡ v / (256 * 2 ^ (8 * (i - suc k))) =
+            div-div-eq-div-mul v 256 (2 ^ (8 * (i - suc k))) in
+        let e8 : 8 * (i - k) ≡ 8 + 8 * (i - suc k) = omega in
+        let pw : 2 ^ (8 * (i - k)) ≡ 2 ^ 8 * 2 ^ (8 * (i - suc k)) =
+            ap (λ e. 2 ^ e) e8 ∙ pow-add 2 8 (8 * (i - suc k)) in
+        grind (ih, ne_fact, step, pw, ki))
+      (λ ge.
+        by-bool (eqb k i)
+          (λ same.
+            let ki : k ≡ i = grind (same) in
+            let here : get_or b' k 0 ≡ v % 256 = get_or-set_same b k (v % 256) 0 (omega) in
+            grind (ih, here, ki))
+          (λ ne.
+            let ik : i < k = grind (ge, ne) in
+            let ne_fact : get_or b' i 0 ≡ get_or b i 0 = get_or-set-ne b k i (v % 256) 0 (λ e. omega (e, ik)) in
+            grind (ih, ne_fact, ik)))
+
+digits : (x : ℕ) → 256 ^ x ≡ 2 ^ (8 * x)
+digits zero = refl
+digits (suc x) =
+    let next : 8 * x + 8 ≡ 8 * suc x = omega in
+    pow-suc 256 x ∙ ap (λ p. p * 256) (digits x) ∙ sym (pow-add 2 (8 * x) 8) ∙ ap (λ e. 2 ^ e) next
+
+-- k: the region, o: how far in it, h: the host address
+pub loaded :
+    {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} (k n o h : ℕ)
+    → World p m text place mem bytes
+    → k < length mem
+    → o + n ≤ size mem k
+    → h ≡ place k + o
+    → load_bytes bytes n h ≡ le_bytes (region mem k).bytes o n
+unfolding load_bytes
+loaded k zero o h w k_in fits h_is = refl
+loaded {mem} {bytes} k (suc n) o h w k_in fits h_is =
+    let first : bytes h ≡ byte_at (region mem k).bytes o = ap bytes h_is ∙ w.holds k o k_in (omega fits) in
+    let others = loaded k n (suc o) (suc h) w k_in (omega fits) (omega h_is) in
+    ap (λ b. b + 256 * load_bytes bytes n (suc h)) first
+    ∙ ap (λ b. byte_at (region mem k).bytes o + 256 * b) others
+
+pub stored :
+    {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} (k o n v h : ℕ)
+    (w : World p m text place mem bytes)
+    → k < length mem
+    → (region mem k).writable ≡ true
+    → o + n ≤ size mem k
+    → h ≡ place k + o
+    → (new : World p m text place (renewed mem k (put (region mem k).bytes o n v)) (store_bytes bytes n h v))
+      × (new.is_open ≡ w.is_open)
+      × Alike mem (renewed mem k (put (region mem k).bytes o n v))
+unfolding store_bytes
+stored {place} {mem} {bytes} k o n v h w k_in opened fits h_is = (
+  replaced k (put (region mem k).bytes o n v) (store_bytes bytes n h v) w k_in opened long here there,
+  replaced_open k (put (region mem k).bytes o n v) (store_bytes bytes n h v) w k_in opened long here there,
+  alike k (put (region mem k).bytes o n v) (store_bytes bytes n h v) w k_in opened long here there)
+  where
+    long : length (put (region mem k).bytes o n v) ≡ size mem k
+    long = length-put n (region mem k).bytes o v
+    here : (j : ℕ)
+        → j < size mem k
+        → store_bytes bytes n h v (place k + j) ≡ get_or (put (region mem k).bytes o n v) j 0
+    here j j_in =
+        let tests : (leb h (place k + j) && ltb (place k + j) (h + n)) ≡ (leb o j && ltb j (o + n)) = grind_qf (h_is) in
+        let far : place k + j - h ≡ j - o = omega (h_is) in
+        ap (λ t. cond t (v / 256 ^ (place k + j - h) % 256) (bytes (place k + j))) tests
+        ∙ ap (λ d. cond (leb o j && ltb j (o + n)) (v / d % 256) (bytes (place k + j)))
+            (ap (λ e. 256 ^ e) far ∙ digits (j - o))
+        ∙ ap (λ b. cond (leb o j && ltb j (o + n)) (v / 2 ^ (8 * (j - o)) % 256) b) (w.holds k j k_in j_in)
+        ∙ sym (get_or-put n (region mem k).bytes o v j fits)
+    outside : (a : ℕ)
+        → ((j : ℕ) → j < size mem k → a ≢ place k + j)
+        → (b : Bool)
+        → (leb h a && ltb a (h + n)) ≡ b
+        → (leb h a && ltb a (h + n)) ≡ false
+    outside a away true is =
+        let low : h ≤ a = grind_qf (is) in
+        let high : a < h + n = grind_qf (is) in
+        absurd (away (a - place k) (omega (low, high, fits, h_is)) (omega (low, h_is)))
+    outside a away false is = is
+    there : (a : ℕ) → ((j : ℕ) → j < size mem k → a ≢ place k + j) → store_bytes bytes n h v a ≡ bytes a
+    there a away =
+        ap (λ t. cond t (v / 256 ^ (a - h) % 256) (bytes a)) (outside a away (leb h a && ltb a (h + n)) refl)

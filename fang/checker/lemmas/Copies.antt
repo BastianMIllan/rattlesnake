@@ -1,0 +1,313 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `sol_memcpy_`, `sol_memmove_` and `sol_memset_` behind the searches, in the words of the specification: `copies` does
+-- what `move` says and `fills` what `fill` says, and everything that has to stay as it is stays.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Copies use Arrives, Code, Fills, Kept, Leaves, Moves, Now, Reaches, Written, brought, finished, vector
+from Rattle.checker.specs.Lemmas.Access use finds, may_read, may_write, reaches
+from Rattle.checker.specs.Lemmas.CopiesFill use fills_goes
+from Rattle.checker.specs.Lemmas.CopiesLists use Holds, copied, filled
+from Rattle.checker.specs.Lemmas.CopiesMove use copies_goes
+from Rattle.checker.specs.Lemmas.Example use Blank, Short, bounded, first, flat, map, program, regions, world
+use Rattle.checker.specs.Lemmas.Example as Example
+from Rattle.checker.specs.Lemmas.Moves use put_there, writes_memory
+from Rattle.checker.specs.Lemmas.RoutinesSteps use Only
+from Rattle.checker.specs.Lemmas.Staying use stays_on
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Native use Stands, copies, fills, pays
+from Rattle.checker.specs.Theorem use Goes, Map, Program, Stays, Tables, Text, gpr, rip, size
+from Rattle.vm.specs.Spec use fill, find, map_load, map_store, mem_cost, read, reg, region, write
+from Rattle.vm.types use At, Func, Region, State
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {cpu : Cpu Real}
+    (it : Arrives p t m text place sp s cpu) where
+
+  -- ## Where the bytes are
+
+  -- the place of the n bytes from a on, in region `which`
+  record Lies (stores : Bool) (a h : ℕ) : Type 0 where
+    which : ℕ
+    is_there : which < length s.mem
+    low : (region s.mem which).start ≤ a
+    high : a + reg s 3 ≤ (region s.mem which).start + size s.mem which
+    at : h ≡ place which + (a - (region s.mem which).start)
+    found : find s.mem a (reg s 3) ≡ which
+    reads : (o : ℕ) → o < reg s 3 → (m.readable (h + o) ≡ true) × (h + o < 2 ^ 47)
+    writes : stores ≡ true → (o : ℕ) → o < reg s 3 → m.writable (h + o) ≡ true
+    opened : stores ≡ true → ((region s.mem which).writable ≡ true) × (it.stays.world.is_open which ≡ true)
+
+  lies : {stores : Bool} {a h : ℕ} → Reaches place it.stays.world.is_open s.mem stores a (reg s 3) h → Lies stores a h
+  lies {stores} {a} {h} (dist, c, h_is) = record {
+    which = c.which;
+    is_there = c.is_there;
+    low = c.low;
+    high = c.high;
+    at = here ∙ reaches it.stays.world c 0 (reg s 3) omega it.some ∙ omega;
+    found = ap (λ x. find s.mem x (reg s 3)) front ∙ finds it.stays.world c 0 (reg s 3) omega it.some;
+    reads = λ o o_in.
+      let may = may_read it.stays.world c 0 (reg s 3) omega it.some o o_in in
+      (ap (λ x. m.readable (x + o)) here ∙ may.0, omega (here, may.1));
+    writes = λ so o o_in.
+      ap (λ x. m.writable (x + o)) here ∙ may_write it.stays.world c 0 (reg s 3) omega it.some so o o_in;
+    opened = c.opened }
+    where
+      front : a ≡ a + 0
+      front = omega
+      here : h ≡ (dist + (a + 0)) % 2 ^ 64
+      here = h_is ∙ ap (λ x. (dist + x) % 2 ^ 64) front
+
+  ends_low : {stores : Bool} {a h : ℕ} → Lies stores a h → h + reg s 3 < 2 ^ 64
+  ends_low to = omega ((to.reads (reg s 3 - 1) (omega (it.some))).1, it.some)
+
+  -- ## What is as it was
+
+  -- A piece of code has written the n bytes of f from h on, and h lies in a region that may be written.
+  leaves : {a h : ℕ} {f : ℕ → ℕ} {next : List Region} {now : Cpu Real} (to : Lies true a h)
+      → Written cpu.bytes now.bytes h (reg s 3) f
+      → ((y : ℕ) → f y < 256)
+      → Kept (gpr cpu) (gpr now)
+      → Holds {after = now.bytes} it.stays.world next
+      → Leaves p t m text place sp s next cpu now
+  leaves {a} {h} {next = next} {now} to written small kept holds = record {
+    stays = stays_on (put_there s next) (finished s next) refl refl refl
+      (writes_memory to.which next now.bytes it.stays to.is_there (to.opened refl).1 holds.0 λ y away.
+        written.outside y (far y λ j j_in is. away (inner j) (inner_in j j_in) (is ∙ inner_at j)));
+    alike = holds.2;
+    kept = kept;
+    untouched = λ y closed.
+      written.outside y (far y λ j j_in is.
+        false≢true (sym closed ∙ ap (λ x. m.writable x) is ∙ to.writes refl j j_in));
+    block_kept = λ y from below.
+      written.outside y (far y λ j j_in is.
+        elim (it.stays.world.off_block to.which (inner j) to.is_there (inner_in j j_in)) [
+          | inl under ↦ omega (under, is, inner_at j, from)
+          | inr over ↦ omega (over, is, inner_at j, below) ]);
+    stack_kept = λ y from below.
+      written.outside y (far y λ j j_in is.
+        elim (it.stays.world.off_stack to.which (inner j) to.is_there (inner_in j j_in)) [
+          | inl under ↦ omega (under, is, inner_at j, from)
+          | inr over ↦ omega (over, is, inner_at j, below) ]);
+    small = λ y.
+      by-bool (leb h y && ltb y (h + reg s 3))
+        (λ is. subst⁻¹ (λ v. v < 256) (written.inside y (grind_qf only (is)) (grind_qf only (is))) (small y))
+        (λ other. subst⁻¹ (λ v. v < 256) (written.outside y (grind_qf only (other))) (it.small y)) }
+    where
+      -- byte j, by its place in the region
+      inner : ℕ → ℕ
+      inner j = a - (region s.mem to.which).start + j
+      inner_in : (j : ℕ) → j < reg s 3 → inner j < size s.mem to.which
+      inner_in j j_in = omega (to.low, to.high, j_in)
+      inner_at : (j : ℕ) → h + j ≡ place to.which + inner j
+      inner_at j = omega (to.at)
+      -- an address that is none of the n is in front of them or behind them
+      far : (y : ℕ) → ((j : ℕ) → j < reg s 3 → y ≡ h + j → ⊥) → (y < h) ⊎ (h + reg s 3 ≤ y)
+      far y none =
+          by-bool (leb h y && ltb y (h + reg s 3))
+            (λ is.
+              let from : h ≤ y = grind_qf only (is) in
+              let below : y < h + reg s 3 = grind_qf only (is) in
+              absurd (none (y - h) (omega (from, below)) (omega (from))))
+            (λ other. grind_qf only (other))
+
+  written_as : {before after now f : ℕ → ℕ} {h n : ℕ}
+      → ((y : ℕ) → now y ≡ after y)
+      → Written before after h n f
+      → Written before now h n f
+  written_as same written = record {
+    inside = λ y low high. same y ∙ written.inside y low high;
+    outside = λ y away. same y ∙ written.outside y away }
+
+  -- the same with other names for the two places
+  placed : {now : ℕ → ℕ} {h x k y n : ℕ}
+      → h ≡ x
+      → k ≡ y
+      → Written cpu.bytes now h n (brought cpu.bytes h k)
+      → Written cpu.bytes now x n (brought cpu.bytes x y)
+  placed {now} {h} {x} {k} {n = n} to from written =
+      subst (λ a. Written cpu.bytes now x n (brought cpu.bytes x a)) from
+        (subst (λ a. Written cpu.bytes now a n (brought cpu.bytes a k)) to written)
+
+  -- ## What the specification says
+
+  cost : mem_cost (reg s 3) ≡ 10
+  cost = let few : reg s 3 / 250 < 10 = omega (it.few) in grind_qf (few)
+
+  some : eqb (reg s 3) 0 ≡ false
+  some = grind_qf only (it.some)
+
+  enough : (budget : ℕ) → s.used + 10 ≤ budget → leb (s.used + 10) budget ≡ true
+  enough budget room = grind_qf only (room)
+
+  stored_to : {a h : ℕ} (to : Lies true a h) → map_store s.mem a (reg s 3) ≡ At to.which
+  stored_to to =
+      let opened = (to.opened refl).0 in
+      let small : reg s 3 < 2 ^ 63 = omega (it.few) in
+      grind_qf (to.found, to.is_there, opened, small, some)
+
+  loaded_from : {stores : Bool} {a h : ℕ} (from : Lies stores a h) → map_load s.mem a (reg s 3) ≡ At from.which
+  loaded_from from =
+      let small : reg s 3 < 2 ^ 63 = omega (it.few) in
+      grind_qf (from.found, from.is_there, small, some)
+
+  moves : {h k : ℕ} (to : Lies true (reg s 1) h) (from : Lies false (reg s 2) k)
+      → Moves s (write s.mem to.which (reg s 1) (read s.mem from.which (reg s 2) (reg s 3)))
+  moves to from budget room = (
+    rw (cost, enough budget room, stored_to to, loaded_from from, some) refl,
+    λ far. rw (cost, enough budget room, far, stored_to to, loaded_from from, some) refl)
+
+  fills_too : {h : ℕ} (to : Lies true (reg s 1) h)
+      → Fills s (fill s.mem to.which (reg s 1) (reg s 3) (reg s 2 % 256))
+  fills_too to budget room = rw (cost, enough budget room, stored_to to, some) refl
+
+  -- ## From the first instruction to the end
+
+  start : {pc : ℕ} → rip cpu ≡ pc → Now cpu pc (gpr cpu) (vector cpu) cpu.bytes
+  start here = record { pc_is = here; regs = λ _ _. refl; vecs = λ _ _. refl; bytes = λ _. refl }
+
+  mod _ {host : Host} {image : Image} {gate : ℕ} {Ask : (ℕ → ℕ) → Cpu Real → Type 0}
+      {Back : (old new : ℕ → ℕ) → Cpu Real → Cpu Real → Type 0} {Goal : (ℕ → ℕ) → Cpu Real → Type 0} where
+
+    abbrev Thread : Cpu Real → Type 0
+    Thread now = Goes host image (plain m.readable m.writable) gate Ask Back Goal place now
+
+    -- It goes on in front of `pays`, when the regions are those that `Does` tells.
+    abbrev pub Ends : (Does : State → List Region → Type 0) → Type 0
+    Ends Does =
+        (now : Cpu Real) (pc : ℕ) (mem : List Region)
+        → Stands host image pc pays
+        → rip now ≡ pc
+        → Does s mem
+        → Leaves p t m text place sp s mem cpu now
+        → Thread now
+
+    -- `copies` moves the r3 bytes at r2 to r1, or goes to `out` with only r10 changed.
+    pub copies_right : (origin q out : ℕ)
+        → Stands host image (origin + q) (copies q out)
+        → (q + 265 < 2 ^ 31) × (out < 2 ^ 31) × (origin + out < 2 ^ 47)
+        → Reaches place it.stays.world.is_open s.mem true (reg s 1) (reg s 3) (gpr cpu 0)
+        → Reaches place it.stays.world.is_open s.mem false (reg s 2) (reg s 3) (gpr cpu 11)
+        → rip cpu ≡ origin + q
+        → Ends Moves
+        → ((now : Cpu Real) → rip now ≡ origin + out → Only 10 cpu now → Thread now)
+        → Thread cpu
+    unfolding Code
+    copies_right origin q out code places first second here done leave =
+        let to = lies first in
+        let from = lies second in
+        copies_goes origin q out code places
+          (record {
+            to_is = refl;
+            from_is = refl;
+            n_is = it.count_is;
+            to_in = ends_low to;
+            from_in = ends_low from;
+            small = it.small;
+            reads = λ o o_in. (from.reads o o_in).0;
+            writes = to.writes refl })
+          (it.some, omega (it.few)) (start here)
+          (λ pc stands now g' x' b' at_end kept written.
+            let written' = written_as at_end.bytes written in
+            done now pc _ stands at_end.pc_is (moves to from) (
+              leaves to written' (λ y. it.small (gpr cpu 11 + (y - gpr cpu 0)))
+                (λ r r_in not0 not10 not11. at_end.regs r r_in ∙ kept r r_in not0 not10 not11)
+                (copied it.stays.world to.which from.which (reg s 1) (reg s 2) (reg s 3) to.is_there from.is_there
+                  (to.opened refl).0 (to.low, to.high) (from.low, from.high)
+                  (placed to.at from.at written'))))
+          (λ now g' at_out but. leave now at_out.pc_is (record {
+            same = λ n n_in not10. at_out.regs n n_in ∙ but n not10;
+            held = at_out.bytes }))
+
+    -- `fills` gives the r3 bytes at r1 the low byte of r2.
+    pub fills_right : (pc q : ℕ)
+        → Stands host image pc (fills q)
+        → Reaches place it.stays.world.is_open s.mem true (reg s 1) (reg s 3) (gpr cpu 11)
+        → gpr cpu 2 ≡ reg s 2
+        → rip cpu ≡ pc
+        → Ends Fills
+        → Thread cpu
+    unfolding Code
+    fills_right pc q code first byte_is here done =
+        let to = lies first in
+        fills_goes {readable = m.readable} q code
+          (record { to_is = refl; n_is = it.count_is; to_in = ends_low to; writes = to.writes refl })
+          (it.some, omega (it.few)) (start here)
+          λ pc stands now g' x' b' at_end kept written.
+            let c : ℕ = reg s 2 % 256 in
+            let same : gpr cpu 2 % 256 ≡ c = ap (λ v. v % 256) byte_is in
+            let written' : Written cpu.bytes now.bytes (gpr cpu 11) (reg s 3) (λ _. c) =
+              subst (λ v. Written cpu.bytes now.bytes (gpr cpu 11) (reg s 3) (λ _. v)) same
+                (written_as at_end.bytes written) in
+            done now pc _ stands at_end.pc_is (fills_too to) (
+              leaves to written' (λ _. omega)
+                (λ r r_in not0 not10 not11. at_end.regs r r_in ∙ kept r r_in not0 not10 not11)
+                (filled it.stays.world to.which (reg s 1) (reg s 3) c to.is_there (to.opened refl).0 (to.low, to.high)
+                  (subst (λ h. Written cpu.bytes now.bytes h (reg s 3) (λ _. c)) to.at written')))
+
+-- ## The premises can be met
+
+-- a call for 8 bytes on the stack of the program: a copy from 2^33 + 8 to 2^33, or a fill at 2^33
+abbrev pub asked : (wide deep : List ℕ) → State
+asked wide deep = record (first wide deep) {
+  regs = [ 0, 2 ^ 33, 2 ^ 33 + 8, 8, 0, 0, 0, 0, 0, 0, 2 ^ 33 + 4096 ] }
+
+-- With the memory of `Example`, and a program without bytes: the clauses of `Arrives` do not contradict each other, and
+-- the search can find the 8 bytes at 2^33 and those at 2^33 + 8, to read them and to write them.
+pub arrives_there : (v3 : Bool) (funcs : List Func) (sys : List ℕ) (text : Text) (t : Tables) (wide deep : List ℕ)
+    (cpu : Cpu Real)
+    → Blank wide deep
+    → Short text
+    → t.ended < 2 ^ 64
+    → cpu.bytes ≡ flat text.at 0 t.ended
+    → gpr cpu 1 ≡ 8
+    → (it : Arrives (program v3 [] funcs sys) t map text Example.place (2 ^ 41 - 40) (asked wide deep) cpu)
+      × ((stores : Bool) (o h : ℕ)
+        → o ≤ 8
+        → h ≡ 2 ^ 33 + o
+        → Reaches Example.place it.stays.world.is_open (regions wide deep) stores (2 ^ 33 + o) 8 h)
+arrives_there v3 funcs sys text t wide deep cpu it short ends bytes_is count_is = (
+  record {
+    stays = stays;
+    small = λ a. subst (λ b. b a < 256) (sym bytes_is) (bounded text.at 0 t.ended a);
+    count_is = count_is;
+    some = omega;
+    few = omega },
+  λ stores o h o_in h_is. (0, record {
+    which = 1;
+    is_there = omega;
+    low = omega;
+    high = omega (o_in, it.deep_is);
+    leads = refl;
+    opened = λ _. (refl, subst (λ k. stays.world.is_open k ≡ true) second stays.world.stack_writes.1) }, omega (h_is, o_in)))
+  where
+    there : Stays (program v3 [] funcs sys) t map text Example.place (2 ^ 41 - 40) (asked wide deep) (flat text.at 0 t.ended)
+    there = record {
+      world = world v3 [] funcs sys text t.ended wide deep it short omega;
+      depth = omega;
+      deep = refl;
+      stack = refl;
+      last = load_bytes-store_bytes _ 8 (2 ^ 41 - 8) t.ended ends ∙ omega;
+      frames = λ i i_in. absurd (omega i_in);
+      functions = λ i i_in. absurd (omega i_in) }
+    stays : Stays (program v3 [] funcs sys) t map text Example.place (2 ^ 41 - 40) (asked wide deep) cpu.bytes
+    stays =
+        subst (λ b. Stays (program v3 [] funcs sys) t map text Example.place (2 ^ 41 - 40) (asked wide deep) b)
+          (sym bytes_is) there
+    -- the region that begins at 2^33 is the second one
+    by_start : (k : ℕ) → k < 3 → (region (regions wide deep) k).start ≡ 2 ^ 33 → k ≡ 1
+    by_start zero _ starts = absurd (omega (starts))
+    by_start (suc zero) _ _ = refl
+    by_start (suc (suc zero)) _ starts = absurd (omega (starts))
+    by_start (suc (suc (suc _))) never _ = absurd (omega (never))
+    second : stays.world.stack ≡ 1
+    second = by_start stays.world.stack stays.world.stack_is.0 stays.world.stack_is.1

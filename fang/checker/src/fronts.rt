@@ -1,0 +1,224 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads the entry code of the functions, and the two shared routines for calls.
+
+ghost {
+  from Rattle.checker.specs.Fronts use
+    CallTo, DeeperRead, EntryRead, FrontRight, FrontsRight, IsFront, JumpTo, LeapTo, Stand, ThroughRead, ThroughRight,
+    cell_at, in_block
+};
+ghost { from Rattle.checker.specs.Tested use Tested };
+ghost { from Rattle.vm.specs.Spec use sext };
+ghost { from native.List use length };
+
+use vm::sext32;
+use x64::Cond;
+
+use crate::read::{expect, read};
+use crate::walk::{find_pc, Job, Leave};
+use crate::{Arith, Inst, Jump, Mem, Place, ShiftKind, Size};
+
+// Words of the state block that calls use, by their distance from rdi: a field of 32 bits, which has a sign.
+
+/// The table of functions, the code and the text of the program, and how many instructions it has.
+const TABLE: u32 = 0xffff_ff10;
+const CODE: u32 = 0xffff_ff18;
+const TEXT: u32 = 0xffff_ff20;
+const COUNT: u32 = 0xffff_ff60;
+/// r15 for the last frame, and for the deepest so far.
+const LIMIT: u32 = 0xffff_ff30;
+const DEEPEST: u32 = 0xffff_ff80;
+/// The first of the three limits for stores to the stack.
+const STORES: u32 = 0xffff_6468;
+
+/// The bytes between r15 of a function and r15 of the one that it calls.
+const FRAME: u32 = 4096;
+
+fn cell(disp: u32) -> Mem
+    ensures { result ≡ cell_at disp }
+{
+    Mem { base: 7, index: 16, scale: 0, disp }
+}
+
+fn in_block(disp: u32) -> Place
+    ensures { result ≡ in_block disp }
+{
+    Place::InMem(cell(disp))
+}
+
+/// Where a jump or a call leads whose text ends at the place `next`: `by` is the field of 32 bits, which has a sign.
+fn leads(next: usize, by: u32) -> usize
+    ensures { result ≡ (next + sext 32 by) % 2 ^ 64 }
+    ensures fits { by < 2 ^ 32 }
+{
+    next.wrapping_add(sext32(by as u64) as usize)
+}
+
+/// Whether the wanted instructions stand one behind the other from position p on: the position behind them.
+fn stand(code: &[u8], p: usize, want: &[Inst]) -> Option<usize>
+    ensures { (q : ℕ) → result ≡ Option.some q → Stand code.now p want.now q }
+{
+    let mut at = p;
+    let mut i = 0;
+    'wanted: while i < want.len() {
+        at = expect(code, at, want[i])?;
+        i += 1;
+    }
+    Some(at)
+}
+
+/// The conditional jump at position p: the place where it leads, and the position behind it.
+fn leap(code: &[u8], base: usize, p: usize, cc: Cond) -> Option<(usize, usize)>
+    requires { base + length code.now < 2 ^ 47 }
+    ensures { (there q : ℕ) → result ≡ Option.some (there, q) → LeapTo code.now base p cc there q }
+{
+    let (Inst::Jcc { cc: is, to: Jump::Near(by) }, q) = read(code, p)? else { return None };
+    if is != cc {
+        return None;
+    }
+    Some((leads(base + q, by), q))
+}
+
+/// The jump at position p, if it leads to the place `there`: the position behind it.
+fn jump(code: &[u8], base: usize, p: usize, there: usize) -> Option<usize>
+    requires { base + length code.now < 2 ^ 47 }
+    ensures { (q : ℕ) → result ≡ Option.some q → JumpTo code.now base p there q }
+{
+    let (Inst::Jmp(Jump::Near(by)), q) = read(code, p)? else { return None };
+    if leads(base + q, by) != there {
+        return None;
+    }
+    Some(q)
+}
+
+/// The call at position p, if it leads to the place `there`: the position behind it.
+fn call(code: &[u8], base: usize, p: usize, there: usize) -> Option<usize>
+    requires { base + length code.now < 2 ^ 47 }
+    ensures { (q : ℕ) → result ≡ Option.some q → CallTo code.now base p there q }
+{
+    let (Inst::Call(by), q) = read(code, p)? else { return None };
+    if leads(base + q, by) != there {
+        return None;
+    }
+    Some(q)
+}
+
+/// Reads the shared routine that the entry code calls for a frame that is deeper than all before.
+fn deeper(job: &Job) -> Option<()>
+    requires { Tested job.now }
+    ensures { result ≡ Option.some tt → DeeperRead job.now }
+{
+    let (code, far) = (&job.text.shared, job.text.far);
+    let start = job.calls.deeper.checked_sub(far)?;
+    let compared = stand(code, start, &[Inst::Alu { op: Arith::Cmp, wide: true, dst: 15, src: in_block(LIMIT) }])?;
+    let (full, free) = leap(code, far, compared, Cond::A)?;
+    let note = [
+        Inst::Store { size: Size::Eight, dst: cell(DEEPEST), src: 15 },
+        Inst::AluImm { op: Arith::Add, wide: true, dst: in_block(STORES), value: FRAME },
+        Inst::AluImm { op: Arith::Add, wide: true, dst: in_block(STORES + 8), value: FRAME },
+        Inst::AluImm { op: Arith::Add, wide: true, dst: in_block(STORES + 16), value: FRAME },
+        Inst::Ret,
+    ];
+    stand(code, free, &note)?;
+    let undo = [
+        Inst::AluImm { op: Arith::Add, wide: true, dst: Place::InReg(4), value: 8 },
+        Inst::AluImm { op: Arith::Sub, wide: true, dst: Place::InReg(15), value: FRAME },
+        Inst::Pop(12),
+        Inst::Pop(14),
+        Inst::Pop(13),
+        Inst::Pop(3),
+    ];
+    let undone = stand(code, full.checked_sub(far)?, &undo)?;
+    jump(code, far, undone, job.undone)?;
+    Some(())
+}
+
+/// Reads the shared routine for a call through a register.
+fn through(job: &Job) -> Option<()>
+    requires { Tested job.now }
+    ensures { result ≡ Option.some tt → ThroughRead job.now }
+{
+    let (code, far) = (&job.text.shared, job.text.far);
+    let start = job.calls.through.checked_sub(far)?;
+    let number = [
+        Inst::Alu { op: Arith::Sub, wide: true, dst: 11, src: in_block(TEXT) },
+        Inst::Shift { op: ShiftKind::Shr, wide: true, dst: 11, by: 3 },
+        Inst::Alu { op: Arith::Cmp, wide: true, dst: 11, src: in_block(COUNT) },
+    ];
+    let compared = stand(code, start, &number)?;
+    let (outside, inside) = leap(code, far, compared, Cond::Ae)?;
+    let row = Place::InMem(Mem { base: 10, index: 11, scale: 2, disp: 0 });
+    let fetch = [
+        Inst::Mov { wide: true, dst: 10, src: in_block(TABLE) },
+        Inst::Mov { wide: false, dst: 10, src: row },
+        Inst::Test { wide: false, a: 10, b: 10 },
+    ];
+    let fetched = stand(code, inside, &fetch)?;
+    let (nothing, found) = leap(code, far, fetched, Cond::E)?;
+    let arrive = [Inst::Alu { op: Arith::Add, wide: true, dst: 10, src: in_block(CODE) }, Inst::JmpReg(10)];
+    stand(code, found, &arrive)?;
+    if outside == job.undone && nothing == job.undone { Some(()) } else { None }
+}
+
+/// Whether the code may be entered at the place `name` for the instruction pc of the program, the first one of a
+/// function.
+fn front(job: &Job, name: usize, pc: usize) -> bool
+    ensures { result ≡ true → IsFront job.now name pc }
+{
+    let Some(i) = find_pc(&job.enters, 0, job.free, pc) else { return false };
+    let x = job.enters[i];
+    if x.name != name || x.owed != 0 || i >= job.fronts.len() {
+        return false;
+    }
+    job.fronts[i]
+}
+
+/// Reads the entry code of the function x: it opens a frame, and behind it lies the entry for the first instruction.
+fn entry(job: &Job, x: Leave) -> Option<()>
+    requires { Tested job.now }
+    ensures { result ≡ Option.some tt → EntryRead job.now x }
+{
+    let (code, base) = (&job.text.code, job.text.at);
+    let open = [
+        Inst::Push(3),
+        Inst::Push(13),
+        Inst::Push(14),
+        Inst::Push(12),
+        Inst::AluImm { op: Arith::Add, wide: true, dst: Place::InReg(15), value: FRAME },
+        Inst::Alu { op: Arith::Cmp, wide: true, dst: 15, src: in_block(DEEPEST) },
+    ];
+    let compared = stand(code, x.name.checked_sub(base)?, &open)?;
+    let (rare, body) = leap(code, base, compared, Cond::A)?;
+    let back = call(code, base, rare.checked_sub(base)?, job.calls.deeper)?;
+    jump(code, base, back, base + body)?;
+    if x.pc < job.program.bytes.len() / 8 && front(job, base + body, x.pc) { Some(()) } else { None }
+}
+
+/// The entry code of the function x: it opens a frame, and behind it lies the entry for the first instruction.
+pub fn prologue(job: &Job, x: Leave) -> bool
+    requires tested { Tested job.now }
+    requires routine { DeeperRead job.now }
+    ensures { result ≡ true → FrontRight job.now x }
+{
+    entry(job, x).is_some()
+}
+
+/// Whether the entry code of every function in `job.functions` is right, and the two shared routines for calls are. All
+/// of it is read once, before the walk starts.
+pub fn fronts_right(job: &Job) -> bool
+    requires { Tested job.now }
+    ensures { result ≡ true → FrontsRight job.now }
+{
+    if deeper(job).is_none() || through(job).is_none() {
+        return false;
+    }
+    let mut i = 0;
+    'functions: while i < job.functions.len() {
+        if !prologue(job, job.functions[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

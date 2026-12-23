@@ -1,0 +1,247 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The numbers of the processor model are the numbers of the table: for every operation that the machine code uses on
+-- registers, what the model computes from two registers is what `calc` says.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Insts use arith, shift_by, shift_kind, word_of
+from Rattle.checker.specs.Numbers use calc, div_op, pick, shift_op, swap_op
+from Rattle.checker.types use
+    Add, Add32, Add64, And, And32, And64, Arith, Cmp, Eight, Four, Mul32, Mul64, Neg32, Neg64, Op, Or, Or32, Or64,
+    Sar, Sext32, ShiftKind, Shl, Shr, Sub, Sub32, Sub64, Xor, Xor32, Xor64
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.vm.specs.Spec use bswap, sar, sext
+from Rattle.x64.specs.Bitwise use rorx_val, shift_val, three_val
+from Rattle.x64.specs.Values use alu_val, extend_val, swap_val
+from Rattle.x64.specs.Wide use divided, low_half
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_number, alu_val_is
+from Rattle.x64_theory.specs.Lemmas.Product use low_half_eq
+from Rattle.x64_theory.specs.Lemmas.Quotient use divided_unsigned
+from Rattle.x64_theory.specs.Lemmas.Shifts use
+    rorx_rol, shift_sar, shift_shl, shift_shr, three_sarx, three_shlx, three_shrx
+from Rattle.x64_theory.specs.Lemmas.Unary use extend_is, swap32_is, swap64_is
+from RattleLemmas.Widths use Width, bits, of_ℤ, w32, w64
+from RattleLemmas.Words use divide, low_part, shift_right_signed, sign_extend, swap_bytes
+from X86.Syntax.General use Sign
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Bool use ltb, ltb-eq-true_iff
+from native.Nat use
+    add-mul-div_left, div-eq_of_lt, div-le_self, div-lt_iff_lt-mul, mod-add-div, mod-eq_of_lt, mod-lt, mul-add,
+    mul-mod, pow-add
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Constants
+
+pub signed_is : (v : ℕ) → v < 2 ^ 32 → of_ℤ w64 (signed 32 v) ≡ sext 32 v
+signed_is v small = grind_qf
+
+pub signed_byte_is : (v : ℕ) → v < 2 ^ 8 → of_ℤ w64 (signed 8 v) ≡ sext 8 v
+signed_byte_is v small = grind_qf
+
+pub signed_low_is : (v : ℕ) → v < 2 ^ 32 → of_ℤ w32 (signed 32 v) ≡ v
+signed_low_is v small = grind_qf
+
+pub sext_low : (v : ℕ) → v < 2 ^ 32 → sext 32 v % 2 ^ 32 ≡ v
+sext_low v small = grind_qf
+
+pub sext_fits : (v : ℕ) → v < 2 ^ 32 → sext 32 v < 2 ^ 64
+sext_fits v small = grind_qf
+
+-- ## Sums, differences and bits
+
+abbrev pub arith_op : Arith → (wide : Bool) → Op
+arith_op Add wide = pick wide Add64 Add32
+arith_op Or wide = pick wide Or64 Or32
+arith_op And wide = pick wide And64 And32
+arith_op Sub wide = pick wide Sub64 Sub32
+arith_op Xor wide = pick wide Xor64 Xor32
+arith_op Cmp wide = pick wide Sub64 Sub32
+
+number_is : (it : Arith) (wide : Bool) (a b : ℕ)
+    → alu_number (arith it) 0 (word_of wide) (low_part (word_of wide) a) (low_part (word_of wide) b)
+      ≡ calc (arith_op it wide) a b
+number_is Add true a b = refl
+number_is Add false a b = omega
+number_is Or true a b = refl
+number_is Or false a b = refl
+number_is And true a b = refl
+number_is And false a b = refl
+number_is Sub true a b = refl
+number_is Sub false a b = refl
+number_is Xor true a b = refl
+number_is Xor false a b = refl
+number_is Cmp true a b = refl
+number_is Cmp false a b = refl
+
+-- a fits the width: for the low half there is nothing to show
+abbrev pub Small : (wide : Bool) → ℕ → Type 0
+Small wide a = low_part (word_of wide) a < 2 ^ bits (word_of wide)
+
+pub is_small : (wide : Bool) (a : ℕ) → a < 2 ^ 64 → Small wide a
+is_small true a a_fits = a_fits
+is_small false a a_fits = omega
+
+pub alu_is : (it : Arith) (wide : Bool) (a b : ℕ)
+    → Small wide a
+    → Small wide b
+    → alu_val (arith it) 0 (word_of wide) (low_part (word_of wide) a) (low_part (word_of wide) b)
+      ≡ calc (arith_op it wide) a b
+alu_is it wide a b a_fits b_fits =
+    alu_val_is (arith it) false (word_of wide) _ _ a_fits b_fits ∙ number_is it wide a b
+
+pub neg_is : (wide : Bool) (a : ℕ)
+    → Small wide a
+    → alu_val X.AluOp.Sub 0 (word_of wide) 0 (low_part (word_of wide) a) ≡ calc (pick wide Neg64 Neg32) a 0
+neg_is true a a_fits = alu_val_is X.AluOp.Sub false w64 0 a omega a_fits
+neg_is false a a_fits = alu_val_is X.AluOp.Sub false w32 0 (a % 2 ^ 32) omega a_fits
+
+-- ## Products
+
+pub mul_is : (wide : Bool) (a b : ℕ)
+    → low_half Sign.signed (bits (word_of wide)) (low_part (word_of wide) a) (low_part (word_of wide) b)
+      ≡ calc (pick wide Mul64 Mul32) a b
+mul_is true a b = low_half_eq Sign.signed 64 a b
+mul_is false a b = low_half_eq Sign.signed 32 (a % 2 ^ 32) (b % 2 ^ 32) ∙ sym (mul-mod a b (2 ^ 32))
+
+-- ## Bytes and signs
+
+bytes_is : (a : ℕ) → swap_bytes 8 a ≡ bswap 8 a
+unfolding swap_bytes
+bytes_is a = refl
+
+low_bytes_is : (a : ℕ) → swap_bytes 4 (a % 2 ^ 32) ≡ bswap 4 a
+unfolding swap_bytes
+low_bytes_is a = omega
+
+pub swap_is : (wide : Bool) (a : ℕ)
+    → Small wide a
+    → swap_val (word_of wide) a ≡ calc (swap_op (cond wide Eight Four)) a 0
+swap_is true a a_fits = swap64_is a ∙ ap (swap_bytes 8) (mod-eq_of_lt a_fits) ∙ bytes_is a
+swap_is false a a_fits = swap32_is a ∙ low_bytes_is a
+
+sign_by : (x : ℕ) (b : Bool) → ltb x (2 ^ 31) ≡ b → x < 2 ^ 32 → sign_extend w32 w64 x ≡ sext 32 x
+sign_by x true is fits = rw is refl
+sign_by x false is fits = rw is omega
+
+pub sign_is : (a : ℕ) → extend_val w32 w64 (a % 2 ^ 32) ≡ calc Sext32 a 0
+sign_is a =
+    extend_is w32 w64 (a % 2 ^ 32) omega omega ∙ sign_by (a % 2 ^ 32) (ltb (a % 2 ^ 32) (2 ^ 31)) refl omega
+
+-- ## Shifts
+
+-- a negative number, shifted to the right by k places: ones come in from the left
+ones_in : (n x k : ℕ)
+    → x < 2 ^ n
+    → k < n
+    → (x / 2 ^ k + (2 ^ n - 2 ^ (n - k))) % 2 ^ n ≡ 2 ^ n - suc ((2 ^ n - suc x) / 2 ^ k)
+ones_in n x k fits small =
+    let q = 2 ^ k in
+    let m = 2 ^ (n - k) in
+    let q_pos : 0 < q = two-pow-pos k in
+    let sum : n ≡ k + (n - k) = omega in
+    let whole : 2 ^ n ≡ q * m = ap (λ e. 2 ^ e) sum ∙ pow-add 2 k (n - k) in
+    let m_le : m ≤ 2 ^ n = two-pow-le-two-pow (n - k) n omega in
+    let a = x / q in
+    let split : x % q + q * a ≡ x = mod-add-div x q in
+    let rest_lt : x % q < q = mod-lt x q_pos in
+    let below : x < m * q = grind (fits, whole) in
+    let a_lt : a < m = (div-lt_iff_lt-mul q_pos).1 below in
+    let above = m - suc a in
+    let parts : q * m ≡ q * a + q * suc above = ap (λ e. q * e) (omega) ∙ mul-add q a (suc above) in
+    let last : q * suc above ≡ q + q * above = grind_qf in
+    let turned : 2 ^ n - suc x ≡ (q - suc (x % q)) + q * above = omega in
+    let quotient : (2 ^ n - suc x) / q ≡ above =
+        ap (λ e. e / q) turned
+        ∙ add-mul-div_left (q - suc (x % q)) above q_pos
+        ∙ ap (λ e. e + above) (div-eq_of_lt (omega))
+        ∙ omega in
+    let left : (a + (2 ^ n - m)) % 2 ^ n ≡ a + (2 ^ n - m) = mod-eq_of_lt omega in
+    left ∙ omega
+
+sar_by : (wide : Bool) (x k : ℕ) (b : Bool)
+    → ltb x (2 ^ (bits (word_of wide) - 1)) ≡ b
+    → x < 2 ^ bits (word_of wide)
+    → k < bits (word_of wide)
+    → shift_right_signed (word_of wide) x k ≡ sar (bits (word_of wide)) x k
+sar_by true x k true is fits small = rw is refl
+sar_by true x k false is fits small = rw is (sym (ones_in 64 x k fits small))
+sar_by false x k true is fits small = rw is refl
+sar_by false x k false is fits small = rw is (sym (ones_in 32 x k fits small))
+
+sar_is : (wide : Bool) (x k : ℕ)
+    → x < 2 ^ bits (word_of wide)
+    → k < bits (word_of wide)
+    → shift_right_signed (word_of wide) x k ≡ sar (bits (word_of wide)) x k
+sar_is wide x k = sar_by wide x k (ltb x (2 ^ (bits (word_of wide) - 1))) refl
+
+pub shift_is : (it : ShiftKind) (wide : Bool) (a n : ℕ)
+    → Small wide a
+    → shift_val (shift_kind it) (word_of wide) (low_part (word_of wide) a) (n % bits (word_of wide))
+      ≡ calc (shift_op it wide) a n
+shift_is Shl true a n a_fits = shift_shl w64 a a_fits (n % 64)
+shift_is Shl false a n a_fits = shift_shl w32 (a % 2 ^ 32) a_fits (n % 32)
+shift_is Shr true a n a_fits = shift_shr w64 a a_fits (n % 64)
+shift_is Shr false a n a_fits = shift_shr w32 (a % 2 ^ 32) a_fits (n % 32)
+shift_is Sar true a n a_fits = shift_sar w64 a a_fits (n % 64) ∙ sar_is true a (n % 64) a_fits omega
+shift_is Sar false a n a_fits =
+    shift_sar w32 (a % 2 ^ 32) a_fits (n % 32) ∙ sar_is false (a % 2 ^ 32) (n % 32) a_fits omega
+
+pub shift_by_is : (it : ShiftKind) (wide : Bool) (a b : ℕ)
+    → Small wide a
+    → Small wide b
+    → three_val (shift_by it) (word_of wide) (low_part (word_of wide) a) (low_part (word_of wide) b)
+      ≡ calc (shift_op it wide) a b
+shift_by_is Shl true a b a_fits b_fits = three_shlx w64 a b a_fits b_fits
+shift_by_is Shr true a b a_fits b_fits = three_shrx w64 a b a_fits b_fits
+shift_by_is Sar true a b a_fits b_fits = three_sarx w64 a b a_fits b_fits ∙ sar_is true a (b % 64) a_fits omega
+shift_by_is Shl false a b a_fits b_fits =
+    three_shlx w32 (a % 2 ^ 32) (b % 2 ^ 32) a_fits b_fits ∙ ap (λ n. a % 2 ^ 32 * 2 ^ n % 2 ^ 32) (omega)
+shift_by_is Shr false a b a_fits b_fits =
+    three_shrx w32 (a % 2 ^ 32) (b % 2 ^ 32) a_fits b_fits ∙ ap (λ n. a % 2 ^ 32 / 2 ^ n) (omega)
+shift_by_is Sar false a b a_fits b_fits =
+    three_sarx w32 (a % 2 ^ 32) (b % 2 ^ 32) a_fits b_fits
+    ∙ ap (shift_right_signed w32 (a % 2 ^ 32)) (omega)
+    ∙ sar_is false (a % 2 ^ 32) (b % 32) a_fits omega
+
+-- A turn to the right. The bits that fall out at the bottom come in again at the top.
+pub rorx_is : (a n : ℕ)
+    → a < 2 ^ 64
+    → n < 64
+    → rorx_val w64 a n ≡ (a * 2 ^ (64 - n) + a / 2 ^ n) % 2 ^ 64
+rorx_is a zero a_fits small = rorx_rol w64 a a_fits 0 ∙ omega
+rorx_is a (suc n) a_fits small =
+    let turns : (64 - suc n % 64) % 64 ≡ 64 - suc n = omega in
+    let back : 64 - (64 - suc n) ≡ suc n = omega in
+    rorx_rol w64 a a_fits (suc n) ∙ rw (turns, back) refl
+
+-- ## Quotients
+
+divides : (w : Width) (n d : ℕ) → n < 2 ^ bits w → d ≢ 0 → divide w n d ≡ some (n / d, n % d)
+unfolding divide
+divides w n d fits nonzero =
+    let some_d : ltb 0 d ≡ true = (ltb-eq-true_iff 0 d).1 (omega) in
+    let less = div-le_self n d in
+    let room : ltb (n / d) (2 ^ bits w) ≡ true = (ltb-eq-true_iff (n / d) (2 ^ bits w)).1 (omega) in
+    rw (some_d, room) refl
+
+pub div_is : (wide : Bool) (hi a b : ℕ)
+    → hi ≡ 0
+    → Small wide a
+    → Small wide b
+    → low_part (word_of wide) b ≢ 0
+    → divided Sign.unsigned (bits (word_of wide)) (low_part (word_of wide) hi) (low_part (word_of wide) a)
+        (low_part (word_of wide) b)
+      ≡ some (calc (div_op false wide) a b, calc (div_op true wide) a b)
+div_is true hi a b none_high a_fits b_fits nonzero =
+    divided_unsigned w64 hi a b ∙ ap (λ n. divide w64 n (b % 2 ^ 64)) (omega) ∙ ap (divide w64 a) (omega)
+    ∙ divides w64 a b a_fits nonzero
+div_is false hi a b none_high a_fits b_fits nonzero =
+    divided_unsigned w32 (hi % 2 ^ 32) (a % 2 ^ 32) (b % 2 ^ 32)
+    ∙ ap (λ n. divide w32 n (b % 2 ^ 32 % 2 ^ 32)) (omega)
+    ∙ ap (divide w32 (a % 2 ^ 32)) (omega)
+    ∙ divides w32 (a % 2 ^ 32) (b % 2 ^ 32) a_fits nonzero

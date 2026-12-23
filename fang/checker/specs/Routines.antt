@@ -1,0 +1,149 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the shared routines for region checks do. There are two entrances for each number of bytes and each direction:
+-- `place`, where r11 holds an address of the program, and `second`, for a check in the code of the program that looked
+-- at a wrong row. The return address lies on the host stack. A routine ends behind the call, with the distance in r11,
+-- or at `missed`, where the code is left.
+--
+-- `RoutinesRight` speaks of the shared text, of the place where it lies and of two addresses in it, and of no program.
+-- So it is shown once, and holds for every program that is called with these routines and in every run.
+
+from Rattle.checker.specs.Walk use text_in
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembly_theory.specs.Follows use HasBytes, IsVersion3
+from Rattle.checker.specs.Lemmas.Access use Checked
+from Rattle.checker.specs.Theorem use
+    Alike, Asked, Goes, Map, Moved, Program, Stays, Tables, Text, cell, gpr, rip, spill, word
+pub from Rattle.checker.types use checks-Routine as Routine, checks-Routines as Routines
+from Rattle.checker.types use walk-Job as Job
+from Rattle.vm.types use Region, State
+from Rattle.x86_processor.specs.Instruction use Host, Registers as Real
+from RattleFunction.Processor use Cpu, Image, plain
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, ◌||◌
+from std.List use List
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## Who calls
+
+-- One run of a program next to the shared code: the processor, the memory with the code in it, the program with its
+-- tables and texts, and the regions of the run.
+pub record Around (shared : List ℕ) (far : ℕ) : Type 0 where
+  pub host : Host
+  pub image : Image
+  pub program : Program
+  pub tables : Tables
+  pub map : Map
+  pub text : Text
+  pub first : List Region
+  pub recent : IsVersion3 host
+  pub has_shared : HasBytes image (map.start + far) shared
+  pub low : map.start + far + length shared < 2 ^ 47
+
+-- What has to hold where a routine starts. The return address is the last word on the host stack, the frames of the
+-- open calls begin at sp, and between them may be values that the code has pushed. The routine writes to the 40 bytes
+-- below.
+pub record Called {shared : List ℕ} {far : ℕ} (r : Around shared far) (place : ℕ → ℕ) (sp : ℕ) (s : State) (cpu : Cpu Real)
+    : Type 0 where
+  pub stays : Stays r.program r.tables r.map r.text place sp s cpu.bytes
+  pub small : (a : ℕ) → cpu.bytes a < 256
+  pub alike : Alike r.first s.mem
+  pub block_at : gpr cpu 7 ≡ r.map.block
+  pub room : (r.map.top - 8192 + 40 ≤ gpr cpu 4) × (gpr cpu 4 + 8 ≤ sp)
+  pub back_low : word cpu.bytes (gpr cpu 4) < 2 ^ 47
+
+-- A row has limits for 1, 4 and 8 bytes. For any other number n the last of them is looked up, so n - 1 is added first.
+abbrev pub more : (n : ℕ) → ℕ
+more n = cond (eqb n 1 || (eqb n 4 || eqb n 8)) 0 (n - 1)
+
+-- What a check of n bytes at the address a leaves behind when the row that it looked at did not fit: r10 names the row,
+-- and r11 is the distance from its start to the last byte that was looked up. A number in the table of guesses names no
+-- other rows.
+pub record Failed (m : Map) (a n : ℕ) (cpu : Cpu Real) : Type 0 where
+  pub row : ℕ
+  pub row_in : (m.block - 40064 ≤ row) × (row ≤ m.block)
+  pub named : (m.block + gpr cpu 10) % 2 ^ 64 ≡ row
+  pub made : gpr cpu 11 ≡ (a + 2 ^ 64 - word cpu.bytes row + more n) % 2 ^ 64
+
+-- ## How a routine ends
+
+mod _ {shared : List ℕ} {far : ℕ} {r : Around shared far} {place : ℕ → ℕ} {sp : ℕ} {s : State} {before : Cpu Real} where
+
+  -- What is as it was where the routine started: all registers but r10, r11 and the flags, and the return address is
+  -- taken off the stack. The regions lie where `new` says: a first write may have moved one.
+  pub record Kept (was : Called r place sp s before) (stores : Bool) (new : ℕ → ℕ) (after : Cpu Real) : Type 0 where
+    pub same : (n : ℕ) → n < 16 → n ≢ 4 → n ≢ 10 → n ≢ 11 → gpr after n ≡ gpr before n
+    pub popped : gpr after 4 ≡ gpr before 4 + 8
+    pub stays : Stays r.program r.tables r.map r.text new sp s after.bytes
+    pub small : (a : ℕ) → after.bytes a < 256
+    -- what the code has pushed, and the frames
+    pub stack_kept : (a : ℕ) → gpr before 4 ≤ a → a < r.map.top → after.bytes a ≡ before.bytes a
+    pub words_kept : (i : ℕ) → i < 40 → word after.bytes (cell r.map.block i) ≡ word before.bytes (cell r.map.block i)
+    -- a slot that held a distance holds one for the same bytes, where they lie then
+    pub slots : (i : ℕ) {right : Bool} {a n : ℕ}
+        → i < 15
+        → Checked place was.stays.world.is_open r.first right a n (word before.bytes (cell r.map.block (spill i)))
+        → Checked new stays.world.is_open r.first right a n (word after.bytes (cell r.map.block (spill i)))
+    -- a routine for loads moves nothing, and opens nothing
+    pub still : stores ≡ false
+        → (new ≡ place)
+          × (stays.world.is_open ≡ was.stays.world.is_open)
+          × ((i : ℕ)
+              → i < 15
+              → word after.bytes (cell r.map.block (spill i)) ≡ word before.bytes (cell r.map.block (spill i)))
+
+  -- The two ways in which a routine for n bytes at the address a ends.
+  pub data Ended (was : Called r place sp s before) (missed : ℕ) (stores : Bool) (a n : ℕ) (new : ℕ → ℕ) (after : Cpu Real)
+      : Type 0 where
+    -- behind the call: r11 is the distance to a region that has all of the bytes, and may be written if they are to be
+    -- stored
+    back : rip after ≡ word before.bytes (gpr before 4)
+        → (kept : Kept was stores new after)
+        → Checked new kept.stays.world.is_open r.first stores a n (gpr after 11)
+        → Ended was missed stores a n new after
+    -- where the code is left: r11 is the return address, which names the region check
+    left : rip after ≡ r.map.start + missed
+        → gpr after 11 ≡ word before.bytes (gpr before 4)
+        → Kept was stores new after
+        → Ended was missed stores a n new after
+
+-- ## The routines
+
+-- It gets there, whatever the processor model leaves open.
+abbrev pub Reaches : {shared : List ℕ} {far : ℕ} (r : Around shared far) (missed first_write : ℕ) (stores : Bool) (a n : ℕ)
+    {place : ℕ → ℕ} {sp : ℕ} {s : State} {cpu : Cpu Real}
+    → Called r place sp s cpu
+    → Type 0
+Reaches r missed first_write stores a n {place} {cpu} was =
+    Goes r.host r.image (plain r.map.readable r.map.writable) first_write (Asked r.program r.map r.text r.first)
+      (Moved r.program r.map r.text r.first) (Ended was missed stores a n) place cpu
+
+-- x is a routine for n bytes. Its two places count from the origin, as all places in the tables do.
+pub record RoutineRight (shared : List ℕ) (far missed first_write : ℕ) (x : Routine) (stores : Bool) (n : ℕ) : Type 0 where
+  pub goes : (r : Around shared far) {place : ℕ → ℕ} {sp : ℕ} {s : State} {cpu : Cpu Real} (was : Called r place sp s cpu)
+      → rip cpu ≡ r.map.start + x.place
+      → Reaches r missed first_write stores (gpr cpu 11) n was
+  pub goes_second : (r : Around shared far) {place : ℕ → ℕ} {sp : ℕ} {s : State} {cpu : Cpu Real}
+      (was : Called r place sp s cpu) (a : ℕ)
+      → a < 2 ^ 64
+      → Failed r.map a n cpu
+      → rip cpu ≡ r.map.start + x.second
+      → Reaches r missed first_write stores a n was
+
+abbrev pub nothing : Routine
+nothing = record { place = 0; second = 0 }
+
+-- the routine with the number 2 * n is for loads of n bytes, the one with 2 * n + 1 for stores. There is none for 0
+-- bytes
+abbrev pub SharedRight : (shared : List ℕ) (far missed first_write : ℕ) → List Routine → Type 0
+SharedRight shared far missed first_write all =
+    (k : ℕ)
+    → 2 ≤ k
+    → k < length all
+    → RoutineRight shared far missed first_write (get_or all k nothing) (eqb (k % 2) 1) (k / 2)
+
+abbrev pub RoutinesRight : Job → Type 0
+RoutinesRight job = SharedRight (text_in job).shared (text_in job).far job.missed job.first_write job.checks.all

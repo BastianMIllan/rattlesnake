@@ -1,0 +1,259 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the two answers 0 to whole runs, `right_rows`. What the theorem about whole runs asks for comes from the rows
+-- (`Of`), from what the check has read, and from the little that Rust has to do.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.assembly_theory.specs.Follows use HasBytes
+from Rattle.checker.specs.Around use Routines
+from Rattle.checker.specs.Door use
+    Accepted, Program, Return, Shared, System, key_of, place_of, program_of, return_of, tables_of, text_of
+from Rattle.checker.specs.Engine use
+    AroundRight, Loaded, Named, Of, Ready, Right, addresses_of, function_of, functions_of, is_native, natives_of,
+    routines_of, way_of
+from Rattle.checker.specs.Lemmas.Door use entry_listed
+from Rattle.checker.specs.Lemmas.Native use natives_run
+from Rattle.checker.specs.Lemmas.SharedRight use piece_leads, piece_lies, right
+from Rattle.checker.specs.Lemmas.WholeRun use whole_run
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Native use CallsNative, HasText, NativesRight
+from Rattle.checker.specs.Run use AtCall, InPlace, Setting
+from Rattle.checker.specs.Shared use Agrees, Fixed, HasWay, IsNative, Lists, no_way, row, small_text
+from Rattle.checker.specs.Theorem use Is, Leave, Low, Sound, Tables, Text
+from Rattle.vm.specs.Spec use index, k_memcmp, k_memcpy, k_memmove, k_memset
+from Rattle.vm.types use State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_or, length
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The rows of system calls
+
+place_row : (xs : List System) (key : ℕ) → place_of xs key ≡ (row (map way_of xs) key).place
+place_row [] key = refl
+place_row (x ∷ xs) key =
+    by-bool (eqb x.key key) (λ same. rw same refl) (λ other. rw other (place_row xs key))
+
+function_row : (xs : List System) (key : ℕ) → function_of xs key ≡ (row (map way_of xs) key).function
+function_row [] key = refl
+function_row (x ∷ xs) key =
+    by-bool (eqb x.key key) (λ same. rw same refl) (λ other. rw other (function_row xs key))
+
+-- A key that the program knows has a row, and `row` finds it.
+found_row : (xs : List System) (key : ℕ)
+    → index (map key_of xs) key < length (map key_of xs)
+    → (i : ℕ)
+      × (i < length (map way_of xs))
+      × (get_or (map way_of xs) i no_way ≡ row (map way_of xs) key)
+      × ((row (map way_of xs) key).key ≡ key)
+found_row [] key known = absurd (omega known)
+found_row (x ∷ xs) key known =
+    by-bool (eqb x.key key) (λ same. (0, omega, rw same refl, rw same ((eqb-eq-true_iff x.key key).0 same)))
+      (λ other.
+        let (i, i_in, there, is) = found_row xs key (omega (rw other at known)) in
+        (suc i, omega i_in, rw other there, rw other is))
+
+native_place : (s : Shared) (place : ℕ) → IsNative (natives_of s) place → is_native s place ≡ true
+native_place s place native = grind (native, eqb-eq-true_iff)
+
+one_native : (s : Shared) (place : ℕ)
+    → is_native s place ≡ true
+    → (place ≡ s.far + s.places.memcpy)
+      ⊎ (place ≡ s.far + s.places.memcmp)
+      ⊎ (place ≡ s.far + s.places.memset)
+      ⊎ (place ≡ s.far + s.places.memmove)
+one_native s place is = grind (is, eqb-eq-true_iff)
+
+-- behind a call nothing is owed
+returns_free : (at : ℕ) (rows : List Return) (i : ℕ) (x : Leave)
+    → i < length (map (return_of at) rows)
+    → (get_or (map (return_of at) rows) i x).owed ≡ 0
+returns_free at [] i x i_in = absurd (omega i_in)
+returns_free at (r ∷ rows) zero x i_in = refl
+returns_free at (r ∷ rows) (suc i) x i_in = returns_free at rows i x (omega i_in)
+
+-- ## The setting
+
+mod _ (s : Shared) (p : Program) (e : Setting) (of : Of s p e) (around : AroundRight s) where
+  far_is : e.text.far ≡ s.far
+  far_is = ap (λ t. t.far) of.text_is
+
+  shared_is : e.text.shared ≡ s.code.now
+  shared_is = ap (λ t. t.shared) of.text_is
+
+  system_is : (key : ℕ) → e.tables.system key ≡ place_of s.system.now key
+  system_is key = ap (λ t. t.system key) of.tables_are
+
+  its_key : (key : ℕ)
+      → index e.program.sys key < length e.program.sys
+      → index (map key_of s.system.now) key < length (map key_of s.system.now)
+  its_key key known = subst (λ sys. index sys key < length sys) (ap (λ x. x.sys) of.program_is) known
+
+  lists : Lists e (natives_of s) (map way_of s.system.now)
+  lists = record {
+    place_is = λ key. system_is key ∙ place_row s.system.now key;
+    function_is = λ key. ap (λ h. h.function key) of.handlers_are ∙ function_row s.system.now key;
+    piece_is = λ key q at.
+      let here : place_of s.system.now key - s.far ≡ q = omega (system_is key, at, far_is) in
+      ap (λ h. h.piece key) of.handlers_are
+      ∙ ap (λ n. small_text s.code.now n) here
+      ∙ ap (λ code. small_text code q) (sym shared_is);
+    native_is = λ key native.
+      ap (λ h. h.native key) of.handlers_are
+      ∙ native_place s (place_of s.system.now key) (subst (IsNative (natives_of s)) (system_is key) native);
+    listed = λ key known.
+      let (i, i_in, there, is) = found_row s.system.now key (its_key key known) in
+      (i, i_in, ap (λ x. x.key) there ∙ is) }
+
+  ways : (i : ℕ)
+      → i < length (map way_of s.system.now)
+      → HasWay e.text.shared e.text.far (natives_of s) e.sysr (get_or (map way_of s.system.now) i no_way)
+  ways i i_in = rw (shared_is, far_is, of.sysr_is) (around.ways i i_in)
+
+  agrees : Agrees e (routines_of s) (addresses_of s)
+  agrees = record {
+    entry_is = omega (of.entry_is, far_is);
+    ended_is = omega (ap (λ t. t.ended) of.tables_are, far_is);
+    slow_is = omega (ap (λ t. t.slow) of.tables_are, far_is);
+    missed_is = omega (ap (λ t. t.missed) of.tables_are, far_is);
+    finish_is = omega (ap (λ t. t.finish) of.tables_are, far_is);
+    undone_is = omega (ap (λ t. t.undone) of.tables_are, far_is);
+    sysr_is = omega (of.sysr_is, far_is);
+    to_sys = ap (λ h. h.sys) of.handlers_are;
+    to_slow = ap (λ h. h.slow) of.handlers_are;
+    to_finish = ap (λ h. h.finish) of.handlers_are;
+    pieces = piece_leads lists ways }
+
+  -- Only a system call whose work a native routine does leads to it.
+  calls_native : (key : ℕ)
+      → index e.program.sys key < length e.program.sys
+      → e.handlers.native key ≡ true
+      → CallsNative e (s.places.memcpy - 64) (functions_of s) key
+  calls_native key known native =
+      let there : place_of s.system.now key ≡ (row (map way_of s.system.now) key).place = place_row s.system.now key in
+      let (i, i_in, row_is, key_is) = found_row s.system.now key (its_key key known) in
+      let named : Named (natives_of s) (row (map way_of s.system.now) key) =
+          subst (Named (natives_of s)) row_is (around.natives.named i i_in) in
+      let places = around.natives.places in
+      let at : e.tables.system key ≡ place_of s.system.now key = system_is key in
+      let leads : (name : ℕ) → key ≡ name → e.handlers.function key ≡ function_of s.system.now name =
+          λ _ is. ap (λ h. h.function key) of.handlers_are ∙ ap (function_of s.system.now) is in
+      elim (one_native s (place_of s.system.now key) (sym (ap (λ h. h.native key) of.handlers_are) ∙ native)) [
+        | inl here ↦
+            let is : key ≡ k_memcpy = sym key_is ∙ named.0 (sym there ∙ here) in
+            inl (is, omega (at, here, far_is, places), leads k_memcpy is)
+        | inr (inl here) ↦
+            let is : key ≡ k_memcmp = sym key_is ∙ named.1 (sym there ∙ here) in
+            inr (inl (is, omega (at, here, far_is, places), leads k_memcmp is))
+        | inr (inr (inl here)) ↦
+            let is : key ≡ k_memset = sym key_is ∙ named.2 (sym there ∙ here) in
+            inr (inr (inl (is, omega (at, here, far_is, places), leads k_memset is)))
+        | inr (inr (inr here)) ↦
+            let is : key ≡ k_memmove = sym key_is ∙ named.3 (sym there ∙ here) in
+            inr (inr (inr (is, omega (at, here, far_is, places), leads k_memmove is))) ]
+
+  mod _ (accepted : Accepted s p) (loaded : Loaded e) where
+    known_enter : (x : Leave) → Is x e.tables.enters → Is x (tables_of s p).enters
+    known_enter x known = subst (λ t. Is x t.enters) of.tables_are known
+
+    known_return : (x : Leave) → Is x e.tables.returns → Is x (tables_of s p).returns
+    known_return x known = subst (λ t. Is x t.returns) of.tables_are known
+
+    in_place : ((j : ℕ) → j < length e.text.shared → e.map.writable (e.map.start + e.text.far + j) ≡ false)
+        → InPlace e
+    in_place closed =
+        let shared : HasBytes e.image (e.map.start + e.text.far) e.text.shared =
+            subst (λ a. HasBytes e.image a e.text.shared) (omega of.from_zero) loaded.shared in
+        record {
+          version = loaded.version;
+          code = subst (λ a. HasBytes e.image a e.text.code) (omega of.from_zero) loaded.code;
+          shared = shared;
+          pieces = λ key known other. piece_lies lists ways key known other shared closed;
+          low =
+            subst (λ t. Low t e.map e.text) (sym of.tables_are)
+              (subst (λ x. Low (tables_of s p) e.map x) (sym of.text_is) (accepted.low e.map of.from_zero loaded.deep));
+          handlers_low =
+            (omega (ap (λ h. h.sys) of.handlers_are, around.handlers_low.0),
+              omega (ap (λ h. h.slow) of.handlers_are, around.handlers_low.1),
+              omega (ap (λ h. h.finish) of.handlers_are, around.handlers_low.2));
+          budget_small = loaded.budget_small;
+          places_low = λ x known.
+            let known : Is x (tables_of s p).enters ⊎ Is x (tables_of s p).returns = elim known [
+                | inl enter ↦ inl (known_enter x enter)
+                | inr return ↦ inr (known_return x return) ] in
+            omega (of.from_zero, accepted.near x known);
+          nothing_owed = λ x known.
+            let (i, i_in, is) = known_return x known in
+            ap (λ x. x.owed) (sym is) ∙ returns_free p.at p.returns.now i x i_in;
+          front_open = loaded.front_open;
+          words_open = loaded.words_open;
+          way_back = loaded.way_back }
+
+    at_call : {place : ℕ → ℕ} {u : State} {cpu : Cpu Real} → Ready p e place u cpu → AtCall e place u cpu
+    at_call {cpu} ready = record {
+      at = ready.at ∙ omega of.from_zero;
+      block_is = ready.block_is;
+      stack_is = ready.stack_is;
+      way_low = ready.way_low;
+      no_calls = ready.no_calls;
+      tenth = ready.tenth;
+      eleven = ready.eleven;
+      within = omega ready.units;
+      registers = ready.registers;
+      frame = ready.frame;
+      meter = omega (ready.units, loaded.budget_small);
+      x = record { name = p.at + p.first; pc = p.entry; owed = 0 };
+      known =
+        subst (λ (t : Tables). Is (record { name = p.at + p.first; pc = p.entry; owed = 0 }) t.enters) (sym of.tables_are)
+          accepted.begins;
+      starts = (sym ready.begins, refl, omega (ready.first, of.from_zero));
+      world = ready.world;
+      functions = λ i i_in.
+        let many : length e.program.bytes ≡ length p.text.now = ap (λ x. length x.bytes) of.program_is in
+        let below : i < length p.entries.now = omega (accepted.entries, many, i_in) in
+        let there = ready.functions i below in
+        elim (entry_listed s p i below) [
+          | inl none ↦ inl (there ∙ none)
+          | inr known ↦
+              inr
+                (record { name = p.at + get_or p.entries.now i 0; pc = i; owed = 0 },
+                  subst (λ (t : Tables). Is (record { name = p.at + get_or p.entries.now i 0; pc = i; owed = 0 }) t.functions)
+                    (sym of.tables_are) known,
+                  omega (there, ap (λ x. x.at) of.text_is), refl) ];
+      notes = ready.notes;
+      small = ready.small }
+
+    natives_right : InPlace e → NativesRight e
+    natives_right inside key known native =
+        let has : HasText e s.code.now s.places.sysr =
+            record { text_is = shared_is; sysr_is = omega (of.sysr_is, far_is) } in
+        let calls = calls_native key known native in
+        natives_run has around.natives.lie inside key calls
+          (loaded.memory_calls key (elim calls [
+              inl it ↦ inl it.0
+            | inr (inl it) ↦ inr (inl it.0)
+            | inr (inr (inl it)) ↦ inr (inr (inl it.0))
+            | inr (inr (inr it)) ↦ inr (inr (inr it.0)) ]))
+
+    sound : Sound e.program e.text e.tables
+    sound =
+        subst (λ x. Sound x e.text e.tables) (sym of.program_is)
+          (subst (λ x. Sound (program_of s p) x e.tables) (sym of.text_is)
+            (subst (λ t. Sound (program_of s p) (text_of s p) t) (sym of.tables_are) accepted.sound))
+
+-- ## The theorem
+
+-- **What is accepted runs as the specification says.**
+pub right_rows : (s : Shared) (p : Program) → AroundRight s → Accepted s p → Right s p
+right_rows s p around accepted e of loaded place u cpu ready =
+    let inside = in_place s p e of around accepted loaded ready.world.shared_stays in
+    let fixed : Fixed e.text.shared (routines_of s) (addresses_of s) =
+        subst (λ (x : Text). Fixed x.shared (routines_of s) (addresses_of s)) (sym of.text_is) around.fixed in
+    let routines : Routines e = right e (routines_of s) (addresses_of s) inside fixed (agrees s p e of around) in
+    whole_run (sound s p e of around accepted loaded) inside routines (natives_right s p e of around accepted loaded inside)
+      place u cpu (at_call s p e of around accepted loaded ready)

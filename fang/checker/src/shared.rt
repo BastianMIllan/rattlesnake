@@ -1,0 +1,378 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads the fixed routines: those that lead from Rust into the code of a program, from there to a handler, and back.
+//! Each has to consist of the wanted instructions, one behind the other. What such a routine does is proved in
+//! `lemmas/`.
+
+ghost {
+  from Rattle.checker.specs.Shared use
+      Covers, Fixed, Follows, HasWay, Meets, Piece, Want, asks_handler, ended_code, entry_code, fail_code, finish_rest,
+      first_code, no_way, slow_rest, sysr_code, those, unless
+};
+ghost { from native.List use get_or, length };
+ghost { from Rattle.core.specs.Numbers.Int use signed };
+ghost { from RattleLemmas.Words use displace };
+
+use x64::Cond;
+
+use crate::read::{expect, read};
+use crate::{Arith, Inst, Jump, Mem, Place, Size};
+
+/// Where the routines begin in their text.
+#[derive(Clone, Copy)]
+pub struct Routines {
+    /// From Rust into the code, and behind the last instruction of the program back to Rust.
+    pub entry: usize,
+    pub ended: usize,
+    /// Back to Rust when a handler has set the result.
+    pub fail: usize,
+    /// The interpreter shall go on for some steps: in front of an instruction, or behind a call that misses its entry.
+    pub slow: usize,
+    pub missed: usize,
+    /// The interpreter shall go on to the end: in front of an instruction, or behind a call that is undone.
+    pub finish: usize,
+    pub undone: usize,
+    /// A system call, with its function in r10.
+    pub sysr: usize,
+}
+
+/// The addresses of the three handlers that the routines call.
+#[derive(Clone, Copy)]
+pub struct Handlers {
+    pub sys: u64,
+    pub slow: u64,
+    pub finish: u64,
+}
+
+/// The native routines for system calls, by their places.
+#[derive(Clone, Copy)]
+pub struct Natives {
+    pub memcpy: usize,
+    pub memcmp: usize,
+    pub memset: usize,
+    pub memmove: usize,
+}
+
+/// A system call, with its function and the place that the code calls for it. There lies a small text, which puts the
+/// address of the function into r10 and jumps to `sysr`, or a native routine.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub key: u64,
+    pub function: u64,
+    pub place: u64,
+}
+
+// ---- The instructions
+
+/// A word of the state block, by its distance from the beginning. rdi points 55488 bytes behind the beginning.
+const fn word(o: u32) -> Mem {
+    Mem { base: 7, index: 16, scale: 0, disp: 0xffff_2740u32.wrapping_add(o) }
+}
+
+const fn save(r: u8, o: u32) -> Inst {
+    Inst::Store { size: Size::Eight, dst: word(o), src: r }
+}
+
+const fn load(r: u8, o: u32) -> Inst {
+    Inst::Mov { wide: true, dst: r, src: Place::InMem(word(o)) }
+}
+
+const fn note(kind: u32) -> Inst {
+    Inst::StoreImm { size: Size::Four, dst: word(24), value: kind }
+}
+
+/// How the code is left: the handler finds the number in the state block. The way back lies on the stack for `undone`.
+const SLOW: Inst = note(0);
+const MISSED: Inst = note(1);
+const FINISH: Inst = note(2);
+const UNDONE: [Inst; 2] = [Inst::Pop(11), note(3)];
+
+/// rsp of Rust.
+const LEAVES: Inst = load(4, 0);
+
+/// The meter has 32 bits.
+const METER: Inst = Inst::Mov { wide: false, dst: 5, src: Place::InMem(word(55192)) };
+
+/// The way back or the number of the instruction, all registers of the program, the meter and rsp.
+const SAVES: [Inst; 14] = [
+    save(11, 16),
+    save(0, 55104),
+    save(6, 55112),
+    save(2, 55120),
+    save(1, 55128),
+    save(8, 55136),
+    save(9, 55144),
+    save(3, 55152),
+    save(13, 55160),
+    save(14, 55168),
+    save(12, 55176),
+    save(15, 55184),
+    save(5, 55192),
+    save(4, 8),
+];
+
+const LOADS: [Inst; 12] = [
+    load(0, 55104),
+    load(6, 55112),
+    load(2, 55120),
+    load(1, 55128),
+    load(8, 55136),
+    load(9, 55144),
+    load(3, 55152),
+    load(13, 55160),
+    load(14, 55168),
+    load(12, 55176),
+    load(15, 55184),
+    METER,
+];
+
+/// The registers of Rust that a function has to keep, and rsp.
+const SAVES_RUST: [Inst; 7] = [
+    save(3, 55200),
+    save(5, 55208),
+    save(12, 55216),
+    save(13, 55224),
+    save(14, 55232),
+    save(15, 55240),
+    save(4, 0),
+];
+
+const RETURNS_TO_RUST: [Inst; 7] =
+    [load(3, 55200), load(5, 55208), load(12, 55216), load(13, 55224), load(14, 55232), load(15, 55240), Inst::Ret];
+
+/// In front of the call of a handler: rsp becomes a multiple of 16.
+const ALIGNS: [Inst; 3] = [
+    Inst::Push(7),
+    Inst::Mov { wide: true, dst: 5, src: Place::InReg(4) },
+    Inst::AluImm { op: Arith::And, wide: true, dst: Place::InReg(4), value: 0xffff_fff0 },
+];
+
+const CALLS: [Inst; 3] = [Inst::CallReg(0), Inst::Mov { wide: true, dst: 4, src: Place::InReg(5) }, Inst::Pop(7)];
+
+/// Whether the handler wants to go on.
+const ASKS: Inst = Inst::Test { wide: false, a: 0, b: 0 };
+
+/// On at the place that the handler has set.
+const GOES_ON: [Inst; 2] = [load(11, 32), Inst::JmpReg(11)];
+
+/// The way back, the arguments of the system call and the meter; its function is the second argument of the handler.
+const SAVES_CALL: [Inst; 9] = [
+    Inst::Mov { wide: true, dst: 11, src: Place::InMem(Mem { base: 4, index: 16, scale: 0, disp: 0 }) },
+    save(11, 16),
+    save(6, 55112),
+    save(2, 55120),
+    save(1, 55128),
+    save(8, 55136),
+    save(9, 55144),
+    save(5, 55192),
+    Inst::Mov { wide: true, dst: 6, src: Place::InReg(10) },
+];
+
+const LOADS_ANSWER: [Inst; 8] = [
+    load(0, 55104),
+    load(6, 55112),
+    load(2, 55120),
+    load(1, 55128),
+    load(8, 55136),
+    load(9, 55144),
+    METER,
+    Inst::Ret,
+];
+
+const SAVES_LAST: [Inst; 2] = [save(0, 55104), save(5, 55192)];
+
+/// The frame of the first function, and the way to its code.
+const FIRST: [Inst; 6] =
+    [Inst::Push(3), Inst::Push(13), Inst::Push(14), Inst::Push(12), load(11, 55336), Inst::JmpReg(11)];
+
+// ---- What stands at a place
+
+/// If these instructions stand one behind the other from position p on: the position behind them.
+fn stand(code: &[u8], p: usize, list: &[Inst]) -> Option<usize>
+    ensures { (e : ℕ) → result ≡ Option.some e → Covers code.now p e (those list.now) }
+{
+    let mut at = p;
+    let mut i = 0;
+    'wanted: while i < list.len() {
+        at = expect(code, at, list[i])?;
+        i += 1;
+    }
+    Some(at)
+}
+
+/// Where a jump or a call leads whose text ends at the place `next`. `by` is the raw field of 32 bits, which has a
+/// sign.
+fn leads(next: usize, by: u32) -> usize
+    ensures { result ≡ displace next (signed 32 by) }
+{
+    next.wrapping_add((by.cast_signed() as isize).cast_unsigned())
+}
+
+/// If a jump to the place `to` stands at position p: the position behind it. The text begins at the place `far`.
+fn jump(code: &[u8], far: usize, p: usize, to: usize) -> Option<usize>
+    ensures { (q : ℕ) → result ≡ Option.some q → Meets code.now far p (Want.Goes to) q }
+{
+    let (Inst::Jmp(Jump::Near(by)), q) = read(code, p)? else { return None };
+    if leads(far.wrapping_add(q), by) == to { Some(q) } else { None }
+}
+
+/// Where the call at position p leads, and the position behind it.
+fn call(code: &[u8], p: usize) -> Option<(usize, usize)>
+    ensures { (to q : ℕ) → result ≡ Option.some (to, q) → Meets code.now 0 p (Want.Calls to) q }
+{
+    let (Inst::Call(by), q) = read(code, p)? else { return None };
+    Some((leads(q, by), q))
+}
+
+/// If a call of the handler at this address stands at position p: the position behind it.
+fn asks(code: &[u8], p: usize, address: u64) -> Option<usize>
+    ensures { (e : ℕ) → result ≡ Option.some e → Covers code.now p e (asks_handler address) }
+{
+    let aligned = stand(code, p, &ALIGNS)?;
+    let set = expect(code, aligned, Inst::Const { dst: 0, value: address })?;
+    stand(code, set, &CALLS)
+}
+
+/// If a jump to `fail` for an answer other than 0 stands at position p: the position behind it.
+fn unless(code: &[u8], p: usize, fail: usize) -> Option<usize>
+    ensures { (e : ℕ) → result ≡ Option.some e → Covers code.now p e (unless fail) }
+{
+    let tested = expect(code, p, ASKS)?;
+    let (Inst::Jcc { cc: Cond::Ne, to: Jump::Near(by) }, e) = read(code, tested)? else { return None };
+    if leads(e, by) == fail { Some(e) } else { None }
+}
+
+// ---- The routines
+
+fn fail(code: &[u8], p: usize) -> Option<usize>
+    ensures { (e : ℕ) → result ≡ Option.some e → Follows code.now 0 p fail_code e }
+{
+    let left = expect(code, p, LEAVES)?;
+    stand(code, left, &RETURNS_TO_RUST)
+}
+
+/// What `slow` and `missed` have in common.
+fn slow_rest(code: &[u8], p: usize, fail: usize, address: u64) -> Option<usize>
+    ensures { (e : ℕ) → result ≡ Option.some e → Follows code.now 0 p (slow_rest fail address) e }
+{
+    let saved = stand(code, p, &SAVES)?;
+    let answered = asks(code, saved, address)?;
+    let goes = unless(code, answered, fail)?;
+    let loaded = stand(code, goes, &LOADS)?;
+    stand(code, loaded, &GOES_ON)
+}
+
+/// What `finish` and `undone` have in common.
+fn finish_rest(code: &[u8], p: usize, fail: usize, address: u64) -> Option<usize>
+    ensures { (e : ℕ) → result ≡ Option.some e → Follows code.now 0 p (finish_rest fail address) e }
+{
+    let saved = stand(code, p, &SAVES)?;
+    let answered = asks(code, saved, address)?;
+    jump(code, 0, answered, fail)
+}
+
+fn sysr(code: &[u8], p: usize, fail: usize, address: u64) -> Option<usize>
+    ensures { (e : ℕ) → result ≡ Option.some e → Follows code.now 0 p (sysr_code fail address) e }
+{
+    let saved = stand(code, p, &SAVES_CALL)?;
+    let answered = asks(code, saved, address)?;
+    let goes = unless(code, answered, fail)?;
+    stand(code, goes, &LOADS_ANSWER)
+}
+
+/// The place of the first code that is called, and the position behind the call.
+fn entry(code: &[u8], p: usize) -> Option<(usize, usize)>
+    ensures { (over e : ℕ) → result ≡ Option.some (over, e) → Follows code.now 0 p (entry_code over) e }
+{
+    let saved = stand(code, p, &SAVES_RUST)?;
+    let loaded = stand(code, saved, &LOADS)?;
+    call(code, loaded)
+}
+
+fn ended(code: &[u8], p: usize) -> Option<usize>
+    ensures { (e : ℕ) → result ≡ Option.some e → Follows code.now 0 p ended_code e }
+{
+    let saved = stand(code, p, &SAVES_LAST)?;
+    stand(code, saved, &RETURNS_TO_RUST)
+}
+
+fn first(code: &[u8], p: usize) -> Option<usize>
+    ensures { (e : ℕ) → result ≡ Option.some e → Follows code.now 0 p first_code e }
+{
+    stand(code, p, &FIRST)
+}
+
+fn all(code: &[u8], at: Routines, to: Handlers) -> Option<()>
+    ensures { result ≡ Option.some tt → Fixed code.now at to }
+{
+    fail(code, at.fail)?;
+    let slow_join = expect(code, at.missed, MISSED)?;
+    let slow = expect(code, at.slow, SLOW)?;
+    jump(code, 0, slow, slow_join)?;
+    slow_rest(code, slow_join, at.fail, to.slow)?;
+    let finish_join = stand(code, at.undone, &UNDONE)?;
+    let finish = expect(code, at.finish, FINISH)?;
+    jump(code, 0, finish, finish_join)?;
+    finish_rest(code, finish_join, at.fail, to.finish)?;
+    sysr(code, at.sysr, at.fail, to.sys)?;
+    let (over, behind) = entry(code, at.entry)?;
+    if behind != at.ended {
+        return None;
+    }
+    ended(code, at.ended)?;
+    first(code, over)?;
+    Some(())
+}
+
+/// Whether this text has the fixed routines at these places, with calls of these handlers.
+pub fn fixed(code: &[u8], at: Routines, to: Handlers) -> bool
+    ensures { result ≡ true → Fixed code.now at to }
+{
+    all(code, at, to).is_some()
+}
+
+/// Whether this text, which begins at the place `far`, leads to `sysr` with the function in r10. The places count from
+/// one origin.
+pub fn piece(code: &[u8], far: usize, function: u64, sysr: usize) -> bool
+    ensures { result ≡ true → Piece code.now far function sysr }
+{
+    let Some(set) = expect(code, 0, Inst::Const { dst: 10, value: function }) else { return false };
+    let Some(_) = jump(code, far, set, sysr) else { return false };
+    true
+}
+
+/// Whether the small text at the place of this system call leads to its function. This text begins at the place `far`.
+/// Native routines are not read.
+fn way(code: &[u8], far: usize, native: Natives, x: Way, sysr: usize) -> bool
+    ensures { result ≡ true → HasWay code.now far native sysr x }
+{
+    let place = x.place as usize;
+    if place == native.memcpy || place == native.memcmp || place == native.memset || place == native.memmove {
+        return true;
+    }
+    if place < far {
+        return false;
+    }
+    let p = place - far;
+    if p > code.len() || code.len() - p < 15 {
+        return false;
+    }
+    piece(&code[p..p + 15], place, x.function, sysr)
+}
+
+/// The same for each of these system calls.
+pub fn ways(code: &[u8], far: usize, native: Natives, list: &[Way], sysr: usize) -> bool
+    ensures {
+        result ≡ true → (i : ℕ) → i < length list.now → HasWay code.now far native sysr (get_or list.now i no_way)
+    }
+{
+    let mut i = 0;
+    'rows: while i < list.len() {
+        if !way(code, far, native, list[i], sysr) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

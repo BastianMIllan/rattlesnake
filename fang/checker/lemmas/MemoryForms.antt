@@ -1,0 +1,160 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the processor does with the forms of the machine code that read memory: they fetch a number, and a register gets
+-- this number or the result of an operation with it.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.checker.specs.Insts use Fits, arith, mem, word_of
+from Rattle.checker.specs.Lemmas.Accesses use count_of, loads_is
+from Rattle.checker.specs.Lemmas.HostNumbers use Small, alu_is, arith_op, is_small
+from Rattle.checker.specs.Lemmas.HostRuns use Writes, sums
+from Rattle.checker.specs.Memory use load_of, size_of
+from Rattle.checker.specs.Numbers use calc
+from Rattle.checker.types use
+    Add, Alu, And, Arith, Cmp, Eight, Four, InMem, Inst, Mem, Mov, Movzx, One, Or, Size, Sub, Two, Xor,
+    memory-Load as Load
+from Rattle.x64.specs.Exec use exec
+use Rattle.x64.specs.Flags as F
+from Rattle.x64.specs.Meaning use alu, alu_writes, meaning
+from Rattle.x64.specs.State use Core, State, address
+from Rattle.x64.specs.Values use alu_val
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use perform, to_gpr, write_back
+from RattleLemmas.Memory use allowed, can_read, load_bytes
+from RattleLemmas.Processor use at, set_flags, set_gpr, set_high
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleLemmas.Words use low_part
+from native.Nat use lt_trans
+from std.Bool use Bool, false, false≢true, true
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some, some_inj
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- the register afterwards: x is the number in memory
+abbrev pub lands : Option Arith → (wide : Bool) → (old x : ℕ) → ℕ
+lands none wide old x = x
+lands (some it) wide old x = calc (arith_op it wide) old x
+
+abbrev pub is_move : Option Arith → Bool
+is_move none = true
+is_move (some _) = false
+
+-- A compare with memory is no load, and the constant in the operand has 32 bits.
+abbrev Fine : Load → Type 0
+Fine l = (l.op ≢ some Cmp) × (l.from.disp < 2 ^ 32)
+
+pub load_fine : (i : Inst) (l : Load) → load_of i ≡ some l → Fits i → Fine l
+load_fine (Mov wide d (InMem m)) l is small = subst Fine (some_inj.0 is) (λ never. grind never, small)
+load_fine (Movzx X.Narrow.N8 d (InMem m)) l is small = subst Fine (some_inj.0 is) (λ never. grind never, small)
+load_fine (Movzx X.Narrow.N16 d (InMem m)) l is small = subst Fine (some_inj.0 is) (λ never. grind never, small)
+load_fine (Alu Add wide d (InMem m)) l is small = subst Fine (some_inj.0 is) (λ never. grind never, small)
+load_fine (Alu Or wide d (InMem m)) l is small = subst Fine (some_inj.0 is) (λ never. grind never, small)
+load_fine (Alu And wide d (InMem m)) l is small = subst Fine (some_inj.0 is) (λ never. grind never, small)
+load_fine (Alu Sub wide d (InMem m)) l is small = subst Fine (some_inj.0 is) (λ never. grind never, small)
+load_fine (Alu Xor wide d (InMem m)) l is small = subst Fine (some_inj.0 is) (λ never. grind never, small)
+load_fine _ l is small = absurd (grind is)
+
+-- One step of i is the load l.
+pub record Takes (i : Inst) (next : ℕ) (c : Core) (l : Load) : Type 0 where
+  pub flags : F.Flags
+  pub writes : Writes i next c l.to (
+        lands l.op l.wide (c.gpr l.to) (load_bytes c.mem (count_of l.size) (address c.gpr (mem l.from)))) flags
+  pub same : is_move l.op ≡ true → flags ≡ c.flags
+
+-- ## An operation with a number in memory
+
+abbrev finish : (next : ℕ) → Core → Option Core → Option State
+finish next c o = o >>= λ e. some (at next (set_high e c.high))
+
+one_written : (it : Arith) (wide : Bool) (d a b : ℕ) (c : Core)
+    → it ≢ Cmp
+    → write_back c (alu_writes (arith it) (to_gpr d)) (alu (arith it) (word_of wide) a b c.flags)
+      ≡ some (set_gpr (set_flags c (sums it wide a b)) d (
+          alu_val (arith it) 0 (word_of wide) (low_part (word_of wide) a) (low_part (word_of wide) b)))
+one_written Add true d a b c other = refl
+one_written Add false d a b c other = refl
+one_written Or true d a b c other = refl
+one_written Or false d a b c other = refl
+one_written And true d a b c other = refl
+one_written And false d a b c other = refl
+one_written Sub true d a b c other = refl
+one_written Sub false d a b c other = refl
+one_written Xor true d a b c other = refl
+one_written Xor false d a b c other = refl
+one_written Cmp wide d a b c other = absurd (other refl)
+
+alu_done : (it : Arith) (wide : Bool) (d a b next : ℕ) (c : Core)
+    → it ≢ Cmp
+    → Small wide a
+    → Small wide b
+    → finish next c (write_back c (alu_writes (arith it) (to_gpr d)) (alu (arith it) (word_of wide) a b c.flags))
+      ≡ some (at next (set_gpr (set_flags c (sums it wide a b)) d (calc (arith_op it wide) a b)))
+alu_done it wide d a b next c other a_fits b_fits =
+    ap (finish next c) (one_written it wide d a b c other)
+    ∙ ap (λ v. some (at next (set_gpr (set_flags c (sums it wide a b)) d v))) (alu_is it wide a b a_fits b_fits)
+
+mod _ (next : ℕ) (c : Core) (are_bytes : (a : ℕ) → c.mem a < 256) where
+
+  -- the number at the operand m
+  abbrev number_at : Size → Mem → ℕ
+  number_at size m = load_bytes c.mem (count_of size) (address c.gpr (mem m))
+
+  abbrev May_read : Size → Mem → Type 0
+  May_read size m = allowed can_read c.perm (count_of size) (address c.gpr (mem m)) ≡ true
+
+  alu_reads : (it : Arith) (wide : Bool) (d : ℕ) (m : Mem)
+      → it ≢ Cmp
+      → May_read (size_of wide) m
+      → c.gpr d < 2 ^ 64
+      → Writes (Alu it wide d (InMem m)) next c d (calc (arith_op it wide) (c.gpr d) (number_at (size_of wide) m))
+          (sums it wide (c.gpr d) (number_at (size_of wide) m))
+  unfolding exec meaning perform
+  alu_reads it true d m other may fits =
+      rw may (alu_done it true d (c.gpr d) (number_at Eight m) next c other (is_small true (c.gpr d) fits)
+        (is_small true (number_at Eight m) (load_bytes-lt c.mem are_bytes 8 (address c.gpr (mem m)))))
+  alu_reads it false d m other may fits =
+      rw may (alu_done it false d (c.gpr d) (number_at Four m) next c other (is_small false (c.gpr d) fits)
+        (is_small false (number_at Four m)
+          (lt_trans (load_bytes-lt c.mem are_bytes 4 (address c.gpr (mem m))) (omega))))
+
+  -- ## All of them
+
+  abbrev Taken : Inst → Load → Type 0
+  Taken i l = May_read l.size l.from → c.gpr l.to < 2 ^ 64 → Takes i next c l
+
+  mov_taken : (wide : Bool) (d : ℕ) (m : Mem)
+      → Taken (Mov wide d (InMem m)) (record { size = size_of wide; from = m; to = d; op = none; wide = wide })
+  mov_taken true d m may _ =
+      record { flags = c.flags; writes = loads_is Eight d next (mem m) c may are_bytes; same = λ _. refl }
+  mov_taken false d m may _ =
+      record { flags = c.flags; writes = loads_is Four d next (mem m) c may are_bytes; same = λ _. refl }
+
+  alu_taken : (it : Arith) (wide : Bool) (d : ℕ) (m : Mem)
+      → it ≢ Cmp
+      → Taken (Alu it wide d (InMem m)) (record { size = size_of wide; from = m; to = d; op = some it; wide = wide })
+  alu_taken it wide d m other may fits = record {
+    flags = sums it wide (c.gpr d) (number_at (size_of wide) m);
+    writes = alu_reads it wide d m other may fits;
+    same = λ never. absurd (false≢true never) }
+
+  pub load_taken : (i : Inst) (l : Load) → load_of i ≡ some l → Taken i l
+  load_taken (Mov wide d (InMem m)) l is = subst (Taken (Mov wide d (InMem m))) (some_inj.0 is) (mov_taken wide d m)
+  load_taken (Movzx X.Narrow.N8 d (InMem m)) l is =
+      subst (Taken (Movzx X.Narrow.N8 d (InMem m))) (some_inj.0 is) λ may _.
+        record { flags = c.flags; writes = loads_is One d next (mem m) c may are_bytes; same = λ _. refl }
+  load_taken (Movzx X.Narrow.N16 d (InMem m)) l is =
+      subst (Taken (Movzx X.Narrow.N16 d (InMem m))) (some_inj.0 is) λ may _.
+        record { flags = c.flags; writes = loads_is Two d next (mem m) c may are_bytes; same = λ _. refl }
+  load_taken (Alu Add wide d (InMem m)) l is =
+      subst (Taken (Alu Add wide d (InMem m))) (some_inj.0 is) (alu_taken Add wide d m (λ never. grind never))
+  load_taken (Alu Or wide d (InMem m)) l is =
+      subst (Taken (Alu Or wide d (InMem m))) (some_inj.0 is) (alu_taken Or wide d m (λ never. grind never))
+  load_taken (Alu And wide d (InMem m)) l is =
+      subst (Taken (Alu And wide d (InMem m))) (some_inj.0 is) (alu_taken And wide d m (λ never. grind never))
+  load_taken (Alu Sub wide d (InMem m)) l is =
+      subst (Taken (Alu Sub wide d (InMem m))) (some_inj.0 is) (alu_taken Sub wide d m (λ never. grind never))
+  load_taken (Alu Xor wide d (InMem m)) l is =
+      subst (Taken (Alu Xor wide d (InMem m))) (some_inj.0 is) (alu_taken Xor wide d m (λ never. grind never))
+  load_taken _ l is = absurd (grind is)
