@@ -72,7 +72,7 @@ The latest full check, with fresh seeds:
 | Bug hunt, generated programs, sBPF v0 | 8,000,000 | 0 |
 | Bug hunt, generated programs, sBPF v3 | 8,000,000 | 0 |
 | Bug hunt, ten real programs on generated instructions | 1,000,000 | 0 |
-| Whole generated programs with loops, deep calls and long copies, sBPF v0 and v3 | 1,080,000 | 0 |
+| 6,000 whole generated programs with loops, deep calls and long copies, sBPF v0 and v3 | 1,080,000 | 0 |
 | Every kind of access at the ends of every memory region, sBPF v0 and v3 | 361,664 | 0 |
 | Smaller scripts, generated programs, without the JIT | 179,072 | 0 |
 | ELF loader on damaged copies of real programs and test ELFs | 114,522 | 0 |
