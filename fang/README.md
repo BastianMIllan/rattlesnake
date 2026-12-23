@@ -13,7 +13,7 @@
 [Fang](../README.md#fang) is an experimental engine for Solana programs: a compiler from sBPF to x86-64
 machine code, and new code for the work around the programs.
 [`research/block-race`](../research/block-race) has the version that raced against Agave on 128 mainnet
-blocks. The version that calls the checker is newer, and it is not in this repository yet.
+blocks. The version that calls the checker is newer. It is in [`engine/`](engine).
 
 ## What the proof says
 
@@ -89,7 +89,8 @@ without it: 4.27 times as fast as Agave with the checker (95 % interval 4.11 to 
 the checker turned off (4.09 to 4.40). Programs are compiled and checked before the clock starts. This
 took 1.5 seconds, and 0.4 without the checker
 ([5 rounds](../research/block-race/results/after-the-race/with-checker.txt)). Every result that we
-compared was that of the chain. This version of the engine is not in this repository yet.
+compared was that of the chain. This version of the engine is in
+[`engine/`](engine), with a command that shows it refusing a mistake.
 
 ## What the proof rests on
 
@@ -105,8 +106,8 @@ The proof says what happens if these hold. They are tested or trusted, not prove
 - **The Rust code that calls the machine code.** It loads the bytes that were checked at the address
   that was checked, sets the registers and the memory regions of the program, and calls the code like a
   function in C (`Loaded` and `Ready` in [`Engine.antt`](checker/specs/Engine.antt)).
-- **The Rust code that calls the checker.** It belongs to the newer version of the engine, which is not
-  in this repository yet. It hands over the routines that all programs share, and then each program as
+- **The Rust code that calls the checker.** It belongs to the newer version of the engine, in
+  [`engine/`](engine). It hands over the routines that all programs share, and then each program as
   Agave's loader has read it, with its machine code and the tables of the compiler. It also says which
   system calls there are, and which function does the work of each: the checker takes this list as it
   is. It uses the machine code only if both answers are 0, and nobody changes the code or these tables
@@ -128,14 +129,15 @@ The proof says what happens if these hold. They are tested or trusted, not prove
   code keeps these records, but the theorem does not speak about them.
 - What lies in memory after a run that has failed. The proof says which error it is. Agave throws away
   what a failed transaction has written.
-- What the processor model leaves out: time, caches and speculation, memory that has two addresses, and
-  threads whose `fs.base` is not 0. The code that Fang writes for programs does not use `fs`, and all
-  proofs of the checker also pass if the model does not ask for `fs.base` to be 0.
+- What the processor model leaves out: time, caches and speculation, other threads that change the same
+  memory during a run, memory that has two addresses, and threads whose `fs.base` is not 0. The code that
+  Fang writes for programs does not use `fs`, and all proofs of the checker also pass if the model does
+  not ask for `fs.base` to be 0.
 - That the checker always gives an answer. If the system refuses it memory, the process can end.
 - That the checker accepts every right code. It accepts what this compiler writes today. If it refuses
-  something, the program is slower and still right.
+  something, Agave's own compiler runs the program. That is slower, and this proof does not speak of it.
 - The engine of the [race](../research/block-race). It ran before the checker was finished, and its
-  compiler has been changed since then.
+  compiler has been changed since then. The theorem says nothing about its runs.
 
 ## The parts
 
@@ -143,6 +145,7 @@ The proof says what happens if these hold. They are tested or trusted, not prove
 |---|---|
 | [`checker/`](checker) | The checker, its theorem and its proofs |
 | [`example/`](example) | A small program that gives real machine code to the checker |
+| [`engine/`](engine) | Fang with the checker in front: how to build it, and how to replay blocks with it |
 | [`memory/`](memory) | The first piece that we published: a theorem about the memory check alone, for any code that has such a check. The checker has its own, more general one |
 
 ## Check it yourself

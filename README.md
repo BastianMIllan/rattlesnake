@@ -19,7 +19,7 @@ same small memory allocator for both, it was 4.4 times as fast as Agave, its com
 times. With Agave's own allocator and signature checks in both, and without our account table, it
 was 2.2 times. Its machine code has a [proof](fang): a checker, itself proved, reads the code of
 every program before it runs. The rest of Fang is tested, not proved. The engine of the race ran
-without the checker, and the newer one that uses it is not in this repository yet.
+without the checker. The newer one that uses it is in [`fang/engine`](fang/engine).
 [The results page](https://rattlesnake.codes/race).
 
 ## The theorem
@@ -112,16 +112,18 @@ proof of its own. The code around it is tested, not proved.**
 
 The proof is in [`fang/`](fang). We did not prove the compiler. Instead, a checker reads the machine
 code of a program next to the program, before the code is used, and accepts it or refuses it. The
-checker is proved: whatever it accepts does exactly what the specification of this repository says.
-The program ends with the same result, the same memory and the same compute units, or it fails with
-the same error. The checker accepts the machine code of all 622 mainnet programs for which Fang
-writes code in the 16 blocks that Fang was tuned on, the 128 blocks of the race and the 64 blocks
-before them. The theorem supposes that the Rust code around the machine code keeps its part, and
+checker is proved: whatever it accepts does what the specification of this repository says. The
+program ends with the same result, the same memory and the same compute units, or it fails with the
+same error. One case is left to Rust: a store right behind the end of an account's data, which Agave
+allows and the specification refuses. The checker accepts the machine code of all 622 mainnet
+programs for which Fang writes code in the 16 blocks that Fang was tuned on, the 128 blocks of the
+race and the 64 blocks before them. The theorem supposes that the Rust code around the machine
+code keeps its part, and
 [the page](fang/README.md#what-the-proof-rests-on) lists what that is. Signature checks, the loading
 of accounts and system calls have no proof. With the checker in front, a newer version of the engine
-was as fast on the raced blocks as without it: 4.27 times as fast as Agave with the checker (95 %
-interval 4.11 to 4.45), 4.25 times with the checker turned off (4.09 to 4.40,
-[table](research/block-race/results/after-the-race/with-checker.txt)). Programs are compiled and
+([`fang/engine`](fang/engine)) was as fast on the raced blocks as without it: 4.27 times as fast as
+Agave with the checker (95 % interval 4.11 to 4.45), 4.25 times with the checker turned off (4.09 to
+4.40, [table](research/block-race/results/after-the-race/with-checker.txt)). Programs are compiled and
 checked before the clock starts, and much of the speed comes from the code that has no proof.
 
 On 22 December 2026 we replayed 128 consecutive mainnet blocks, 28,868 transactions, with Fang,
@@ -181,7 +183,7 @@ race does not show, and the steps to repeat it.
 | [`agave/`](agave) | `agave-run`, a harness that runs the same cases on Agave 4.3.2's interpreter and JIT |
 | [`difftest/`](difftest) | The case generators, the differential tests and the bug hunt |
 | [`bench/`](bench) | The benchmarks |
-| [`fang/`](fang) | The proof of Fang's machine code: the checker, and a smaller theorem about the memory check |
+| [`fang/`](fang) | The proof of Fang's machine code: the checker, a smaller theorem about the memory check, and the engine with the checker in front |
 | [`research/block-race/`](research/block-race) | Fang, the experimental engine, as it raced on real blocks, without the checker |
 
 ## Building

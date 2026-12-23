@@ -6,7 +6,8 @@
 >
 > **What is supposed:** that Rust puts the code and the memory of the program in their places, and that
 > the four functions in Rust which the machine code calls keep their contracts.
-> [What Rust has to do](#what-rust-has-to-do) lists every premise. Nobody has proved them.
+> [What Rust has to do](#what-rust-has-to-do) lists these premises, and
+> [What nobody proves](#what-nobody-proves) has the rest. Nobody has proved them.
 
 Fang's compiler writes x86-64 machine code for a Solana program. This crate reads that code next to the
 program, before it runs, and accepts it or refuses it. The page [above](../README.md) says what the
@@ -65,7 +66,9 @@ It supposes three things:
   of the specification, at the first instruction of the program and with no call open.
 
 Then it says: whatever the processor model leaves open, the thread can make every step, and it comes
-back to Rust. On the way it may call four handlers, which are functions in Rust.
+back to Rust. A thread of this model cannot make a step that reads or writes a byte without the right to
+do so. The theorem holds for every choice of these rights that has the parts named below, so also for the
+smallest one. On the way it may call four handlers, which are functions in Rust.
 [`specs/Run.antt`](specs/Run.antt) says for each of them what holds when it is called and what it has to
 do. The run goes on after every answer that these contracts allow. In the end (`Done`) the thread is
 back as from a function in C, and Rust finds an outcome that the specification has for `u`. If the
@@ -81,17 +84,21 @@ outcome, the one that the specification computes (`as_specified` and `only_one` 
 
 All these premises can be met at once: `example` in
 [`lemmas/WholeAnswers.antt`](lemmas/WholeAnswers.antt) has a run that meets them and comes back, for
-every program that the two functions accept, if its addresses and lengths are of a usual size.
+every program that the two functions accept, if its addresses and lengths are of a usual size. It is a
+plain run: the tables of the regions are empty in it, so the first region check, call or system call
+hands over to Rust, and Rust tells the outcome at once. That the premises also hold with full tables, and
+behind a first write, is tested and not proved.
 
 Whoever wants to judge the statement reads `Engine.antt` first, then `Run.antt`, `Door.antt` and
 `Theorem.antt`. They have about 1,300 lines, and no proofs.
 
 ## What Rust has to do
 
-This is every premise of the theorem, and the function of the engine that keeps it. No theorem speaks of
-these functions of the engine. They stand in `jit/g2.rs` of the engine's `sbpf-ceil`, or in the file
-that is named. This is a newer version of the engine than the one in
-[`research/block-race`](../../research/block-race), and it is not in this repository yet.
+These are all premises of the theorem about Rust, and the function of the engine that keeps each of them.
+What the model of the processor supposes stands under [What nobody proves](#what-nobody-proves). No
+theorem speaks of these functions of the engine. They stand in `jit/g2.rs` of the engine's `sbpf-ceil`,
+or in the file that is named. This is the engine in [`../engine`](../engine), a newer version than the
+one in [`research/block-race`](../../research/block-race).
 
 **The run is one of the rows** (`Of`)
 
@@ -188,8 +195,14 @@ it as `Grows`. Every clause also noticed the mistakes that were planted for it.
   the calling convention between Rust and Rattle are trusted.
 - **How long a check takes.** It is proved that it ends. If the system refuses memory during a check,
   the answer is 4, or the process ends. It never answers 0 then.
-- **The processor** as Rattle's model has it: one address for each byte, neither time nor caches, and a
-  thread without a thread segment. Real threads have one (their `fs.base` is not 0). The code does not
+- **The processor** as Rattle's model has it. The theorem speaks of a thread that runs alone: nobody else
+  changes the code, the tables or the memory of the program while the machine code runs. The direction
+  flag is clear, no debugger steps through the code, and the settings for floating-point numbers and for
+  protection keys are the usual ones. The model knows neither time nor caches. Two of its conditions do
+  not hold for real threads, to the letter. No byte has two addresses in the model. But wherever memory
+  has only been read, as in parts of the tables, Linux shows one and the same page of zeros. Such a page
+  gets memory of its own before the first write, so no store changes two places. And the model has only
+  threads without a thread segment. Real threads have one (their `fs.base` is not 0). The code does not
   use it, and all proofs of the checker also pass when this condition is taken out of the model.
 
 [What the proof rests on](../README.md#what-the-proof-rests-on) on the page above has the rest: the

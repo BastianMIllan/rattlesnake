@@ -1,6 +1,6 @@
 # The block race: Fang, Agave and three other engines
 
-> **Experimental. The engine that raced here has no proof.** The [proof of Fang](../../fang) is newer: a checker, itself proved, reads the machine code of each program before it runs. It is about the machine code alone, and it needs a newer engine than the one in this folder. That engine is not in this repository yet. On the raced blocks it was as fast with the checker as without it ([table](results/after-the-race/with-checker.txt)). Fang is a prototype in Rust, made of changes to
+> **Experimental. The engine that raced here has no proof.** The [proof of Fang](../../fang) is newer: a checker, itself proved, reads the machine code of each program before it runs. It is about the machine code alone, and it needs a newer engine than the one in this folder. That engine is in [`fang/engine`](../../fang/engine). On the raced blocks it was as fast with the checker as without it ([table](results/after-the-race/with-checker.txt)). Fang is a prototype in Rust, made of changes to
 > Agave and solana-sbpf.
 > Do not run it in a validator.
 
