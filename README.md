@@ -168,8 +168,8 @@ logs, balances and the bank hash of every block. What the numbers mean:
   not the account table as it is.
 - [Emberdancer](https://github.com/emberian/emberdancer), a replay engine in C built on Firedancer,
   replayed the same blocks in its own harness, in a separate series. It was 3.2 times as fast as
-  Agave, and Fang was 1.3 times as fast as Emberdancer. Its fastest mode needs functions that are
-  not in the public trjitt yet, so we could not measure it.
+  Agave, and Fang was 1.3 times as fast as Emberdancer. Its fastest mode needs functions that the
+  trjitt version in this race did not have, so it is not measured here.
 
 [`research/block-race`](research/block-race) has the rules, the code, every raw result, what the
 race does not show, and the steps to repeat it.

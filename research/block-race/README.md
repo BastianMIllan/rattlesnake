@@ -44,8 +44,8 @@ Fang and Agave (5 rounds):
 | Emberdancer, in its own harness | 2,147 ms | 3.24 [3.05, 3.36] | 1,728 ms | 1,200 ms |
 | Fang | 1,664 ms | 4.12 [3.77, 4.75] | 1,425 ms | 965 ms |
 
-Fang was 1.29 times as fast as Emberdancer [1.21, 1.42]. Emberdancer was faster than Fang's compiler alone. Its fastest mode is missing here, because it needs functions that are not in the public trjitt
-yet. [`emberdancer/`](emberdancer/README.md) has the test, the one change we made to its table of checked programs, and the limits.
+Fang was 1.29 times as fast as Emberdancer [1.21, 1.42]. Emberdancer was faster than Fang's compiler alone. Its fastest mode is missing here, because it needs functions that the trjitt version in this
+race (`07b430f`) does not have. They have been public since 22 December 2026. [`emberdancer/`](emberdancer/README.md) has the test, the one change we made to its table of checked programs, and the limits.
 Everything here ran on one processor core and without a GPU. Emberdancer can hand signature checks and hashing to a GPU.
 
 **parrot** is the second compiler of Anza's solana-sbpf. It copies finished pieces of machine code and patches them. After the race we ran it from Anza's experimental branch
@@ -130,7 +130,8 @@ Counted in other ways, from the same runs ([`results/main-facts.txt`](results/ma
   its programs ran 1.70 times as fast as Agave's, in the other 32 together only 0.89 times. In its lazy mode the raced version has room for 4 MiB of machine code per program, and compiles again, also inside the clock, when a program needs
   more. In a test on the 64 open blocks with more room, its programs were faster than Agave's in every block ([more](engines/README.md#the-other-projects)). With our adapter its eager mode did not give the right
   bank hashes, so it ran in its lazy mode.
-  trjitt runs with its strongest preset, on its author's interface for solana-sbpf 0.23, which we moved to 0.27.0 (163 lines). The author's newer one (emberian/sbpf, branch `trjitt-backend`) is for 0.28.0.
+  trjitt runs with its strongest preset, on its author's interface for solana-sbpf 0.23, which we moved to 0.27.0 (163 lines). The author has since published one
+  for 0.27.0 (`adapters/agave-4.5-sbpf-0.27` in the trjitt repository). It is not measured here.
   Both projects report more in their own tests.
 - **Single runs vary.** No run was left out. Our two slowest gave 3.4 and 2.9, Agave's slowest gave us 5.2. In our slowest run (`round` 5 in the lines, which count from 0) there were 2,046 page faults inside the clock instead of 30. We do not
   know where they came from, nor why the others differ. [`results/`](results/README.md) has every run.

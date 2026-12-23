@@ -53,6 +53,9 @@ counter for the hashed programs, and the repair. Nothing in it changes a result.
 
 Two later commits of the same day, up to `88cb5a2`, are not in our build. They touch the kept paths, the `jit` tile, shared memory, tests and documentation. The table with 16 places is the same there.
 
+Newer versions have both repairs: the table can no longer lose one token program to the other (`32deaa0`), and the harness checks signatures eight at a time (`8381a79`). Both came
+after our series and are not measured here.
+
 ## Settings
 
 Native code for every program (trjitt `07b430f`, policy `full`, a store filled beforehand), one worker, machine code on 2 MB pages, and for the row in bold
