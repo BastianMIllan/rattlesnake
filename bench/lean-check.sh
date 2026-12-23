@@ -21,5 +21,7 @@ for f in $D/*.so; do
   $RUNNER exec $f $in > $D/eo.txt
   wait
   python3 ../difftest/v3cmp.py "$(basename $f .so)" $D/ea.txt $D/ej.txt $D/eo.txt
+  # The runs that reach a syscall that the spec doesn't model, up to that syscall.
+  python3 ../difftest/unmodeled.py exec "$(basename $f .so)" $in $D/eo.txt $AGAVE $RUNNER $f | grep -v "unmodeled 0 " | sed 's/^/      /'
   tail -n +2 $D/eo.txt | awk '{ print $2, $3 }' | sort | uniq -c | sort -rn | head -3 | sed 's/^/      /'
 done

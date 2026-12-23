@@ -6,7 +6,7 @@ The command-line runner around the proved VM, for the differential tests and the
 It is written in Rattle's Rust dialect, so it is proved memory safe, but it is not proved
 correct: it reads files and prints answers. [`main.rt`](src/main.rt) reads test cases and prints
 one answer line per case, in the same format as [`agave-run`](../agave). [`elf.rt`](src/elf.rt)
-loads sBPF version 0 and 3 ELF files as Agave 4.3.2 does; the differential tests compare it with
+loads sBPF version 0 and 3 ELF files as Agave 4.5.1 does; the differential tests compare it with
 Agave's loader on real programs and on damaged copies of them.
 
 | Command | What it does |

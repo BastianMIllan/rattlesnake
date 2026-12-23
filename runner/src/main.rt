@@ -22,11 +22,13 @@
 //!     if the loader refuses it, else `1 ro_start ro_len ro_hash text text_len entry funcs
 //!     funcs_hash verified`, with the numbers that hash in hex.
 //!   `runner exec prog.so cases.bin`: the program's load line, then one answer line per case
-//!     (`budget: u64, heap: u64, len: u64, input: [u8; len]`), run with Agave's memory: the
-//!     read-only region at 2^32, a 256 KiB stack, the heap and the input, r1 at the input and
-//!     r10 at the top of the first frame.
+//!     (`budget: u64, heap: u64, data: u64`, then `count: u64` and that many regions of the input,
+//!     in the form above), run with Agave's memory: the read-only region at 2^32, a 256 KiB stack,
+//!     the heap and the input, r1 at the input, r2 at the instruction's data in it (`data`) and r10
+//!     at the top of the first frame.
 //!   `runner show prog.so cases.bin`: the same, with a line `M hex` after each answer: the input
-//!     region after the run, which holds the accounts as the program left them.
+//!     after the run, which holds the accounts as the program left them, with zeros where no
+//!     region is.
 //!   `runner time prog.so cases.bin`: runs the cases as `exec` does and prints one line,
 //!     `runs N units U ns T`, where T is the time spent inside `vm::run_table` alone.
 //!   `runner v3 cases.bin`: the default mode, for sBPF version 3 programs.
@@ -40,14 +42,16 @@ use vm::{Entry, Fault, Func, Outcome, Region, State, Table};
 
 mod elf;
 
-/// The keys of the 28 syscalls that Agave 4.3.2's loader registers for version 0 with its
-/// default features: the 11 that the spec models first.
+/// The keys of the 39 syscalls that Agave 4.5.1's loader registers with mainnet's features, as
+/// `agave-run syscalls` prints them: the 11 that the spec models first.
 fn registered() -> Vec<u64> {
     vec![
         3069975057, 1751159739, 544561597, 1546269048, 1387942038, 2129692874, 1904002211,
-        1128493560, 930151202, 1608310321, 301243782, 2213547663, 2474062396, 1213221432,
-        3615046331, 400819024, 3580583913, 597858913, 999798588, 3211888886, 4256836411,
-        2914578376, 2236820884, 2720453611, 1562527204, 2720767109, 3611594898, 1930933300,
+        1128493560, 930151202, 1608310321, 301243782, 2213547663, 860870125, 2920034699,
+        2474062396, 135043248, 3709616550, 1621362816, 4044465278, 2854619082, 3580583913,
+        4256836411, 597858913, 1542008650, 411697201, 2914578376, 3211888886, 1562527204,
+        2236820884, 331461893, 2720767109, 3611594898, 3615046331, 1930933300, 3298065441,
+        400819024, 2720453611, 2452213196, 1213221432,
     ]
 }
 
@@ -340,7 +344,8 @@ fn load_all(path: &String) {
     io::stdout().write_all(out.as_bytes()).unwrap();
 }
 
-/// `M` and the bytes of the run's last region (the input) in hex.
+/// `M` and the bytes of the run's input in hex. Its regions are those from the fourth on; where
+/// no region is, there are zeros.
 fn input_text(outcome: &Outcome) -> String {
     let s = match outcome {
         Outcome::Exited(_, s) => s,
@@ -349,13 +354,21 @@ fn input_text(outcome: &Outcome) -> String {
     };
     let mut out = String::new();
     out.push_str("M ");
-    if s.mem.len() > 0 {
-        let bytes = &s.mem[s.mem.len() - 1].bytes;
+    let mut at: u64 = 0x4_0000_0000;
+    let mut k = 3;
+    while k < s.mem.len() {
+        while at < s.mem[k].start {
+            out.push_str("00");
+            at += 1;
+        }
+        let bytes = &s.mem[k].bytes;
         let mut i = 0;
         while i < bytes.len() {
             out.push_str(&format!("{:02x}", bytes[i]));
             i += 1;
         }
+        at += bytes.len() as u64;
+        k += 1;
     }
     out.push_str("\n");
     out
@@ -368,6 +381,30 @@ fn used(outcome: &Outcome) -> u64 {
         Outcome::Faulted(_, s) => s.used,
         Outcome::Running(s) => s.used,
     }
+}
+
+/// Reads `count: u64` and that many regions onto the end of `mem`. Returns where it stopped.
+fn read_regions(input: &[u8], from: usize, mem: &mut Vec<Region>) -> usize {
+    let mut at = from;
+    let count = u64_at(input, at);
+    at += 8;
+    let mut k = 0;
+    while k < count {
+        let start = u64_at(input, at);
+        let writable = u64_at(input, at + 8) == 1;
+        let size = u64_at(input, at + 16) as usize;
+        at += 24;
+        let mut bytes = Vec::new();
+        let mut j = 0;
+        while j < size {
+            bytes.push(input[at + j]);
+            j += 1;
+        }
+        at += size;
+        mem.push(Region { start: start, bytes: bytes, writable: writable });
+        k += 1;
+    }
+    at
 }
 
 fn exec(elf_path: &String, cases_path: &String, show: bool, time: bool) {
@@ -388,15 +425,9 @@ fn exec(elf_path: &String, cases_path: &String, show: bool, time: bool) {
     while at < input.len() {
         let budget = u64_at(&input, at);
         let heap = u64_at(&input, at + 8) as usize;
-        let len = u64_at(&input, at + 16) as usize;
-        at += 24;
-        let mut data = Vec::new();
-        let mut j = 0;
-        while j < len {
-            data.push(input[at + j]);
-            j += 1;
-        }
-        at += len;
+        let data_at = u64_at(&input, at + 16);
+        let of_input = at + 24;
+        at = read_regions(&input, of_input, &mut Vec::new());
         let line = match &loaded {
             Ok(l) => {
                 let prog = &l.code[0..l.code.len()];
@@ -423,9 +454,10 @@ fn exec(elf_path: &String, cases_path: &String, show: bool, time: bool) {
                     mem.push(Region { start: l.ro_start, bytes: ro, writable: false });
                     mem.push(Region { start: 0x2_0000_0000, bytes: stack, writable: true });
                     mem.push(Region { start: 0x3_0000_0000, bytes: zeros, writable: true });
-                    mem.push(Region { start: 0x4_0000_0000, bytes: data, writable: true });
+                    read_regions(&input, of_input, &mut mem);
                     let mut regs = [0u64; 11];
                     regs[1] = 0x4_0000_0000;
+                    regs[2] = data_at;
                     regs[10] = 0x2_0000_0000 + 4096;
                     let start = Instant::now();
                     let outcome = vm::run_table(l.v3, prog, l.text, &table, &sys, budget, l.entry, regs, mem);
@@ -486,25 +518,8 @@ fn main() {
             at += 8;
             r += 1;
         }
-        let count = u64_at(&input, at);
-        at += 8;
         let mut mem = Vec::new();
-        let mut k = 0;
-        while k < count {
-            let start = u64_at(&input, at);
-            let writable = u64_at(&input, at + 8) == 1;
-            let size = u64_at(&input, at + 16) as usize;
-            at += 24;
-            let mut bytes = Vec::new();
-            let mut j = 0;
-            while j < size {
-                bytes.push(input[at + j]);
-                j += 1;
-            }
-            at += size;
-            mem.push(Region { start: start, bytes: bytes, writable: writable });
-            k += 1;
-        }
+        at = read_regions(&input, at, &mut mem);
         let count = u64_at(&input, at);
         at += 8;
         let mut funcs = Vec::new();

@@ -5,9 +5,12 @@
 """Inputs for running real programs: Agave's serialized instruction input (ABI v1, aligned), the
 memory a program finds at 0x4_0000_0000.
 
-  inputs.py PROGRAM N SEED out.bin
+  inputs.py PROGRAM N SEED out.bin [one-region]
 
-writes N cases of `budget: u64, heap: u64, len: u64, input: [u8; len]`. PROGRAM is one of
+writes N cases of `budget: u64, heap: u64, data: u64, count: u64` and that many regions of
+`start: u64, writable: u64, len: u64, bytes: [u8; len]`: the address of the instruction's data, and
+the input as Agave 4.5.1 splits it with mainnet's features. With `one-region` the input is one
+region that may be written, with the same bytes and zeros in the gaps. PROGRAM is one of
 memo1, memo3, memo4, ptoken, token2022, config, stake, alt, feature, ata. Most cases are random
 instructions on random accounts. For the token programs, about half are well-formed: real token
 accounts and mints, with an owner that signs, so that transfers, approvals, burns and the like
@@ -44,6 +47,8 @@ IDS = {
     "ata": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
 }
 SYSTEM = bytes(32)
+INPUT = 0x4_0000_0000
+ROOM = 10240  # the addresses that Agave leaves free behind an account's data, for its growth
 
 
 class Account:
@@ -53,22 +58,48 @@ class Account:
 
 
 def serialize(accounts, data, program_id):
-    """`serialize_parameters_aligned`: an index for an account seen before, else its flags, key,
-    owner, lamports, data with room to grow by 10 KiB, and rent epoch."""
-    out = bytearray(struct.pack("<Q", len(accounts)))
-    seen = []
-    for a in accounts:
-        if a in seen:
-            out += bytes([seen.index(a)]) + bytes(7)
+    """`serialize_parameters_for_abiv1` with mainnet's features: the address of the instruction's
+    data, and the regions of the input, each with its start, whether a store may go to it, and its
+    bytes. For each account: the place of the same account if it came before, else its flags, key,
+    owner, lamports, data and rent epoch. The data is a region of its own. The program may write it
+    if the account is writable and the program owns it. In the end: the instruction's data, the
+    program's key and the address of each account."""
+    regions, start, out = [], INPUT, bytearray(struct.pack("<Q", len(accounts)))
+    first, marks = {}, []
+    for k, a in enumerate(accounts):
+        if id(a) in first:
+            marks.append(marks[first[id(a)]])
+            out += bytes([first[id(a)]]) + bytes(7)
             continue
-        seen.append(a)
+        first[id(a)] = k
+        marks.append(start + len(out))
         out += bytes([0xFF, a.signer, a.writable, a.executable]) + bytes(4)
-        out += a.key + a.owner + struct.pack("<QQ", a.lamports, len(a.data)) + a.data
-        out += bytes(10240)
-        out += bytes((-len(out)) % 8)
-        out += struct.pack("<Q", 2**64 - 1)
-    out += struct.pack("<Q", len(data)) + data + program_id
-    return bytes(out)
+        out += a.key + a.owner + struct.pack("<QQ", a.lamports, len(a.data))
+        regions.append((start, True, bytes(out)))
+        at = start + len(out)
+        regions.append((at, a.writable and a.owner == program_id, bytes(a.data)))
+        start = at + len(a.data) + ROOM
+        out = bytearray((-start) % 8) + struct.pack("<Q", 2**64 - 1)
+    out += struct.pack("<Q", len(data))
+    data_at = start + len(out)
+    out += data + program_id
+    out += bytes((-start - len(out)) % 8) + struct.pack(f"<{len(marks)}Q", *marks)
+    return data_at, regions + [(start, True, bytes(out))]
+
+
+def one_region(regions):
+    """The same bytes as one region that may be written, with zeros in the gaps."""
+    out = bytearray()
+    for start, _, data in regions:
+        out += bytes(start - INPUT - len(out)) + data
+    return [(INPUT, True, bytes(out))]
+
+
+def case(budget, heap, data_at, regions):
+    out = struct.pack("<QQQQ", budget, heap, data_at, len(regions))
+    for start, writable, data in regions:
+        out += struct.pack("<QQQ", start, writable, len(data)) + data
+    return out
 
 
 def coption_key(rng, key):
@@ -183,7 +214,7 @@ def token_case(rng, program_id):
 
 
 def main():
-    if len(sys.argv) != 5:
+    if len(sys.argv) not in (5, 6) or sys.argv[5:] not in ([], ["one-region"]):
         raise SystemExit(__doc__)
     program, n, seed, path = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
     rng = random.Random(seed)
@@ -198,8 +229,8 @@ def main():
             accounts, data = random_case(rng, program_id)
         budget = rng.choice([200_000] * 6 + [1_400_000, rng.randrange(1, 3000), rng.randrange(1, 300)])
         heap = 32 * 1024
-        inp = serialize(accounts, data, program_id)
-        out += struct.pack("<QQQ", budget, heap, len(inp)) + inp
+        data_at, regions = serialize(accounts, data, program_id)
+        out += case(budget, heap, data_at, one_region(regions) if sys.argv[5:] else regions)
     open(path, "wb").write(out)
 
 

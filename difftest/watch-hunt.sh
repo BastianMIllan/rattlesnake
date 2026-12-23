@@ -13,9 +13,9 @@ while true; do
   echo "elapsed: $(( $(date +%s) - start ))s    load: $(cut -d' ' -f1-3 /proc/loadavg)    cores: $(nproc)"
   echo
   echo "jobs finished: $done_jobs / $TOTAL"
-  awk '/ runs / { for (i = 2; i < NF; i += 2) t[$i] += $(i + 1) }
-       END { printf "runs compared: %d\n\nJIT vs interpreter:     %d same, %d budget-memory (by design), %d DIFFER\nproved VM vs interpreter: %d same, %d unmodeled syscall, %d DIFFER\n",
-             t["runs"], t["jit-same"], t["jit-budget-memory"], t["jit-diff"], t["ours-same"], t["ours-nm"], t["ours-diff"] }' "$L" 2>/dev/null
+  awk '/ runs / || / unmodeled / { for (i = 2; i < NF; i += 2) t[$i] += $(i + 1) }
+       END { printf "runs compared: %d\n\nJIT vs interpreter:     %d same, %d differ only in memory after running out of budget, %d DIFFER\nproved VM vs interpreter: %d same, %d DIFFER, %d reached an unmodeled syscall (up to it: %d same, %d DIFFER)\n",
+             t["runs"], t["jit-same"], t["jit-budget-memory"], t["jit-diff"], t["ours-same"], t["ours-diff"], t["ours-nm"], t["upto-same"], t["upto-diff"] }' "$L" 2>/dev/null
   echo
   echo "running now: $(pgrep -c -f 'agave-run') agave-run, $(pgrep -c -f 'runner/runner') runner, $(pgrep -c -f 'difftest gen') generators"
   grep -q BROKEN "$L" 2>/dev/null && { echo; grep BROKEN "$L" | head -3; }

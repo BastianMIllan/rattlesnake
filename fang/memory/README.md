@@ -99,7 +99,7 @@ You have to trust Rattle, the [sBPF specification](../../vm/specs/Spec.antt) and
 [`specs/`](specs). Rattle here means its proof checker, the program `rattle` around it, and its model of the
 processor. The model supposes 64-bit code that does not change, one thread that has the memory for itself, a Linux
 that serves page faults, no debugger, and no byte of memory with two addresses. The specification is tested against
-Agave 4.3.2, and Fang is made from Agave 4.5.1.
+Agave 4.5.1, the version that Fang is made from.
 
 ## Check it yourself
 

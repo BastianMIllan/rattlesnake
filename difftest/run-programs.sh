@@ -2,12 +2,12 @@
 # Copyright 2026 The rattlesnake Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Real Solana programs from mainnet, run on generated instruction inputs by Agave 4.3.2 and by the
-# proved VM (loaded by our runner's ELF loader). Each answer line is compared in
-# full: exit code or fault, compute units, call depth, a hash of all memory after the run (the
-# input holds the accounts, so their new balances are in it), and every log message.
+# Real Solana programs from mainnet, run on generated instruction inputs by Agave 4.5.1 and by the
+# proved VM (loaded by our runner's ELF loader). Compared are the exit code or the kind of fault,
+# the compute units, the call depth, a hash of all memory after the run (the input holds the
+# accounts, so their new balances are in it), and every log message.
 # A run that reaches a syscall the spec doesn't model yet stops there in the proved VM, and is
-# counted apart, not compared.
+# counted apart, not compared. `hunt.sh` compares such runs up to there.
 # Usage: ./run-programs.sh [cases per program] [seed] [program...]
 cd "$(dirname "$0")"
 N=${1:-2000}
@@ -15,7 +15,7 @@ SEED=${2:-1}
 shift 2 2>/dev/null
 PROGRAMS=${@:-memo1 memo3 memo4 ptoken token2022 config stake alt feature ata}
 . ./crates.sh
-R=$(crate_dir solana-program-binaries-4.3.2)/src/programs || exit 1
+R=$(crate_dir solana-program-binaries-4.5.1)/src/programs || exit 1
 AGAVE=../agave/target/release/agave-run
 RUNNER=../bazel-bin/runner/runner
 declare -A SO=(

@@ -10,6 +10,10 @@ Best of 7 repeats, on an AMD Ryzen 9 7950X3D under WSL2.
 ./lean-check.sh       # lean-svm's compiled programs on all three VMs, compared run by run
 ```
 
+`bench.sh` and `micro.sh` need the harness on Agave 4.3.2: `cargo fetch && cargo build --release` in
+[`../agave/4.3`](../agave/4.3). They give each program its input as one region. `lean-check.sh` uses
+the harness on Agave 4.5.1, as the tests in [`../difftest`](../difftest) do.
+
 `build-lean-programs.sh` compiles lean-svm's examples (Lean 4 to sBPF v3) with its own compiler
 from a checkout of lean-svm, into `lean/`. The lean-svm rows and `lean-check.sh` need them.
 

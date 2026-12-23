@@ -6,7 +6,7 @@ The proved sBPF interpreter, its specification and its proofs. `bazel build //vm
 | Path | What it holds |
 |---|---|
 | [`src/lib.rt`](src/lib.rt) | The interpreter: decoding, the in-place fast path, memory regions, calls and frames, the syscalls, the verifier, and `run`, `run_table` and `verify`, whose contracts are the theorem |
-| [`specs/Spec.antt`](specs/Spec.antt) | The specification of sBPF versions 0 and 3 in AnTT: one step, a run, the verifier and the syscalls, written from `solana-sbpf` and Agave 4.3.2 |
+| [`specs/Spec.antt`](specs/Spec.antt) | The specification of sBPF versions 0 and 3 in AnTT: one step, a run, the verifier and the syscalls, written from `solana-sbpf` and Agave's syscalls |
 | [`specs/Tests.antt`](specs/Tests.antt) | Small programs that the specification runs when it is checked, each pinning a rule that is easy to get wrong to the answer of `solana-sbpf`'s interpreter |
 | [`proofs/`](proofs) | The answers to the goals that Rattle's tactic doesn't close alone, and the loops' invariants |
 

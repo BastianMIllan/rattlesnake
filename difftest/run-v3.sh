@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # sBPF version 3 against Agave: ./run-v3.sh [N] [seed] [gen3|gen3-sys]
-# Makes N random version 3 cases, runs them through Agave 4.3.2 (`agave-run v3`) and through the
+# Makes N random version 3 cases, runs them through Agave 4.5.1 (`agave-run v3`) and through the
 # proved VM (`runner v3`), and compares the answers.
 set -e
 cd "$(dirname "$0")"

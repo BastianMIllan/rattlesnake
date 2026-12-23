@@ -3,12 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Times Agave's interpreter, Agave's JIT and the proved VM on the same runs: only the time spent
-# executing (no loading, no JIT compiling, no output). Best of R repeats for each.
+# executing (no loading, no JIT compiling, no output). Best of R repeats for each. Agave is 4.3.2
+# here (`cargo build --release` in ../agave/4.3), and the input of each program is one region.
 # Usage: ./bench.sh [cases per program] [repeats]
 cd "$(dirname "$0")"
 N=${1:-3000}
 R=${2:-5}
-AGAVE=../agave/target/release/agave-run
+AGAVE=../agave/4.3/target/release/agave-run
 RUNNER=../bazel-bin/runner/runner
 . ../difftest/crates.sh
 P=$(crate_dir solana-program-binaries-4.3.2)/src/programs || exit 1
@@ -37,10 +38,10 @@ row() { # name so cases
 printf "%-14s %12s %9s %9s %9s   %6s %7s\n" program "compute units" "ours" "agave" "jit" "vs int" "vs jit"
 printf "%-14s %12s %9s %9s %9s\n" "" "" "M CU/s" "M CU/s" "M CU/s"
 for name in ptoken token2022 stake memo3 ata config; do
-  [ -f work/$name.bin ] || python3 ../difftest/inputs.py $name $N 1 work/$name.bin
+  [ -f work/$name.bin ] || python3 ../difftest/inputs.py $name $N 1 work/$name.bin one-region
   row $name $P/${SO[$name]} work/$name.bin
 done
 for f in lean/counter lean/vault lean/amm lean/lending lean/dutchauction lean/bondingcurve; do
-  in=$f.bin; [ -f "$in" ] || in=lean/in.bin
+  in=$f.bin; [ -f "$in" ] || in=work/config.bin
   row "lean:$(basename $f)" $f.so $in
 done

@@ -1,25 +1,33 @@
 // Copyright 2026 The rattlesnake Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Differential test oracle: random sBPF V0 programs through Agave 4.3.2's real runtime, that is
-//! the `solana-sbpf` 0.23.0 interpreter with the syscalls of `solana-syscalls` 4.3.2 and an
-//! `InvokeContext` as the context object.
+//! Differential test oracle: random sBPF V0 programs through Agave's real runtime, that is the
+//! interpreter of `solana-sbpf` with the syscalls of `solana-syscalls` and an `InvokeContext` as
+//! the context object.
+//!
+//! The manifest chooses the version of Agave: `Cargo.toml` is Agave 4.5.1 with `solana-sbpf`
+//! 0.27.0 and mainnet's features, `4.3/Cargo.toml` is Agave 4.3.2 with `solana-sbpf` 0.23.0. This
+//! file is the same for both. What differs is in `v4_5.rs` and `v4_3.rs`.
 //!
 //! `agave-run cases.bin` prints one answer line per case (same case format as `difftest`).
-//! `agave-run v3 cases.bin` does the same for sBPF version 3 programs. A version 3 case has four
-//! regions, the program as the read-only region at 0, then the stack, heap and input, as
+//! `agave-run v3 cases.bin` does the same for sBPF version 3 programs. A version 3 case has the
+//! program as the read-only region at 0, then the stack, heap and input, as
 //! `Executable::from_text_bytes` maps a version 3 program: its text at 2^32 can't be read.
+//! In both versions the input may be several regions, as Agave splits it around each account's data.
 //! `agave-run make-demo out.bin` writes hand-made cases that call syscalls, runs and checks them.
 //! `agave-run syscalls` prints the murmur3 keys of the syscalls that the loader registers.
+//! `agave-run config` prints the settings of the virtual machine.
 //! `agave-run load elfs.bin` loads each ELF of the file (`len: u64, bytes`) with Agave's loader
 //! and prints `0 -` if it refuses it, else `1 ro_start ro_len ro_hash text text_len entry funcs
 //! funcs_hash verified`, as our runner's `load` mode does.
 //! `agave-run exec prog.so cases.bin` prints that line for the program, then runs it on each case
-//! (`budget: u64, heap: u64, len: u64, input: [u8; len]`) with the memory that Agave gives a
-//! program: the read-only region, a 256 KiB stack, the heap and the input, r1 pointing to the
-//! input and r10 to the top of the first stack frame.
+//! (`budget: u64, heap: u64, data: u64`, then `count: u64` and that many regions of the input, in
+//! the form below) with the memory that Agave gives a program: the read-only region, a 256 KiB
+//! stack, the heap and the input, r1 pointing to the input, r2 to the instruction's data in it
+//! (`data`) and r10 to the top of the first stack frame.
 //! `agave-run show prog.so cases.bin` does the same, with a line `M hex` after each answer: the
-//! input region after the run, which holds the accounts as the program left them.
+//! input after the run, which holds the accounts as the program left them, with zeros where no
+//! region is.
 //! `agave-run time prog.so cases.bin` runs the cases as `exec` does and prints one line,
 //! `runs N units U ns T`, where T is the time spent inside `execute_program` alone (the JIT's
 //! compilation, done once per program, is left out).
@@ -36,14 +44,19 @@
 //!   `1 F s:what used - depth memory`         a syscall fails,
 //! followed by ` L hex,hex,...` when the log collector holds messages (each message's UTF-8 bytes
 //! in lowercase hex). `used` counts instructions plus syscall costs (compute units), `pc` is the
-//! slot where the VM stopped (only known for the VM's own faults: sbpf 0.23 does not write the pc
+//! slot where the VM stopped (only given for the VM's own faults: sbpf 0.23 does not write the pc
 //! back on exit or on a syscall error), `depth` the calls not yet returned, and `memory` is FNV-1a
 //! over every region's bytes and length after the run.
+
+// What differs between the two versions of Agave.
+#[cfg_attr(not(feature = "agave-4-3"), path = "v4_5.rs")]
+#[cfg_attr(feature = "agave-4-3", path = "v4_3.rs")]
+mod version;
 
 use {
     solana_account::AccountSharedData,
     solana_hash::Hash,
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_program_runtime::{
         execution_budget::{SVMTransactionExecutionBudget, SVMTransactionExecutionCost},
         invoke_context::{BpfAllocator, EnvironmentConfig, InvokeContext},
@@ -53,9 +66,9 @@ use {
         memory::MemoryTranslationError,
         memory_context::MemoryContext,
         sysvar_cache::SysvarCache,
+        vm::create_vm,
     },
     solana_pubkey::Pubkey,
-    solana_rent::Rent,
     solana_sbpf::{
         aligned_memory::AlignedMemory,
         ebpf,
@@ -64,14 +77,13 @@ use {
         memory_region::{AccessType, MemoryMapping, MemoryRegion},
         program::{FunctionRegistry, SBPFVersion},
         verifier::RequisiteVerifier,
-        vm::{CallFrame, ContextObject, EbpfVm, ExecutionMode},
+        vm::{CallFrame, ContextObject, ExecutionMode},
     },
     solana_sdk_ids::{bpf_loader_upgradeable, native_loader},
     solana_svm_callback::InvokeContextCallback,
     solana_svm_feature_set::SVMFeatureSet,
     solana_svm_log_collector::LogCollector,
     solana_syscalls::{SyscallError, create_program_runtime_environment},
-    solana_transaction_context::transaction::TransactionContext,
     std::{
         io::Write,
         panic::{AssertUnwindSafe, catch_unwind},
@@ -95,36 +107,65 @@ struct Env {
 }
 
 fn env() -> Env {
-    // Default features, plus SIMD-0219's virtual address space adjustments, which turn off the
-    // stack frame gaps and the aligned memory mapping.
-    let feature_set = SVMFeatureSet {
-        virtual_address_space_adjustments: true,
-        disable_sbpf_v0_execution: false,
-        ..SVMFeatureSet::default()
-    };
+    let feature_set = version::features();
     assert!(!feature_set.disable_sbpf_v0_execution || feature_set.reenable_sbpf_v0_execution);
     let budget =
         SVMTransactionExecutionBudget::new_with_defaults(feature_set.raise_cpi_nesting_limit_to_8);
+    // Not a deployment and no debugging, as the bank makes it to run programs.
     let loader = create_program_runtime_environment(&feature_set, &budget, false, false).unwrap();
     let config = loader.get_config();
     assert_eq!(config.stack_frame_size, 4096);
     assert_eq!(config.max_call_depth, 64);
     assert!(!config.enable_stack_frame_gaps);
     assert!(!config.aligned_memory_mapping);
-    assert!(config.enable_instruction_meter);
-    assert!(config.enable_address_translation);
     assert!(config.enabled_sbpf_versions.contains(&SBPFVersion::V0));
+    assert!(config.enabled_sbpf_versions.contains(&SBPFVersion::V3));
+    version::check(config);
     let environments = ProgramRuntimeEnvironments::new(loader.clone(), loader.clone());
     Env { loader, environments, feature_set, budget, sysvar_cache: SysvarCache::default() }
 }
 
 /// The memory of a case: read-only data (empty) at 0, the program at 2^32, then the stack, the
-/// heap and the input.
+/// heap and the input, in one region or in several.
 #[derive(Clone)]
 struct Region {
     start: u64,
     writable: bool,
     bytes: Vec<u8>,
+}
+
+/// A region with its memory on the host, where syscalls check alignment. Its two addresses agree
+/// modulo 16. Those that Agave makes agree modulo 8, which is enough for the syscalls of the spec.
+struct HostRegion {
+    start: u64,
+    writable: bool,
+    memory: AlignedMemory<{ ebpf::HOST_ALIGN }>,
+    lead: usize,
+}
+
+impl HostRegion {
+    fn new(start: u64, writable: bool, bytes: &[u8]) -> Self {
+        let lead = start as usize % ebpf::HOST_ALIGN;
+        let mut memory = AlignedMemory::zero_filled(lead + bytes.len());
+        memory.as_slice_mut()[lead..].copy_from_slice(bytes);
+        Self { start, writable, memory, lead }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.memory.as_slice()[self.lead..]
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.memory.as_slice_mut()[self.lead..]
+    }
+
+    fn region(&mut self) -> MemoryRegion {
+        if self.writable {
+            MemoryRegion::new(&raw mut *self.bytes_mut(), self.start)
+        } else {
+            MemoryRegion::new(&raw const *self.bytes(), self.start)
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -211,53 +252,153 @@ struct Run {
     after: Vec<Vec<u8>>,
 }
 
-/// Runs the VM on an `InvokeContext` whose memory context is already set. The executable was
-/// made for the `'static` context type that the loader is typed with; like Agave's
-/// `solana_program_runtime::vm::execute`, reintroduce the real lifetimes.
 /// Time spent in `execute_program`, and the units it used, over all runs (for `time`).
 static VM_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static VM_UNITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static VM_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn execute<'a, 'b, 'c>(
-    executable: &'a Executable<Ctx>,
-    invoke_context: &'a mut InvokeContext<'b, 'c>,
+/// How a run ended: the result, the units it used, the slot where it stopped, the calls not yet
+/// returned, and the log.
+struct End {
+    result: ProgramResult,
+    used: u64,
+    pc: u64,
+    depth: u64,
+    logs: Vec<String>,
+}
+
+/// Runs a program with this budget and these registers r0 to r10, as Agave's
+/// `solana_program_runtime::vm::execute` does: as an instruction, on an `InvokeContext`, in the
+/// memory that Agave's `create_vm` lays out. `host` holds the stack, the heap and the regions of the
+/// input.
+fn run_vm(
+    env: &Env,
+    executable: &Executable<Ctx>,
+    units: u64,
     regs: &[u64; 11],
-    stack_len: usize,
-) -> (u64, ProgramResult, u64, u64) {
-    let executable = unsafe {
-        std::mem::transmute::<&'a Executable<Ctx>, &'a Executable<InvokeContext<'b, 'c>>>(
-            executable,
+    host: &mut [HostRegion],
+) -> End {
+    // One top-level instruction of a program owned by the upgradeable loader, so that
+    // `get_check_aligned()` is true, as for every program but the deprecated loader's.
+    let loader_key = bpf_loader_upgradeable::id();
+    let program_key = Pubkey::new_from_array([7; 32]);
+    let accounts = vec![
+        (loader_key, AccountSharedData::new(0, 0, &native_loader::id())),
+        (program_key, AccountSharedData::new(0, 0, &loader_key)),
+    ];
+    let mut transaction_context = version::transaction(accounts, &env.budget, units);
+    let mut program_cache = ProgramCacheForTxBatch::default();
+    let environment_config = EnvironmentConfig::new(
+        Hash::default(),
+        0,
+        false,
+        &NoCallback,
+        &env.feature_set,
+        &env.environments,
+        &env.sysvar_cache,
+    );
+    let log = LogCollector::new_ref();
+    let mut invoke_context = InvokeContext::new(
+        &mut transaction_context,
+        &mut program_cache,
+        environment_config,
+        Some(log.clone()),
+        SVMTransactionExecutionBudget { compute_unit_limit: units, ..env.budget },
+        SVMTransactionExecutionCost::default(),
+    );
+    invoke_context
+        .transaction_context
+        .configure_top_level_instruction_for_tests(1, vec![], vec![])
+        .unwrap();
+    // What `InvokeContext::push` does.
+    version::push(invoke_context.transaction_context, &env.feature_set).unwrap();
+    invoke_context.memory_contexts.push_placeholder();
+    assert!(invoke_context.get_check_aligned());
+    assert_eq!(invoke_context.get_remaining(), units);
+
+    // What `set_memory_context` does. The first three regions are the read-only data, the stack
+    // and the heap, which `create_vm` fills in.
+    let [stack, heap, input @ ..] = host else { panic!("no stack or no heap") };
+    assert!(stack.start == ebpf::MM_STACK_START && stack.writable);
+    assert!(heap.start == ebpf::MM_HEAP_START && heap.writable);
+    let mut regions = vec![
+        MemoryRegion::new_empty(ebpf::MM_RODATA_START),
+        MemoryRegion::new_empty(ebpf::MM_STACK_START),
+        MemoryRegion::new_empty(ebpf::MM_HEAP_START),
+    ];
+    regions.extend(input.iter_mut().map(HostRegion::region));
+    let handler = invoke_context.transaction_context.access_violation_handler(
+        env.feature_set.virtual_address_space_adjustments,
+        env.feature_set.account_data_direct_mapping,
+    );
+    let mapping = unsafe {
+        MemoryMapping::new_uninitialized(
+            regions,
+            executable.get_config(),
+            executable.get_sbpf_version(),
+            handler,
         )
     };
-    let mut vm = EbpfVm::new(
-        executable.get_loader().clone(),
-        executable.get_sbpf_version(),
-        invoke_context,
-        stack_len,
-    );
+    invoke_context
+        .memory_contexts
+        .set_memory_context_abi_v1(MemoryContext::new(
+            BpfAllocator::new(heap.bytes().len() as u64),
+            Vec::new(),
+            mapping,
+        ))
+        .unwrap();
+
+    // The executable was made for the `'static` context type that the loader is typed with. Like
+    // Agave's `execute`, reintroduce the real lifetimes.
+    let program = unsafe {
+        std::mem::transmute::<&Executable<Ctx>, &Executable<InvokeContext<'_, '_>>>(executable)
+    };
+    let mut vm = unsafe {
+        create_vm(program, &mut invoke_context, stack.bytes_mut(), heap.bytes_mut())
+    }
+    .unwrap();
     vm.registers[..11].copy_from_slice(regs);
-    let mut frames = vec![CallFrame::default(); executable.get_config().max_call_depth];
+    let mut frames = vec![CallFrame::default(); program.get_config().max_call_depth];
     // With AGAVE_JIT=1 the program runs as validators run it: compiled to x86 by Agave's JIT,
     // once per executable. The answer must be the interpreter's, to the unit and the byte.
-    let mut mode = if jit() {
-        if executable.get_compiled_program().is_none() {
-            if let Err(e) = executable.jit_compile() {
-                return (0, ProgramResult::Err(e), u64::MAX, u64::MAX);
+    let mut mode = ExecutionMode::Interpreted;
+    if jit() {
+        if program.get_compiled_program().is_none() {
+            if let Err(e) = program.jit_compile() {
+                let (pc, depth) = (u64::MAX, u64::MAX);
+                return End { result: ProgramResult::Err(e), used: 0, pc, depth, logs: Vec::new() };
             }
         }
-        ExecutionMode::Jit
-    } else {
-        ExecutionMode::Interpreted
-    };
+        mode = ExecutionMode::Jit;
+    }
     let start = std::time::Instant::now();
-    let (count, result) = vm.execute_program(executable, &mut mode, &mut frames);
+    let (used, result) = vm.execute_program(program, &mut mode, &mut frames);
     let ns = start.elapsed().as_nanos() as u64;
     use std::sync::atomic::Ordering::Relaxed;
     VM_NS.fetch_add(ns, Relaxed);
-    VM_UNITS.fetch_add(count, Relaxed);
+    VM_UNITS.fetch_add(used, Relaxed);
     VM_RUNS.fetch_add(1, Relaxed);
-    (count, result, vm.registers[11], vm.call_depth)
+    let (pc, depth) = (vm.registers[11], vm.call_depth);
+    let logs = log.borrow().get_recorded_content().to_vec();
+    End { result, used, pc, depth, logs }
+}
+
+/// The answer line of a run whose memory has this hash.
+fn answer(end: &End, after: u64) -> String {
+    let End { result, used, pc, depth, logs } = end;
+    let mut line = match result {
+        ProgramResult::Ok(r0) => format!("1 E {r0} {used} - {depth} {after:x}"),
+        ProgramResult::Err(e) => {
+            let (code, own) = fault_code(e);
+            let pc = if own { pc.to_string() } else { "-".to_string() };
+            format!("1 F {code} {used} {pc} {depth} {after:x}")
+        }
+    };
+    if !logs.is_empty() {
+        line.push_str(" L ");
+        line.push_str(&logs.iter().map(|m| hex_bytes(m.as_bytes())).collect::<Vec<_>>().join(","));
+    }
+    line
 }
 
 fn jit() -> bool {
@@ -271,17 +412,15 @@ fn run_case(env: &Env, c: &Case, v3: bool) -> Run {
     // `k` is the stack's region: after the program at 0 in version 3, and after the empty
     // read-only data at 0 and the program at 2^32 in version 0.
     let k = if v3 { 1 } else { 2 };
+    assert!(mem.len() >= k + 3);
     if v3 {
-        assert_eq!(mem.len(), 4);
         assert!(mem[0].start == ebpf::MM_RODATA_START && !mem[0].writable && mem[0].bytes == *prog);
     } else {
-        assert_eq!(mem.len(), 5);
         assert!(mem[0].start == ebpf::MM_RODATA_START && !mem[0].writable && mem[0].bytes.is_empty());
         assert!(mem[1].start == ebpf::MM_BYTECODE_START && !mem[1].writable && mem[1].bytes == *prog);
     }
-    assert!(mem[k].start == ebpf::MM_STACK_START && mem[k].writable);
-    assert!(mem[k + 1].start == ebpf::MM_HEAP_START && mem[k + 1].writable);
     assert!(mem[k + 2].start == ebpf::MM_INPUT_START);
+    assert!(mem[k + 2..].is_sorted_by_key(|r| r.start));
 
     let mut registry = FunctionRegistry::default();
     for (i, &(key, pc)) in c.funcs.iter().enumerate() {
@@ -312,107 +451,13 @@ fn run_case(env: &Env, c: &Case, v3: bool) -> Run {
     assert_eq!(bytecode.vm_addr_range(), at..at + prog.len() as u64);
     assert!(!bytecode.host_buffer().is_mutable());
 
-    // One top-level instruction of a program owned by the upgradeable loader, so that
-    // `get_check_aligned()` is true, as for every program but the deprecated loader's.
-    let loader_key = bpf_loader_upgradeable::id();
-    let program_key = Pubkey::new_from_array([7; 32]);
-    let accounts = vec![
-        (loader_key, AccountSharedData::new(0, 0, &native_loader::id())),
-        (program_key, AccountSharedData::new(0, 0, &loader_key)),
-    ];
-    let mut transaction_context = TransactionContext::new(
-        accounts,
-        Rent::default(),
-        env.budget.max_instruction_stack_depth,
-        env.budget.max_instruction_trace_length,
-        1,
-    );
-    let mut program_cache = ProgramCacheForTxBatch::default();
-    let callback = NoCallback;
-    let environment_config = EnvironmentConfig::new(
-        Hash::default(),
-        0,
-        false,
-        &callback,
-        &env.feature_set,
-        &env.environments,
-        &env.sysvar_cache,
-    );
-    let log = LogCollector::new_ref();
-    let budget = SVMTransactionExecutionBudget { compute_unit_limit: c.budget, ..env.budget };
-    // Host buffers aligned to 16 bytes, so a VM address and its host address agree modulo 16.
-    let mut host: Vec<AlignedMemory<{ ebpf::HOST_ALIGN }>> =
-        mem[k..].iter().map(|r| AlignedMemory::from_slice(&r.bytes)).collect();
-
-    let (count, result, pc, depth) = {
-        let mut invoke_context = InvokeContext::new(
-            &mut transaction_context,
-            &mut program_cache,
-            environment_config,
-            Some(log.clone()),
-            budget,
-            SVMTransactionExecutionCost::default(),
-        );
-        invoke_context
-            .transaction_context
-            .configure_top_level_instruction_for_tests(1, vec![], vec![])
-            .unwrap();
-        // What `InvokeContext::push` does.
-        invoke_context.transaction_context.push().unwrap();
-        invoke_context.memory_contexts.push_placeholder();
-        assert!(invoke_context.get_check_aligned());
-        assert_eq!(invoke_context.get_remaining(), c.budget);
-
-        let mut regions =
-            if v3 { vec![bytecode] } else { vec![MemoryRegion::new_empty(mem[0].start), bytecode] };
-        for (r, h) in mem[k..].iter().zip(host.iter_mut()) {
-            regions.push(if r.writable {
-                MemoryRegion::new(&mut *h, r.start)
-            } else {
-                MemoryRegion::new(&*h, r.start)
-            });
-        }
-        let handler = invoke_context.transaction_context.access_violation_handler(
-            env.feature_set.virtual_address_space_adjustments,
-            env.feature_set.account_data_direct_mapping,
-        );
-        let mapping = unsafe {
-            MemoryMapping::new_with_access_violation_handler(
-                regions,
-                executable.get_config(),
-                executable.get_sbpf_version(),
-                handler,
-            )
-        }
-        .unwrap();
-        // The mapping that the VM and the syscalls see.
-        invoke_context
-            .memory_contexts
-            .set_memory_context_abi_v1(MemoryContext::new(
-                BpfAllocator::new(mem[k + 1].bytes.len() as u64),
-                Vec::new(),
-                mapping,
-            ))
-            .unwrap();
-        execute(&executable, &mut invoke_context, &c.regs, mem[k].bytes.len())
-    };
-
-    let logs = log.borrow().get_recorded_content().to_vec();
-    let lead: Vec<&[u8]> = if v3 { vec![&prog[..]] } else { vec![&[][..], &prog[..]] };
-    let after = hash(lead.into_iter().chain(host.iter().map(|m| m.as_slice())));
-    let mut line = match result {
-        ProgramResult::Ok(r0) => format!("1 E {r0} {count} - {depth} {after:x}"),
-        ProgramResult::Err(e) => {
-            let (code, own) = fault_code(&e);
-            let pc = if own { pc.to_string() } else { "-".to_string() };
-            format!("1 F {code} {count} {pc} {depth} {after:x}")
-        }
-    };
-    if !logs.is_empty() {
-        line.push_str(" L ");
-        line.push_str(&logs.iter().map(|m| hex_bytes(m.as_bytes())).collect::<Vec<_>>().join(","));
-    }
-    Run { line, logs, after: host.iter().map(|m| m.as_slice().to_vec()).collect() }
+    let mut host: Vec<HostRegion> =
+        mem[k..].iter().map(|r| HostRegion::new(r.start, r.writable, &r.bytes)).collect();
+    let end = run_vm(env, &executable, c.budget, &c.regs, &mut host);
+    let fixed = mem[..k].iter().map(|r| &r.bytes[..]);
+    let after = hash(fixed.chain(host.iter().map(HostRegion::bytes)));
+    let line = answer(&end, after);
+    Run { line, logs: end.logs, after: host.iter().map(|r| r.bytes().to_vec()).collect() }
 }
 
 fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
@@ -469,108 +514,35 @@ fn run_loaded(
     exe: &Executable<Ctx>,
     budget_units: u64,
     heap_len: usize,
-    input: &[u8],
+    data_at: u64,
+    input: &[Region],
     show: bool,
 ) -> String {
-    let loader_key = bpf_loader_upgradeable::id();
-    let program_key = Pubkey::new_from_array([7; 32]);
-    let accounts = vec![
-        (loader_key, AccountSharedData::new(0, 0, &native_loader::id())),
-        (program_key, AccountSharedData::new(0, 0, &loader_key)),
-    ];
-    let mut transaction_context = TransactionContext::new(
-        accounts,
-        Rent::default(),
-        env.budget.max_instruction_stack_depth,
-        env.budget.max_instruction_trace_length,
-        1,
-    );
-    let mut program_cache = ProgramCacheForTxBatch::default();
-    let callback = NoCallback;
-    let environment_config = EnvironmentConfig::new(
-        Hash::default(),
-        0,
-        false,
-        &callback,
-        &env.feature_set,
-        &env.environments,
-        &env.sysvar_cache,
-    );
-    let log = LogCollector::new_ref();
-    let budget = SVMTransactionExecutionBudget { compute_unit_limit: budget_units, ..env.budget };
     let stack_len = exe.get_config().stack_size();
     assert_eq!(stack_len, 4096 * 64);
-    let mut host: Vec<AlignedMemory<{ ebpf::HOST_ALIGN }>> = vec![
-        AlignedMemory::from_slice(&vec![0u8; stack_len]),
-        AlignedMemory::from_slice(&vec![0u8; heap_len]),
-        AlignedMemory::from_slice(input),
+    assert!(input[0].start == ebpf::MM_INPUT_START && input.is_sorted_by_key(|r| r.start));
+    let mut host = vec![
+        HostRegion::new(ebpf::MM_STACK_START, true, &vec![0u8; stack_len]),
+        HostRegion::new(ebpf::MM_HEAP_START, true, &vec![0u8; heap_len]),
     ];
+    host.extend(input.iter().map(|r| HostRegion::new(r.start, r.writable, &r.bytes)));
     let mut regs = [0u64; 11];
     regs[1] = ebpf::MM_INPUT_START;
-    regs[10] = ebpf::MM_STACK_START + 4096;
-
-    let (count, result, pc, depth) = {
-        let mut invoke_context = InvokeContext::new(
-            &mut transaction_context,
-            &mut program_cache,
-            environment_config,
-            Some(log.clone()),
-            budget,
-            SVMTransactionExecutionCost::default(),
-        );
-        invoke_context
-            .transaction_context
-            .configure_top_level_instruction_for_tests(1, vec![], vec![])
-            .unwrap();
-        invoke_context.transaction_context.push().unwrap();
-        invoke_context.memory_contexts.push_placeholder();
-        assert!(invoke_context.get_check_aligned());
-        let starts = [ebpf::MM_STACK_START, ebpf::MM_HEAP_START, ebpf::MM_INPUT_START];
-        let mut regions = vec![exe.get_ro_region()];
-        for (start, h) in starts.iter().zip(host.iter_mut()) {
-            regions.push(MemoryRegion::new(&mut *h, *start));
-        }
-        let handler = invoke_context.transaction_context.access_violation_handler(
-            env.feature_set.virtual_address_space_adjustments,
-            env.feature_set.account_data_direct_mapping,
-        );
-        let mapping = unsafe {
-            MemoryMapping::new_with_access_violation_handler(
-                regions,
-                exe.get_config(),
-                exe.get_sbpf_version(),
-                handler,
-            )
-        }
-        .unwrap();
-        invoke_context
-            .memory_contexts
-            .set_memory_context_abi_v1(MemoryContext::new(
-                BpfAllocator::new(heap_len as u64),
-                Vec::new(),
-                mapping,
-            ))
-            .unwrap();
-        execute(exe, &mut invoke_context, &regs, stack_len)
-    };
-
-    let logs = log.borrow().get_recorded_content().to_vec();
-    let after = hash(std::iter::once(exe.get_ro_section()).chain(host.iter().map(|m| m.as_slice())));
-    let mut line = match result {
-        ProgramResult::Ok(r0) => format!("1 E {r0} {count} - {depth} {after:x}"),
-        ProgramResult::Err(e) => {
-            let (code, own) = fault_code(&e);
-            let pc = if own { pc.to_string() } else { "-".to_string() };
-            format!("1 F {code} {count} {pc} {depth} {after:x}")
-        }
-    };
-    if !logs.is_empty() {
-        line.push_str(" L ");
-        line.push_str(&logs.iter().map(|m| hex_bytes(m.as_bytes())).collect::<Vec<_>>().join(","));
-    }
+    regs[2] = data_at;
+    // As `EbpfVm::new` sets it: the first frame, or in versions 1 and 2 the end of the stack.
+    let dynamic = exe.get_sbpf_version().manual_stack_frame_bump();
+    regs[10] = ebpf::MM_STACK_START + if dynamic { stack_len as u64 } else { 4096 };
+    let end = run_vm(env, exe, budget_units, &regs, &mut host);
+    let after = hash(std::iter::once(exe.get_ro_section()).chain(host.iter().map(HostRegion::bytes)));
+    let mut line = answer(&end, after);
     if show {
+        let mut memory = Vec::new();
+        for r in &host[2..] {
+            memory.resize((r.start - ebpf::MM_INPUT_START) as usize, 0);
+            memory.extend_from_slice(r.bytes());
+        }
         line.push_str("\nM ");
-        line.push_str(&hex_bytes(host[2].as_slice()));
+        line.push_str(&hex_bytes(&memory));
     }
     line
 }
@@ -599,6 +571,19 @@ fn u64_at(b: &[u8], at: &mut usize) -> u64 {
     v
 }
 
+fn regions(bytes: &[u8], at: &mut usize) -> Vec<Region> {
+    let count = u64_at(bytes, at);
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let start = u64_at(bytes, at);
+        let writable = u64_at(bytes, at) == 1;
+        let len = u64_at(bytes, at) as usize;
+        out.push(Region { start, writable, bytes: bytes[*at..*at + len].to_vec() });
+        *at += len;
+    }
+    out
+}
+
 fn cases(bytes: &[u8]) -> Vec<Case> {
     let mut at = 0;
     let mut out = Vec::new();
@@ -611,15 +596,7 @@ fn cases(bytes: &[u8]) -> Vec<Case> {
         for r in regs.iter_mut() {
             *r = u64_at(bytes, &mut at);
         }
-        let count = u64_at(bytes, &mut at);
-        let mut mem = Vec::new();
-        for _ in 0..count {
-            let start = u64_at(bytes, &mut at);
-            let writable = u64_at(bytes, &mut at) == 1;
-            let len = u64_at(bytes, &mut at) as usize;
-            mem.push(Region { start, writable, bytes: bytes[at..at + len].to_vec() });
-            at += len;
-        }
+        let mem = regions(bytes, &mut at);
         let count = u64_at(bytes, &mut at);
         let mut funcs = Vec::new();
         for _ in 0..count {
@@ -1000,6 +977,7 @@ fn main() {
                 println!("{k} {name}");
             }
         }
+        Some("config") => println!("{:#?}", env.loader.get_config()),
         Some("make-demo") => {
             let mut bin = Vec::new();
             let mut bad = 0;
@@ -1095,11 +1073,10 @@ fn main() {
             while at < bytes.len() {
                 let budget = u64_at(&bytes, &mut at);
                 let heap = u64_at(&bytes, &mut at) as usize;
-                let len = u64_at(&bytes, &mut at) as usize;
-                let input = &bytes[at..at + len];
-                at += len;
+                let data_at = u64_at(&bytes, &mut at);
+                let input = regions(&bytes, &mut at);
                 let line = match (&exe, verified) {
-                    (Ok(exe), true) => match guarded(|| run_loaded(&env, exe, budget, heap, input, show)) {
+                    (Ok(exe), true) => match guarded(|| run_loaded(&env, exe, budget, heap, data_at, &input, show)) {
                         Ok(line) => line,
                         Err(panic) => format!("1 PANIC {panic}"),
                     },

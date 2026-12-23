@@ -2,7 +2,7 @@
 # Copyright 2026 The rattlesnake Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Differential test with syscalls: JOBS seeds in parallel, N cases each, through Agave 4.3.2's real
+# Differential test with syscalls: JOBS seeds in parallel, N cases each, through Agave 4.5.1's real
 # runtime (`agave-run`: the sBPF VM with Agave's syscalls) and the proved VM.
 # Usage: ./run-sys.sh [N per seed] [jobs] [first seed]
 set -e

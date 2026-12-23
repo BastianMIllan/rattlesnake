@@ -4,12 +4,13 @@
 
 """Inputs for lean-svm's Counter and Vault, as its own LiteSVM tests send them, plus broken ones.
 
-  lean_inputs.py counter|vault N SEED out.bin
+  lean_inputs.py counter|vault N SEED out.bin [one-region]
 
 Counter: one account owned by the program, 8 bytes of count; instruction 0 init, 1 increment,
 2 + u64 add, 3 reset (the account must sign). Vault: the authority (signer), the vault (owned by
 the program, holding the authority's key) and a destination; the data is the u64 to move.
-About 70% of the cases are well-formed; the rest break one rule.
+About 70% of the cases are well-formed; the rest break one rule. `one-region` is as in
+../difftest/inputs.py.
 """
 import os
 import random
@@ -17,7 +18,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "difftest"))
-from inputs import Account, SYSTEM, key, serialize  # noqa: E402
+from inputs import Account, SYSTEM, case, key, one_region, serialize  # noqa: E402
 
 
 def counter_case(rng, pid):
@@ -75,8 +76,8 @@ def main():
     for _ in range(n):
         pid = key(rng)
         accounts, data = make(rng, pid)
-        inp = serialize(accounts, data, pid)
-        out += struct.pack("<QQQ", 200_000, 32 * 1024, len(inp)) + inp
+        data_at, regions = serialize(accounts, data, pid)
+        out += case(200_000, 32 * 1024, data_at, one_region(regions) if sys.argv[5:] else regions)
     open(path, "wb").write(out)
 
 

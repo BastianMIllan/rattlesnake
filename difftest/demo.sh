@@ -2,12 +2,12 @@
 # Copyright 2026 The rattlesnake Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Real Solana token transfers, run by Agave 4.3.2 (its interpreter and its JIT, which validators
+# Real Solana token transfers, run by Agave 4.5.1 (its interpreter and its JIT, which validators
 # use) and by the proved VM, side by side.
 # Usage: ./demo.sh
 cd "$(dirname "$0")"
 . ./crates.sh
-R=$(crate_dir solana-program-binaries-4.3.2)/src/programs || exit 1
+R=$(crate_dir solana-program-binaries-4.5.1)/src/programs || exit 1
 AGAVE=../agave/target/release/agave-run
 RUNNER=../bazel-bin/runner/runner
 mkdir -p demo
@@ -35,7 +35,7 @@ else
 fi
 
 echo
-echo "== 2. The programs: the binaries that ship with Agave 4.3.2"
+echo "== 2. The programs: the binaries that ship with Agave 4.5.1"
 echo
 for so in spl_p_token-1.0.0.so spl_token_2022-10.0.0.so; do
   printf "   %-28s %7d bytes  sha256 %s\n" "$so" "$(stat -c %s "$R/$so")" "$(sha256sum "$R/$so" | cut -c1-16)"

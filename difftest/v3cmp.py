@@ -8,9 +8,9 @@ runner, line by line (`agave-run exec` and `runner exec` output, the load line f
   v3cmp.py NAME agave.txt jit.txt ours.txt
 
 Lines where ours stops at a syscall the spec doesn't model (`nm:`) are left out of the Rattle
-comparison. When the JIT runs out of units (fault 0), only its memory may differ, by design: it
-checks the meter at branches, and the interpreter at each instruction. Prints one summary line and
-the first differences.
+comparison. Where the JIT ran out of units (fault 0) and only its memory differs, the line is counted
+as `budget-memory`: the JIT of Agave 4.3.2 checks the units only at branches and calls, that of 4.5.1
+before each load and store too. Prints one summary line and the first differences.
 """
 import sys
 

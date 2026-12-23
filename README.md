@@ -55,33 +55,48 @@ verifier in the same way.
 - Eleven syscalls, with Agave's costs and checks: `abort`, `sol_panic_`, `sol_log_`,
   `sol_log_64_`, `sol_log_compute_units_`, `sol_log_pubkey`, `sol_memcpy_`, `sol_memmove_`,
   `sol_memset_`, `sol_memcmp_` and `sol_sha256`. A run that reaches any other syscall stops with
-  `NotModeled`, and the tests count those runs apart instead of comparing them.
+  `NotModeled`, and the tests compare it only up to this call.
 
 ## Tested against Agave
 
 A proof shows that the code matches the specification. It cannot show that the specification
-matches Solana. So every case runs on Agave 4.3.2's interpreter, on Agave's JIT (which validators
-run) and on rattlesnake, and the answers are compared in full: result, compute units, call depth,
-a hash of all memory, and every log line.
+matches Solana. So the bug hunt runs every case on Agave 4.5.1's interpreter, on Agave's JIT (which
+validators run) and on rattlesnake. It compares the result or the kind of error, the compute units,
+the call depth, a hash of all memory and every log line. Agave has the features that were active on
+mainnet on 21 December 2026, the day of the blocks in the [race](research/block-race).
 
 The latest full check, with fresh seeds:
 
-| Check | Runs | Differences |
+| Check | Cases | Differences |
 |---|---:|---:|
-| Bug hunt, generated programs and real programs, sBPF v0 | 8,500,000 | 0 |
+| Bug hunt, generated programs, sBPF v0 | 8,000,000 | 0 |
 | Bug hunt, generated programs, sBPF v3 | 8,000,000 | 0 |
-| Generated cases with and without syscalls, v0 and v3 | 16,000 | 0 |
-| SPL Memo, p-token, Token-2022 and Stake on generated instructions | 1,553 | 0 |
-| ELF loader on damaged copies of real programs and test ELFs | 40,730 | 0 |
+| Bug hunt, ten real programs on generated instructions | 1,000,000 | 0 |
+| Whole generated programs with loops, deep calls and long copies, sBPF v0 and v3 | 1,080,000 | 0 |
+| Every kind of access at the ends of every memory region, sBPF v0 and v3 | 361,664 | 0 |
+| Smaller scripts, generated programs, without the JIT | 179,072 | 0 |
+| ELF loader on damaged copies of real programs and test ELFs | 114,522 | 0 |
 | lean-svm's nine example programs, compiled from Lean 4 to sBPF v3 | 18,000 | 0 |
 
-The plain generated v0 cases are also checked against the answers of `solana-sbpf`'s own
-interpreter. [`difftest/`](difftest) has every script.
+In about 45 % of the generated cases of the bug hunt the verifier refuses the program, and the
+comparison ends there. In 210,983 cases of the hunt the program calls a syscall that the
+specification does not have. They are compared up to this call. In 44,104 cases Agave's JIT panics,
+because the generated table of functions names a place behind the end of the program. No loader makes
+such a table. There only the two interpreters are compared. The smaller scripts check 60,000 of their
+cases against `solana-sbpf` 0.32's interpreter, and all others against Agave 4.5.1. Not in the table
+are 51 damaged ELF files that have become sBPF version 1 or 2: Agave loads them, and our loader
+refuses them. [`difftest/`](difftest) has every script.
+
+**One rule of mainnet is missing in the specification.** When a program stores right behind the end
+of an account's data, Agave can make the account longer. The specification stops there with an
+error. These tests do not show it, because the accounts of their cases cannot grow. Fang's theorem
+allows both, the error and the longer account ([more](fang/README.md#what-the-proof-rests-on)).
 
 ## Speed
 
 Millions of compute units per second, best of 7, on an AMD Ryzen 9 7950X3D under WSL2. "vs
-interpreter" is rattlesnake's time over Agave's interpreter's, so below 1 is faster.
+interpreter" is rattlesnake's time over Agave's interpreter's, so below 1 is faster. Agave is
+version 4.3.2 in this table.
 
 | Program | rattlesnake | Agave interpreter | Agave JIT | vs interpreter |
 |---|---:|---:|---:|---:|
@@ -180,7 +195,7 @@ race does not show, and the steps to repeat it.
 |---|---|
 | [`vm/`](vm) | The interpreter (`src/lib.rt`), the specification (`specs/`) and the proofs (`proofs/`) |
 | [`runner/`](runner) | The command-line runner: ELF loader, test-case reader, timing |
-| [`agave/`](agave) | `agave-run`, a harness that runs the same cases on Agave 4.3.2's interpreter and JIT |
+| [`agave/`](agave) | `agave-run`, a harness that runs the same cases on Agave 4.5.1's interpreter and JIT |
 | [`difftest/`](difftest) | The case generators, the differential tests and the bug hunt |
 | [`bench/`](bench) | The benchmarks |
 | [`fang/`](fang) | The proof of Fang's machine code: the checker, a smaller theorem about the memory check, and the engine with the checker in front |
@@ -189,7 +204,7 @@ race does not show, and the steps to repeat it.
 ## Building
 
 You need x86-64 Linux with AVX2, [Bazelisk](https://bazel.build/install/bazelisk) installed as
-`bazel`, Rust 1.97 or later, and Python 3.
+`bazel`, Rust 1.99.1 or later, and Python 3.
 
 1. Clone Rattle next to this repository, check out the commit we build with, and build its
    compiler as [its README](https://github.com/anthropics/rattle/blob/main/rattle/README.md)
@@ -215,6 +230,7 @@ You need x86-64 Linux with AVX2, [Bazelisk](https://bazel.build/install/bazelisk
    ```sh
    (cd agave && cargo fetch && cargo build --release)
    (cd difftest && cargo fetch && cargo build --release)
+   (cd agave/4.3 && cargo fetch && cargo build --release)    # Agave 4.3.2, only for bench/
    ```
 
 4. Compare with Agave, and time it:

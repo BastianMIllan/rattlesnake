@@ -114,8 +114,8 @@ The proof says what happens if these hold. They are tested or trusted, not prove
   afterwards. The layout of what is handed over is written down twice, in Rust and in Rattle.
 - **The way from the checker's source to its machine code:** Rattle's compiler, the linker, and the
   calling convention between Rust and Rattle.
-- **The specification.** It is [tested against Agave](../README.md#tested-against-agave) 4.3.2 on
-  millions of runs. Fang is made from Agave 4.5.1.
+- **The specification.** It is [tested against Agave](../README.md#tested-against-agave) 4.5.1, the
+  version that Fang is made from, on millions of runs.
 - **Rattle:** its front end, its proof checker, and its model of the processor. See
   [What is trusted](../README.md#what-is-trusted).
 

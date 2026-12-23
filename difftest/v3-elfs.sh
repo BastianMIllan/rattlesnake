@@ -2,7 +2,7 @@
 # Copyright 2026 The rattlesnake Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# sBPF version 3 ELFs against Agave 4.3.2: every version 3 test program of solana-sbpf 0.21.1,
+# sBPF version 3 ELFs against Agave 4.5.1: every version 3 test program of solana-sbpf 0.21.1,
 # 0.23.0, 0.26.0 and 0.32.0, (1) loaded as is, (2) run on random inputs by Agave's interpreter,
 # Agave's JIT and the proved VM, and (3) damaged copies of each, loaded by both loaders.
 # Usage: ./v3-elfs.sh [inputs per program] [damaged copies per program] [seed]

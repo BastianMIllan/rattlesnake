@@ -2,12 +2,12 @@
 # Copyright 2026 The rattlesnake Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Each micro-benchmark loop on the proved VM, Agave's interpreter and Agave's JIT: millions of
+# Each micro-benchmark loop on the proved VM, Agave 4.3.2's interpreter and its JIT: millions of
 # instructions a second, best of 3 whole-process runs (each loop runs about 12M instructions).
 cd "$(dirname "$0")"
 python3 micro.py micro > /dev/null
 R=${RUNNER:-../bazel-bin/runner/runner}
-A=../agave/target/release/agave-run
+A=../agave/4.3/target/release/agave-run
 ms() { # command... -> best wall time in ms
   local b=999999
   for _ in 1 2 3; do

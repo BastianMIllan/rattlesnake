@@ -16,7 +16,7 @@ import hashlib
 import struct
 import sys
 
-from inputs import IDS, SYSTEM, Account, b58, mint_data, serialize, token_data
+from inputs import IDS, SYSTEM, Account, b58, case, mint_data, serialize, token_data
 
 DECIMALS = 6
 UNIT = 10 ** DECIMALS
@@ -85,8 +85,7 @@ def scenarios(program):
 def make(program, path):
     out = bytearray()
     for _, accounts, data, _ in scenarios(program):
-        inp = serialize(accounts, data, b58(IDS[program]))
-        out += struct.pack("<QQQ", 200_000, 32 * 1024, len(inp)) + inp
+        out += case(200_000, 32 * 1024, *serialize(accounts, data, b58(IDS[program])))
     open(path, "wb").write(out)
 
 

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """replay.py WINDOW [NAME=VALUE ..] : replays real blocks with bin/fang-checked, and says what the checker did
 
-  fang/engine/replay.py research/block-race/blocks/SLOT                       the machine code of every program is checked
+  fang/engine/replay.py research/block-race/blocks/SLOT                       the machine code that Fang writes for every program is checked
   fang/engine/replay.py research/block-race/blocks/SLOT RS_MISTAKE=byte:1     one wrong byte in the machine code of every program
   fang/engine/replay.py research/block-race/blocks/SLOT RS_CHECKED=0          nothing is checked: only for measurements
 

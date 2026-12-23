@@ -6,17 +6,20 @@
 
   hunt.py cases|cases3|exec LABEL CASES INTERP JIT OURS FINDS [PROGRAM.so]
 
-INTERP and JIT are Agave 4.3.2's answers with its interpreter and with its JIT, which is how
+INTERP and JIT are Agave 4.5.1's answers with its interpreter and with its JIT, which is how
 validators run programs; OURS is the proved VM's. `cases` files hold one generated program
 per case (`agave-run CASES`, `runner CASES`), `cases3` the same for sBPF version 3 (`agave-run
 v3 CASES`, `runner v3 CASES`); `exec` files hold inputs for one real program
 (`agave-run exec PROGRAM.so CASES`), whose answers start with the loader's line.
 
-The JIT has to give the interpreter's answer, field for field, with one exception that is by
-design: when the compute budget runs out, the JIT notices it only at the next branch or call, so
-stores between the two may differ. Agave throws away a failed instruction's writes, so for that
-fault (code 0) the memory hash is left out. Ours must give the interpreter's answer exactly,
-except for runs that reach a syscall the spec doesn't model yet (` nm:`), which are counted apart.
+The JIT has to give the interpreter's answer, field for field. Where only the memory differs, after
+the compute budget ran out (code 0), the run is counted as `jit-budget-memory`. Agave 4.5.1's JIT
+looks at the budget before each load and store, so there this count has to be 0. That of Agave
+4.3.2 looks only at branches and calls, and stores before that may differ. Agave throws away what a
+failed instruction wrote.
+
+Ours must give the interpreter's answer exactly, except for runs that reach a syscall the spec
+doesn't model yet (` nm:`). They are counted apart, and `unmodeled.py` compares them up to there.
 
 Each disagreement goes to FINDS as LABEL-caseN.bin, a file with that one case, which the same
 commands run on their own, and LABEL-caseN.txt, with the three answers and those commands.
@@ -44,9 +47,11 @@ def spans(mode, data):
     while at < len(data):
         start, outside = at, False
         if mode == "exec":
-            u64(), u64()
-            n = u64()
-            at += n
+            u64(), u64(), u64()  # budget, heap and the address of the instruction's data
+            for _ in range(u64()):
+                u64(), u64()
+                n = u64()
+                at += n
         else:
             n = u64()
             slots = n // 8
@@ -86,7 +91,8 @@ def main():
     n = jit_same = jit_budget = jit_diff = jit_outside = ours_same = ours_nm = ours_diff = saved = 0
     for i, (x, y, z) in enumerate(zip(a, j, o)):
         jit_bad = x != y and jit_view(x) != jit_view(y)
-        if jit_bad and i >= head and case_spans[i - head][2]:
+        if jit_bad and i >= head and case_spans[i - head][2] and y.startswith("1 PANIC "):
+            # Where the JIT does give an answer for such a table, it has to be the right one.
             jit_bad = False
             jit_outside += 1
         elif x != y and not jit_bad:
@@ -95,15 +101,15 @@ def main():
             jit_same += 1
         else:
             jit_diff += 1
-        if " nm:" in z:
-            ours_nm += 1
-            ours_bad = False
-        elif i >= head and x[:1] == "0":
+        if i >= head and x[:1] == "0":
             # The verifier refused the program, so Agave never runs it; the runner runs it anyway
             # for its own tests. Only the verdict is compared, as `difftest cmp` does.
             ours_bad = z[:1] != "0"
             ours_same += not ours_bad
             ours_diff += ours_bad
+        elif " nm:" in z:
+            ours_nm += 1
+            ours_bad = False
         else:
             ours_bad = x != z
             ours_same += not ours_bad

@@ -10,7 +10,7 @@ cd "$(dirname "$0")"
 BUDGET=${1:-40000000}
 SEED=${2:-1}
 . ./crates.sh
-P=$(crate_dir solana-program-binaries-4.3.2)/src/programs || exit 1
+P=$(crate_dir solana-program-binaries-4.5.1)/src/programs || exit 1
 S=$(crate_dir solana-sbpf-0.32.0)/tests/elfs || exit 1
 AGAVE=../agave/target/release/agave-run
 RUNNER=../bazel-bin/runner/runner

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright 2026 The rattlesnake Authors
 # SPDX-License-Identifier: Apache-2.0
-# build.sh : makes research/block-race/bin/fang-checked, the replay program of the race with an engine that runs only checked machine code
+# build.sh : makes research/block-race/bin/fang-checked, the replay program of the race with an engine that runs Fang's machine code only if the checker has accepted it
 #
 #   WORK=DIR   sources and compiler output, 1.1 GB (default research/block-race/work-checked)      BIN=DIR  where the program goes (default research/block-race/bin)
 #   JOBS=N, OFFLINE=1   as in research/block-race/setup.sh, which does most of the work here      BAZEL=PROGRAM  default bazel
