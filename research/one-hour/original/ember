@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+# Copyright 2026 The rattlesnake Authors
+# SPDX-License-Identifier: Apache-2.0
+"""ember WINDOW --files=DIR [--judge-cpus=LIST] [--hour] [--OPTION=VALUE ...] : Emberdancer as a contestant beside `replay-hour`. The runner starts it with the
+same words, sees its clock through the same gate (RS_GATE) and finds the same answer: RESULT with numbers, and RIGHT only if every bank hash and every receipt
+is that of the chain. The options are those of run.sh. Its comparison with the receipts has no processors of its own: --judge-cpus changes nothing.
+EMBER=FOLDER, set in arms/ember.switches, has run.sh, test_replay_multitile, libleansvm_jit.so and SHA256SUMS, whose own sum is EMBER_SUMS; EMBER_PACKS=FOLDER
+has for every window a folder of the same name, written by convert.py. EMBER_LOGS=FOLDER keeps what the test itself has printed."""
+import hashlib, json, os, re, shutil, subprocess, sys, time
+from pathlib import Path
+
+window, *options = sys.argv[1:]
+window, home = Path(window).resolve(), Path(os.environ['EMBER']).resolve()
+pack = Path(os.environ['EMBER_PACKS']).resolve() / window.name
+files, words = None, []
+for o in options:
+    name, _, value = o.partition('=')
+    if name == '--files':
+        files = Path(value)
+    elif name == '--hour':
+        words.insert(0, 'hour')
+    elif name != '--judge-cpus':
+        words += [name, value]
+
+
+def same(path, want):
+    with open(path, 'rb') as f:
+        if hashlib.file_digest(f, 'sha256').hexdigest() != want:
+            sys.exit('WRONG %s is not the frozen one' % path)
+
+
+same(home / 'SHA256SUMS', os.environ['EMBER_SUMS'])
+for l in (home / 'SHA256SUMS').read_text().splitlines():
+    same(home / l.split()[1], l.split()[0])
+if not (pack / 'index.bin').exists():
+    sys.exit('WRONG %s is missing: python3 %s/convert.py %s %s %s' % (pack, home, window, home, pack))
+
+log = files / 'ember.log'
+with open(log, 'w') as out:
+    argv = [home / 'run.sh', home / 'test_replay_multitile', pack, window, home / 'libleansvm_jit.so', *words]
+    code = subprocess.run(argv, env=dict(os.environ, TMPDIR=str(files)), stdout=out, stderr=subprocess.STDOUT, close_fds=False).returncode  # the gate stays open
+text = log.read_text(errors='replace')
+if os.environ.get('EMBER_LOGS'):
+    os.makedirs(os.environ['EMBER_LOGS'], exist_ok=True)
+    shutil.copy(log, Path(os.environ['EMBER_LOGS']) / time.strftime('%d-%H%M%S.log'))
+
+
+def number(pattern, kind=float):
+    m = re.search(pattern, text)
+    return kind(m[1]) if m else None
+
+
+result = dict(ms=number(r'clock: raw_ms ([0-9.]+)'), blocks=number(r' slots (\d+) txns', int), transactions=number(r' txns (\d+) ', int),
+              receipts=number(r'receipts: (\d+) of', int), different=number(r'compared, (\d+) different', int), missed=number(r'different, (\d+) messages missed', int),
+              p50_ms=number(r'slot_ms_p50 ([0-9.]+)'), p99_ms=number(r'slot_ms_p99 ([0-9.]+)'), reading_ms=number(r'reading_ms ([0-9.]+)'),
+              programs=number(r'native code: (\d+) programs', int), interpreted_only=number(r'compiler; (\d+) without', int), compiled=number(r'jit: (\d+) compiles', int),
+              from_the_store=number(r'compiles, (\d+) from the store', int), code_evicted=number(r'rejected, (\d+) evicted', int),
+              most_memory_mb=number(r'memory: (\d+) MiB', int), hash_of_bank_hashes=number(r' hashes (\w+)', str))
+print('RESULT ' + json.dumps(result))
+if code == 0 and '): pass' in text and result['receipts'] == result['transactions'] and result['different'] == result['missed'] == 0:
+    print('RIGHT %d blocks, %d receipts' % (result['blocks'], result['receipts']))
+else:
+    lines = [l for l in text.splitlines() if re.search(r'^(ERR|CRIT)|FAIL|mismatch|differs', l)]
+    print('\n'.join(lines[:8] or text.splitlines()[-8:]))
+    print('WRONG ' + (lines[0][:300] if lines else 'exit code %d' % code))
+    sys.exit(1)

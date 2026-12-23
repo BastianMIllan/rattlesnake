@@ -1,0 +1,84 @@
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -851,7 +851,7 @@
+         self.delete_range_cf_opt(cf, from, to, &WriteOptions::default())
+     }
+ 
+-    pub fn write_opt(&self, batch: WriteBatch, writeopts: &WriteOptions) -> Result<(), Error> {
++    pub fn write_opt(&self, batch: &mut WriteBatch, writeopts: &WriteOptions) -> Result<(), Error> {
+         unsafe {
+             ffi_try!(ffi::rocksdb_write(
+                 self.inner.inner(),
+@@ -862,11 +862,11 @@
+         Ok(())
+     }
+ 
+-    pub fn write(&self, batch: WriteBatch) -> Result<(), Error> {
++    pub fn write(&self, batch: &mut WriteBatch) -> Result<(), Error> {
+         self.write_opt(batch, &WriteOptions::default())
+     }
+ 
+-    pub fn write_without_wal(&self, batch: WriteBatch) -> Result<(), Error> {
++    pub fn write_without_wal(&self, batch: &mut WriteBatch) -> Result<(), Error> {
+         let mut wo = WriteOptions::new();
+         wo.disable_wal(true);
+         self.write_opt(batch, &wo)
+@@ -1119,6 +1119,26 @@
+         self.get_pinned_cf_opt(cf, key, &ReadOptions::default())
+     }
+ 
++    /// An empty value for `get_pinned_cf_into`.
++    pub fn new_pinnable_slice(&self) -> DBPinnableSlice<'_> {
++        DBPinnableSlice::empty()
++    }
++
++    /// Like `get_pinned_cf`, but puts the value into `value`. Returns whether the key exists.
++    pub fn get_pinned_cf_into<'db, K: AsRef<[u8]>>(
++        &'db self,
++        cf: &impl AsColumnFamilyRef,
++        key: K,
++        value: &mut DBPinnableSlice<'db>,
++    ) -> Result<bool, Error> {
++        value.reset();
++        if let Some(found) = self.get_pinned_cf(cf, key)? {
++            *value = found;
++            return Ok(true);
++        }
++        Ok(false)
++    }
++
+     /// Return the values associated with the given keys.
+     pub fn multi_get<K, I>(&self, keys: I) -> Vec<Result<Option<Vec<u8>>, Error>>
+     where
+--- a/src/db_pinnable_slice.rs
++++ b/src/db_pinnable_slice.rs
+@@ -43,6 +43,9 @@
+ 
+     fn deref(&self) -> &[u8] {
+         unsafe {
++            if self.ptr.is_null() {
++                return &[];
++            }
+             let mut val_len: size_t = 0;
+             let val = ffi::rocksdb_pinnableslice_value(self.ptr, &mut val_len) as *mut u8;
+             slice::from_raw_parts(val, val_len)
+@@ -59,6 +62,19 @@
+ }
+ 
+ impl DBPinnableSlice<'_> {
++    /// Holds nothing; a later read can put its value here.
++    pub(crate) fn empty() -> Self {
++        Self {
++            ptr: std::ptr::null_mut(),
++            db: PhantomData,
++        }
++    }
++
++    /// Lets go of the value.
++    pub fn reset(&mut self) {
++        *self = Self::empty();
++    }
++
+     /// Used to wrap a PinnableSlice from rocksdb to avoid unnecessary memcpy
+     ///
+     /// # Unsafe

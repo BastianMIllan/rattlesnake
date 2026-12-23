@@ -13,7 +13,8 @@
 [Fang](../README.md#fang) is an experimental engine for Solana programs: a compiler from sBPF to x86-64
 machine code, and new code for the work around the programs.
 [`research/block-race`](../research/block-race) has the version that raced against Agave on 128 mainnet
-blocks. The version that calls the checker is newer. It is in [`engine/`](engine).
+blocks. The version that calls the checker is newer. It is in [`engine/`](engine). A third one, for
+several cores, calls it, too, and raced over an hour: [`research/one-hour`](../research/one-hour).
 
 ## What the proof says
 
@@ -136,8 +137,10 @@ The proof says what happens if these hold. They are tested or trusted, not prove
 - That the checker always gives an answer. If the system refuses it memory, the process can end.
 - That the checker accepts every right code. It accepts what this compiler writes today. If it refuses
   something, Agave's own compiler runs the program. That is slower, and this proof does not speak of it.
-- The engine of the [race](../research/block-race). It ran before the checker was finished, and its
-  compiler has been changed since then. The theorem says nothing about its runs.
+- The engine of the [first race](../research/block-race), on one core. It ran before the checker was
+  finished, and its compiler has been changed since then. The theorem says nothing about its runs. In
+  the race over an [hour](../research/one-hour) the checker was on: in the runs that
+  count it was asked 884 to 887 times about the code of a program, and it accepted all of it.
 
 ## The parts
 

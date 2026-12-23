@@ -17,9 +17,10 @@ also faster than Agave's own interpreter.
 In a replay of 128 mainnet blocks on one core, with all programs compiled before the clock and the
 same small memory allocator for both, it was 4.4 times as fast as Agave, its compiler alone 1.7
 times. With Agave's own allocator and signature checks in both, and without our account table, it
-was 2.2 times. Its machine code has a [proof](fang): a checker, itself proved, reads the code of
-every program before it runs. The rest of Fang is tested, not proved. The engine of the race ran
-without the checker. The newer one that uses it is in [`fang/engine`](fang/engine).
+was 2.2 times. Its machine code has a [proof](fang): a checker, itself proved, reads the code that
+Fang's compiler makes for a program before it runs. The rest of Fang is tested, not proved. The
+engine of that race ran without the checker. The one of the [hour](#one-hour-on-several-cores), on
+several cores, ran with it, and so does the one in [`fang/engine`](fang/engine).
 [The results page](https://rattlesnake.codes/race).
 
 ## The theorem
@@ -122,8 +123,9 @@ The JIT compiles programs to native code, which no interpreter is meant to match
 Fang is a separate engine and the next step of this project: a compiler from sBPF to x86-64 machine
 code, and new code for the work around the programs, which is calls between them, loading accounts,
 system calls and signature checks. It is written in Rust, as changes to Agave 4.5.1 and solana-sbpf
-0.27.0, and uses no code of the proved interpreter. **Fang is a prototype. Its machine code has a
-proof of its own. The code around it is tested, not proved.**
+0.27.0. It runs without the proved interpreter; only its checker, which is written in Rattle, shares
+some functions with that interpreter, for example the one that decodes an instruction. **Fang is a
+prototype. Its machine code has a proof of its own. The code around it is tested, not proved.**
 
 The proof is in [`fang/`](fang). We did not prove the compiler. Instead, a checker reads the machine
 code of a program next to the program, before the code is used, and accepts it or refuses it. The
@@ -169,10 +171,44 @@ logs, balances and the bank hash of every block. What the numbers mean:
 - [Emberdancer](https://github.com/emberian/emberdancer), a replay engine in C built on Firedancer,
   replayed the same blocks in its own harness, in a separate series. It was 3.2 times as fast as
   Agave, and Fang was 1.3 times as fast as Emberdancer. Its fastest mode needs functions that the
-  trjitt version in this race did not have, so it is not measured here.
+  trjitt version in this race did not have, so it is not measured here. On 23 December Emberdancer's
+  author repeated this race on another PC, with a newer Emberdancer and the Fang that had raced:
+  Fang was first there, too, 1.10 times as fast as Emberdancer (1.10 to 1.14) and 4.6 times as fast
+  as Agave ([their page](https://github.com/emberian/trjitt/blob/main/docs/running-block-race.md)).
 
 [`research/block-race`](research/block-race) has the rules, the code, every raw result, what the
 race does not show, and the steps to repeat it.
+
+### One hour on several cores
+
+We also replayed 16,384 consecutive slots, 59 minutes and 15 seconds of mainnet with 7,770,941
+transactions, with Agave 4.5.1, Fang and Emberdancer, on 16 of the PC's 32 hardware threads. This is
+a newer Fang, for several cores. This time nothing was compiled before the clock, and the whole way
+of a block was on it: reading it from the disk, checking, running, hashing, making it final.
+
+**In three rounds by day, with the best setting for Agave that we have found, Fang needed 88.2
+seconds for the whole hour and Agave 4.5.1 needed 609.7.** So Fang was 6.93 times as fast as Agave:
+the median of 3 rounds, the smallest 6.74, the largest 6.95. **In the race, with the rules and
+settings that were frozen before anybody replayed this hour, Fang needed 84.8 seconds for the same
+hour, Emberdancer needed 188.2 and Agave 4.5.1 needed 697.6.** So Fang was 8.23 times as fast as
+Agave as we had set it then: the median of 3 rounds, the smallest 8.20, the largest 8.24. In a
+second hour, with lighter blocks, which was opened after the race, Fang was 5.19 times as fast as
+Agave with the best setting, and 5.71 times as fast as Agave as we had set it before the race, one
+run each. Every run over the raced hour was right: 16,367 bank hashes and 7,770,941 receipts in
+each. For Emberdancer a receipt means error, fee and units.
+
+The machine code that Fang's compiler made was read by the proved checker before it ran. In the
+raced hour 832 of 1,537 programs got it, and it ran 98.8 % of all instructions that on-chain
+programs executed; the code of Agave's compiler ran 0.9 %, the interpreter 0.3 %. The rest of Fang,
+also what spreads the transactions over the cores, is tested, not proved.
+
+This is the replay of recorded blocks, not a validator. They lay ready on the disk, and Fang starts
+on the next blocks before their turn; the others only take them apart. In a control over this hour
+every block was read only when the previous one was finished: there Fang was 5.57 times as fast as
+Agave with the best setting that we have found. Not in it: network, shreds, votes, snapshots, RPC,
+the accounts that the hour does not touch, the end of an epoch.
+[`research/one-hour`](research/one-hour) has the rules, the code, the tools that build the hour from
+public archives, and every run of the race.
 
 ## What is trusted
 
@@ -199,7 +235,8 @@ race does not show, and the steps to repeat it.
 | [`difftest/`](difftest) | The case generators, the differential tests and the bug hunt |
 | [`bench/`](bench) | The benchmarks |
 | [`fang/`](fang) | The proof of Fang's machine code: the checker, a smaller theorem about the memory check, and the engine with the checker in front |
-| [`research/block-race/`](research/block-race) | Fang, the experimental engine, as it raced on real blocks, without the checker |
+| [`research/block-race/`](research/block-race) | Fang, the experimental engine, as it raced on 128 blocks on one core, without the checker |
+| [`research/one-hour/`](research/one-hour) | One hour of mainnet (59 minutes and 15 seconds), replayed with Agave 4.5.1, Fang and Emberdancer on several cores: the tools for the data, the replay program, the patch of the engine, every run of the race |
 
 ## Building
 
@@ -239,7 +276,7 @@ You need x86-64 Linux with AVX2, [Bazelisk](https://bazel.build/install/bazelisk
    difftest/run-v3.sh 3000 1        # 3,000 generated sBPF v3 programs
    difftest/hunt.sh 1 10000 8       # a short bug hunt on 8 cores
    difftest/demo.sh                 # token transfers on all three VMs, side by side
-   bench/bench.sh                   # the speed table above
+   bench/bench.sh 3000 7            # the speed table above
    ```
 
 ## Status

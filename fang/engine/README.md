@@ -2,7 +2,9 @@
 
 > **Experimental.** This folder puts the proved [checker](../checker) into a running engine. The engine
 > replays recorded blocks. It is not a validator. It is also not the engine of the
-> [race](../../research/block-race): that one is an older version, and it ran without the checker.
+> [first race](../../research/block-race), on one core: that one is an older version, and it ran
+> without the checker. The engine of the race over an [hour](../../research/one-hour), on several
+> cores, is made from the one in this folder and ran with the checker.
 
 The engine is a patch on published code. `build.sh` takes the crates of Agave 4.5.1 and solana-sbpf
 0.27.0, puts the patches of the race and then [`engine.patch`](engine.patch) on them, and links the

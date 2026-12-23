@@ -1,0 +1,152 @@
+--- a/patch/sbpf/src/jit.rs
++++ b/patch/sbpf/src/jit.rs
+@@ -69,8 +69,7 @@
+                 Ok(p) => std::sync::Arc::new(JitProgram {
+                     inner: crate::program::JitProgramInner::Trjitt(p),
+                 }),
+-                Err(crate::error::EbpfError::JitNotCompiled)
+-                    if !crate::trjitt_jit::semantics_mode_by_env() =>
++                Err(_) if !crate::trjitt_jit::semantics_mode_by_env() =>
+                 {
+                     crate::trjitt_jit::record_stock_jit_fallback();
+                     let jit = JitCompiler::<C>::new(self)?;
+--- a/patch/sbpf/src/program.rs
++++ b/patch/sbpf/src/program.rs
+@@ -504,6 +504,7 @@
+ impl<C: ContextObject> BuiltinProgram<C> {
+     /// Constructs a loader built-in program
+     pub fn new_loader(config: Config) -> Self {
++        crate::trjitt_jit::ready();
+         Self {
+             config: Some(Box::new(config)),
+             sparse_registry: FunctionRegistry::default(),
+--- a/patch/sbpf/src/trjitt_jit.rs
++++ b/patch/sbpf/src/trjitt_jit.rs
+@@ -1383,7 +1383,8 @@
+         return false;
+     }
+     let config = executable.get_config();
+-    ef <= 3
++    !host_abi_by_env()
++        && ef <= 3
+         && !(ef < 3 && config.optimize_rodata)
+         && config.max_call_depth == 64
+         && config.stack_frame_size == 4096
+@@ -1392,6 +1393,103 @@
+         && loaded.free_elf.is_some()
+ }
+ 
++/// `TRJITT_ABI`: `elf` (default, the library's own loader where it can take the program) or `host` (the text that Agave has loaded)
++fn host_abi_by_env() -> bool {
++    static HOST: OnceLock<bool> = OnceLock::new();
++    *HOST.get_or_init(|| match std::env::var("TRJITT_ABI").as_deref() {
++        Err(_) | Ok("elf") => false,
++        Ok("host") => true,
++        Ok(x) => panic!("TRJITT_ABI={}: elf or host", x),
++    })
++}
++
++/// Loads the library and starts its runtime and its threads when the first environment for programs is made, that is when a validator starts, and
++/// not at its first program. The program compiled for this is long enough (2,048 instructions) that the workers are needed.
++pub(crate) fn ready() {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        if !selected_by_env() || semantics_mode_by_env() {
++            if reporting() {
++                unsafe { libc::atexit(report) };
++            }
++            return;
++        }
++        let start = || {
++            let Ok(lib) = lib() else {
++                panic!("trjitt's library cannot be used: {:?}", trjitt_runtime_status());
++            };
++            let flags = TrjittCompileMode::from_env().expect("TRJITT_OPT_PRESET").host_flags();
++            let config = TrjittHostConfig {
++                text_vaddr: ebpf::MM_REGION_SIZE,
++                max_call_depth: 64,
++                stack_frame_size: 4096,
++                enable_stack_frame_gaps: 0,
++                flags,
++                reserved: 0,
++            };
++            let mut text = [0xb7u8, 0, 0, 0, 0, 0, 0, 0].repeat(2500);
++            text.extend([0x95, 0, 0, 0, 0, 0, 0, 0]);
++            let mut prog: *mut TrjittHostProgram = std::ptr::null_mut();
++            let none = std::ptr::null();
++            unsafe {
++                let status = (lib.compile_with_registries)(text.as_ptr(), text.len() as u64, 0, 0, &config, none, 0, none, 0, &mut prog);
++                assert!(status == 0 && !prog.is_null(), "trjitt does not compile a program of moves: {}", status);
++                (lib.free)(prog);
++            }
++        };
++        std::thread::Builder::new().stack_size(1 << 30).spawn(start).expect("start thread").join().expect("trjitt cannot start");
++        // what is registered last runs first
++        unsafe { on_exit(last, std::ptr::null_mut()) };
++    });
++}
++
++fn reporting() -> bool {
++    std::env::var("RIVAL_REPORT").as_deref() == Ok("1")
++}
++
++extern "C" {
++    fn on_exit(f: extern "C" fn(i32, *mut std::ffi::c_void), arg: *mut std::ffi::c_void) -> i32;
++}
++
++/// The process ends as soon as the replay is over, with the status it was given.
++/// No program runs any more then,
++/// and the kernel takes back everything by itself.
++extern "C" fn last(status: i32, _: *mut std::ffi::c_void) {
++    if reporting() {
++        report();
++    }
++    unsafe { libc::_exit(status) };
++}
++
++/// RIVAL_REPORT=1: whose code ran, when the process ends
++extern "C" fn report() {
++    let s = runtime_stats();
++    let mut t = TrjittTierStats::default();
++    if let Some(Ok(TrjittLib { tier_stats: Some(get), .. })) = LIB.get() {
++        unsafe { get(&mut t) };
++    }
++    println!(
++        "ROW {} {}: {} programs compiled, {} of them by Agave ({} refused), {:.1} ms in them (sum over the threads); compiled again behind the runs: \
++         {} quick, {} full, {} errors, {} times no room in the queue, {} still at work; {} runs in the interpreter; memory calls answered by the library in \
++         {} programs; {} programs there now with {:.1} MB of code",
++        s.backend,
++        std::env::var("TRJITT_OPT_PRESET").unwrap_or_default(),
++        s.trjitt_compiles + s.agave_compiles,
++        s.agave_compiles,
++        s.compile_errors,
++        s.total_compile_ns as f64 / 1e6,
++        t.bg_quick_completed,
++        t.bg_full_completed,
++        t.bg_compile_errors,
++        t.bg_queue_drops,
++        t.active_bg_jobs,
++        s.interp_fallbacks,
++        s.region_mem_programs,
++        s.active_handles,
++        s.active_code_bytes as f64 / 1e6
++    );
++}
++
+ impl TrjittJitProgram {
+     pub fn compile<C: ContextObject>(executable: &Executable<C>) -> Result<Self, EbpfError> {
+         let t0 = Instant::now();
+@@ -1497,8 +1595,11 @@
+         let entry_pc = executable.get_entrypoint_instruction_offset() as u64;
+         let host_cfg = TrjittHostConfig {
+             text_vaddr,
+-            max_call_depth: u32::try_from(config.max_call_depth)
+-                .map_err(|_| EbpfError::JitNotCompiled)?,
++            max_call_depth: match std::env::var("RIVAL_DEPTH") {
++                Ok(depth) => depth.parse().expect("RIVAL_DEPTH=NUMBER"),
++                Err(_) => u32::try_from(config.max_call_depth)
++                    .map_err(|_| EbpfError::JitNotCompiled)?,
++            },
+             stack_frame_size: u32::try_from(config.stack_frame_size)
+                 .map_err(|_| EbpfError::JitNotCompiled)?,
+             enable_stack_frame_gaps: 0,

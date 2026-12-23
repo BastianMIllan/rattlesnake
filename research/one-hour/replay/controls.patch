@@ -1,0 +1,155 @@
+# Copyright 2026 The rattlesnake Authors
+# SPDX-License-Identifier: Apache-2.0
+# Two switches for controls (replay/README.md, "Two controls"). They are not in the programs of the race.
+#   ONE_BY_ONE=1    a block is read only when the one in front of it is finished, so nobody can prepare anything of a later one
+#   STATE_CHECK=1   behind the clock: are the accounts in the store, all together, those that the last bank hash speaks of? STATE_CHECK=2 changes one bit before, to see that it is noticed
+# In research/one-hour: patch -p1 < replay/controls.patch     Out again: patch -R -p1 < replay/controls.patch
+--- a/replay/src/main.rs
++++ b/replay/src/main.rs
+@@ -226,6 +226,7 @@
+     let mut counts = Programs::default();
+     let mut per_block = Vec::with_capacity(blocks as usize);
+     let mut recorded_banks = vec![];
++    let hashed_before = start.hashed;
+     let mut parent = start.parent;
+     let schedule = options.has("record").then(|| {
+         let bank = &start.first;
+@@ -344,6 +345,10 @@
+         show.join().unwrap();
+     }
+ 
++    if let Ok(how) = std::env::var("STATE_CHECK") {
++        let text = state_check(&window, &hashed_before, &parent, how == "2");
++        println!("ROW state: {text}");
++    }
+     counts.add(&parent);
+     let report = engine.report();
+     #[cfg(feature = "fang")]
+@@ -410,6 +415,45 @@
+     exit(0);
+ }
+ 
++/// Is the state in the store the one that the last bank hash speaks of? The sum over all accounts of the chain must have changed since the parent by the
++/// accounts that lie in the store now, without those that were there at the start.
++fn state_check(window: &Window, before: &solana_accounts_db::accounts_hash::AccountsLtHash, last: &Bank, spoil: bool) -> String {
++    use solana_account::{Account, AccountSharedData, ReadableAccount, WritableAccount};
++    use solana_accounts_db::accounts_db::AccountsDb;
++    let mut sum = before.0.clone();
++    let (mut old, mut new, mut bytes, mut same) = (0u64, 0u64, 0u64, 0u64);
++    let mut start = std::collections::HashMap::new();
++    window.accounts(|a| {
++        let account = AccountSharedData::from(Account { lamports: a.lamports, data: a.data.to_vec(), owner: a.owner, executable: a.executable, rent_epoch: a.rent_epoch });
++        let hash = AccountsDb::lt_hash_account(&account, &a.address).0;
++        sum.mix_out(&hash);
++        start.insert(a.address, hash.checksum());
++        old += 1;
++    });
++    last.scan_all_accounts(|x| {
++        let Some((address, mut account, _)) = x else { return };
++        if account.lamports() == 0 {
++            return;
++        }
++        if spoil && new == 1_000 {
++            match account.data_as_mut_slice().last_mut() {
++                Some(byte) => *byte ^= 1,
++                None => account.set_lamports(account.lamports() ^ 1),
++            }
++        }
++        let hash = AccountsDb::lt_hash_account(&account, address).0;
++        same += u64::from(start.get(address) == Some(&hash.checksum()));
++        sum.mix_in(&hash);
++        new += 1;
++        bytes += account.data().len() as u64;
++    })
++    .expect("a scan of the last bank");
++    let want = solana_runtime::bank::bank_hash_details::SlotDetails::new_from_bank(last, true).expect("a frozen bank").bank_hash_components.unwrap().accounts_lt_hash_checksum;
++    let have = sum.checksum().to_string();
++    let verdict = if want == have { "RIGHT" } else { "WRONG" };
++    format!("{verdict}: {old} accounts at the start, {new} at the end ({same} of them as at the start) with {bytes} bytes; hash over all accounts by the store {have}, in the bank {want}")
++}
++
+ /// One block up to its last tick: every check that Agave makes on its parts, its transactions, its footer.
+ #[allow(clippy::too_many_arguments)]
+ fn replay(
+--- a/replay/src/reader.rs
++++ b/replay/src/reader.rs
+@@ -9,7 +9,7 @@
+         window::{Row, Window, forget},
+     },
+     bytes::Bytes,
+-    crossbeam_channel::{Receiver, bounded},
++    crossbeam_channel::{Receiver, Sender, bounded, unbounded},
+     solana_entry::{block_component::ParsedBlockComponent, entry::EntryView},
+     std::{any::Any, fs::File, os::unix::fs::FileExt, sync::Arc},
+ };
+@@ -33,6 +33,8 @@
+ 
+ pub struct Reader {
+     blocks: Receiver<Result<Block, String>>,
++    /// ONE_BY_ONE in the environment, for a control: a block is read only when the replay asks for it, so nobody can prepare anything of a later one
++    ask: Option<Sender<()>>,
+ }
+ 
+ impl Reader {
+@@ -43,6 +45,7 @@
+         forget(&path);
+         let file = File::open(&path).expect("blocks.bin");
+         let (send, blocks) = bounded(AHEAD);
++        let (ask, asked) = std::env::var_os("ONE_BY_ONE").map(|_| unbounded()).unzip();
+         std::thread::Builder::new()
+             .name("reader".into())
+             .spawn(move || {
+@@ -52,6 +55,10 @@
+                 #[cfg(feature = "refuse")]
+                 let rows: Vec<_> = window.blocks().collect();
+                 for row in window.blocks() {
++                    let asked: &Option<Receiver<()>> = &asked;
++                    if asked.as_ref().is_some_and(|asked| asked.recv().is_err()) {
++                        return;
++                    }
+                     #[cfg(feature = "refuse")]
+                     if let Some(refuse) = &refuse {
+                         let i = rows.iter().position(|r| r.slot == row.slot).unwrap();
+@@ -79,9 +86,12 @@
+                 }
+             })
+             .unwrap();
+-        Self { blocks }
++        Self { blocks, ask }
+     }
+     pub fn next(&self) -> Option<Result<Block, String>> {
++        if let Some(ask) = &self.ask {
++            let _ = ask.send(());
++        }
+         self.blocks.recv().ok()
+     }
+ }
+--- a/replay/src/start.rs
++++ b/replay/src/start.rs
+@@ -48,6 +48,8 @@
+     /// the first block, without transactions so far
+     pub first: Arc<Bank>,
+     pub forks: Arc<RwLock<BankForks>>,
++    /// hash over all accounts of the chain at the parent, from the snapshot (for the check of the store)
++    pub hashed: solana_accounts_db::accounts_hash::AccountsLtHash,
+ }
+ 
+ /// `files`: folder for the storage files of the accounts. `known`: programs that are loaded already. `look` sees every account of the start and may
+@@ -136,6 +138,8 @@
+     assert_eq!(parent.clock().slot, before.slot);
+     assert!(parent.is_frozen() && parent.get_nanosecond_clock().is_some());
+ 
++    let hashed = f.accounts_lt_hash.clone();
++
+     // the first block: its bank is the parent's, one block further
+     f.slot = row.slot;
+     f.parent_slot = before.slot;
+@@ -157,7 +161,7 @@
+     let forks = BankForks::new_rw_arc(bank);
+     let first = forks.read().unwrap().root_bank();
+     assert!(forks.read().unwrap().migration_status().is_full_alpenglow_epoch() && first.is_alpenglow());
+-    Start { parent: Arc::new(parent), first, forks }
++    Start { parent: Arc::new(parent), first, forks, hashed }
+ }
+ 
+ /// Stores the accounts as a final slot and writes them to a file.

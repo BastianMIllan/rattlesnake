@@ -1,0 +1,76 @@
+--- a/patch/program-runtime/src/vm.rs
++++ b/patch/program-runtime/src/vm.rs
+@@ -63,12 +63,17 @@
+         // SAFETY: invariants delegated to the caller.
+         configure_program_regions(invoke_context, program, stack, heap)?;
+     }
+-    Ok(EbpfVm::new(
++    // 10 units for every length below 2500, as the system calls charge with the prices of Agave: then programs may use the routines of the compiler
++    let cost = invoke_context.get_execution_cost();
++    let memlim = if cost.mem_op_base_cost == 10 && cost.cpi_bytes_per_unit == 250 { 2500 } else { 0 };
++    let mut vm = EbpfVm::new(
+         program.get_loader().clone(),
+         program.get_sbpf_version(),
+         invoke_context,
+         stack_size,
+-    ))
++    );
++    vm.memlim = memlim;
++    Ok(vm)
+ }
+ 
+ /// # Safety
+--- /dev/null
++++ b/patch/sbpf-ceil/src/begin.rs
+@@ -0,0 +1,31 @@
++// Copyright 2026 The rattlesnake Authors
++// SPDX-License-Identifier: Apache-2.0
++
++//! The start of the compiler and of its proved checker, if this crate is the only one that is replaced.
++use fang_link::{Answer, Checker, Program, Shared};
++
++// a library in Rattle; `rattle link` puts it into the finished program
++extern "C" {
++    fn check_shared(shared: &Shared, answer: &mut Answer) -> u32;
++    fn check_program(shared: &Shared, program: &Program, answer: &mut Answer) -> u32;
++}
++
++/// Before the first program is loaded.
++pub(crate) fn begin() {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        crate::jit::g2::checked::install(Checker { name: "Rattle", shared: check_shared, program: check_program });
++        crate::setup::init();
++        crate::prof::init();
++        if std::env::var("RIVAL_REPORT").as_deref() == Ok("1") {
++            unsafe { libc::atexit(report) };
++        }
++    });
++}
++
++/// RIVAL_REPORT=1: a line about compiling when the process ends
++extern "C" fn report() {
++    use std::sync::atomic::Ordering::Relaxed;
++    let n = |i: usize| crate::prof::CS[i].load(Relaxed);
++    println!("ROW Fang's compiler: {} programs compiled, {:.1} ms in them (sum of processor time); checker {}", n(4), n(5) as f64 / 1e6, crate::jit::g2::checked::report());
++}
+--- a/patch/sbpf-ceil/src/lib.rs
++++ b/patch/sbpf-ceil/src/lib.rs
+@@ -23,6 +23,7 @@
+ extern crate rand;
+ extern crate thiserror;
+ 
++mod begin;
+ pub mod prof;
+ pub mod step;
+ pub mod setup;
+--- a/patch/sbpf-ceil/src/program.rs
++++ b/patch/sbpf-ceil/src/program.rs
+@@ -522,6 +522,7 @@
+ impl<C: ContextObject> BuiltinProgram<C> {
+     /// Constructs a loader built-in program
+     pub fn new_loader(config: Config) -> Self {
++        crate::begin::begin();
+         Self {
+             config: Some(Box::new(config)),
+             sparse_registry: FunctionRegistry::default(),

@@ -1,0 +1,77 @@
+--- a/patch/program-runtime/src/lib.rs
++++ b/patch/program-runtime/src/lib.rs
+@@ -34,44 +34,9 @@
+     };
+ }
+ 
+-/// Measurement only: time spent in outermost `execute_program` calls (rdtsc), and the JIT switch.
+-pub mod vmclock {
+-    use std::{cell::Cell, sync::{LazyLock, atomic::{AtomicU64, Ordering::Relaxed}}};
+-    thread_local! { static DEPTH: Cell<u32> = const { Cell::new(0) }; }
+-    static CYCLES: AtomicU64 = AtomicU64::new(0);
+-    static RUNS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+-    static PARROT: LazyLock<bool> =
+-        LazyLock::new(|| std::env::var("NEXT_PARROT").is_ok_and(|v| v == "1"));
+-    static START: LazyLock<(std::time::Instant, u64)> =
+-        LazyLock::new(|| (std::time::Instant::now(), unsafe { std::arch::x86_64::_rdtsc() }));
+-    pub fn parrot() -> bool {
+-        *PARROT
+-    }
+-    pub fn init() {
+-        LazyLock::force(&START);
+-    }
+-    #[inline(always)]
+-    pub fn begin() -> u64 {
+-        let depth = DEPTH.get();
+-        DEPTH.set(depth.wrapping_add(1));
+-        RUNS[(depth > 0) as usize].fetch_add(1, Relaxed);
+-        if depth == 0 { unsafe { std::arch::x86_64::_rdtsc() } } else { 0 }
+-    }
+-    #[inline(always)]
+-    pub fn end(start: u64) {
+-        let depth = DEPTH.get().wrapping_sub(1);
+-        DEPTH.set(depth);
+-        if depth == 0 {
+-            CYCLES.fetch_add(unsafe { std::arch::x86_64::_rdtsc() }.wrapping_sub(start), Relaxed);
+-        }
+-    }
+-    pub fn finish() -> String {
+-        let hz = unsafe { std::arch::x86_64::_rdtsc() }.wrapping_sub(START.1) as f64
+-            / START.0.elapsed().as_secs_f64();
+-        format!(
+-            "{{\"parrot\":{},\"tsc_ghz\":{:.4},\"vm_ms\":{:.3},\"runs\":[{},{}]}}",
+-            parrot(), hz / 1e9, CYCLES.load(Relaxed) as f64 / hz * 1e3,
+-            RUNS[0].load(Relaxed), RUNS[1].load(Relaxed)
+-        )
+-    }
++/// solana-sbpf 0.32.0 has two compilers: `jit_compile` and, with NEXT_PARROT=1, `parrot_compile`.
++pub(crate) fn parrot() -> bool {
++    static PARROT: std::sync::LazyLock<bool> =
++        std::sync::LazyLock::new(|| std::env::var("NEXT_PARROT").is_ok_and(|v| v == "1"));
++    *PARROT
+ }
+--- a/patch/program-runtime/src/program_cache_entry.rs
++++ b/patch/program-runtime/src/program_cache_entry.rs
+@@ -222,8 +222,7 @@
+         #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
+         {
+             let jit_compile_time = solana_svm_measure::measure::Measure::start("jit_compile_time");
+-            // measurement switch, not part of the port: NEXT_PARROT=1 uses the parrot JIT
+-            if crate::vmclock::parrot() {
++            if crate::parrot() {
+                 executable.parrot_compile()?;
+             } else {
+                 executable.jit_compile()?;
+--- a/patch/program-runtime/src/vm.rs
++++ b/patch/program-runtime/src/vm.rs
+@@ -333,10 +333,8 @@
+ 
+         let mut call_frames =
+             MEMORY_POOL.with_borrow_mut(|memory_pool| memory_pool.get_call_frames());
+-        let vm_timer = crate::vmclock::begin();
+         let (compute_units_consumed, result) =
+             vm.execute_program(executable, &mut execution_mode, &mut call_frames);
+-        crate::vmclock::end(vm_timer);
+         let register_trace = std::mem::take(&mut vm.register_trace);
+         MEMORY_POOL.with_borrow_mut(|memory_pool| {
+             memory_pool.put_stack(stack);
