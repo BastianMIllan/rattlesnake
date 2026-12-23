@@ -64,6 +64,7 @@ difference ([table](../results/before-the-freeze/emberdancer-settings.txt), 3 ro
 - **Its fastest mode is missing.** Emberdancer can compile whole paths through a transaction ("kept paths"). That needs functions that trjitt `07b430f` does not contain. Its author measured
   1.30 times on one core with it, on other blocks. If that held here, the two would be about level.
 - **One core only.** Emberdancer can spread a block over several cores. We have not measured that for either of them.
+- **No GPU.** Emberdancer can hand signature checks, the hashing of accounts and more to a GPU (`EMBERDANCER_GPU`, off by default). We built and ran it without that.
 - Its harness is not its validator. For one core its author reports 48 µs per transaction for running the programs and their system calls. In our series Emberdancer needed about 42 µs for that (1,200 ms for
   28,868 transactions), on another machine and with other blocks.
 

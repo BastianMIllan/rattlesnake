@@ -46,6 +46,7 @@ Fang and Agave (5 rounds):
 
 Fang was 1.29 times as fast as Emberdancer [1.21, 1.42]. Emberdancer was faster than Fang's compiler alone. Its fastest mode is missing here, because it needs functions that are not in the public trjitt
 yet. [`emberdancer/`](emberdancer/README.md) has the test, the one change we made to its table of checked programs, and the limits.
+Everything here ran on one processor core and without a GPU. Emberdancer can hand signature checks and hashing to a GPU.
 
 **parrot** is the second compiler of Anza's solana-sbpf. It copies finished pieces of machine code and patches them. After the race we ran it from Anza's experimental branch
 [`parrot/perf`](https://github.com/anza-xyz/sbpf/tree/parrot/perf) (commit `927ed7e`), inside the same program and on the same 128 blocks. With parrot for every program and without random no-ops the branch was
