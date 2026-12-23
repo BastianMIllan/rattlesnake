@@ -2,8 +2,9 @@
 
 > **What is proved:** the machine code. Fang writes x86-64 machine code for a Solana program, and a
 > checker reads this code next to the program before it runs. The checker is proved: machine code that
-> it accepts does what the sBPF specification says, in every run. In 208 blocks of mainnet Fang writes
-> code for 622 programs, and the checker accepts the machine code of every one.
+> it accepts does what the sBPF specification says, in every run, as long as the Rust code around it
+> keeps its part. In 208 blocks of mainnet Fang writes code for 622 programs, and the checker accepts
+> the machine code of every one.
 >
 > **What is not proved:** the Rust code around the machine code, such as system calls, signature checks
 > and the loading of accounts. [What the proof rests on](#what-the-proof-rests-on) and
@@ -11,8 +12,8 @@
 
 [Fang](../README.md#fang) is an experimental engine for Solana programs: a compiler from sBPF to x86-64
 machine code, and new code for the work around the programs.
-[`research/block-race`](../research/block-race) has its code and its race against Agave on 128 mainnet
-blocks.
+[`research/block-race`](../research/block-race) has the version that raced against Agave on 128 mainnet
+blocks. The version that calls the checker is newer, and it is not in this repository yet.
 
 ## What the proof says
 
@@ -22,11 +23,13 @@ comes to an end, and its outcome is one that the sBPF specification has for this
 
 1. **Every instruction gives the right result.** When the program ends, its result and all its memory
    are those of the specification. The same holds in between, whenever the machine code hands over to
-   Rust, for example for a system call: registers, memory and call frames are the right ones.
-2. **No program can touch memory that it is not allowed to touch.** The machine code reads and writes
-   the memory regions of the program, and the tables and the stack that the engine gives it, and nothing
-   else. It writes to a region only if the program may write there. Fang's own routines for copying,
-   filling and comparing memory are part of this machine code, and of the proof.
+   Rust, for example for a system call: the registers that Rust reads, the memory and the call frames
+   are the right ones.
+2. **No load or store reaches memory that the program is not allowed to touch.** The machine code reads
+   and writes the memory regions of the program, and the tables and the stack that the engine gives it,
+   and nothing else. It writes to a region only if the program may write there. Fang's own routines for
+   copying, filling and comparing memory are part of this machine code, and of the proof. All other
+   system calls are Rust code and have no proof.
 3. **Compute units are counted correctly, and a program stops when they run out.** A program that ends
    has used exactly the units that the specification counts. A program that needs more than its budget
    fails, as in the specification.
@@ -45,11 +48,11 @@ of the [checker](checker) explains it.
 
 ## How it works
 
-We did not prove the compiler. It has about 3,400 lines of Rust, and it changes whenever somebody finds
-a way to make programs faster. Instead, the checker looks at what the compiler has written, for every
-program and before the code is used. Machine code that the checker refuses is never run; such a program
-runs on Agave's own compiler. So a mistake in Fang's compiler can cost speed, but it cannot lead to a
-wrong result.
+We did not prove the compiler. It has a few thousand lines of Rust, and it changes whenever somebody
+finds a way to make programs faster. Instead, the checker looks at what the compiler has written, for
+every program and before the code is used. Machine code that the checker refuses is never run; such a
+program runs on Agave's own compiler. So a mistake in what the compiler writes can cost speed, but it
+cannot lead to a wrong result, if [what the proof rests on](#what-the-proof-rests-on) holds.
 
 The checker goes through both codes side by side, block by block, with values instead of numbers. A
 value is an entry in a table, such as "value 5 plus value 7". When a piece of the program is done, both
@@ -58,12 +61,12 @@ for every instruction of the machine code against the model of the processor, an
 of the program against the specification.
 
 The checker is written in Rattle, like the interpreter, so its code carries the proofs. It has about
-5,100 lines of code, and its proofs have about 32,300. Every build checks them again.
+5,100 lines of code, and its proofs have about 32,300. The build checks all of them.
 
 [`example/`](example) is a small program that shows the checker at work: it gives it the machine code of
-three real programs, and you can change any byte of that code and ask again. Its answer has a proof of
-its own, so it is also what Rattle advises for the use of a proved library: a verified program around
-it.
+three real programs, and you can change any byte of that code and ask again. Its function `check` has a
+proof: if it says yes, the theorem holds for this machine code. This is what Rattle advises for the use
+of a proved library: a verified program around it.
 
 ## Real programs
 
@@ -78,17 +81,19 @@ it.
 These are all programs of the 16 blocks that Fang was tuned on, the 128 blocks of the race and the 64
 blocks before them. Fang writes code for versions 0 and 3 of sBPF. The other 8 programs are of version 2
 and run on Agave's compiler. The time is processor time on one core of an AMD Ryzen 9 7950X3D, for each
-program the median of four runs. A program is checked once, when it is compiled.
+program the median of four runs, with other work on the machine. A program is checked once, when it is
+compiled.
 
-On the 128 blocks of the race a newer version of the engine, with this checker in front, was 4.27 times
-as fast as Agave (95 % interval 4.11 to 4.45), and every result was that of the chain. With the checker
-turned off it was 4.25 times as fast (4.09 to 4.40): programs are compiled and checked before the clock
-starts ([5 rounds](../research/block-race/results/after-the-race/with-checker.txt)). This version of the
-engine is not in the repository yet.
+With this checker in front, a newer version of the engine was as fast on the 128 blocks of the race as
+without it: 4.27 times as fast as Agave with the checker (95 % interval 4.11 to 4.45), 4.25 times with
+the checker turned off (4.09 to 4.40). Programs are compiled and checked before the clock starts. This
+took 1.5 seconds, and 0.4 without the checker
+([5 rounds](../research/block-race/results/after-the-race/with-checker.txt)). Every result that we
+compared was that of the chain. This version of the engine is not in this repository yet.
 
 ## What the proof rests on
 
-The proof says what happens if these hold. We tested them, but they are not proved:
+The proof says what happens if these hold. They are tested or trusted, not proved:
 
 - **Four functions in Rust** that the machine code calls: one does a system call, one gets a region
   ready for the first write, and two hand over to Agave's interpreter. What they have to do is written
@@ -102,9 +107,10 @@ The proof says what happens if these hold. We tested them, but they are not prov
   function in C (`Loaded` and `Ready` in [`Engine.antt`](checker/specs/Engine.antt)).
 - **The Rust code that calls the checker.** It belongs to the newer version of the engine, which is not
   in this repository yet. It hands over the routines that all programs share, and then each program as
-  Agave's loader has read it, with its machine code and the tables of the compiler. It uses the machine
-  code only if both answers are 0, and nobody changes the code or these tables afterwards. The layout of
-  what is handed over is written down twice, in Rust and in Rattle.
+  Agave's loader has read it, with its machine code and the tables of the compiler. It also says which
+  system calls there are, and which function does the work of each: the checker takes this list as it
+  is. It uses the machine code only if both answers are 0, and nobody changes the code or these tables
+  afterwards. The layout of what is handed over is written down twice, in Rust and in Rattle.
 - **The way from the checker's source to its machine code:** Rattle's compiler, the linker, and the
   calling convention between Rust and Rattle.
 - **The specification.** It is [tested against Agave](../README.md#tested-against-agave) 4.3.2 on
@@ -163,9 +169,10 @@ fang/checker/mistakes.sh && fang/checker/recheck.sh
 4. `recheck.sh` gives the finished proofs to Rattle's second, small checker. It ends with `passed`, and
    each theorem has `axioms: none`.
 
-On an AMD Ryzen 9 7950X3D, with six jobs at a time and other work on the machine, the first build takes
-about ten minutes, because it also proves Rattle's logic and library. The tests take a few seconds after
-it. The two `mistakes.sh` take one and six minutes, and the two `recheck.sh` ten and thirty seconds. The
-first run of a `recheck.sh` also builds Rattle's second checker, which takes two and a half minutes. The
-largest step for a crate of this repository needs 2.1 GB of memory. The largest one for Rattle's library
-needs 8 GB, according to Rattle. The build leaves about 10 GB on the disk.
+On an AMD Ryzen 9 7950X3D, with six jobs at a time, the first build takes about ten minutes, because it
+also proves Rattle's logic and library. We measured its parts, not the whole. The tests take a few
+seconds after it. The two `mistakes.sh` take half a minute and three and a half minutes, and the two
+`recheck.sh` five and twenty seconds. The first run of a `recheck.sh` also builds Rattle's second
+checker, which takes one minute. With other work on the machine the scripts took about twice as long.
+The largest step for a crate of this repository needs 2.1 GB of memory. The largest one for Rattle's
+library needs 8 GB, according to Rattle. The build leaves about 10 GB on the disk.

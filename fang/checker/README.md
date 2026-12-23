@@ -168,9 +168,9 @@ path, an answer other than 0 says that the run is over.
 
 These premises were tested, with a copy of the engine that looks at the clauses while programs run: when
 the code is called, and when a handler is called and comes back. There were 2.5 million runs of random
-programs, and 23,569 runs of the 280 programs in 16 mainnet blocks. No clause was broken. The test found
-one thing that the specification does not have, the store that makes an account longer, and the theorem
-has it as `Grows`. Every clause also noticed the mistakes that were planted for it.
+programs, and 23,569 runs of programs in 16 mainnet blocks. No clause was broken. The test found one
+thing that the specification does not have, the store that makes an account longer, and the theorem has
+it as `Grows`. Every clause also noticed the mistakes that were planted for it.
 
 ## What nobody proves
 
@@ -178,8 +178,10 @@ has it as `Grows`. Every clause also noticed the mistakes that were planted for 
   code without two answers of 0, that nobody changes the rows during the check or after it, and that
   Rust and Rattle mean the same layout. A wrong row makes the checker refuse, or it is a mere hint. But
   the checker cannot know which functions lie at the addresses of the four handlers and of the system
-  calls. And no theorem speaks of `heap_end`, the part of the heap that the engine clears behind a run:
-  the checker only compares it with the stores that have a fixed address.
+  calls. It also takes the list of system calls as it is. This list says which calls there are, and the
+  specification in the theorem uses the same one, so a wrong name in it is accepted if the program does
+  not use it. And no theorem speaks of `heap_end`, the part of the heap that the engine clears behind a
+  run: the checker only compares it with the stores that have a fixed address.
 - **The program itself.** Its instructions, constants, functions and entry are what Agave's loader has
   made of a file. The theorem speaks of this program and not of the file.
 - **The machine code of this checker.** The proof is about its source. Rattle's compiler, the linker and
@@ -205,8 +207,8 @@ In the part that all programs share, every byte was changed once, and every numb
 changes. The checker accepted 23,838 of them. 23,611 are bytes between the routines, which never run.
 128 belong to two routines that are looked at only with a program that uses them, and are refused then.
 66 lead a jump to a copy of the same two instructions. Four are for checks of 0 bytes, which do not
-exist, and two are the places of the two routines. In 27 rows the name of a system call was changed: the
-function beside it is what the loader says.
+exist, and two are the places of the two routines. In 27 rows the name of a system call was changed. The
+checker has to believe this list, as [What nobody proves](#what-nobody-proves) says.
 
 ## The parts
 
@@ -217,7 +219,7 @@ function beside it is what the loader says.
 | Instructions | What each instruction does: on the processor model, and in the specification | [`host.rt`](src/host.rt), [`guest.rt`](src/guest.rt), `HostSteps.step_goes`, `Guest.guest_right` |
 | Loads and stores | The processor reads and writes the bytes that the specification reads and writes | [`memory.rt`](src/memory.rt), `Memory.load_leads`, `MemoryStores.store_reg_leads` |
 | Region checks | In front of a load or store, the code finds a region that has all its bytes and allows it, or the code is left | [`checks.rt`](src/checks.rt), [`routines.rt`](src/routines.rt), `RoutinesWhole.routine_right` |
-| Jumps and units | Both sides jump in the same way. If the units do not last, the code is left with a meter below 0, maybe some instructions behind their end. It is left before a division by zero | [`control.rt`](src/control.rt), `Control.jump_ends`, `Control.stop_right` |
+| Jumps and units | Both sides jump in the same way. If the units do not last, the code may be left some instructions behind their end, with a counter below 0. It is left before a division by zero | [`control.rt`](src/control.rt), `Control.jump_ends`, `Control.stop_right` |
 | Calls | Calls and returns lead to the right place, up to the right depth | [`calls.rt`](src/calls.rt), [`fronts.rt`](src/fronts.rt), `Calling.by_call`, `Calling.by_exit` |
 | Memory calls | The machine code for `memcpy`, `memcmp`, `memset` and `memmove` does what the specification says, or it leaves the work to Rust | [`natives.rt`](src/natives.rt), `Native.natives_run` |
 | The ways in and out | What stands between Rust and the code of a program: the entry, the calls of the handlers, the end | [`shared.rt`](src/shared.rt), `SharedRight.right` |
@@ -226,8 +228,9 @@ function beside it is what the loader says.
 | Whole runs | From the parts to `Right` | [`door.rt`](src/door.rt), `WholeRun.whole_run`, `Engine.right_rows` |
 
 The `.rt` files are the code of the checker. `Reading.finds` is the theorem `finds` in
-`lemmas/Reading.antt`, and so on. The checker has about 5,100 lines of code, its proofs have about
-32,300.
+`lemmas/Reading.antt`, and so on. No other file uses `GuestEnds`, `HostSteps`, `SpecGrows`, `Whole`,
+`WholeMeets` and `WholeOutcome` in `lemmas/`: they say more about the parts and about the statement, and
+`Right` does not need them. The checker has about 5,100 lines of code, its proofs have about 32,300.
 
 ## Check it yourself
 

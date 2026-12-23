@@ -91,8 +91,8 @@ in the code for these blocks have the proved bytes.
   thread segment (`fs.base` is 0), and each thread of a Rust program has one. The check does not use it. The model also
   has no byte of memory with two addresses. But wherever memory has only been read, as in parts of the tables, Linux
   shows one and the same page of zeros. A page gets memory of its own before the first write.
-- That the processor has `rorx` (BMI2). The theorems suppose a processor of the level x86-64-v3, which has it, and Fang
-  does not ask.
+- That the processor has `rorx` (BMI2). The theorems suppose a processor of the level x86-64-v3, which has it, and
+  the raced engine does not ask.
 - Anything about time, caches or speculation. The model of the processor says nothing about them.
 
 You have to trust Rattle, the [sBPF specification](../../vm/specs/Spec.antt) and the statements in
@@ -112,6 +112,5 @@ fang/memory/mistakes.sh             # plants ten mistakes in copies; ends with "
 fang/memory/recheck.sh              # Rattle's second, small checker; each theorem has "axioms: none", then "passed"
 ```
 
-When the first command runs for the first time, it also checks Rattle's logic and library. We estimate 7 minutes for
-this, on an AMD Ryzen 9 7950X3D with 4 to 6 jobs at a time: we measured the parts, not the whole. `mistakes.sh` took 36
-seconds there. `recheck.sh` took 12 seconds, and about 80 more the first time, when it builds the small checker.
+When the first command runs for the first time, it also checks Rattle's logic and library.
+[Check it yourself](../README.md#check-it-yourself) on the page above says how long this and the two scripts take.

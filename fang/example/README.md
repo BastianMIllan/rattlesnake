@@ -80,8 +80,9 @@ All numbers are little-endian. [`door.rt`](../checker/src/door.rt) explains the 
 | behind it | The lists `text`, `constants`, `functions`, `stops`, `sites`, `returns`, `enters`, `leaves`, `entries`, `blocks` | The lists `checks`, `system` |
 
 Each list starts with its number of rows, in 4 bytes. A row of `text` is an instruction of 8 bytes, one of
-`constants` is a byte, and the others have the fields that `door.rt` gives them. In `system`, `place` counts
-from the first byte of the shared code.
+`constants` is a byte, and the others have the fields that `door.rt` gives them. In `system`, `place` counts from
+the first byte of the shared code. The checker takes the list `system` as it is: it says which system calls there
+are.
 
 ## What is proved, and what is not
 

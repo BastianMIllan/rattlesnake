@@ -9,6 +9,8 @@
 # of false without an axiom. They have not published this proof, and it does not cover the code around the rules
 # (antt/README.md in Rattle's folder).
 #
+# BAZEL names another program for Bazel, JOBS the number of threads, and ANTT_CORE an antt-core that is built already.
+#
 # This script builds antt-core in Rattle's folder. Then antt-core checks what the build has left: the logic, all crates
 # that this folder uses, and this folder. The script prints for each theorem what it rests on. "Native code" is the part
 # of antt-core that computes with numbers, characters and strings.
@@ -24,10 +26,18 @@ if [ ! -x "$core" ]; then
     env -C "$rattle/antt" CARGO_TARGET_DIR="$rattle/rattle/build/cargo" cargo build --release --locked --package antt-core
 fi
 
+out=$(mktemp)
+trap 'rm -f "$out"' EXIT
+
 # The checked files, each crate behind those that it uses.
+if ! crates=$("$bazel" query --order_output=full 'kind("^_library rule", deps(//fang/memory:memory))' 2> "$out"); then
+    tail -n 5 "$out"
+    echo "Bazel could not list the crates that this folder uses."
+    exit 1
+fi
 bin=$(realpath bazel-bin)
 inputs=("$bin/external/rattle+/compiler/backend_logic")
-for label in $("$bazel" query --order_output=full 'kind("^_library rule", deps(//fang/memory:memory))' 2> /dev/null | tac); do
+for label in $(tac <<< "$crates"); do
     path=${label/#@rattle\/\//external\/rattle+\/}
     path=${path#//}
     cache=$bin/${path/://}.contracts.cache
@@ -41,8 +51,6 @@ fi
 names=(check_right load_right store_right)
 shown=()
 for name in "${names[@]}"; do shown+=(--show "Rattle-memory-specs.Lemmas.Theorems.$name"); done
-out=$(mktemp)
-trap 'rm -f "$out"' EXIT
 # AnTT's library declares two axioms, excluded middle and choice. They may be there. Whether a theorem uses them is printed.
 if ! "$core" --kernel proved -j "$jobs" --step-limit 400000000000 --memory-limit 256GiB --arena-nodes 4000000000 \
     --allow-native-ext nat,char,string --allow-axioms Prim.Axiom.lem,Prim.Axiom.ac \

@@ -9,6 +9,8 @@
 # authors of AnTT have proved that its rules accept no proof of false without an axiom. They have not published this
 # proof, and it does not cover the code around the rules (antt/README.md in Rattle's folder).
 #
+# BAZEL names another program for Bazel, JOBS the number of threads, and ANTT_CORE an antt-core that is built already.
+#
 # This script builds antt-core in Rattle's folder. Then antt-core checks what the build has left: the logic, all crates
 # that this folder uses, and this folder. The script prints for each main theorem what it rests on. "Native code" is the
 # part of antt-core that computes with numbers, characters and strings.
@@ -24,11 +26,19 @@ if [ ! -x "$core" ]; then
     env -C "$rattle/antt" CARGO_TARGET_DIR="$rattle/rattle/build/cargo" cargo build --release --locked --package antt-core
 fi
 
+work=$(mktemp -d)
+trap 'rm -r "$work"' EXIT
+
 # The checked files: those of this folder, the logic, and those of each crate that this folder uses.
+if ! crates=$("$bazel" query 'kind("^_library rule", deps(//fang/checker:checker))' 2> "$work/bazel"); then
+    tail -n 5 "$work/bazel"
+    echo "Bazel could not list the crates that this folder uses."
+    exit 1
+fi
 bin=$(realpath bazel-bin)
 own=$bin/fang/checker/checker
 folders=("$own.typing.cache" "$own.theorem.cache" "$own.contracts.cache" "$bin/external/rattle+/compiler/backend_logic")
-for label in $("$bazel" query 'kind("^_library rule", deps(//fang/checker:checker))' 2> /dev/null); do
+for label in $crates; do
     path=${label/#@rattle\/\//external\/rattle+\/}
     path=${path#//}
     folders+=("$bin/${path/://}.contracts.cache")
@@ -40,8 +50,6 @@ fi
 
 # One folder with links to all of them. A few names are there once for each crate, with the part of Rattle's library that
 # the crate uses. The first one is taken. If another crate needs more than it has, antt-core says so and refuses.
-work=$(mktemp -d)
-trap 'rm -r "$work"' EXIT
 mkdir "$work/all"
 declare -A seen
 for folder in "${folders[@]}"; do

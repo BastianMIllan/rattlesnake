@@ -19,8 +19,8 @@ same small memory allocator for both, it was 4.4 times as fast as Agave, its com
 times. With Agave's own allocator and signature checks in both, and without our account table, it
 was 2.2 times. Its machine code has a [proof](fang): a checker, itself proved, reads the code of
 every program before it runs. The rest of Fang is tested, not proved. The engine of the race ran
-without the checker, and the newer one that uses it is not in this repository yet. [The results
-page](https://rattlesnake.codes/race).
+without the checker, and the newer one that uses it is not in this repository yet.
+[The results page](https://rattlesnake.codes/race).
 
 ## The theorem
 
@@ -119,9 +119,10 @@ writes code in the 16 blocks that Fang was tuned on, the 128 blocks of the race 
 before them. The theorem supposes that the Rust code around the machine code keeps its part, and
 [the page](fang/README.md#what-the-proof-rests-on) lists what that is. Signature checks, the loading
 of accounts and system calls have no proof. With the checker in front, a newer version of the engine
-was 4.27 times as fast as Agave on the raced blocks (95 % interval 4.11 to 4.45), and 4.25 times
-with the checker turned off ([table](research/block-race/results/after-the-race/with-checker.txt)):
-each program is checked once, before it runs.
+was as fast on the raced blocks as without it: 4.27 times as fast as Agave with the checker (95 %
+interval 4.11 to 4.45), 4.25 times with the checker turned off (4.09 to 4.40,
+[table](research/block-race/results/after-the-race/with-checker.txt)). Programs are compiled and
+checked before the clock starts, and much of the speed comes from the code that has no proof.
 
 On 22 December 2026 we replayed 128 consecutive mainnet blocks, 28,868 transactions, with Fang,
 with Agave and with three other engines, on one core of an AMD Ryzen 9 7950X3D under WSL2. All
