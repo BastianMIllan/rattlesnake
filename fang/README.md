@@ -25,7 +25,9 @@ There are three versions of the engine, and this page is about the last one:
   that this release asks for, about what was written to the stack and the heap. The theorem that fits to
   them is the older one, of the checker at commit `5407868`.
 - The engine in [`library/`](library). It calls all proved functions of this folder. It is newer than
-  both races.
+  both races. After them it has replayed the raced hour, in turns with the engine that raced and with
+  Agave: it needed 80.8 seconds, the engine that raced 87.3, and Agave 4.5.1 with the best setting that we
+  have found 594.8 ([Times](library/README.md#times)).
 
 ## What the proof says
 
@@ -179,7 +181,7 @@ These go to Agave's own compiler or to Agave's interpreter, and nothing on this 
   than 612 regions of input; runs that `prepare` refuses, for example for a heap below 32 KB; and runs
   that come while a second version of the machine code is being made.
 
-Fang's machine code runs only with the settings of the race. [`library/`](library/README.md#replay-blocks)
+Fang's machine code runs only with settings that turn it on. [`library/`](library/README.md#replay-blocks)
 has them. Without them the program is Agave's engine. A few settings for tests and measurements break
 promises on purpose; they are named there, too.
 
@@ -243,9 +245,9 @@ of a proved library: a verified program around it.
 ## What was tested
 
 These are tests of the engine in [`library/`](library), as a whole and with the Rust code around the
-proofs. They ran on the sources of that folder but for comments and output for tests, and
-[its page](library/README.md#tests) says what was repeated with the published ones. A test shows that
-nothing was found, and not that nothing is there.
+proofs. They ran before the engine changed the vote accounts of a block with all threads.
+[Its page](library/README.md#tests) has the tests since then. A test shows that nothing was found, and not
+that nothing is there.
 
 | What | Compared with | How much | Found |
 |---|---|---|---|
@@ -297,10 +299,13 @@ compiled.
   the checker turned off (4.09 to 4.40). Programs are compiled and checked before the clock starts. This
   took 1.5 seconds, and 0.4 without the checker
   ([5 rounds](../research/block-race/results/after-the-race/with-checker.txt)).
-- **The functions around a run, and the interpreter.** The engine in [`library/`](library) needs 0.57 %
-  more instructions for the same blocks than the same engine with Rust code in their place. In nine rounds
-  over 1,000 slots with eight threads it took 1.1 % longer. With 96 % confidence the truth lies between
-  4.4 % longer and 0.3 % shorter. It has not raced against anybody.
+- **The functions around a run, and the interpreter.** Before the engine in [`library/`](library) changed
+  the vote accounts with all threads, it needed 0.57 % more instructions for the same blocks than the same
+  engine with Rust code in their place. In nine rounds over 1,000 slots with eight threads it took 1.1 %
+  longer. With 96 % confidence the truth lies between 4.4 % longer and 0.3 % shorter. As it is now, it
+  needs 0.55 % more instructions on one core. Over the raced hour, with ten threads and in three rounds, it
+  took 80.3 seconds with these functions and 79.9 without, and within the rounds 0.97 to 1.01 times as
+  long. So these rounds show no difference ([Times](library/README.md#times)).
 
 ## The parts
 

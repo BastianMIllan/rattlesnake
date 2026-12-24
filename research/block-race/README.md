@@ -55,7 +55,7 @@ as fast as Agave [0.98, 1.13] (5 rounds, [table](results/after-the-race/parrot-a
 series ([table](results/after-the-race/parrot.txt)), and it lacks two later speed-ups. The time for compiling, which parrot is built to reduce, is outside the clock of this race. [More](engines/README.md#the-branch-parrotperf).
 
 Much of the 4.38 comes from outside the compiler. With jemalloc, the memory allocator that Agave ships with, in both programs it is 3.74 [3.35, 3.97]. With Agave's own signature checks in both it is 2.84 [2.55, 2.98] and 2.92 [2.62, 3.17]
-(two series). Without our account table, which cannot run in a validator yet, it is 3.46 [3.34, 3.55]. **With all three at once it is 2.17 [1.53, 2.40].** We measured these after the race on the same blocks
+(two series). Without our account table, which Agave's validator does not use without a patch, it is 3.46 [3.34, 3.55]. **With all three at once it is 2.17 [1.53, 2.40].** We measured these after the race on the same blocks
 ([more](#the-same-comparison-under-other-conditions)).
 
 - **Fang, compiler only** replaces the engine inside Agave and leaves the rest to Agave, with two exceptions: it drops a buffer that only the interpreter needs, and behind a program it clears only the
@@ -94,7 +94,7 @@ two runs of one round, one of Fang and one of its compiler, and the lower ends c
 | the same, with the memory of jemalloc touched before the clock (after the race) | 64, 5 | 4.19 [4.14, 4.31] | not measured |
 | **Agave's own memory allocator, jemalloc, in both** (after the race) | 128, 5 | **3.74 [3.35, 3.97]** | see the last line |
 | **Agave's own signature checks in both** (after the race, two series) | 128, 5 and 5 | **2.84 [2.55, 2.98]** and **2.92 [2.62, 3.17]** | not affected |
-| **without our account table**, which cannot run in a validator yet (after the race) | 128, 5 | **3.46 [3.34, 3.55]** | not affected |
+| **without our account table**, which Agave's validator does not use without a patch (after the race) | 128, 5 | **3.46 [3.34, 3.55]** | not affected |
 | **all three in bold at once** (after the race) | 128, 5 | **2.17 [1.53, 2.40]** | 1.62 [0.81, 1.74] |
 
 **The signature checks.** Ours check eight signatures at a time and need a processor with AVX-512 IFMA; without it Agave's are used, and then the result on our machine is the line with 2.84 and 2.92. Without the time for

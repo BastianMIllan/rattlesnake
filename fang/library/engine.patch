@@ -235,6 +235,18 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
              // the two fixed ones stay, the oldest of the others goes
              if sums.len() == SUMS {
                  sums.remove(2);
+--- a/rattlesnake/patch/rsflat/Cargo.toml
++++ b/rattlesnake/patch/rsflat/Cargo.toml
+@@ -4,5 +4,9 @@
+ edition = "2021"
+ publish = false
+ 
++[features]
++# where the time of the main thread goes between the transactions of two blocks
++laps = []
++
+ [lib]
+ path = "src/lib.rs"
 --- a/rattlesnake/patch/rsflat/src/lib.rs
 +++ b/rattlesnake/patch/rsflat/src/lib.rs
 @@ -14,6 +14,11 @@
@@ -249,6 +261,55 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
  /// phase timers and counters
  pub const TIMERS: u32 = 1 << 20;
  /// compare every table record with the bank before it is used (slow, for tests)
+@@ -43,6 +48,48 @@
+     OPT.store(v, SeqCst);
+ }
+ 
++// ---- laps of the main thread (cargo feature `laps`, nothing without it)
++#[cfg(feature = "laps")]
++pub mod laps {
++    use super::*;
++    pub static LAST: AtomicU64 = AtomicU64::new(0);
++    pub static SUMS: std::sync::Mutex<Vec<(&'static str, u64, u64)>> = std::sync::Mutex::new(Vec::new());
++    std::thread_local!(pub static MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
++}
++/// The time since the last mark belongs to `name`. Only the thread that has called `laps_here` is measured.
++#[inline(always)]
++pub fn mark(name: &'static str) {
++    #[cfg(feature = "laps")]
++    if laps::MAIN.with(|m| m.get()) {
++        let now = tsc();
++        let since = now - laps::LAST.load(Relaxed);
++        let mut sums = laps::SUMS.lock().unwrap();
++        match sums.iter_mut().find(|s| std::ptr::eq(s.0, name)) {
++            Some(s) => (s.1, s.2) = (s.1 + since, s.2 + 1),
++            None => sums.push((name, since, 1)),
++        }
++        drop(sums);
++        laps::LAST.store(tsc(), Relaxed);
++    }
++    #[cfg(not(feature = "laps"))]
++    let _ = name;
++}
++/// This thread is the main thread, and its laps begin.
++pub fn laps_here() {
++    #[cfg(feature = "laps")]
++    {
++        laps::MAIN.with(|m| m.set(true));
++        laps::SUMS.lock().unwrap().clear();
++        laps::LAST.store(tsc(), Relaxed);
++    }
++}
++/// name, ticks, how often
++pub fn laps() -> Vec<(&'static str, u64, u64)> {
++    #[cfg(feature = "laps")]
++    return laps::SUMS.lock().unwrap().clone();
++    #[cfg(not(feature = "laps"))]
++    vec![]
++}
+ // ---- phase timers
+ pub const NLAP: usize = 96;
+ pub static TC: [AtomicU64; NLAP] = [const { AtomicU64::new(0) }; NLAP];
 --- a/rattlesnake/patch/sbpf-ceil/src/aligned_memory.rs
 +++ b/rattlesnake/patch/sbpf-ceil/src/aligned_memory.rs
 @@ -56,8 +56,8 @@
@@ -2445,7 +2506,23 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
              block_id: RwLock::new(None),
              expected_bank_hash: RwLock::new(None),
              bank_hash_stats: AtomicBankHashStats::default(),
-@@ -3353,13 +3362,7 @@
+@@ -1571,6 +1580,7 @@
+             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
+         };
+ 
++        rsflat::mark("new bank: fields");
+         let (_, ancestors_time_us) = measure_us!({
+             let mut ancestors = Vec::with_capacity(parent.ancestors.len() + 1);
+             ancestors.push((new.slot(), new.bank_id()));
+@@ -1597,6 +1607,7 @@
+             reward_calc_tracer,
+         );
+ 
++        rsflat::mark("new bank: prepare");
+         time.stop();
+         report_new_bank_metrics(
+             slot,
+@@ -3353,22 +3364,62 @@
          // committed before this write lock can be obtained here.
          let mut hash = self.hash.write().unwrap();
          if *hash == Hash::default() {
@@ -2460,10 +2537,16 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
              // updating the accounts lt hash must happen *outside* of hash_internal_state() so
              // that rehash() can be called and *not* modify self.accounts_lt_hash.
              self.finish_accounts_lt_hash_updates();
-@@ -3371,6 +3374,47 @@
++            rsflat::mark("freeze: lattice hash");
+             *hash = self.hash_internal_state();
++            rsflat::mark("freeze: bank hash");
+             self.rc
+                 .accounts
+                 .accounts_db
+                 .mark_bank_frozen(self.bank_id());
          }
-     }
- 
++    }
++
 +    /// The first part of a freeze: everything that changes accounts, or that a child takes over. Behind it nothing can be stored into this bank any more.
 +    ///
 +    /// What is missing then is the hash. [`Self::freeze_and_verify_bank_hash`] computes it, and any thread may do that later. A child that is made
@@ -2484,8 +2567,11 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
 +        }
 +        // finish up any deferred changes to account state
 +        self.distribute_transaction_fee_details();
++        rsflat::mark("freeze: fees");
 +        self.update_slot_history();
++        rsflat::mark("freeze: slot history");
 +        self.run_incinerator();
++        rsflat::mark("freeze: incinerator");
 +
 +        // freeze is a one-way trip, idempotent
 +        self.freeze_started.store(true, Release);
@@ -2503,12 +2589,10 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
 +            return None;
 +        }
 +        self.expected_bank_hash()
-+    }
-+
+     }
+ 
      /// Freeze the bank and verify its computed bank hash against the expected bank hash,
-     /// If hashes do not match, return Err with (expected_hash, computed_hash)
-     pub fn freeze_and_verify_bank_hash(&self) -> std::result::Result<(), (Hash, Hash)> {
-@@ -3435,10 +3479,14 @@
+@@ -3435,10 +3486,14 @@
          *self.rc.parent.write().unwrap() = None;
  
          let mut squash_cache_time = Measure::start("squash_cache_time");
@@ -2630,6 +2714,60 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
          &self,
          message: &impl StaticMessageWithMeta,
          status_cache: &BankStatusCache,
+--- a/rattlesnake/patch/solana-runtime/src/bank/flat.rs
++++ b/rattlesnake/patch/solana-runtime/src/bank/flat.rs
+@@ -382,6 +382,36 @@
+             }
+         }
+     }
++    /// The table of the engine, if its threads take pieces of work and nobody wants to hear of single accounts that are stored.
++    pub(crate) fn wave_to_share(&self) -> Option<std::sync::Arc<solana_svm::flat::wave::Wave>> {
++        let w = self.transaction_processor.stream.lock().unwrap().clone()?;
++        let db = &self.rc.accounts.accounts_db;
++        (w.has_crew() && !db.has_accounts_update_notifier() && db.account_indexes.is_empty()).then_some(w)
++    }
++    /// The record of this account, and whether the bank surely has this very version of it.
++    pub(crate) fn has_version(&self, w: &solana_svm::flat::wave::Wave, key: &Pubkey, account: &AccountSharedData) -> (Option<u32>, bool) {
++        let r = w.known(self, key);
++        let now = r.and_then(|r| w.current(r).1);
++        (r, now.is_some_and(|now| super::known_votes::same(&now, account)))
++    }
++    /// `flat_store` for accounts with a balance, none of them twice, in pieces for all threads of the engine. `mine`: what the caller does meanwhile.
++    pub(super) fn share_store(&self, accounts: &[(Pubkey, AccountSharedData)], records: &[Option<u32>], mine: &mut dyn FnMut()) {
++        const PIECE: usize = 32;
++        assert!(!self.freeze_started() && accounts.len() == records.len() && accounts.iter().all(|(_, account)| account.lamports() != 0));
++        let w = self.wave_to_share().expect("the engine that has made the pieces");
++        let guard = rsflat::StoreGuard::new(self.bank_id().into());
++        let store = |k: usize| {
++            let range = k * PIECE..accounts.len().min((k + 1) * PIECE);
++            let (accounts, records) = (&accounts[range.clone()], &records[range]);
++            records.iter().flatten().for_each(|r| w.leaving(*r));
++            let visible = accounts.iter().map(|(key, account)| (key, account, true));
++            self.rc.accounts.accounts_db.flat_store_in(self.slot(), self.bank_id(), visible);
++            w.stored_many(records.iter().zip(accounts).filter_map(|(r, (_, account))| Some(((*r)?, account))));
++        };
++        w.share_beside(accounts.len().div_ceil(PIECE), &store, mine);
++        drop(guard);
++        w.counted();
++    }
+     /// Every store of this bank passes here, so that the table has the new accounts right after.
+     pub(super) fn flat_store<'a>(
+         &self,
+@@ -398,7 +428,14 @@
+                 .map(|i| (w.known(self, accounts.pubkey(i)), accounts.account(i, |account| account.take_account())))
+                 .collect();
+             new.iter().filter_map(|x| x.0).for_each(|r| w.leaving(r));
++            let many = accounts.len() > 50;
++            if many {
++                rsflat::mark("votes: store, records");
++            }
+             self.rc.accounts.store_accounts(accounts, bank_id, transactions, &self.ancestors);
++            if many {
++                rsflat::mark("votes: store, accounts-db");
++            }
+             for (r, account) in &new {
+                 if let Some(r) = r {
+                     w.stored(*r, account);
 --- a/rattlesnake/patch/solana-runtime/src/bank/flat/wave.rs
 +++ b/rattlesnake/patch/solana-runtime/src/bank/flat/wave.rs
 @@ -185,14 +185,16 @@
@@ -2691,16 +2829,35 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
      pub fn stream_same(&self, look: &Look) -> bool {
 --- a/rattlesnake/patch/solana-runtime/src/bank/known_votes.rs
 +++ b/rattlesnake/patch/solana-runtime/src/bank/known_votes.rs
-@@ -46,6 +46,8 @@
+@@ -16,6 +16,7 @@
+ use {
+     super::Bank,
+     crate::{
++        block_component_processor::vote_reward::shared::Quick,
+         epoch_stakes::BLSPubkeyToRankMap,
+         slot_params::SlotParamsArchive,
+         stakes::{StakesCache, replace_vote_account},
+@@ -25,7 +26,7 @@
+     solana_accounts_db::accounts_db::AccountsDb,
+     solana_lattice_hash::lt_hash::LtHash,
+     solana_pubkey::Pubkey,
+-    solana_vote::vote_account::VoteAccounts,
++    solana_vote::vote_account::{VoteAccount, VoteAccounts},
+     std::sync::{
+         Arc, OnceLock,
+         atomic::{AtomicU64, Ordering::Relaxed},
+@@ -46,6 +47,10 @@
  pub const SYSVARS: u32 = 32;
  /// another thread computes the rewards of the next footers (`votes_ahead`)
  pub const AHEAD: u32 = 64;
 +/// the next bank can be made while the hash of its parent is still being computed (`Bank::freeze_state`)
 +pub const LATE: u32 = 128;
++/// new versions, their hashes and their stores in pieces for all threads of the engine (`vote_reward::shared`); needs the engine for several blocks
++pub const SHARED: u32 = 256;
  
  pub fn on(bit: u32) -> bool {
      static BITS: OnceLock<u32> = OnceLock::new();
-@@ -83,8 +85,9 @@
+@@ -83,8 +88,9 @@
      /// footers whose rewards were computed ahead; computed ahead for nothing
      pub ahead: AtomicU64,
      pub ahead_wrong: AtomicU64,
@@ -2711,7 +2868,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
      /// why it was for nothing: a transaction has written a vote account; something else was not as expected
      pub ahead_other_votes: AtomicU64,
      pub ahead_other_inputs: AtomicU64,
-@@ -105,6 +108,7 @@
+@@ -105,6 +111,7 @@
      ahead: AtomicU64::new(0),
      ahead_wrong: AtomicU64::new(0),
      ahead_moved: AtomicU64::new(0),
@@ -2719,7 +2876,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
      ahead_other_votes: AtomicU64::new(0),
      ahead_other_inputs: AtomicU64::new(0),
      hashed: AtomicU64::new(0),
-@@ -125,6 +129,7 @@
+@@ -125,6 +132,7 @@
          ("ahead", &c.ahead),
          ("ahead_wrong", &c.ahead_wrong),
          ("ahead_moved", &c.ahead_moved),
@@ -2727,7 +2884,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
          ("ahead_other_votes", &c.ahead_other_votes),
          ("ahead_other_inputs", &c.ahead_other_inputs),
          ("hashed", &c.hashed),
-@@ -219,9 +224,32 @@
+@@ -219,9 +227,154 @@
      numbers: Vec<Option<u32>>,
      /// whether `old` was the known version
      was_known: Vec<bool>,
@@ -2736,9 +2893,131 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
      /// All vote accounts of the bank were the very objects that a step ahead of it was computed from: then no transaction of its block has written one,
      /// because every store makes a new object.
      pub is_untouched: bool,
++    /// From this place on `accounts` come from `vote_reward::shared`: `records` are their places in the table of the engine, and `others` the ones of
++    /// which the bank has another version than `old`. `old_data` does not have them.
++    shared_from: usize,
++    records: Vec<Option<u32>>,
++    others: Vec<usize>,
++    /// what [`Self::fill`] still has to put into `votes`
++    new_votes: Vec<(Pubkey, VoteAccount)>,
++}
++
++/// New versions that several threads have made and kept.
++pub(crate) struct Shared {
++    /// the vote accounts before the footer, with a map of their own
++    pub votes: VoteAccounts,
++    pub quick: Vec<Vec<Quick>>,
++    pub hashed: Hashed,
++}
++
++/// Sum of hashes: new versions without the old ones.
++#[derive(Default)]
++pub(crate) struct Hashed {
++    sum: Option<Box<Turned>>,
++    others: Option<Box<Sum>>,
++}
++
++impl Hashed {
++    pub fn add(&mut self, other: Self) {
++        for x in [other.sum, other.others.map(|mut others| Box::new(others.take()))].into_iter().flatten() {
++            match &mut self.sum {
++                Some(sum) => sum.add(&x),
++                None => self.sum = Some(x),
++            }
++        }
++    }
++}
++
++/// The known accounts for several threads, each of which has other numbers.
++pub(crate) struct Parts<'a> {
++    accounts: *mut Known,
++    hashes: *mut Turned,
++    is_hashed: *mut bool,
++    len: usize,
++    owner: std::marker::PhantomData<&'a mut KnownVotes>,
++}
++// SAFETY: every function asks for numbers that belong to the calling thread alone
++unsafe impl Send for Parts<'_> {}
++unsafe impl Sync for Parts<'_> {}
++
++impl Parts<'_> {
++    /// # Safety
++    /// Nobody calls [`Self::keep`] with this number as long as the result is in use.
++    pub unsafe fn known(&self, number: u32) -> &Known {
++        assert!((number as usize) < self.len);
++        unsafe { &*self.accounts.add(number as usize) }
++    }
++    /// where the hash of this account lies
++    pub fn hash_of(&self, number: u32) -> *const u8 {
++        self.hashes.wrapping_add(number as usize).cast()
++    }
++    /// Hashes new versions of at most 16 accounts and keeps them.
++    /// # Safety
++    /// The numbers belong to the caller alone, and nothing that [`Self::known`] gave for them is in use.
++    pub unsafe fn keep(&self, quick: &[Quick]) -> Hashed {
++        if quick.is_empty() {
++            return Hashed::default();
++        }
++        assert!(quick.iter().all(|q| (q.number as usize) < self.len));
++        let (mut sum, mut others) = (Box::new(Turned::ZERO), None::<Box<Sum>>);
++        let mut new: [Turned; 16] = std::array::from_fn(|_| Turned::ZERO);
++        {
++            let input: Vec<_> = quick.iter().map(|q| (unsafe { &(*self.accounts.add(q.number as usize)).kept }, q.account.data().try_into().unwrap())).collect();
++            vote::hash(&input, &mut new.iter_mut().take(quick.len()).collect::<Vec<_>>());
++        }
++        for (q, new) in quick.iter().zip(new) {
++            let n = q.number as usize;
++            let (known, hash, is_hashed) = unsafe { (&mut *self.accounts.add(n), &mut *self.hashes.add(n), &mut *self.is_hashed.add(n)) };
++            if *is_hashed && !mistake(6) {
++                change(&mut sum, hash, &new);
++            } else {
++                let (old, owner) = (&q.old, q.old.owner().as_array());
++                let input = Input { lamports: old.lamports(), data: old.data(), executable: old.executable(), owner, address: q.address.as_array() };
++                others.get_or_insert_with(|| Box::new(Sum::new())).account(&input, false);
++                change(&mut sum, &Turned::ZERO, &new);
++            }
++            if !mistake(18) {
++                *hash = new;
++            }
++            *is_hashed = true;
++            known.account = q.account.clone();
++        }
++        COUNTS.changed.fetch_add(quick.len() as u64, Relaxed);
++        COUNTS.hashed.fetch_add(quick.len() as u64, Relaxed);
++        Hashed { sum: Some(sum), others }
++    }
 +}
 +
 +impl Step {
++    /// Adds the new versions that several threads have made.
++    pub(crate) fn add(&mut self, shared: Shared) {
++        self.shared_from = self.accounts.len();
++        let more = shared.quick.iter().map(Vec::len).sum();
++        self.accounts.reserve(more);
++        self.old.reserve(more);
++        self.records.reserve(more);
++        self.new_votes.reserve(more);
++        for q in shared.quick.into_iter().flatten() {
++            if !q.is_current {
++                self.others.push(self.accounts.len());
++            }
++            self.new_votes.push((q.address, q.vote));
++            self.accounts.push((q.address, q.account));
++            self.old.push(q.old);
++            self.records.push(q.record);
++        }
++        let mut hashed = Hashed::default();
++        hashed.add(shared.hashed);
++        if let Some(sum) = hashed.sum {
++            self.change.as_mut().expect("needs HASHES").mix_in(&LtHash(sum.numbers()));
++        }
++    }
++    /// All new versions are in `votes` from now on.
++    pub(crate) fn fill(&mut self) {
++        for (address, vote) in self.new_votes.drain(..) {
++            self.votes.insert(address, vote, || unreachable!());
++        }
++    }
 +    /// The account has another old version, and so another new one. Both hashes are computed the usual way.
 +    pub(crate) fn replace(&mut self, i: usize, old: &AccountSharedData, new: &AccountSharedData) {
 +        let address = self.accounts[i].0;
@@ -2760,30 +3039,179 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
  }
  
  /// the address of the data, the same for all accounts that share it
-@@ -290,6 +318,14 @@
-                 number
-             }
-         })
+@@ -238,6 +391,8 @@
+     numbers: ahash::HashMap<Pubkey, u32>,
+     /// validators by rank as their certificates name them, and their numbers here
+     ranks: Option<(Arc<BLSPubkeyToRankMap>, Vec<u32>)>,
++    /// used again and again by `vote_reward::shared`
++    marks: Vec<bool>,
+ }
+ 
+ impl KnownVotes {
+@@ -248,6 +403,28 @@
+             self.ranks = Some((list.clone(), list.iter().map(|(_, entry)| find(entry)).collect()));
+         }
+         &self.ranks.as_ref().unwrap().1
 +    }
-+
++    pub fn len(&self) -> usize {
++        self.accounts.len()
++    }
++    /// see `vote::Kept::order`
++    pub fn order(&self, number: u32) -> u32 {
++        self.accounts[number as usize].kept.order()
++    }
++    /// One `false` for every known account. [`Self::keep_marks`] takes the list back.
++    pub fn fresh_marks(&mut self) -> Vec<bool> {
++        let mut marks = std::mem::take(&mut self.marks);
++        marks.clear();
++        marks.resize(self.accounts.len(), false);
++        marks
++    }
++    pub fn keep_marks(&mut self, marks: Vec<bool>) {
++        self.marks = marks;
++    }
++    pub fn parts(&mut self) -> Parts<'_> {
++        let len = self.accounts.len();
++        assert!(self.hashes.len() == len && self.is_hashed.len() == len);
++        Parts { accounts: self.accounts.as_mut_ptr(), hashes: self.hashes.as_mut_ptr(), is_hashed: self.is_hashed.as_mut_ptr(), len, owner: std::marker::PhantomData }
+     }
+     pub fn number(&self, address: &Pubkey) -> Option<u32> {
+         self.numbers.get(address).copied()
+@@ -292,16 +469,25 @@
+         })
+     }
+ 
 +    /// The last version of this account is another one, which the serializer of the vote program has made.
 +    pub fn replace(&mut self, address: &Pubkey, account: &AccountSharedData) {
 +        if self.number(address).is_some() && let Some(number) = self.learn(address, account) {
 +            self.accounts[number as usize].account = account.clone();
 +            self.is_hashed[number as usize] = false;
 +        }
-     }
- 
++    }
++
      /// The new versions of accounts of `votes` are known from now on. `from`: numbers of those that were made by changing bytes; the others were made by the
-@@ -318,7 +354,7 @@
+-    /// serializer of the vote program.
+-    pub fn keep(&mut self, votes: &VoteAccounts, accounts: Vec<(Pubkey, AccountSharedData)>, mut from: Vec<Option<u32>>) -> Step {
++    /// serializer of the vote program. `after`: gets the new versions, otherwise the same as `votes`.
++    pub fn keep(&mut self, votes: &VoteAccounts, mut after: VoteAccounts, accounts: Vec<(Pubkey, AccountSharedData)>, mut from: Vec<Option<u32>>) -> Step {
+         if self.accounts.len() + accounts.len() > MOST {
+             *self = Self::default();
+             from.fill(None);
+         }
+         let old: Vec<_> = accounts.iter().map(|(address, _)| votes.get(address).unwrap().account().clone()).collect();
+-        let mut after = votes.clone();
++        rsflat::mark("votes: old versions");
+         accounts.iter().for_each(|(address, account)| replace_vote_account(&mut after, address, account));
++        rsflat::mark("votes: new map");
+         // Is the old version the known one, and is its hash known? This has to be clear before anything new is learned.
+         let is_old = |i: usize| {
+             let number = from[i].or_else(|| self.number(&accounts[i].0))? as usize;
+@@ -311,14 +497,16 @@
+         let was_known = is_old.iter().map(|is_hashed| is_hashed.is_some()).collect();
+         let is_old: Vec<_> = is_old.into_iter().map(|is_hashed| is_hashed == Some(true)).collect();
+         let numbers: Vec<_> = accounts.iter().zip(from).map(|((address, account), from)| from.or_else(|| self.learn(address, account))).collect();
++        rsflat::mark("votes: known, learn");
+         let change = (on(HASHES) && account_hash::available()).then(|| self.hash(&accounts, &old, &numbers, &is_old));
++        rsflat::mark("votes: hash");
+         for ((_, account), number) in accounts.iter().zip(&numbers) {
+             if let Some(number) = number {
+                 self.accounts[*number as usize].account = account.clone();
                  self.is_hashed[*number as usize] = change.is_some();
              }
          }
 -        Step { old_data: old.iter().map(place).collect(), accounts, old, votes: after, change, numbers, was_known, is_untouched: false }
-+        Step { old_data: old.iter().map(place).collect(), accounts, old, votes: after, change, numbers, was_known, leader_reward: 0, is_untouched: false }
++        Step { old_data: old.iter().map(place).collect(), accounts, old, votes: after, change, numbers, was_known, leader_reward: 0, is_untouched: false, shared_from: usize::MAX, records: vec![], others: vec![], new_votes: vec![] }
      }
  
      /// The sum of the hashes of the new versions without those of the old ones. The new ones of known accounts are kept.
+@@ -390,20 +578,34 @@
+     }
+ 
+     /// `store_accounts` for the vote accounts that a footer has changed. `votes`: all vote accounts of this bank before that.
+-    pub(crate) fn store_known_votes(&self, votes: &VoteAccounts, step: Step) {
++    pub(crate) fn store_known_votes(&self, votes: &VoteAccounts, mut step: Step) {
+         assert!(!self.freeze_started());
+         if on(COMPARE) {
++            step.fill();
+             self.compare_votes(&step);
+         }
++        let (mut after, mut new_votes) = (std::mem::replace(&mut step.votes, votes.clone()), std::mem::take(&mut step.new_votes));
+         let accounts = &step.accounts[..];
+-        if !self.stakes_cache.replace_vote_accounts(votes, &step.votes) {
+-            let new_warmup_cooldown_rate_epoch = self.new_warmup_cooldown_rate_epoch();
+-            let in_epoch_rewards_period = self.in_epoch_rewards_period();
+-            let remove_inactive_stakes = self.feature_set.snapshot().remove_inactive_stakes;
+-            for (address, account) in accounts {
+-                self.stakes_cache.check_and_store(address, account, new_warmup_cooldown_rate_epoch, in_epoch_rewards_period, remove_inactive_stakes);
+-            }
+-        }
++        rsflat::mark("votes: keep");
++        let mut keep_votes = || {
++            for (address, vote) in new_votes.drain(..) {
++                after.insert(address, vote, || unreachable!());
++            }
++            if !self.stakes_cache.replace_vote_accounts(votes, &after) {
++                let new_warmup_cooldown_rate_epoch = self.new_warmup_cooldown_rate_epoch();
++                let in_epoch_rewards_period = self.in_epoch_rewards_period();
++                let remove_inactive_stakes = self.feature_set.snapshot().remove_inactive_stakes;
++                for (address, account) in accounts {
++                    self.stakes_cache.check_and_store(address, account, new_warmup_cooldown_rate_epoch, in_epoch_rewards_period, remove_inactive_stakes);
++                }
++            }
++        };
++        // accounts that several threads have made are stored by them, and meanwhile this one puts them into the stakes cache
++        let from = step.shared_from.min(accounts.len());
++        if from == accounts.len() {
++            keep_votes();
++        }
++        rsflat::mark("votes: stakes cache");
+         let all = (self.slot(), accounts);
+         self.update_bank_hash_stats(&all);
+         match &step.change {
+@@ -433,7 +635,14 @@
+                 }
+             }
+         }
+-        self.flat_store(all, None);
++        rsflat::mark("votes: old version right");
++        if from < accounts.len() {
++            self.flat_store((self.slot(), &accounts[..from]), None);
++            self.share_store(&accounts[from..], &step.records, &mut keep_votes);
++        } else {
++            self.flat_store(all, None);
++        }
++        rsflat::mark("votes: store, new versions");
+         crate::votes_ahead::over(step);
+     }
+ 
+@@ -452,11 +661,26 @@
+             });
+         }
+         let written = others.len();
+-        self.flat_differ(step.accounts.iter().map(|(address, _)| address).zip(&step.old), &step.old_data, |i| {
++        let from = step.shared_from.min(step.accounts.len());
++        self.flat_differ(step.accounts[..from].iter().map(|(address, _)| address).zip(&step.old), &step.old_data, |i| {
+             if !others[..written].contains(&i) && usual(i) {
+                 others.push(i);
+             }
+         });
++        // the other threads have asked the same question
++        for i in step.others.iter().copied().filter(|_| !mistake(19)) {
++            if !others[..written].contains(&i) && usual(i) {
++                others.push(i);
++            }
++        }
++        // 20 is no mistake but the way of such accounts for every seventh one, because blocks hardly ever have one: everything has to be right
++        if mistake(20) {
++            for i in (from..step.accounts.len()).step_by(7) {
++                if !others.contains(&i) {
++                    others.push(i);
++                }
++            }
++        }
+         others
+     }
+ 
 --- a/rattlesnake/patch/solana-runtime/src/bank/sysvar_bytes.rs
 +++ b/rattlesnake/patch/solana-runtime/src/bank/sysvar_bytes.rs
 @@ -84,7 +84,7 @@
@@ -2840,9 +3268,33 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
  
          let (footer_input, pool_input) = match final_cert {
              None => (None, None),
+@@ -653,6 +657,7 @@
+             result?;
+         }
+ 
++        rsflat::mark("certificates");
+         let _ = Self::update_bank(bank, block_producer_time_nanos, Some(bank_hash), || {
+             reward_signers(
+                 bank,
+@@ -810,6 +815,7 @@
+         reward: impl FnOnce() -> Result<usize, CalcVoteRewardUpdateVoteStatesError>,
+     ) -> Result<VoteAccountUpdateStats, BankFooterError> {
+         bank.update_clock_from_footer(block_producer_time_nanos);
++        rsflat::mark("clock");
+         let (vote_accounts_updated, update_us) = measure_us!(reward()?);
+ 
+         if let Some(hash) = bank_hash {
 --- a/rattlesnake/patch/solana-runtime/src/block_component_processor/vote_reward.rs
 +++ b/rattlesnake/patch/solana-runtime/src/block_component_processor/vote_reward.rs
-@@ -946,7 +946,7 @@
+@@ -23,6 +23,7 @@
+ mod guess;
+ pub mod ahead;
+ mod known;
++pub(crate) mod shared;
+ #[cfg(feature = "mistakes")]
+ pub mod made_up;
+ mod migration_test;
+@@ -946,7 +947,7 @@
          };
          let final_cert = build_fast_finalization_cert(&bank, &[cert_rank]);
          let (signers, finalize_cert, _) = final_cert.clone().into_parts();
@@ -2851,7 +3303,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
  
          calc_vote_rewards_update_vote_states(
              &bank,
-@@ -1018,7 +1018,7 @@
+@@ -1018,7 +1019,7 @@
          };
          let final_cert = build_fast_finalization_cert(&bank, &[cert_rank]);
          let (signers, finalize_cert, _) = final_cert.into_parts();
@@ -3089,7 +3541,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
  }
  
  /// What the footer of this bank makes of `votes`, its vote accounts.
-@@ -328,20 +401,18 @@
+@@ -328,28 +401,45 @@
          }
          let mut steps = STEPS.lock().unwrap();
          if let Some(p) = steps.ready.front().filter(|p| p.block.slot == bank.slot()) {
@@ -3115,8 +3567,13 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
 +        throw_away(&mut end.known, &mut steps, wrong);
          end.last = None;
      }
-     let step = known::step(&mut end.known, inputs, bank.slot(), votes)?;
-@@ -350,6 +421,22 @@
+-    let step = known::step(&mut end.known, inputs, bank.slot(), votes)?;
++    let step = match (!on(AHEAD)).then(|| shared::step(&mut end.known, inputs, bank, votes)).flatten() {
++        Some(step) => step?,
++        None => known::step(&mut end.known, inputs, bank.slot(), votes)?,
++    };
+     if on(AHEAD) {
+         end.last = Some((bank.slot(), step.votes.clone()));
          end.epoch = EpochData::new(bank);
      }
      Ok(step)
@@ -3141,12 +3598,218 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
  /// The step has been stored.
 --- a/rattlesnake/patch/solana-runtime/src/block_component_processor/vote_reward/known.rs
 +++ b/rattlesnake/patch/solana-runtime/src/block_component_processor/vote_reward/known.rs
-@@ -390,7 +390,65 @@
+@@ -18,7 +18,7 @@
+ use {
+     super::*,
+     crate::{
+-        bank::known_votes::{COMPARE, COUNTS, Known, KnownVotes, ROOT, STATES, Step, VOTE, mistake, number, on, same},
++        bank::known_votes::{COMPARE, COUNTS, Known, KnownVotes, ROOT, STATES, Shared, Step, VOTE, mistake, number, on, same},
+         certificates_ahead::{Ranks, Signers},
+         epoch_stakes::BLSPubkeyToRankMap,
+     },
+@@ -169,14 +169,14 @@
+         Ok(Some(Self { epoch: bank.epoch(), leader: bank.leader().vote_address, voted, finalized }))
+     }
+ 
+-    fn list(&self) -> &Arc<BLSPubkeyToRankMap> {
++    pub fn list(&self) -> &Arc<BLSPubkeyToRankMap> {
+         self.voted.as_ref().map(|v| &v.signers.list).or_else(|| self.finalized.as_ref().map(|f| &f.signers.list)).unwrap()
+     }
+ }
+ 
+ /// What a footer does with one account.
+ #[derive(Default)]
+-struct Rewards {
++pub(super) struct Rewards {
+     /// slot of the reward and its time in seconds, and the credits
+     voted: Option<(Slot, i64, u64)>,
+     /// slot that has become final and its time in seconds
+@@ -185,8 +185,8 @@
+     more: u64,
+ }
+ 
+-/// The new version of an account that still is as it was stored last. None: the usual code has to make it.
+-fn next(known: &Known, rewards: &Rewards, epoch: Epoch, migration_epoch: Option<Epoch>) -> Option<AccountSharedData> {
++/// The new version of an account that still is as it was stored last. None: the usual code has to make it. `data`: an empty list for the bytes.
++pub(super) fn next(known: &Known, rewards: &Rewards, epoch: Epoch, migration_epoch: Option<Epoch>, mut data: Vec<u8>) -> Option<AccountSharedData> {
+     let old = known.account.data();
+     let at = known.places;
+     let mut slot = number(old, VOTE + 1);
+@@ -218,7 +218,7 @@
+         }
+     }
+     pay(rewards.more)?;
+-    let mut data = Vec::with_capacity(old.len());
++    data.reserve_exact(old.len());
+     data.extend_from_slice(old);
+     let mut write = |at: usize, x: u64| data[at..at + 8].copy_from_slice(&x.to_le_bytes());
+     write(VOTE + 1, slot);
+@@ -245,7 +245,6 @@
+     let (voters, finalizers) = (voted.as_ref().map(|v| &v.signers), finalized.as_ref().map(|f| &f.signers));
+     let words = [voters, finalizers].iter().flatten().map(|r| r.bits.len()).max().unwrap_or(0);
+     let numbers = known.by_rank(list).to_vec();
+-    let seconds = |nanoseconds: i64| nanoseconds / 1_000_000_000;
+     let migration_epoch = voted.as_ref().map(|v| v.migration_epoch);
+     // whether the bank still has the version that was stored last
+     let current = |old: &Known| votes.get(&old.address).is_some_and(|now| same(now.account(), &old.account));
+@@ -253,27 +252,13 @@
+     let count: usize = (0..words).map(|w| (bits(voters, w) | bits(finalizers, w)).count_ones() as usize).sum();
+     let mut accounts = Vec::with_capacity(count + 1);
+     let mut from = Vec::with_capacity(count + 1);
+-    let mut usual = vec![];
+-    let (mut usual_voted, mut usual_finalized) = (HashSet::new(), HashSet::new());
+-    let mut leader_reward: u64 = 0;
+-    let mut leader_rewards = Rewards::default();
+-    // what one validator gets, and the part of the leader
+-    let rewards = |has_voted: bool, has_finalized: bool, stake: u64| {
+-        let mut part = 0;
+-        let voted = voted.as_ref().filter(|_| has_voted).map(|v| {
+-            let (validator, leader) = calculate_reward(&v.inflation, v.total_stake, stake);
+-            part = leader;
+-            (v.slot, seconds(v.timestamp_ns), validator)
+-        });
+-        let finalized = finalized.as_ref().filter(|_| has_finalized).map(|f| (f.slot, seconds(f.timestamp_ns)));
+-        (Rewards { voted, finalized, more: 0 }, part)
+-    };
++    let mut rest = Rest::default();
+     for word in 0..words {
+         let (v, f) = (bits(voters, word), bits(finalizers, word));
+-        let mut rest = v | f;
+-        while rest != 0 {
+-            let bit = rest.trailing_zeros();
+-            rest &= rest - 1;
++        let mut left = v | f;
++        while left != 0 {
++            let bit = left.trailing_zeros();
++            left &= left - 1;
+             let rank = 64 * word + bit as usize;
+             let Some(entry) = list.get_pubkey_stake_entry(rank) else { continue };
+             let (has_voted, has_finalized) = (v >> bit & 1 != 0, f >> bit & 1 != 0);
+@@ -288,19 +273,19 @@
+                     counts.other_version.fetch_add(1, Relaxed);
+                     return None;
+                 }
+-                let (rewards, part) = rewards(has_voted, has_finalized, entry.stake.get().get());
++                let (rewards, part) = rewards_of(inputs, has_voted, has_finalized, entry.stake.get().get());
+                 if address == *leader {
+                     // he gets the parts of all others too
+-                    leader_reward = leader_reward.saturating_add(part);
+-                    leader_rewards = rewards;
++                    rest.leader_reward = rest.leader_reward.saturating_add(part);
++                    rest.leader_rewards = rewards;
+                     return Some(None);
+                 }
+-                let account = next(old, &rewards, *epoch, migration_epoch);
++                let account = next(old, &rewards, *epoch, migration_epoch, vec![]);
+                 if account.is_none() {
+                     counts.unusual.fetch_add(1, Relaxed);
+                 }
+                 account.map(|account| {
+-                    leader_reward = leader_reward.saturating_add(part);
++                    rest.leader_reward = rest.leader_reward.saturating_add(part);
+                     Some(account)
+                 })
+             })();
+@@ -310,19 +295,70 @@
+                     accounts.push((address, account));
+                     from.push(Some(numbers[rank]));
+                 }
+-                None => {
+-                    usual.push(address);
+-                    if has_voted {
+-                        usual_voted.insert(address);
+-                    }
+-                    if has_finalized {
+-                        usual_finalized.insert(address);
+-                    }
+-                }
++                None => rest.usual(address, has_voted, has_finalized),
+             }
+         }
+     }
+ 
++    rsflat::mark("votes: make");
++    finish(known, inputs, bank_slot, votes, rest, accounts, from, None)
++}
++
++/// What a footer does with one validator, and the part of the leader.
++pub(super) fn rewards_of(inputs: &Inputs, has_voted: bool, has_finalized: bool, stake: u64) -> (Rewards, u64) {
++    let seconds = |nanoseconds: i64| nanoseconds / 1_000_000_000;
++    let mut part = 0;
++    let voted = inputs.voted.as_ref().filter(|_| has_voted).map(|v| {
++        let (validator, leader) = calculate_reward(&v.inflation, v.total_stake, stake);
++        part = leader;
++        (v.slot, seconds(v.timestamp_ns), validator)
++    });
++    let finalized = inputs.finalized.as_ref().filter(|_| has_finalized).map(|f| (f.slot, seconds(f.timestamp_ns)));
++    (Rewards { voted, finalized, more: 0 }, part)
++}
++
++/// What is left when the known accounts have their new versions: accounts for the usual code, and the leader.
++#[derive(Default)]
++pub(super) struct Rest {
++    usual: Vec<Pubkey>,
++    voted: HashSet<Pubkey>,
++    finalized: HashSet<Pubkey>,
++    /// the parts of all others so far
++    pub leader_reward: u64,
++    pub leader_rewards: Rewards,
++}
++
++impl Rest {
++    pub fn usual(&mut self, address: Pubkey, has_voted: bool, has_finalized: bool) {
++        self.usual.push(address);
++        if has_voted {
++            self.voted.insert(address);
++        }
++        if has_finalized {
++            self.finalized.insert(address);
++        }
++    }
++}
++
++/// The usual accounts and the leader; then everything new is kept. `accounts`: new versions that are made already, `from`: the numbers of the known
++/// accounts that they were made from. `shared`: new versions that are kept already (see `shared`).
++#[allow(clippy::too_many_arguments)]
++pub(super) fn finish(
++    known: &mut KnownVotes,
++    inputs: &Inputs,
++    bank_slot: Slot,
++    votes: &VoteAccounts,
++    rest: Rest,
++    mut accounts: Vec<(Pubkey, AccountSharedData)>,
++    mut from: Vec<Option<u32>>,
++    mut shared: Option<Shared>,
++) -> Result<Step, CalcVoteRewardUpdateVoteStatesError> {
++    let counts = &COUNTS;
++    let Inputs { epoch, leader, voted, finalized } = inputs;
++    let migration_epoch = voted.as_ref().map(|v| v.migration_epoch);
++    // whether the bank still has the version that was stored last
++    let current = |old: &Known| votes.get(&old.address).is_some_and(|now| same(now.account(), &old.account));
++    let Rest { usual, voted: usual_voted, finalized: usual_finalized, mut leader_reward, mut leader_rewards } = rest;
+     let reward_state = voted.as_ref().map(|v| RewardState {
+         reward_slot_timestamp_ns: v.timestamp_ns,
+         current_epoch: *epoch,
+@@ -351,7 +387,7 @@
+     let known_leader = known.number(leader).filter(|_| !is_leader_usual).filter(|n| known.get(*n).is_some_and(current));
+     let leader_changes = leader_rewards.voted.is_some() || leader_rewards.finalized.is_some() || (reward_state.is_some() && leader_reward != 0);
+     leader_rewards.more = if reward_state.is_some() && !mistake(4) { leader_reward } else { 0 };
+-    let made = known_leader.filter(|_| leader_changes).and_then(|n| Some((n, next(known.get(n)?, &leader_rewards, *epoch, migration_epoch)?)));
++    let made = known_leader.filter(|_| leader_changes).and_then(|n| Some((n, next(known.get(n)?, &leader_rewards, *epoch, migration_epoch, vec![])?)));
+     match made {
+         Some((n, account)) => {
+             counts.leader.fetch_add(1, Relaxed);
+@@ -390,7 +426,70 @@
      }
      from.resize(accounts.len(), None);
      counts.changed.fetch_add(from.iter().flatten().count() as u64, Relaxed);
 -    Ok(known.keep(votes, accounts, from))
-+    let mut step = known.keep(votes, accounts, from);
++    rsflat::mark("votes: usual and leader");
++    let after = shared.as_mut().map_or_else(|| votes.clone(), |shared| std::mem::replace(&mut shared.votes, votes.clone()));
++    let mut step = known.keep(votes, after, accounts, from);
++    if let Some(shared) = shared {
++        step.add(shared);
++    }
 +    step.leader_reward = leader_reward;
 +    Ok(step)
 +}
@@ -3208,22 +3871,52 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
  }
  
  /// `calc_vote_rewards_update_vote_states` for certificates whose signers are known by rank. None: the usual code has to do all of it.
+@@ -409,12 +508,14 @@
+         return Ok(None);
+     };
+     let votes = bank.stakes_vote_accounts();
++    rsflat::mark("votes: inputs");
+     let step = ahead::step(bank, &inputs, &votes)?;
+     if on(COMPARE) {
+         compare(bank, reward_cert, final_cert, block_producer_time_nanos, &step.accounts)?;
+     }
+     let count = step.accounts.len();
+     bank.store_known_votes(&votes, step);
++    rsflat::mark("votes: drop");
+     Ok(Some(count))
+ }
+ 
 --- a/rattlesnake/patch/solana-runtime/src/block_component_processor/vote_reward/made_up.rs
 +++ b/rattlesnake/patch/solana-runtime/src/block_component_processor/vote_reward/made_up.rs
-@@ -3,10 +3,11 @@
+@@ -3,12 +3,13 @@
  
  //! For tests (cargo feature `mistakes`): random footers over vote accounts that no mainnet block has at hand. Every step is computed in two ways, by
  //! `known::step` and by the functions of the usual code, and everything that comes out is compared: the accounts, all vote accounts together, and the
 -//! change of the lattice hash.
-+//! change of the lattice hash. The same for lines of steps that are corrected after vote accounts have changed in front of them.
++//! change of the lattice hash. The same for steps that several threads make together (`shared`), and for lines of steps that are corrected after vote accounts have changed in front of them.
  
  use {
      super::{
 +        ahead,
          known::{self, Finalized, Inputs, Voted},
-         *,
+-        *,
++        shared, *,
      },
-@@ -216,6 +217,27 @@
+     crate::{
+         bank::{known_votes::KnownVotes, sysvar_bytes},
+@@ -24,7 +25,10 @@
+     solana_slot_history::SlotHistory,
+     solana_vote::vote_account::VoteAccounts,
+     solana_vote_interface::state::{VoteState1_14_11, VoteStateV3, VoteStateV4, VoteStateVersions},
+-    std::sync::Arc,
++    std::sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering::Relaxed},
++    },
+ };
+ 
+ struct Random(u64);
+@@ -216,6 +220,45 @@
      if ours < rounds { Err(format!("only {ours} of {rounds} rounds")) } else { Ok(ours) }
  }
  
@@ -3248,16 +3941,34 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
 +    }
 +}
 +
++/// As the engine shares its pieces out: every number once, on `threads` threads.
++fn share(threads: usize, n: usize, f: &(dyn Fn(usize) + Sync)) {
++    let next = AtomicUsize::new(0);
++    std::thread::scope(|s| {
++        for _ in 0..threads {
++            s.spawn(|| {
++                loop {
++                    let k = next.fetch_add(1, Relaxed);
++                    if k >= n {
++                        break;
++                    }
++                    f(k);
++                }
++            });
++        }
++    });
++}
++
  /// Returns the number of footers and accounts, or what is wrong.
  pub fn made_up(bank: &Bank, seed: u64, rounds: u64) -> Result<(u64, usize), String> {
      let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-@@ -226,24 +248,16 @@
+@@ -226,24 +269,16 @@
      let (mut known, mut votes) = (KnownVotes::default(), bank.stakes_vote_accounts());
      let (mut epoch, mut slot, mut total) = (bank.epoch(), bank.slot(), 0);
      let mut undone: Vec<(crate::bank::known_votes::Step, VoteAccounts)> = vec![];
 +    // steps that follow each other, with everything that they were computed from
 +    let mut line: Vec<(Inputs, Slot, VoteAccounts, crate::bank::known_votes::Step)> = vec![];
-+    let mut corrected = 0;
++    let (mut corrected, mut together) = (0, 0);
      for round in 0..rounds {
          let say = |e: String| format!("seed {seed}, round {round}: {e}");
          slot += random.of(&[1, 1, 1, 2, 9]);
@@ -3280,7 +3991,24 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
          let nanos = 1_790_000_000_000_000_000i64 + slot as i64 * 200_000_000;
          let inflation = EpochInflationState { max_possible_validator_reward: random.of(&[0, 1_000, 1 << 45, 1 << 50]), slots_per_epoch: 432_000, epoch };
          let voted = (!random.one_in(8)).then(|| Voted {
-@@ -265,6 +279,27 @@
+@@ -262,9 +297,44 @@
+         });
+         let leader = if random.one_in(9) { random.key() } else { random.of(&all) };
+         let inputs = Inputs { epoch, leader, voted, finalized };
++        if random.one_in(2) {
++            let threads = random.of(&[1, 2, 3, 4, 8]);
++            // None: the list names an account twice, or the processor cannot do it
++            if let Some(step) = shared::step_with(&mut known, &inputs, slot, &votes, &|n, f| share(threads, n, f), &|_, _| (None, true)) {
++                let mut step = step.map_err(|e| say(format!("only the step of {threads} threads fails: {e}")))?;
++                step.fill();
++                total += compare(&inputs, slot, &votes, &step).map_err(|e| say(format!("{threads} threads: {e}")))?;
++                votes = step.votes.clone();
++                line.clear();
++                undone.clear();
++                together += 1;
++                continue;
++            }
++        }
          let step = known::step(&mut known, &inputs, slot, &votes).map_err(|e| say(format!("only the step fails: {e}")))?;
          total += compare(&inputs, slot, &votes, &step).map_err(say)?;
          let after = step.votes.clone();
@@ -3308,13 +4036,276 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
          undone.push((step, std::mem::replace(&mut votes, after)));
          // several steps in a row are taken back, the last one first
          if random.one_in(4) {
-@@ -279,5 +314,5 @@
+@@ -279,5 +349,8 @@
              undone.remove(0);
          }
      }
 -    Ok((rounds, total))
 -}
-+    if corrected < rounds / 50 { Err(format!("only {corrected} corrected steps in {rounds} rounds")) } else { Ok((rounds, total)) }
++    if account_hash::available() && together < rounds / 4 {
++        return Err(format!("only {together} steps of several threads in {rounds} rounds"));
++    }
++    if corrected < rounds / 100 { Err(format!("only {corrected} corrected steps in {rounds} rounds")) } else { Ok((rounds, total)) }
++}
+--- a/rattlesnake/patch/solana-runtime/src/block_component_processor/vote_reward/shared.rs
++++ b/rattlesnake/patch/solana-runtime/src/block_component_processor/vote_reward/shared.rs
+@@ -0,0 +1,257 @@
++// Copyright 2026 The rattlesnake Authors
++// SPDX-License-Identifier: Apache-2.0
++
++//! The rewards of a footer as in `known`, with the accounts shared out in pieces among the threads of the engine (`Wave::share`).
++//!
++//! What a footer does with one account depends on no other account, except that the leader gets a part for every voter. So each piece makes the new
++//! versions of [`PIECE`] accounts, hashes them, keeps them in [`KnownVotes`] and looks whether the bank has the version that they were made from. The
++//! main thread adds the parts of the leader and the sums up when all pieces are done. The leader, and every account that `known` leaves to the usual
++//! code, are done by the main thread behind that, as in `known`.
++//!
++//! Why no order of the threads can change a result: the plan is made before the first piece begins and names every known account at most once
++//! (checked here). A piece reads what nobody writes meanwhile (the plan, the inputs, the vote accounts before the footer), and writes only the entries
++//! of its own accounts. All sums are commutative. `Wave::share` comes back when every piece is done.
++
++use {
++    super::{
++        known::{Inputs, Rest, Rewards, finish, next, rewards_of},
++        *,
++    },
++    crate::{
++        bank::known_votes::{COUNTS, HASHES, Hashed, KnownVotes, Parts, SHARED, Shared, Step, mistake, on, same},
++        certificates_ahead::Ranks,
++        stakes::vote_account_of,
++    },
++    solana_vote::vote_account::{VoteAccount, VoteAccounts},
++    std::sync::{
++        Mutex,
++        atomic::{AtomicU64, Ordering::Relaxed},
++    },
++};
++
++/// The hash takes 16 accounts at once.
++const PIECE: usize = 16;
++
++/// one account of the plan
++#[derive(Clone, Copy)]
++struct Item {
++    /// see `vote::Kept::order`
++    order: u32,
++    /// of the known account
++    number: u32,
++    rank: u32,
++    has_voted: bool,
++    has_finalized: bool,
++}
++
++/// A new version, made by changing bytes.
++pub(crate) struct Quick {
++    pub address: Pubkey,
++    pub account: AccountSharedData,
++    /// the version that it was made from
++    pub old: AccountSharedData,
++    /// for the stakes cache
++    pub vote: VoteAccount,
++    pub number: u32,
++    /// record of the account in the table of the engine
++    pub record: Option<u32>,
++    /// whether the bank has the version `old`
++    pub is_current: bool,
++}
++
++/// Calls a function with every number below another one, on several threads.
++type Share<'a> = &'a dyn Fn(usize, &(dyn Fn(usize) + Sync));
++/// the record of an account in the table of the engine, and whether the bank has this version of it
++type Look<'a> = &'a (dyn Fn(&Pubkey, &AccountSharedData) -> (Option<u32>, bool) + Sync);
++
++/// None: this way is not open, nothing has happened, and the caller does all of it in `known::step`.
++pub(super) fn step(
++    known: &mut KnownVotes,
++    inputs: &Inputs,
++    bank: &Bank,
++    votes: &VoteAccounts,
++) -> Option<Result<Step, CalcVoteRewardUpdateVoteStatesError>> {
++    if !on(SHARED) || !on(HASHES) {
++        return None;
++    }
++    let wave = bank.wave_to_share()?;
++    step_with(known, inputs, bank.slot(), votes, &|n, f| wave.share(n, f), &|key, account| bank.has_version(&wave, key, account))
++}
++
++pub(super) fn step_with(
++    known: &mut KnownVotes,
++    inputs: &Inputs,
++    slot: Slot,
++    votes: &VoteAccounts,
++    share: Share<'_>,
++    look: Look<'_>,
++) -> Option<Result<Step, CalcVoteRewardUpdateVoteStatesError>> {
++    if !account_hash::available() {
++        return None;
++    }
++    let Inputs { epoch, leader, voted, finalized } = inputs;
++    let list = inputs.list();
++    let bits = |ranks: Option<&Ranks>, word: usize| ranks.and_then(|r| r.bits.get(word)).copied().unwrap_or(0);
++    let (voters, finalizers) = (voted.as_ref().map(|v| &v.signers), finalized.as_ref().map(|f| &f.signers));
++    let words = [voters, finalizers].iter().flatten().map(|r| r.bits.len()).max().unwrap_or(0);
++    let mut plan: Vec<Item> = Vec::with_capacity(known.len() + 1);
++    // what the main thread does itself
++    let mut rest = Rest::default();
++    let mut himself = None;
++    let mut taken = known.fresh_marks();
++    let numbers = known.by_rank(list);
++    for word in 0..words {
++        let (v, f) = (bits(voters, word), bits(finalizers, word));
++        let mut left = v | f;
++        while left != 0 {
++            let bit = left.trailing_zeros();
++            left &= left - 1;
++            let rank = 64 * word + bit as usize;
++            let Some(entry) = list.get_pubkey_stake_entry(rank) else { continue };
++            let item = Item { order: 0, number: numbers[rank], rank: rank as u32, has_voted: v >> bit & 1 != 0, has_finalized: f >> bit & 1 != 0 };
++            if entry.vote_account_pubkey == *leader {
++                himself = Some(item);
++            } else if let Some(mark) = taken.get_mut(item.number as usize) {
++                if std::mem::replace(mark, true) {
++                    // the same account twice: not for this way
++                    return None;
++                }
++                plan.push(item);
++            } else {
++                COUNTS.unknown.fetch_add(1, Relaxed);
++                rest.usual(entry.vote_account_pubkey, item.has_voted, item.has_finalized);
++            }
++        }
++    }
++    known.keep_marks(taken);
++    plan.iter_mut().for_each(|item| item.order = known.order(item.number));
++    plan.sort_unstable_by_key(|item| (item.order, item.number));
++    rsflat::mark("votes: plan");
++
++    let migration_epoch = voted.as_ref().map(|v| v.migration_epoch);
++    let pieces = plan.len().div_ceil(PIECE);
++    let made: Vec<Mutex<Vec<Quick>>> = (0..pieces).map(|_| Mutex::default()).collect();
++    // hashes; accounts for the usual code; the part of the leader
++    let sums = Mutex::new((Hashed::default(), Vec::<Item>::new()));
++    let leader_parts = AtomicU64::new(0);
++    // the vote accounts behind the footer: a copy of the map, in which the main thread replaces the accounts
++    let copy = Mutex::new(None);
++    {
++        let parts: Parts<'_> = known.parts();
++        let work = |k: usize| {
++            if k == 0 {
++                *copy.lock().unwrap() = Some(own_map(votes));
++                return;
++            }
++            let items = &plan[(k - 1) * PIECE..plan.len().min(k * PIECE)];
++            let mut quick = Vec::with_capacity(items.len());
++            let mut left_over = vec![];
++            let mut leader_part = 0u64;
++            // SAFETY (`parts`): no other piece has these numbers
++            let mut rooms: Vec<Vec<u8>> = items.iter().map(|item| Vec::with_capacity(unsafe { parts.known(item.number) }.account.data().len())).collect();
++            // Nearly everything here lies in memory or in the cache of another core, and an account is too short for the processor to see where it goes on.
++            let fetch = |i: usize, rooms: &[Vec<u8>]| {
++                if let Some(item) = items.get(i) {
++                    prefetch(unsafe { parts.known(item.number) }.account.data());
++                    prefetch_to_write(rooms[i].as_ptr(), rooms[i].capacity());
++                    prefetch_to_write(parts.hash_of(item.number), size_of::<account_hash::Turned>());
++                }
++            };
++            (0..AHEAD_OF).for_each(|i| fetch(i, &rooms));
++            for (i, item) in items.iter().enumerate() {
++                fetch(i + AHEAD_OF, &rooms);
++                let room = std::mem::take(&mut rooms[i]);
++                let old = unsafe { parts.known(item.number) };
++                let entry = list.get_pubkey_stake_entry(item.rank as usize).unwrap();
++                let new = (|| {
++                    let is_there = votes.get(&old.address).is_some_and(|now| same(now.account(), &old.account));
++                    // The entry of the list has to be the one of this account; that is so by construction.
++                    if !is_there || old.address != entry.vote_account_pubkey {
++                        COUNTS.other_version.fetch_add(1, Relaxed);
++                        return None;
++                    }
++                    let (rewards, part) = rewards_of(inputs, item.has_voted, item.has_finalized, entry.stake.get().get());
++                    let account = next(old, &rewards, *epoch, migration_epoch, room);
++                    let made = account.and_then(|account| Some((vote_account_of(&account)?, account, part)));
++                    if made.is_none() {
++                        COUNTS.unusual.fetch_add(1, Relaxed);
++                    }
++                    made
++                })();
++                let Some((vote, account, part)) = new else {
++                    left_over.push(*item);
++                    continue;
++                };
++                leader_part = leader_part.saturating_add(part);
++                let (record, is_current) = look(&old.address, &old.account);
++                quick.push(Quick { address: old.address, account, old: old.account.clone(), vote, number: item.number, record, is_current });
++            }
++            // SAFETY: as above
++            let hashed = unsafe { parts.keep(&quick) };
++            if !mistake(17) || k != 2 {
++                // the parts of several pieces may be more than a number can hold together; then it stays at the largest one, in any order
++                leader_parts.fetch_update(Relaxed, Relaxed, |sum| Some(sum.saturating_add(leader_part))).unwrap();
++            }
++            *made[k - 1].lock().unwrap() = quick;
++            let mut sums = sums.lock().unwrap();
++            sums.0.add(hashed);
++            sums.1.append(&mut left_over);
++        };
++        share(pieces + 1, &work);
++    }
++    rsflat::mark("votes: pieces");
++    let (hashed, mut left_over) = sums.into_inner().unwrap();
++    left_over.sort_unstable_by_key(|item| item.rank);
++    for item in left_over {
++        rest.usual(list.get_pubkey_stake_entry(item.rank as usize).unwrap().vote_account_pubkey, item.has_voted, item.has_finalized);
++    }
++    let mut leader_reward = leader_parts.into_inner();
++    let mut leader_rewards = Rewards::default();
++    if let Some(item) = himself {
++        let is_known = known.get(item.number).is_some_and(|old| votes.get(&old.address).is_some_and(|now| same(now.account(), &old.account)));
++        if is_known {
++            let stake = list.get_pubkey_stake_entry(item.rank as usize).unwrap().stake.get().get();
++            let (rewards, part) = rewards_of(inputs, item.has_voted, item.has_finalized, stake);
++            leader_reward = leader_reward.saturating_add(part);
++            leader_rewards = rewards;
++        } else {
++            COUNTS.other_version.fetch_add(1, Relaxed);
++            rest.usual(*leader, item.has_voted, item.has_finalized);
++        }
++    }
++    rest.leader_reward = leader_reward;
++    rest.leader_rewards = leader_rewards;
++    let after = copy.into_inner().unwrap().unwrap();
++    let quick = made.into_iter().map(|quick| quick.into_inner().unwrap()).collect();
++    Some(finish(known, inputs, slot, votes, rest, vec![], vec![], Some(Shared { votes: after, quick, hashed })))
++}
++
++/// The same accounts in a map that nobody else holds.
++fn own_map(votes: &VoteAccounts) -> VoteAccounts {
++    let mut own = votes.clone();
++    // `VoteAccounts` copies its map before every change, also before one that changes nothing
++    own.add_stake(&Pubkey::default(), 0);
++    own
++}
++
++/// so many accounts are on their way from memory
++const AHEAD_OF: usize = 3;
++
++/// The same for memory that will be written.
++#[inline(always)]
++fn prefetch_to_write(start: *const u8, len: usize) {
++    #[cfg(target_arch = "x86_64")]
++    for at in (0..len).step_by(64) {
++        // SAFETY: a hint that never fails, whatever the address is
++        unsafe { std::arch::asm!("prefetchw [{}]", in(reg) start.wrapping_add(at), options(nostack, preserves_flags, readonly)) };
++    }
++}
++
++/// The lines of an account that will be read soon, and that are probably in no cache of this processor.
++#[inline(always)]
++fn prefetch(data: &[u8]) {
++    #[cfg(target_arch = "x86_64")]
++    for line in data.chunks(64) {
++        unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(line.as_ptr().cast()) };
++    }
 +}
 --- a/rattlesnake/patch/solana-runtime/src/certificates_ahead.rs
 +++ b/rattlesnake/patch/solana-runtime/src/certificates_ahead.rs
@@ -3630,6 +4621,33 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
      }
  
      /// True if both have the same map, whether it is made already or not.
+--- a/rattlesnake/patch/solana-runtime/src/stakes.rs
++++ b/rattlesnake/patch/solana-runtime/src/stakes.rs
+@@ -68,16 +68,20 @@
+     pub(crate) inert_stake_delegations: Vec<Pubkey>,
+ }
+ 
++/// What the stakes cache keeps of an account of the vote program with a balance, if it keeps it.
++pub(crate) fn vote_account_of(account: &AccountSharedData) -> Option<VoteAccount> {
++    VoteStateVersions::is_correct_size_and_initialized(account.data())
++        .then(|| VoteAccount::try_from(stakes_cache_account_shared_data(account)).ok())
++        .flatten()
++}
++
+ /// What [`StakesCache::check_and_store`] does with an account that is in `votes` already and that the vote program still owns, with a balance.
+ pub(crate) fn replace_vote_account(
+     votes: &mut VoteAccounts,
+     pubkey: &Pubkey,
+     account: &AccountSharedData,
+ ) {
+-    let vote_account = VoteStateVersions::is_correct_size_and_initialized(account.data())
+-        .then(|| VoteAccount::try_from(stakes_cache_account_shared_data(account)).ok())
+-        .flatten();
+-    match vote_account {
++    match vote_account_of(account) {
+         Some(vote_account) => votes.insert(*pubkey, vote_account, || unreachable!()),
+         None => votes.remove(pubkey).map(|(_, account)| account),
+     };
 --- a/rattlesnake/patch/solana-runtime/src/status_cache.rs
 +++ b/rattlesnake/patch/solana-runtime/src/status_cache.rs
 @@ -95,6 +95,9 @@
@@ -3721,7 +4739,79 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
 +}
 --- a/rattlesnake/patch/solana-svm/src/flat/wave.rs
 +++ b/rattlesnake/patch/solana-svm/src/flat/wave.rs
-@@ -629,6 +629,7 @@
+@@ -56,7 +56,12 @@
+     expected: Mutex<Vec<(u32, u32, AccountSharedData)>>,
+     /// stream: see `watch`
+     watch: OnceLock<Watch>,
++    /// stream: see `share`
++    crew: OnceLock<Crew>,
+ }
++/// Calls the function with every number below the first argument, each once, on several threads, and comes back when all calls are over.
++/// Before it takes part the caller does what the third one says.
++pub type Crew = Box<dyn Fn(usize, &(dyn Fn(usize) + Sync), &mut dyn FnMut()) + Send + Sync>;
+ /// (record, version and contents behind the store, None before it)
+ pub type Watch = Box<dyn Fn(u32, Option<(u32, &AccountSharedData)>) + Send + Sync>;
+ /// what `Table` knows about its bank
+@@ -112,6 +117,7 @@
+             now: Mutex::new(Follow { good: true, bank: self.bank, gen_: self.gen_, builtins: self.builtins, prog_env: self.prog_env.clone() }),
+             expected: Mutex::default(),
+             watch: OnceLock::new(),
++            crew: OnceLock::new(),
+             t: UnsafeCell::new(self),
+         }
+     }
+@@ -468,6 +474,50 @@
+             f(r, Some((version, acc)));
+         }
+     }
++    /// `stored` for several accounts, none of them twice.
++    pub fn stored_many<'a>(&self, accounts: impl Iterator<Item = (u32, &'a AccountSharedData)>) {
++        let mut list: Vec<(u32, &AccountSharedData, u32)> = accounts.map(|(r, account)| (r, account, 0)).collect();
++        {
++            // What somebody expects from here on is not found: then it has another version, and those that have read it run once more.
++            let expected = self.expected.lock().unwrap();
++            for (r, account, version) in &mut list {
++                *version = expected.iter().find(|e| e.0 == *r && e.2 == **account).map_or(0, |e| e.1);
++            }
++        }
++        let mut new = self.stamps.0.fetch_add(list.len() as u32, Relaxed);
++        for (r, account, version) in list {
++            new += 1;
++            let version = if version == 0 { new } else { version };
++            let c = self.lock(r);
++            self.set(unsafe { &mut *self.rec(r) }, account);
++            self.version(r).store(version, Release);
++            self.unlock(r, c);
++            if let Some(f) = self.watch.get() {
++                f(r, Some((version, account)));
++            }
++        }
++    }
++    /// Whoever owns the threads lends them for `share`.
++    pub fn lend(&self, crew: Crew) {
++        let _ = self.crew.set(crew);
++    }
++    pub fn has_crew(&self) -> bool {
++        self.crew.get().is_some()
++    }
++    /// Calls `f` with every number below `n`, each once, on all threads that have time, and comes back when all calls are over.
++    pub fn share(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
++        self.share_beside(n, f, &mut || {});
++    }
++    /// The same, and the caller does `mine` before it helps with the calls.
++    pub fn share_beside(&self, n: usize, f: &(dyn Fn(usize) + Sync), mine: &mut dyn FnMut()) {
++        match self.crew.get() {
++            Some(crew) => crew(n, f, mine),
++            None => {
++                mine();
++                (0..n).for_each(f);
++            }
++        }
++    }
+     /// The bank is about to store this account.
+     pub fn leaving(&self, r: u32) {
+         if let Some(f) = self.watch.get() {
+@@ -629,6 +679,7 @@
              return None;
          }
          w.epoch.fetch_add(1, Relaxed);
@@ -3729,7 +4819,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
          let builtins = self.flat_builtins.load(Acquire);
          let exec_env = env.program_runtime_environments.get_env_for_execution();
          let other = now.builtins != builtins || now.prog_env.as_ref() != Some(exec_env);
-@@ -931,9 +932,12 @@
+@@ -931,9 +982,12 @@
              x.invoked[p >> 6] |= 1 << (p & 63);
          }
          if !x.cache.flat_added().is_empty() {
@@ -4516,7 +5606,19 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
  //! read, written and executed; with 2 every part of them gets the rights back that it had: nothing that runs can be written.
 --- a/replay/src/main.rs
 +++ b/replay/src/main.rs
-@@ -219,13 +219,18 @@
+@@ -135,6 +135,11 @@
+     }
+ }
+ 
++#[cfg(feature = "fang")]
++use rsflat::mark;
++#[cfg(not(feature = "fang"))]
++fn mark(_: &str) {}
++
+ /// The threads of the caller run only on these processors.
+ pub fn pin(cpus: &[usize]) {
+     if cpus.is_empty() {
+@@ -219,13 +224,18 @@
      let reader = Reader::start(window.clone(), wait, look, plant.and_then(Plant::of_block), #[cfg(feature = "refuse")] refuse.clone());
      let clean = options.number("clean").map_or(house::CLEAN, |s| s as i64);
      let rows = options.number("rows").map(|n| n as u64);
@@ -4536,17 +5638,41 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
      let mut parent = start.parent;
      let schedule = options.has("record").then(|| {
          let bank = &start.first;
-@@ -304,6 +309,8 @@
+@@ -272,6 +282,8 @@
+     let begin = clock::now();
+     progress.start.store(begin, Relaxed);
+     go.send(()).unwrap();
++    #[cfg(feature = "fang")]
++    rsflat::laps_here();
+     steps.start();
+     let mut last = begin;
+     for row in window.blocks() {
+@@ -295,6 +307,7 @@
+         let result = reader.next().unwrap_or_else(|| Err("the reader has stopped".into())).and_then(|block| {
+             assert_eq!(block.slot, row.slot);
+             steps.lap(0);
++            mark("wait for the block");
+             let bank = first.take().unwrap_or_else(|| {
+                 counts.add(&parent);
+                 let mut slot_leader = *parent.leader();
+@@ -302,8 +315,12 @@
+                 house.insert(|| Bank::new_from_parent(parent.clone(), slot_leader, row.slot))
+             });
              steps.lap(1);
++            mark("forks, insert");
              replay(&bank, &parent, block, row, window.shred_version(), &migration, engine.as_mut(), &mut steps, &mut timings)?;
++            mark("last tick");
              match options.get("record") {
 +                #[cfg(feature = "footer")]
 +                None if is_late => bank.freeze_state(),
                  None => verify(&bank, &parent, row)?,
                  Some(_) => {
                      bank.freeze();
-@@ -314,12 +321,17 @@
+@@ -312,14 +329,20 @@
+                 }
+             }
              steps.lap(4);
++            mark("verify the rest");
              Ok(bank.clone_without_scheduler())
          });
 +        let found = || house.late.as_ref().and_then(|late| late.wrong());
@@ -4565,21 +5691,25 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
                  println!("WRONG {}", [error, difference].into_iter().flatten().collect::<Vec<_>>().join(" | "));
                  exit(1);
              }
-@@ -333,6 +345,13 @@
+@@ -329,9 +352,17 @@
+         progress.slot.store(row.slot, Relaxed);
+         house.is_final(bank.clone(), std::mem::replace(&mut parent, bank));
+         steps.lap(5);
++        mark("hand over to finality");
+         let now = clock::now();
          per_block.push(now - last);
          last = now;
-     }
++    }
 +    if let Some(late) = &house.late {
 +        late.wait_for(parent.slot());
 +        if let Some(wrong) = late.wrong() {
 +            println!("WRONG {wrong}");
 +            exit(1);
 +        }
-+    }
+     }
      let time = clock::now() - begin;
      progress.end.store(begin + time, Relaxed);
-     let processor_time = clock::processor() - processor;
-@@ -344,6 +363,11 @@
+@@ -344,6 +375,11 @@
          show.join().unwrap();
      }
  
@@ -4591,7 +5721,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
      counts.add(&parent);
      let report = engine.report();
      #[cfg(feature = "fang")]
-@@ -385,6 +409,7 @@
+@@ -385,6 +421,7 @@
                  "compile": us(programs.create_executor_jit_compile_us.0)},
              "programs": counts.json(),
              "behind_the_replay_ms": house.busy.iter().map(|b| ms(b.load(Relaxed))).collect::<Vec<_>>(),
@@ -4599,7 +5729,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
              "memory_mb": memory, "most_memory_mb": most, "machine_code": hugecode::report(), "engine_report": report, "fang": fang, "certificates": certificates, "closing": closing, "threads": by_thread,
              "judge": {"receipts": verdict.transactions, "failed": verdict.failed, "waited_for_it": verdict.waits, "processor_ms": ms(verdict.busy),
                  "changes_noticed": FIELDS.iter().map(|f| f.0.to_string()).zip(verdict.changes_noticed.map(|n| json!(n))).collect::<serde_json::Map<_, _>>()},
-@@ -408,6 +433,45 @@
+@@ -408,6 +445,45 @@
      let _ = std::fs::remove_dir_all(files.join("accounts"));
      // nothing after this line is part of the replay; the state is not taken apart
      exit(0);
@@ -4645,7 +5775,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
  }
  
  /// One block up to its last tick: every check that Agave makes on its parts, its transactions, its footer.
-@@ -420,7 +484,7 @@
+@@ -420,7 +496,7 @@
      let mut order = bank.block_component_processor.write().unwrap();
      let (count, mut prepared) = (block.parts.len(), block.prepared);
      let mut entries: Vec<EntryView<_>> = vec![];
@@ -4654,7 +5784,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
      for (i, part) in block.parts.into_iter().enumerate() {
          let is_last = i + 1 == count;
          match part.content {
-@@ -445,7 +509,9 @@
+@@ -445,7 +521,9 @@
                  }
              }
              ParsedBlockComponent::BlockMarker(marker) => {
@@ -4665,6 +5795,16 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
                  if footer {
                      if !engine.in_batches() {
                          engine.run(bank, std::mem::take(&mut entries), prepared.take())?;
+@@ -458,7 +536,9 @@
+                     if let Some(t) = engine.last_commit() {
+                         steps.lap_until(2, t);
+                     }
++                    mark("certificates to the pool");
+                     engine.finish(bank)?;
++                    mark("settle");
+                     steps.lap(3);
+                 }
+             }
 --- a/replay/src/overlap.rs
 +++ b/replay/src/overlap.rs
 @@ -9,7 +9,7 @@
@@ -4863,7 +6003,60 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
              ran: false.into(),
              pending: 2.into(),
              succ: NIL.into(),
-@@ -872,10 +879,14 @@
+@@ -629,6 +636,9 @@
+     /// large accounts of a block (its number), and how many of them have pieces that nobody has taken
+     large: Mutex<Vec<(u32, Arc<Large>)>>,
+     large_open: Pad<AtomicU32>,
++    /// see `Pieces`; 1 as long as there may be some that nobody has taken
++    pieces: Mutex<Option<Arc<Pieces>>>,
++    pieces_open: Pad<AtomicU32>,
+     stop: AtomicBool,
+     /// A block is freed when every worker has begun something new since it was finished: `clock` is the time, `passed` what a worker has seen.
+     clock: Pad<AtomicU32>,
+@@ -636,6 +646,42 @@
+ }
+ 
+ impl Line {
++    /// Calls `f` with every number below `n`, each once, on this thread and on all workers that have finished what they were doing. Comes back when all
++    /// calls are over. Only the main thread asks for this, and not within such a call.
++    /// Before this thread takes part it does what is `mine`.
++    fn share(&self, n: usize, f: &(dyn Fn(usize) + Sync), mine: &mut dyn FnMut()) {
++        if n == 0 || self.sums.len() < 2 {
++            mine();
++            return (0..n).for_each(f);
++        }
++        // SAFETY: only the lifetime changes; see `Pieces::f`
++        let f = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync), *const (dyn Fn(usize) + Sync)>(f) };
++        let pieces = Arc::new(Pieces { n, next: Pad::default(), done: Pad::default(), f });
++        *self.pieces.lock().unwrap() = Some(pieces.clone());
++        self.pieces_open.store(1, Release);
++        // the others may be using `f`: nobody may leave this function before they are ready, a crash neither
++        let crash = Crash;
++        mine();
++        while pieces.work() {}
++        self.pieces_open.store(0, Release);
++        *self.pieces.lock().unwrap() = None;
++        while pieces.done.load(Acquire) != n {
++            spin_loop();
++        }
++        std::mem::forget(crash);
++    }
++    /// Pieces of the main thread's work, until there are no more. False: there were none.
++    fn help_out(&self) -> bool {
++        if self.pieces_open.load(Acquire) == 0 {
++            return false;
++        }
++        let Some(pieces) = self.pieces.lock().unwrap().clone() else { return false };
++        let mut worked = false;
++        while pieces.work() {
++            worked = true;
++        }
++        worked
++    }
+     /// Only for blocks that are not finished, or that were not finished when the caller began its present piece of work.
+     fn block(&self, number: u32) -> &Block {
+         unsafe { &*self.ring[number as usize % RING].load(Acquire) }
+@@ -872,10 +918,14 @@
                  if self.o.has(ANY_VERSION) || self.same(n) {
                      return false;
                  }
@@ -4879,7 +6072,101 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
                  }
                  mine
              }
-@@ -1381,7 +1392,7 @@
+@@ -1042,8 +1092,8 @@
+ 
+ // ---- the work of one thread
+ 
+-const WORK: [&str; 13] =
+-    ["take apart", "signatures", "run", "early run", "commit", "kept", "given up", "stopped", "refused", "hash", "chain and costs", "sums", "link"];
++const WORK: [&str; 14] =
++    ["take apart", "signatures", "run", "early run", "commit", "kept", "given up", "stopped", "refused", "hash", "chain and costs", "sums", "link", "pieces"];
+ const PARSE: usize = 0;
+ const SIGN: usize = 1;
+ const RUN: usize = 2;
+@@ -1057,6 +1107,7 @@
+ const CHECK: usize = 10;
+ const FLUSH: usize = 11;
+ const LINK: usize = 12;
++const PIECES: usize = 13;
+ #[derive(Clone, Copy)]
+ struct Event {
+     kind: u8,
+@@ -1070,8 +1121,8 @@
+ }
+ #[derive(Default)]
+ struct Counts {
+-    ticks: [u64; 13],
+-    number: [u64; 13],
++    ticks: [u64; 14],
++    number: [u64; 14],
+     /// early runs of blocks that were not open
+     before: u64,
+     /// early runs that began with an older bank while the next one was being opened
+@@ -1094,6 +1145,49 @@
+ type Spare = Arc<Mutex<Vec<Box<Object>>>>;
+ /// so many objects a thread keeps for itself
+ const OWN: usize = 64;
++
++/// Work of the main thread in pieces, for everybody who has just finished something: what the end of a block does with many accounts. It goes before
++/// all transactions, because nothing of the next block can be committed before it is over.
++struct Pieces {
++    /// how many there are, the next one, and how many are done
++    n: usize,
++    next: Pad<AtomicUsize>,
++    done: Pad<AtomicUsize>,
++    /// Lives in the frame of [`Line::share`], which comes back when `done` has reached `n`. Whoever has no number below `n` does not touch it.
++    f: *const (dyn Fn(usize) + Sync),
++}
++// SAFETY: the function may be called by several threads at once, and see `f`
++unsafe impl Send for Pieces {}
++unsafe impl Sync for Pieces {}
++
++impl Pieces {
++    /// one piece; false: all of them are taken
++    fn work(&self) -> bool {
++        if self.next.load(Relaxed) >= self.n {
++            return false;
++        }
++        let k = self.next.fetch_add(1, AcqRel);
++        if k >= self.n {
++            return false;
++        }
++        // a piece that fails would never be counted, and the main thread would wait for ever
++        let crash = Crash;
++        // SAFETY: this piece is not counted as done yet
++        unsafe { (*self.f)(k) };
++        std::mem::forget(crash);
++        self.done.fetch_add(1, AcqRel);
++        true
++    }
++}
++
++/// Ends the process if a crash leaves the function that holds it: a thread that waits for this work must not wait for ever, and nobody may use what is gone.
++struct Crash;
++impl Drop for Crash {
++    fn drop(&mut self) {
++        eprintln!("a thread has failed in the work that all threads do together");
++        std::process::abort();
++    }
++}
+ 
+ /// what a thread keeps from one line to the next one, or from one block to the next one
+ #[derive(Default)]
+@@ -1303,6 +1397,13 @@
+         if b.dead.load(Relaxed) {
+             return false;
+         }
++        if l.pieces_open.load(Relaxed) != 0 {
++            let a = tsc();
++            if l.help_out() {
++                self.note(PIECES, b, 0, a);
++                return true;
++            }
++        }
+         if self.parse(b) {
+             return true;
+         }
+@@ -1381,7 +1482,7 @@
          }
          let Ok(mut front) = l.front.try_lock() else { return false };
          let (a, mut n, mut gone) = (tsc(), 0, vec![]);
@@ -4888,7 +6175,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
              n += 1;
          }
          let worked = n > 0 || room && front.hand_over(l, &self.bank, &mut gone);
-@@ -1730,6 +1741,14 @@
+@@ -1730,6 +1831,14 @@
              How::Stock(_) => true,
          }
      }
@@ -4903,7 +6190,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
      /// a result that nobody needs
      fn toss(&mut self, k: Kept) {
          if let How::Flat(ran) = k.how {
-@@ -1746,7 +1765,8 @@
+@@ -1746,7 +1855,8 @@
          let x = self.object();
          let (locks, seen) = unsafe { (n.locks.see(), n.seen.see()) };
          let set = &l.o.set;
@@ -4913,7 +6200,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
              Ok(mut ran) => {
                  let writes = std::mem::take(&mut ran.x.store);
                  return (How::Flat(ran), writes);
-@@ -1908,7 +1928,7 @@
+@@ -1908,7 +2018,7 @@
              while first <= b.n() && b.committed.get(first) {
                  first += 1;
              }
@@ -4922,7 +6209,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
          }
          drop(dead);
          let t5 = tsc();
-@@ -1977,10 +1997,10 @@
+@@ -1977,10 +2087,10 @@
                      return false;
                  }
              }
@@ -4935,7 +6222,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
                  b.active.set(p);
                  if self.main && b.number > self.at {
                      l.main_early.store(i, SeqCst);
-@@ -1993,7 +2013,8 @@
+@@ -1993,7 +2103,8 @@
              }
              begun
          };
@@ -4945,7 +6232,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
          let cut = halt::off();
          if self.main {
              l.main_early.store(0, SeqCst);
-@@ -2199,8 +2220,8 @@
+@@ -2199,8 +2310,8 @@
              l.acct[r as usize].line.store(self.line, Release);
          });
      }
@@ -4956,7 +6243,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
          let (k, p) = self.at;
          if k > l.known.load(Relaxed) {
              return false;
-@@ -2218,7 +2239,7 @@
+@@ -2218,7 +2329,7 @@
              return false;
          }
          let (tx, n, me) = (b.tx(p), &b.nodes[p], b.id(p));
@@ -4965,7 +6252,7 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
          // It may change programs: neither it nor what depends on it directly runs early.
          let loader = tx.account_keys().iter().any(|k| solana_svm::account_loader::PROGRAM_OWNERS.contains(k));
          // The status cache is not among the versions.
-@@ -2306,6 +2327,9 @@
+@@ -2306,6 +2417,9 @@
              }
          }
          n.tied.store(!free, Relaxed);
@@ -4975,3 +6262,51 @@ research/one-hour/engine/build.sh works with. changes.txt lists the files, READM
          b.linked.store(p as u32, Release);
          self.at.1 += 1;
          l.link_at.store(me + 1, Release);
+@@ -2645,6 +2759,7 @@
+         let b = l.block(l.open.load(Relaxed));
+         assert_eq!(b.slot, bank.slot(), "blocks and banks are not in the same order");
+         let opened = tsc();
++        rsflat::mark("open the block");
+         let mut hold = if self.o.has(HOLD) { 2_000_000 } else { 0 };
+         let over = || {
+             let at = number(l.link_at.load(Acquire));
+@@ -2662,6 +2777,7 @@
+         }
+         l.ending.store(b.number, Release);
+         let committed = tsc();
++        rsflat::mark("transactions");
+         self.loose = true;
+         self.report.blocks += 1;
+         self.report.open += opened - start;
+@@ -2791,6 +2907,8 @@
+             lost: Pad::default(),
+             large: Mutex::default(),
+             large_open: Pad::default(),
++            pieces: Mutex::default(),
++            pieces_open: Pad::default(),
+             stop: false.into(),
+             clock: Pad::default(),
+             passed: (0..workers).map(|_| Pad::default()).collect(),
+@@ -2808,6 +2926,14 @@
+                     None => l.leaving(r),
+                     Some((version, account)) => l.moved(r, version, account),
+                 }
++            }
++        }));
++        let owner = Arc::downgrade(&line);
++        line.w.lend(Box::new(move |n, f, mine| match owner.upgrade() {
++            Some(l) if !l.stop.load(Acquire) => l.share(n, f, mine),
++            _ => {
++                mine();
++                (0..n).for_each(f);
+             }
+         }));
+         self.line = Some(line.clone());
+@@ -3055,6 +3181,7 @@
+             "early_runs_of_later_blocks": sum(&|c| c.before), "early_runs_on_an_older_bank": sum(&|c| c.late), "work_ticks_and_number": work,
+             "ticks_to_choose_and_number": [sum(&|c| c.chosen.0), sum(&|c| c.chosen.1)],
+             "ticks_to_take_apart": [sum(&|c| c.parts[0]), sum(&|c| c.parts[1]), sum(&|c| c.parts[2])],
++            "laps": rsflat::laps().iter().map(|(name, ticks, n)| json!([name, ticks, n])).collect::<Vec<_>>(),
+             "main_ticks_until_open": r.open, "main_ticks_until_committed": r.wait,
+             "main_ticks_in_settle": r.settle})
+     }

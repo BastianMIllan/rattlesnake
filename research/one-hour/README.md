@@ -10,6 +10,8 @@ last one is on the clock. The [rules](RULES.md), the code and the settings were 
 
 This folder has the rules, the code, the tools that build the blocks from public archives, every run of the race, and what you need to do it again. For a first look this page and the rules are enough, about twenty minutes; each of the other pages is about one part.
 
+A newer engine, which calls all proved functions of Fang, has replayed this hour after the race, in 80.8 seconds with its housekeeping: [its times](../../fang/library/README.md#times), beside the engine that raced and Agave in the same rounds. The rest of this page is about the race.
+
 **You need not trust our replay program.** `agave-ledger-tool`, the unchanged program from a release of Agave, can replay the same blocks from the same accounts. With the first 128 slots of this hour it came to the same bank hashes: [`ledger/`](ledger/README.md).
 
 ## Result

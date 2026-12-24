@@ -161,9 +161,9 @@ place where the program starts did not fit, three at the entry code of a functio
 
 ## Running what was accepted
 
-The checker never runs the code. So we also changed the engine in [`library/`](../library): in front of the
-first run of each code it tries random changes of one byte, asks the checker, and keeps every change that is
-accepted. Then the changed code runs.
+The checker never runs the code. So we also changed the engine in [`library/`](../library), as it was at
+commit `e2cb7b8`: in front of the first run of each code it tries random changes of one byte, asks the
+checker, and keeps every change that is accepted. Then the changed code runs.
 
 - **Mainnet.** We replayed 16 blocks 18 times and 192 blocks 3 times, each time with other changes, in all
   226,140 transactions. The engine asked 3,903,275 times and kept 32,769 changes in the code of

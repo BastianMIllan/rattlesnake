@@ -165,9 +165,9 @@ logs, balances and the bank hash of every block. What the numbers mean:
   and all programs were compiled before (lean-svm-jit compiled some code again inside the clock).
   It is not a whole validator.
 - With Agave's own memory allocator in both, Fang was 3.7 times as fast. With Agave's own
-  signature checks in both, it was 2.8 times. Without our account table, which cannot run in a
-  validator yet, it was 3.5 times. With all three at once, it was 2.2 times (95 % interval 1.5 to
-  2.4).
+  signature checks in both, it was 2.8 times. Without our account table, which Agave's validator
+  does not use without a patch, it was 3.5 times. With all three at once, it was 2.2 times (95 %
+  interval 1.5 to 2.4).
 - Fang used two small files with facts about programs, learned from 16 older blocks. Without them
   it was 4.1 times as fast.
 - Much of the gain comes from the work around the compiler. Agave could adopt most of that, but
@@ -203,6 +203,16 @@ second hour, with lighter blocks, which was opened after the race, Fang was 5.19
 Agave with the best setting, and 5.71 times as fast as Agave as we had set it before the race, one
 run each. Every run over the raced hour was right: 16,367 bank hashes and 7,770,941 receipts in
 each. For Emberdancer a receipt means error, fee and units.
+
+**The newest engine calls all proved functions of Fang. After the race it replayed the same hour in
+80.8 seconds**, its housekeeping behind the replay included. By the same clock, in turns in the same
+three rounds, the engine that raced needed 87.3 seconds, and Agave 4.5.1 with the best setting that we
+have found 594.8. So the newest engine was 7.36 times as fast as Agave: the median of 3 rounds, the
+smallest 7.24, the largest 7.41. Proved functions prepare each run, and Fang's machine code runs only
+when a proved checker has accepted it. All of this holds under twelve promises of Rust code, which are
+tested, not proved. The compiler, the scheduler, the system calls and the newest part, which changes
+the vote accounts of a block on several threads, have no proof.
+[`fang/library`](fang/library/README.md#times) has the code, every run, and what this does not show.
 
 The 188.2 seconds of Emberdancer are its best series with nothing compiled before. Later runs of the
 same version took 189.1 to 203.5 seconds, and four more 203.8 to 213.5: beside three of them another
