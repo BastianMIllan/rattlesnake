@@ -79,7 +79,7 @@ the functions that the engine calls. [`whole/`](whole) explains both.
 
 ## What has to be believed
 
-This list is complete. Nobody has proved these things. They were read and tested, or they are trusted.
+This list is meant to be complete. Nobody has proved these things. They were read and tested, or they are trusted.
 
 ### Twelve promises of the Rust code
 
@@ -261,6 +261,12 @@ The tests have limits, too. Agave is the measure, so a mistake that both engines
 of them ran on one kind of processor, with up to nine threads that run programs. No tool watched every
 single access to memory. And at least 111 million of the random runs were done by Fang itself; the others
 were left to Agave's engine, as [above](#what-fang-does-not-run-itself), or were not counted.
+
+We changed the machine code of three mainnet programs, one byte at a time, and asked the checker about
+[every other value of every byte](example/README.md#every-byte-every-value). Of 112,469,025 changed versions
+it refused 111,413,176 and accepted 1,055,849. Of 3,440,517
+[larger changes](example/README.md#larger-changes) it accepted 12,973. For each accepted one a script found a
+reason why it does no harm. The script tries random numbers. That is a test, too, and no proof.
 
 [`checker/`](checker/README.md) has the tests of the checker alone, and
 [`whole/`](whole/README.md#can-all-of-them-hold-at-once) has a proof that the promises do not contradict

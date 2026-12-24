@@ -8,23 +8,35 @@
 //!     counts from the first byte of the program's code.
 //!   `check FILE --try COUNT [SEED]`: asks COUNT times, each time with another value for one byte at a random place. It
 //!     counts the answers and lists every change that was accepted.
+//!   `check FILE --every ANSWERS THREADS [FROM TO]`: asks for every other value of every byte, or of the bytes from FROM up
+//!     to TO, both hexadecimal, TO not included. ANSWERS is a file for the answers.
+//!   `check FILE --list CHANGES ANSWERS THREADS`: asks for each line of the file CHANGES. A line has one or more pieces
+//!     `PLACE:BYTES`, all hexadecimal, and all of them are changed together.
+//!
+//! In a file of answers each byte is one answer: 0 for accepted, else the reason, and ff if nobody has asked yet. For
+//! `--every` it has 255 bytes for each place of the code, one for each other value in ascending order; for `--list` one for
+//! each line. If the file is there already, only what is missing is asked.
 //!
 //! FILE is a program file of this folder. `shared.bin` has to lie next to it: it holds the routines that all programs
-//! share. README.md describes both formats. The exit status is 0 if the code was accepted, and for `--try`; 1 if it was
-//! refused; 2 for a wrong file or option.
+//! share. README.md describes both formats. The exit status is 0 if the code was accepted, and for the last three; 1 if
+//! it was refused; 2 for a wrong file or option.
 //!
-//! Every answer comes from the function `check` below, and its contract is proved. The rest of this file is not proved
-//! right: that it reads the files as README.md says, that it prints what `check` has answered, and what it says about
-//! the place of a byte. The machine code is only read here. It never runs.
+//! Every answer comes from the function `check` below, and for the last two options from `ready` and `again`. The contracts
+//! of all three are proved. The rest of this file is not proved right: that it reads the files as README.md says, that it
+//! changes the bytes that it names, that it prints what was answered, and what it says about the place of a byte. The machine
+//! code is only read here. It never runs.
 #![dialect(Rust)]
 
 ghost { from Rattle.checker.specs.Door use SharedRight };
-ghost { from Rattle.checker.specs.Engine use Right };
+ghost { from Rattle.checker.specs.Engine use AroundRight, Right };
 
 use std::env;
-use std::fs::File;
-use std::io::{self, Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
 use std::time::Instant;
 
 use checker::door::{
@@ -59,6 +71,31 @@ where
     let second = accepts_program(shared, program, &mut answer);
     *reasons = Reasons { shared: 0, program: Some(second) };
     second == 0
+}
+
+/// True: the checker accepts the shared part.
+fn ready(shared: &Shared) -> bool
+    ensures { result ≡ true → SharedRight shared.now × AroundRight shared.now }
+{
+    let mut answer = Answer { reason: 0, pc: 0, place: 0, done: 0 };
+    let reason = accepts_shared(shared, &mut answer);
+    if reason != 0 {
+        return false;
+    }
+    true
+}
+
+/// The checker's reason for a program, with a shared part that it has accepted before. For many questions about one
+/// program: Fang asks about the shared part once, too.
+fn again<level l>(shared: &Shared, program: &Program) -> u32
+where
+    l >= 1,
+    logic l,
+    requires { SharedRight shared.now × AroundRight shared.now }
+    ensures { result ≡ 0 → Right shared.now program.now }
+{
+    let mut answer = Answer { reason: 0, pc: 0, place: 0, done: 0 };
+    accepts_program(shared, program, &mut answer)
 }
 
 // ---- The files
@@ -342,8 +379,14 @@ fn load_line(l: &Loaded) -> String {
 }
 
 fn reason(number: u32) -> String {
-    let text = match number {
-        door::ACCEPTED => return format!("accepted"),
+    if number == door::ACCEPTED {
+        return format!("accepted");
+    }
+    format!("refused, reason {}: {}", number, words(number))
+}
+
+fn words(number: u32) -> &'static str {
+    match number {
         door::VERSION => "the version is neither 0 nor 3",
         door::HIGH => "an address is 2^47 or above",
         door::ENTRIES => "`entries` does not have one row for each instruction",
@@ -358,8 +401,7 @@ fn reason(number: u32) -> String {
         door::SYSTEM => "a system call has no way to its function",
         door::NATIVE => "a routine that does the work of a system call is not right, or another call leads to it",
         _ => "a reason that this program does not know",
-    };
-    format!("refused, reason {}: {}", number, text)
+    }
 }
 
 /// Whose code the byte at this place is, by the table `blocks` of the file. The checker does not say this.
@@ -446,11 +488,223 @@ fn tries(shared: &Shared, l: &Loaded, code: &mut [u8], count: u64, seed: u64) {
     say(&format!("time      {}\n", milliseconds(start)));
 }
 
+/// Changes that are asked one after the other, with a number for each.
+enum Changes {
+    /// Number n is place n / 255 and the (n % 255)th of the 255 other values.
+    Every,
+    /// Each one has pieces: a place, and the bytes that are written there.
+    List(Vec<Vec<(usize, Vec<u8>)>>),
+}
+
+/// So many answers are written at once. For `Changes::Every` they are those of one place.
+const PIECE: usize = 255;
+
+/// Stands in a file of answers for a change that nobody has asked about.
+const OPEN: u8 = 255;
+
+/// Makes a change, asks, and takes it back.
+fn answer(shared: &Shared, l: &Loaded, code: &mut [u8], changes: &Changes, n: usize) -> u8
+    requires { SharedRight shared.now × AroundRight shared.now }
+{
+    let reason = match changes {
+        Changes::Every => {
+            let place = n / PIECE;
+            let old = l.code[place];
+            let other = (n % PIECE) as u8;
+            code[place] = if other < old { other } else { other + 1 };
+            let reason = again(shared, &row(l, code));
+            code[place] = old;
+            reason
+        }
+        Changes::List(all) => {
+            for (place, bytes) in &all[n] {
+                code[*place..*place + bytes.len()].copy_from_slice(bytes);
+            }
+            let reason = again(shared, &row(l, code));
+            for (place, bytes) in &all[n] {
+                code[*place..*place + bytes.len()].copy_from_slice(&l.code[*place..*place + bytes.len()]);
+            }
+            reason
+        }
+    };
+    if reason < OPEN as u32 { reason as u8 } else { OPEN }
+}
+
+/// The work of one thread: it takes the next piece that nobody has, until there is none. What it has asked is in the file
+/// before it goes on, so nothing is lost if the program is stopped. The shared part does not change, so the checker reads it
+/// once, as in Fang. False: a file could not be written, or the unchanged code is refused at the end.
+fn worker(
+    l: &Loaded,
+    c: &Common,
+    changes: &Changes,
+    known: &[u8],
+    from: usize,
+    next: &AtomicUsize,
+    file: &Mutex<File>,
+) -> bool {
+    let mut memory = Memory::new(l, c);
+    let (shared, code) = memory.parts(l, c);
+    if !ready(&shared) {
+        return false;
+    }
+    loop {
+        let start = next.fetch_add(PIECE, Ordering::Relaxed);
+        if start >= known.len() {
+            break;
+        }
+        let end = known.len().min(start + PIECE);
+        let mut answers = known[start..end].to_vec();
+        if !answers.contains(&OPEN) {
+            continue;
+        }
+        for i in 0..answers.len() {
+            if answers[i] == OPEN {
+                answers[i] = answer(&shared, l, code, changes, from + start + i);
+            }
+        }
+        let Ok(mut file) = file.lock() else { return false };
+        if file.seek(SeekFrom::Start((from + start) as u64)).is_err() || file.write_all(&answers).is_err() {
+            return false;
+        }
+    }
+    code == &l.code[..] && again(&shared, &row(l, code)) == 0
+}
+
+/// Asks about the changes `from` to `to`, `to` not included, and prints how often each answer came.
+fn ask_all(
+    l: &Loaded,
+    c: &Common,
+    changes: &Changes,
+    path: &str,
+    total: usize,
+    from: usize,
+    to: usize,
+    threads: usize,
+) -> Result<bool, String> {
+    let start = Instant::now();
+    let wrong = |error: io::Error| format!("{}: {}", path, error);
+    let mut file = OpenOptions::new().read(true).write(true).create(true).open(path).map_err(wrong)?;
+    let mut known = Vec::new();
+    file.read_to_end(&mut known).map_err(wrong)?;
+    if known.len() == 0 {
+        known = vec![OPEN; total];
+        file.write_all(&known).map_err(wrong)?;
+    }
+    if known.len() != total {
+        return Err(format!("{}: these are not the answers of {} changes", path, total));
+    }
+    let known = &known[from..to];
+    let missing = known.iter().filter(|a| **a == OPEN).count();
+    let next = AtomicUsize::new(0);
+    let file = Mutex::new(file);
+    let good = thread::scope(|scope| {
+        let mut started = Vec::new();
+        for _ in 0..threads {
+            started.push(scope.spawn(|| worker(l, c, changes, known, from, &next, &file)));
+        }
+        let mut good = true;
+        for one in started {
+            good = one.join().unwrap_or(false) && good;
+        }
+        good
+    });
+    if !good {
+        return Err(format!("{}: a thread could not write its answers, or the unchanged code is refused", path));
+    }
+
+    let mut answers = Vec::new();
+    File::open(path).map_err(wrong)?.read_to_end(&mut answers).map_err(wrong)?;
+    let mut counts = vec![0u64; 256];
+    for a in &answers[from..to] {
+        counts[*a as usize] += 1;
+    }
+    say(&format!("asked     {} changes, {} of them now\n", to - from, missing));
+    say(&format!("accepted  {}\n", counts[0]));
+    for number in 1..OPEN as usize {
+        if counts[number] != 0 {
+            say(&format!("refused   {}, reason {}: {}\n", counts[number], number, words(number as u32)));
+        }
+    }
+    if counts[OPEN as usize] != 0 {
+        say(&format!("open      {}\n", counts[OPEN as usize]));
+    }
+    say(&format!("time      {}\n", milliseconds(start)));
+    Ok(counts[OPEN as usize] == 0)
+}
+
+/// Reads a file of changes for a code of this size.
+fn changes(text: &str, size: usize) -> Option<Vec<Vec<(usize, Vec<u8>)>>> {
+    let mut all = Vec::new();
+    for line in text.lines() {
+        let mut pieces = Vec::new();
+        for piece in line.split_whitespace() {
+            let (place, bytes) = piece.split_once(':')?;
+            let place = hexadecimal(place)? as usize;
+            if !bytes.is_ascii() || bytes.len() % 2 != 0 || place > size || bytes.len() / 2 > size - place {
+                return None;
+            }
+            let mut list = Vec::new();
+            for i in 0..bytes.len() / 2 {
+                list.push(hexadecimal(&bytes[2 * i..2 * i + 2])? as u8);
+            }
+            pieces.push((place, list));
+        }
+        all.push(pieces);
+    }
+    Some(all)
+}
+
+/// The shared part and the code of a program in one piece of memory, with the distance between them that they had when the
+/// code was written. The code reaches the shared part by such distances, so no byte of it has to change. The checker
+/// compares the addresses that it gets with those of the bytes.
+struct Memory {
+    bytes: Vec<u8>,
+    system: Vec<System>,
+}
+
+impl Memory {
+    fn new(l: &Loaded, c: &Common) -> Memory {
+        let distance = l.distance as usize;
+        let mut bytes = vec![0u8; distance + l.code.len()];
+        bytes[..c.code.len()].copy_from_slice(&c.code);
+        bytes[distance..].copy_from_slice(&l.code);
+        let far = bytes.as_ptr().addr() as u64;
+        let mut system = c.system.clone();
+        for x in &mut system {
+            x.place = x.place.wrapping_add(far);
+        }
+        Memory { bytes, system }
+    }
+
+    /// The shared part as the checker gets it, and the code.
+    fn parts<'a>(&'a mut self, l: &Loaded, c: &'a Common) -> (Shared<'a>, &'a mut [u8]) {
+        let (front, code) = self.bytes.split_at_mut(l.distance as usize);
+        let front: &'a [u8] = &front[..c.code.len()];
+        let shared = Shared {
+            code: front,
+            far: front.as_ptr().addr() as u64,
+            sys: c.sys,
+            slow: c.slow,
+            finish: c.finish,
+            first_write: c.first_write,
+            places: c.places,
+            zero: 0,
+            checks: &c.checks,
+            system: &self.system,
+        };
+        (shared, code)
+    }
+}
+
 /// What to do with the code.
 enum Task {
     Ask,
     Change(usize, u8),
     Try(u64, u64),
+    /// The file for the answers, the number of threads, and which places.
+    Every(String, usize, Option<(usize, usize)>),
+    /// The file with the changes, the file for the answers, and the number of threads.
+    List(String, String, usize),
 }
 
 /// True: accepted.
@@ -474,33 +728,8 @@ fn run(path: &str, task: Task) -> Result<bool, String> {
         return Err(format!("{}: the text is not the part of the constants at its address", path));
     }
 
-    // One piece of memory for both, with the distance between them that they had when the code was written. The code
-    // reaches the shared part by such distances, so no byte of it has to change. The checker compares the addresses
-    // that it gets with those of the bytes.
-    let distance = l.distance as usize;
-    let mut memory = vec![0u8; distance + l.code.len()];
-    memory[..c.code.len()].copy_from_slice(&c.code);
-    memory[distance..].copy_from_slice(&l.code);
-    let (front, code) = memory.split_at_mut(distance);
-    let front: &[u8] = &front[..c.code.len()];
-    let far = front.as_ptr().addr() as u64;
-    let mut system = c.system.clone();
-    for x in &mut system {
-        x.place = x.place.wrapping_add(far);
-    }
-    let shared = Shared {
-        code: front,
-        far,
-        sys: c.sys,
-        slow: c.slow,
-        finish: c.finish,
-        first_write: c.first_write,
-        places: c.places,
-        zero: 0,
-        checks: &c.checks,
-        system: &system,
-    };
-
+    let mut memory = Memory::new(&l, &c);
+    let (shared, code) = memory.parts(&l, &c);
     say(&format!("program   {}, {}\n", l.name, l.address));
     say(&format!("sBPF      version {}, {} instructions\n", l.version, l.text.len() / 8));
     say(&format!("loaded    {}\n", load_line(&l)));
@@ -515,6 +744,24 @@ fn run(path: &str, task: Task) -> Result<bool, String> {
     if let Task::Try(count, seed) = task {
         tries(&shared, &l, code, count, seed);
         return Ok(true);
+    }
+    if let Task::Every(answers, threads, range) = &task {
+        let (from, to) = range.unwrap_or((0, l.code.len()));
+        if from >= to || to > l.code.len() {
+            return Err(format!("the code has the places 0 to {:x}", l.code.len() - 1));
+        }
+        return ask_all(&l, &c, &Changes::Every, answers, l.code.len() * PIECE, from * PIECE, to * PIECE, *threads);
+    }
+    if let Task::List(list, answers, threads) = &task {
+        let mut text = String::new();
+        if let Err(error) = File::open(list).and_then(|mut file| file.read_to_string(&mut text)) {
+            return Err(format!("{}: {}", list, error));
+        }
+        let Some(all) = changes(&text, l.code.len()) else {
+            return Err(format!("{}: a line is wrong, or a place lies behind the code", list));
+        };
+        let total = all.len();
+        return ask_all(&l, &c, &Changes::List(all), answers, total, 0, total, *threads);
     }
 
     let start = Instant::now();
@@ -537,6 +784,12 @@ fn hexadecimal(text: &str) -> Option<u64> {
     u64::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16).ok()
 }
 
+/// A number of threads.
+fn threads(text: &str) -> Option<usize> {
+    let count = text.parse().ok()?;
+    if 1 <= count && count <= 1024 { Some(count) } else { None }
+}
+
 fn task(options: &[String]) -> Option<Task> {
     match options.len() {
         0 => Some(Task::Ask),
@@ -547,6 +800,12 @@ fn task(options: &[String]) -> Option<Task> {
         }
         2 if options[0] == "--try" => Some(Task::Try(options[1].parse().ok()?, 1)),
         3 if options[0] == "--try" => Some(Task::Try(options[1].parse().ok()?, options[2].parse().ok()?)),
+        3 if options[0] == "--every" => Some(Task::Every(options[1].clone(), threads(&options[2])?, None)),
+        5 if options[0] == "--every" => {
+            let range = (hexadecimal(&options[3])? as usize, hexadecimal(&options[4])? as usize);
+            Some(Task::Every(options[1].clone(), threads(&options[2])?, Some(range)))
+        }
+        4 if options[0] == "--list" => Some(Task::List(options[1].clone(), options[2].clone(), threads(&options[3])?)),
         _ => None,
     }
 }
@@ -554,6 +813,8 @@ fn task(options: &[String]) -> Option<Task> {
 const USAGE: &str = "usage: check FILE
        check FILE --change PLACE BYTE    both hexadecimal, BYTE is 0 to ff
        check FILE --try COUNT [SEED]     both decimal
+       check FILE --every ANSWERS THREADS [FROM TO]    FROM and TO hexadecimal
+       check FILE --list CHANGES ANSWERS THREADS
 ";
 
 #[unconfined]

@@ -57,14 +57,140 @@ refused   991
 accepted  9
 ```
 
-By the theorem, an accepted change cannot make a run wrong. We tried 85,000 changes in the three files, and
-701 were accepted. With a disassembler we found what they change:
+By the theorem, an accepted change cannot make a run wrong if the
+[promises](../README.md#twelve-promises-of-the-rust-code) hold. The next section asks about all changes of
+one byte.
 
-- 629: the shift in `rorx r10, r11, 13`. It guesses where a memory check looks first. The check compares
+## Every byte, every value
+
+`--every` asks about every other value of every byte of the code, one change at a time. This is the whole
+list for Memo. It takes about 14 minutes on 16 threads.
+
+```
+$ bazel-bin/fang/example/check fang/example/memo.bin --every /tmp/memo.answers 16
+...
+asked     21610740 changes, 21610740 of them now
+accepted  154736
+refused   2063460, reason 8: the entry code of a function is not right, or a shared routine for calls
+refused   19392544, reason 9: the code of a block is not right, or a way from it
+```
+
+The file has one byte for each change: 0 for accepted, else the reason. Its first 255 bytes are for the first
+byte of the code, one for each other value in ascending order. If you stop the program and start it again, it
+asks only what is missing. We did this for the three programs:
+
+| Program | Bytes of machine code | Changed versions | Refused | Accepted |
+|---|---:|---:|---:|---:|
+| Token | 223,973 | 57,113,115 | 56,495,049 | 618,066 |
+| Associated Token | 132,334 | 33,745,170 | 33,462,123 | 283,047 |
+| Memo | 84,748 | 21,610,740 | 21,456,004 | 154,736 |
+| Together | 441,055 | 112,469,025 | 111,413,176 | 1,055,849 |
+
+The theorem does not say why a change does no harm. We wanted to see that for each accepted one.
+[`kinds.py`](kinds.py) sorts them. It knows the first two kinds of the table by their place, and the other way
+to the interpreter by the target of the jump. For every other change it runs the code around it twice in a
+small model of the processor, as it was and changed, up to 24 times with random numbers in the registers and
+in the memory. The model shares no code with the checker or with Fang.
+
+```sh
+python3 fang/example/kinds.py fang/example/memo.bin /tmp/memo.answers
+```
+
+| Why it does no harm | Token | Associated Token | Memo |
+|---|---:|---:|---:|
+| A guess: the shift in `rorx r10, r11, 13` | 598,995 | 248,880 | 131,835 |
+| Filling that never runs | 16,320 | 16,320 | 16,320 |
+| A value that nothing uses | 88 | 15,867 | 5,123 |
+| The same instruction in another form | 1,480 | 1,133 | 849 |
+| The same result with the numbers in the registers | 312 | 369 | 202 |
+| The other way to the interpreter | 784 | 478 | 407 |
+| A memory check for another piece | 87 | 0 | 0 |
+
+The script found one of these reasons for every accepted change. When it met a case that it did not know, we
+looked at it and extended the script, until no case was left.
+
+- **A guess.** The shift in `rorx r10, r11, 13` says where a memory check looks first. The check compares
   afterwards, so a wrong guess costs time and nothing else.
-- 49: the first 64 bytes, all `int3`, which never run.
-- 23 others: a value that nothing uses (17), a jump to the other one of the two routines that hand over to
-  the interpreter (3), another form of the same instruction (2), a register set to 0 that is 0 already (1).
+- **Filling.** The first 64 bytes are all `int3` and never run.
+- **A value that nothing uses.** The instruction makes a number, and what is different in it is overwritten
+  before anybody uses it. Often it is the upper part of a number of which only the lowest byte is stored.
+- **The same instruction** in another form, or an instruction that has the same result with the numbers that
+  the registers hold there. An example is a register set to 0 that is 0 already.
+- **The other way to the interpreter.** Two shared routines give the run to the interpreter in front of an
+  instruction, one for some steps and one to the end. The change takes the other one.
+- **A memory check for another piece.** It asks for as many bytes as before, but from a lower or higher address
+  on, and it still covers all that the accesses behind it touch.
+
+## Larger changes
+
+[`damage.py`](damage.py) writes lists of larger changes, and `--list` asks about each line of such a list:
+
+```sh
+python3 fang/example/damage.py fang/example/memo.bin /tmp/damage
+bazel-bin/fang/example/check fang/example/memo.bin --list /tmp/damage/skip.txt /tmp/skip.answers 16
+```
+
+The three programs together:
+
+| What was changed | Changed versions | Refused | Accepted |
+|---|---:|---:|---:|
+| One instruction, filled with `nop` | 93,608 | 93,608 | 0 |
+| Two neighbouring instructions, exchanged | 53,740 | 42,167 | 11,573 |
+| One register in an instruction, replaced by another one | 1,793,192 | 1,792,063 | 1,129 |
+| A constant or a distance of 4 or 8 bytes in an instruction, replaced by another number | 340,752 | 340,582 | 170 |
+| The target of a jump or a call | 766,400 | 766,400 | 0 |
+| A conditional jump, with the opposite condition | 10,804 | 10,804 | 0 |
+| A memory check, skipped | 12,784 | 12,784 | 0 |
+| The limit or the address of a memory check | 273,082 | 272,983 | 99 |
+| A block, replaced by code of another place or another program | 96,155 | 96,153 | 2 |
+| Together | 3,440,517 | 3,427,544 | 12,973 |
+
+The other numbers, the targets and the foreign code are drawn at random. The other rows have every change of
+their kind, as `damage.py` describes it.
+
+No change of a target, no opposite condition and no skipped memory check in these lists was accepted. The
+lists do not have the one other target that the checker does accept, the other way to the interpreter: 1,669
+of the changes of one byte above lead there. For the accepted ones
+[`kinds.py`](kinds.py) found the same reasons as above: 11,613 are the same code in another form, most of them
+two exchanged instructions that do not depend on each other. 583 change a value that nothing uses, 678
+have the same result with the numbers in the registers, and 99 are memory checks for another piece.
+
+Each program also got the machine code of each of the two others under its name, once with its own tables
+and once with those of the other program. All 12 were refused, and early: nine because a table or the
+place where the program starts did not fit, three at the entry code of a function.
+
+## Running what was accepted
+
+The checker never runs the code. So we also changed the engine in [`library/`](../library): in front of the
+first run of each code it tries random changes of one byte, asks the checker, and keeps every change that is
+accepted. Then the changed code runs.
+
+- **Mainnet.** We replayed 16 blocks 18 times and 192 blocks 3 times, each time with other changes, in all
+  226,140 transactions. The engine asked 3,903,275 times and kept 32,769 changes in the code of
+  617 programs. Every bank hash and every result of a transaction was that of the chain. `kinds.py`
+  found one of the reasons above for every change that was kept, one instruction at a time.
+- **Random programs.** 484,724 programs with 2,100,141 kept changes ran next to Agave's interpreter,
+  1,205,210 runs in all. There was no difference.
+
+To see whether the test with the random programs notices a wrong change at all, we switched the checker of the
+engine off and left one refused change in the code of each program. We tried this 63 times, with 21 kinds of
+random programs. Each time the test ended early: 61 times with a crash and twice because the engine stopped
+itself, half of them after 4 runs or fewer, and the last one after 842. In 17 of them it had seen a wrong result
+before. So the changed code does run. It does not follow that these runs would notice every wrong change, and
+we did not try this with the blocks of mainnet.
+
+This changed engine is not in the repository.
+
+## What this does not show
+
+It is no proof, and it does not replace one. It tests the answers of the checker for the code of three
+programs, and only for changes of these kinds. The 134,944 bytes that all programs share stay as they
+are. Nobody has proved that this program reads the files right and changes the byte that it names. The
+reasons in the table come from a script that tries random numbers, not from a proof. In the runs, not every
+changed place was reached, and we did not sort the changes in the random programs.
+
+[`every-byte.txt`](every-byte.txt) has all numbers, and the SHA-256 of the files of answers. The files
+themselves are too large for the repository. The commands above make them again.
 
 ## The files
 
@@ -87,8 +213,9 @@ are.
 ## What is proved, and what is not
 
 - **Proved:** the function `check` in [`main.rt`](src/main.rt). If it returns true, `Right` in
-  [`Engine.antt`](../checker/specs/Engine.antt) holds for this machine code. The build checks this proof and
-  all proofs below it.
+  [`Engine.antt`](../checker/specs/Engine.antt) holds for this machine code. For `--every` and `--list` the
+  function `ready` asks about the shared part once, and `again` about each changed version. Both are proved,
+  too. The build checks these proofs and all proofs below them.
 - **Not proved:** that the rest of the program reads the files right and prints this answer.
 - **Nothing runs here.** The program only reads the machine code. `shared.bin` has the addresses of four
   functions in the process that wrote it, and those of the system calls are made up.
