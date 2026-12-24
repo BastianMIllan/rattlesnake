@@ -2,7 +2,8 @@
 
 > **What is proved:** if the two functions of this crate accept the machine code of a Solana program,
 > then every run of this machine code does what the sBPF specification says, from the call by Rust to
-> the return to Rust.
+> the return to Rust. What the run changes in the stack and the heap lies in a part of them that its
+> state block names.
 >
 > **What is supposed:** that Rust puts the code and the memory of the program in their places, and that
 > the four functions in Rust which the machine code calls keep their contracts.
@@ -11,7 +12,7 @@
 
 Fang's compiler writes x86-64 machine code for a Solana program. This crate reads that code next to the
 program, before it runs, and accepts it or refuses it. The page [above](../README.md) says what the
-proof means, what it rests on and what it does not cover. This page is for readers of the source.
+proof means, what has to be believed and what it does not cover. This page is for readers of the source.
 
 ## Two functions
 
@@ -86,19 +87,50 @@ All these premises can be met at once: `example` in
 [`lemmas/WholeAnswers.antt`](lemmas/WholeAnswers.antt) has a run that meets them and comes back, for
 every program that the two functions accept, if its addresses and lengths are of a usual size. It is a
 plain run: the tables of the regions are empty in it, so the first region check, call or system call
-hands over to Rust, and Rust tells the outcome at once. That the premises also hold with full tables, and
-behind a first write, is tested and not proved.
+hands over to Rust, and Rust tells the outcome at once. [`whole/`](../whole/README.md#can-all-of-them-hold-at-once)
+has one with full tables.
 
-Whoever wants to judge the statement reads `Engine.antt` first, then `Run.antt`, `Door.antt` and
-`Theorem.antt`. They have about 1,300 lines, and no proofs.
+### What a run leaves behind
+
+A program has to find its stack and its heap all 0. Most programs write little of them, so Fang clears
+behind a run only the part that the state block names: the stack up to the end of the deepest frame, and
+the heap in front of one limit and behind another. That this is enough is a second theorem, `Keeps` in
+[`specs/Used.antt`](specs/Used.antt). It follows from `Right` (`keeps` in
+[`lemmas/Used.antt`](lemmas/Used.antt)):
+
+```
+Keeps s p = (e : Setting) → Of s p e → Loaded e → Noting e → (place : ℕ → ℕ) (u : State) (cpu : Cpu Real)
+          → Ready p e place u cpu → Run e (λ new after. Done e u cpu new after × Within e.map after.bytes) place cpu
+```
+
+`Within` says: every byte of the stack and of the heap that is not as the run has found it lies in the
+part that the state block names. It holds at the call, by a clause of `Ready`, and the theorem says that
+it holds at the return. Neither theorem asks what the run has found: the machine code does what the
+specification says for the bytes that are there, whatever they are.
+
+The handlers write to stack and heap too. When one of them lets the program go on, its contract has the
+same clause. When it ends the run, `Noting` asks that it has noted what it has written itself. If the run
+has found zeros (`FoundZero`) and 0 is then written to the named part, both are all 0 again (`cleared`),
+and the next program finds zeros too.
+
+The lists in the state block are in order behind every run, whatever the code has noted in them, so the
+block can serve the next program (`in_order` in [`lemmas/Order.antt`](lemmas/Order.antt)).
+
+Whoever wants to judge the statements reads `Engine.antt` first, then `Run.antt`, `Door.antt`,
+`Theorem.antt` and `Used.antt`. They have about 1,500 lines, and no proofs.
 
 ## What Rust has to do
 
 These are all premises of the theorem about Rust, and the function of the engine that keeps each of them.
 What the model of the processor supposes stands under [What nobody proves](#what-nobody-proves). No
 theorem speaks of these functions of the engine. They stand in `jit/g2.rs` of the engine's `sbpf-ceil`,
-or in the file that is named. This is the engine in [`../engine`](../engine), a newer version than the
-one in [`research/block-race`](../../research/block-race).
+or in the file that is named.
+
+Two engines call this checker. The table is about the one in [`../engine`](../engine), in which all of
+this is Rust. In the newer one, in [`../library`](../library), functions with proofs do a large part of
+it: those of [`entry/`](../entry) write the state block in front of a run, and the interpreter in
+[`steps/`](../steps) does the instructions that the slow path has to do.
+[`whole/`](../whole/README.md#the-twelve-promises) says what is left for Rust there.
 
 **The run is one of the rows** (`Of`)
 
@@ -107,6 +139,7 @@ one in [`research/block-race`](../../research/block-race).
 | `program_is`, `text_is`, `tables_are` | The code runs with the program, the bytes and the tables that the checker has read | `make` writes them once. `run`, the handlers and the machine code read these same rows |
 | `entry_is`, `sysr_is`, `handlers_are` | Rust calls the routine `entry` of the shared part that was checked, and the handlers are the functions whose addresses it has | `shared` in `g2/common.rs` |
 | `from_zero` | All places are addresses | (a choice of the statement) |
+| `found` (in `Map`) | The bytes that lie in the stack and the heap when the run begins | (a choice of the statement: a name for them, nothing is asked of Rust) |
 
 **When Rust loads the code** (`Loaded`)
 
@@ -130,10 +163,11 @@ one in [`research/block-race`](../../research/block-race).
 | `tenth`, `frame`, `no_calls` | r10 is at the end of the first stack frame, word 10 has it as an address of the process, and no call is open | `run` leaves a program with another r10 to the interpreter |
 | `units` | Word 11 holds the units that are left | `run` |
 | `first`, `functions` | Word 29 has the address of the code for the first instruction, and calls through a register use the table that was checked | `run` |
+| `frame_open`, `heap_open` | The part of stack and heap that the state block names has the first frame, and the heap up to `heap_end`: there the code writes without a look at the tables | `run` |
 | `world` | See below | `build` |
 | `notes` | What Rust knows of the run fits its state: the regions, the log, and that no outcome is told yet | the `EbpfVm` of the run |
 | `small` | A byte is a number below 256 | (a choice of the statement) |
-| `lasts`, `distinct` (in `Notes`) | Rust keeps what it knows of the run where the machine code has no right to write, and sees from it whether an outcome is told | the `EbpfVm` and the log lie outside of the state block |
+| `lasts`, `distinct` (in `Notes`) | Rust keeps what it knows of the run where the machine code has no right to write, and sees from it whether an outcome is told | the `EbpfVm` and the log lie outside of the state block. The log must not lie where a region that the program may write has been earlier in the same run. Agave does not promise that |
 | `fair` (in `Setting`) | A system call that comes back has changed nothing but r0, the memory, the log and the units, and has given no units back | the interface of Agave's system calls: they do not see the registers of the program |
 
 `world` is the longest clause (`World` in [`specs/Theorem.antt`](specs/Theorem.antt)). It says of the
@@ -152,6 +186,9 @@ memory:
 - The tables allow a store only to a region that the program may write, and only at a place that the
   machine code has the right to write. A region that is shared with others stays closed until the
   handler for the first write has given it such a place.
+- Of the stack and the heap they allow stores only to the part that the state block names, and every byte
+  outside of this part is as the run has found it (`clean`). The heap is as long as Rust takes it to be
+  when it clears it.
 - The machine code may read the state block and the 8 KB of stack, and write its own parts of them. It
   may not write to the code, nor to the table for calls through a register.
 
@@ -164,7 +201,14 @@ All four return like functions in C: they keep the registers that such a functio
 stack of their callers. They also leave alone what `entry` has saved in the state block. If the program
 goes on behind a handler, what Rust knows of the run fits the new state. Else an outcome is told: one
 that the specification has for this run, or that the units are used up. For a system call and the slow
-path, an answer other than 0 says that the run is over.
+path, an answer other than 0 says that the run is over. In both cases the state block names all that the
+handler has written to the stack and the heap (`clean`, `Noting`).
+
+**The engine in [`../engine`](../engine) does not keep this last clause.** Behind a system call and behind
+the interpreter it notes these bytes in Agave's memory mapping and not in the state block. At the end it
+clears what one of the two names. Its results are right in all tests, but the theorems on this page do
+not cover it to the letter. The first published version of the checker, at commit `5407868`, had a theorem
+without this clause. The engine in [`../library`](../library) keeps the clause.
 
 | Handler | What it has to do | In the engine |
 |---|---|---|
@@ -175,9 +219,12 @@ path, an answer other than 0 says that the run is over.
 
 These premises were tested, with a copy of the engine that looks at the clauses while programs run: when
 the code is called, and when a handler is called and comes back. There were 2.5 million runs of random
-programs, and 23,569 runs of programs in 16 mainnet blocks. No clause was broken. The test found one
-thing that the specification does not have, the store that makes an account longer, and the theorem has
-it as `Grows`. Every clause also noticed the mistakes that were planted for it.
+programs, and 23,569 runs of programs in 16 mainnet blocks. For the clauses about stack and heap there
+were 375,838 runs of random programs and the same 16 blocks, with handlers that name what they have
+written. No clause was broken. The test found one thing that the specification does not have, the store
+that makes an account longer, and the theorem has it as `Grows`. Every clause also noticed the mistakes
+that were planted for it. The engine in [`../library`](../library) had
+[a test of its own](../whole/README.md#the-twelve-promises).
 
 ## What nobody proves
 
@@ -187,8 +234,10 @@ it as `Grows`. Every clause also noticed the mistakes that were planted for it.
   the checker cannot know which functions lie at the addresses of the four handlers and of the system
   calls. It also takes the list of system calls as it is. This list says which calls there are, and the
   specification in the theorem uses the same one, so a wrong name in it is accepted if the program does
-  not use it. And no theorem speaks of `heap_end`, the part of the heap that the engine clears behind a
-  run: the checker only compares it with the stores that have a fixed address.
+  not use it.
+- **The clearing itself.** The theorem says which part of stack and heap has to be cleared behind a run
+  (`Cleared`), and that nothing else needs it. The function `clear` of [`entry/`](../entry) does it and has
+  a proof, but Rust has to call it with the right memory. In [`../engine`](../engine) the clearing is Rust.
 - **The program itself.** Its instructions, constants, functions and entry are what Agave's loader has
   made of a file. The theorem speaks of this program and not of the file.
 - **The machine code of this checker.** The proof is about its source. Rattle's compiler, the linker and
@@ -205,7 +254,7 @@ it as `Grows`. Every clause also noticed the mistakes that were planted for it.
   threads without a thread segment. Real threads have one (their `fs.base` is not 0). The code does not
   use it, and all proofs of the checker also pass when this condition is taken out of the model.
 
-[What the proof rests on](../README.md#what-the-proof-rests-on) on the page above has the rest: the
+[What has to be believed](../README.md#what-has-to-be-believed) on the page above has the rest: the
 specification, and Rattle.
 
 ## Changed machine code
@@ -239,21 +288,25 @@ checker has to believe this list, as [What nobody proves](#what-nobody-proves) s
 | The whole program | Every way through the code was walked, from every place where it can be entered. No circle goes on without a step of the program | [`check.rt`](src/check.rt), [`along.rt`](src/along.rt), [`walk.rt`](src/walk.rt), `Roots.sound` |
 | Tables | The tables are in order, and every place in them lies in the code | [`tests.rt`](src/tests.rt), `Names.accepted` |
 | Whole runs | From the parts to `Right` | [`door.rt`](src/door.rt), `WholeRun.whole_run`, `Engine.right_rows` |
+| Stack and heap behind a run | From `Right` to `Keeps`: what has changed lies in the part that the state block names | [`specs/Used.antt`](specs/Used.antt), `Used.keeps`, `Used.cleared` |
 
 The `.rt` files are the code of the checker. `Reading.finds` is the theorem `finds` in
-`lemmas/Reading.antt`, and so on. No other file uses `GuestEnds`, `HostSteps`, `SpecGrows`, `Whole`,
-`WholeMeets` and `WholeOutcome` in `lemmas/`: they say more about the parts and about the statement, and
-`Right` does not need them. The checker has about 5,100 lines of code, its proofs have about 32,300.
+`lemmas/Reading.antt`, and so on. No other file of this folder uses `GuestEnds`, `HostSteps`,
+`SpecGrows`, `Whole`, `WholeMeets` and `WholeOutcome` in `lemmas/`: they say more about the parts and
+about the statement, and `Right` does not need them. A few others, such as `EngineSample` and `Promises`,
+are there for the crates that build on this one. The checker has about 5,100 lines of code, its proofs
+have about 36,500.
 
 ## Check it yourself
 
 ```sh
 bazel build //fang/checker:checker   # checks every proof in this folder; ends with "Build completed successfully"
-fang/checker/mistakes.sh             # plants 20 mistakes in copies, one at a time; ends with "All mistakes were refused."
+fang/checker/mistakes.sh             # plants 28 mistakes in copies, one at a time; ends with "All mistakes were refused."
 fang/checker/recheck.sh              # Rattle's second, small checker; each theorem has "axioms: none", then "passed"
 ```
 
-[Check it yourself](../README.md#check-it-yourself) on the page above says what you need first, how long
-it takes, and which tests belong to it. `mistakes.sh NAME` plants one mistake alone. Some of the
+With four jobs at a time these take half a minute, four minutes and half a minute, if everything below
+this folder is built already. [Check it yourself](../README.md#check-it-yourself) on the page above says
+what you need first, and which tests belong to it. `mistakes.sh NAME` plants one mistake alone. Some of the
 mistakes change the code and its definition in the same way. The code then still does what its
 definition says, and only the theorems about the processor and the specification can notice it.

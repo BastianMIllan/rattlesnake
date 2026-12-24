@@ -1,0 +1,229 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first write to the shared region of the example. Before it the region is closed and lies at 2^45, afterwards it
+-- is open and lies at 2^45 + 2^20. So the premises of `moved_right` can be met too.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use Given, InMemory, Noted
+from Rattle.checker.specs.Handler use Copied, Reopened, Returns, Spares, distance_of, places
+from Rattle.checker.specs.Lemmas.Handler use moved_fits, moved_right
+from Rattle.checker.specs.Lemmas.Laid use same_bytes
+from Rattle.checker.specs.Lemmas.Sample use Either, Zeros, areas, most_words, program, regions, sample_filled, tables
+from Rattle.checker.specs.Lemmas.SampleRights use block_at, map, reads_written, text, writes_shared
+from Rattle.checker.specs.Lemmas.SampleWorld use
+    byte_there, long, memory, sample_given, sample_holds, sample_lies, sample_small, table_right, there
+from Rattle.checker.specs.Theorem use Moved, gpr, size, word
+from Rattle.tables.specs.Filled use Block, area, bytes_of, distance, is_slot, word as entry
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Region
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_or, get_or-set-ne
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the slots of a list whose first word is word n hold 0
+abbrev empty_slots : (n : ℕ) → List ℕ → Bool
+empty_slots n [] = true
+empty_slots n (x ∷ xs) = cond (is_slot n) (eqb x 0) true && empty_slots (suc n) xs
+
+slot_empty : (n : ℕ) (xs : List ℕ) → empty_slots n xs ≡ true → (i : ℕ) → is_slot (n + i) ≡ true → get_or xs i 0 ≡ 0
+slot_empty n [] _ i _ = refl
+slot_empty n (x ∷ xs) it zero slot =
+    let place : n ≡ n + 0 = omega in
+    let here : is_slot n ≡ true = ap (λ k. is_slot k) place ∙ slot in
+    grind_qf only (it, here)
+slot_empty n (x ∷ xs) it (suc i) slot =
+    let place : suc n + i ≡ n + suc i = omega in
+    slot_empty (suc n) xs (grind_qf only it) i (ap (λ k. is_slot k) place ∙ slot)
+
+abbrev old_place : ℕ
+old_place = 2 ^ 45
+
+abbrev new_place : ℕ
+new_place = 2 ^ 45 + 2 ^ 20
+
+shut : Either old_place 0
+shut = inl (refl, refl)
+
+own_place : Either new_place 1
+own_place = inr (refl, refl)
+
+mod _ (stack heap guess first : List ℕ) (stack_zero : Zeros (64 * 4096) stack) (heap_zero : Zeros 32768 heap)
+    (guess_zero : Zeros (2 ^ 22) guess) (first_zero : Zeros (5 * 2 ^ 19) first) where
+
+  abbrev mem : List Region
+  mem = regions stack heap
+
+  abbrev old_block : Block
+  old_block = tables old_place 0 guess first
+
+  abbrev new_block : Block
+  new_block = tables new_place 1 guess first
+
+  abbrev pub before : ℕ → ℕ
+  before = memory stack heap old_place old_block
+
+  abbrev pub after : ℕ → ℕ
+  after = memory stack heap new_place new_block
+
+  abbrev place : ℕ → ℕ
+  place k = (area (areas old_place 0) k).host
+
+  words_moved : (i : ℕ)
+      → i < 63
+      → entry new_block i
+        ≡ cond (is_slot i && eqb (entry old_block i) (distance_of (areas old_place 0) 4))
+            (distance (4 * 2 ^ 32 + 8) new_place) (entry old_block i)
+  words_moved i i_in = by (eqb 41 i) refl
+    where
+      result : ℕ → ℕ
+      result n =
+          cond (is_slot i && eqb n (distance_of (areas old_place 0) 4)) (distance (4 * 2 ^ 32 + 8) new_place) n
+      stays : (slot : Bool) → is_slot i ≡ slot → get_or most_words i 0 ≡ result (get_or most_words i 0)
+      stays true slot =
+          let same : 0 + i ≡ i = omega in
+          let none = slot_empty 0 most_words refl i (ap (λ n. is_slot n) same ∙ slot) in
+          grind_qf only (none, slot)
+      stays false slot = grind_qf only slot
+      by : (test : Bool) → eqb 41 i ≡ test
+          → entry new_block i
+            ≡ cond (is_slot i && eqb (entry old_block i) (distance_of (areas old_place 0) 4))
+                (distance (4 * 2 ^ 32 + 8) new_place) (entry old_block i)
+      by true same =
+          subst
+            (λ n. entry new_block n
+              ≡ cond (is_slot n && eqb (entry old_block n) (distance_of (areas old_place 0) 4))
+                  (distance (4 * 2 ^ 32 + 8) new_place) (entry old_block n))
+            ((eqb-eq-true_iff 41 i).0 same) refl
+      by false differs =
+          let other : 41 ≢ i = (eqb-eq-false_iff 41 i).0 differs in
+          get_or-set-ne most_words 41 i (distance (4 * 2 ^ 32 + 8) new_place) 0 other
+          ∙ stays (is_slot i) refl
+          ∙ ap (λ n. result n) (sym (get_or-set-ne most_words 41 i (distance (4 * 2 ^ 32 + 8) old_place) 0 other))
+
+  alone : (k : ℕ)
+      → k < 5
+      → k ≢ 4
+      → 0 < bytes_of (area (areas old_place 0) k)
+      → distance_of (areas old_place 0) k ≢ distance_of (areas old_place 0) 4
+  alone zero _ _ _ same = omega same
+  alone (suc zero) _ _ _ same = omega same
+  alone (suc (suc zero)) _ _ _ same = omega same
+  alone (suc (suc (suc zero))) _ _ _ same = omega same
+  alone (suc (suc (suc (suc zero)))) _ other _ _ = other refl
+  alone (suc (suc (suc (suc (suc _))))) never _ _ _ = omega never
+
+  reopens : Reopened (areas old_place 0) 4 new_place old_block new_block
+  reopens = record {
+    input = omega;
+    some = omega;
+    filled = sample_filled guess first guess_zero first_zero new_place 1 own_place;
+    words = words_moved;
+    wider = λ _ _ it. it;
+    alone = alone }
+
+  old_holds : (k j : ℕ) → k < 5 → j < size mem k → before (place k + j) ≡ get_or (region mem k).bytes j 0
+  old_holds = sample_holds stack heap guess first stack_zero heap_zero guess_zero first_zero old_place 0 shut
+
+  new_holds : (k j : ℕ) → k < 5 → j < size mem k
+      → after ((area (areas new_place 1) k).host + j) ≡ get_or (region mem k).bytes j 0
+  new_holds = sample_holds stack heap guess first stack_zero heap_zero guess_zero first_zero new_place 1 own_place
+
+  region_long : (k : ℕ) → k < 5 → size mem k ≡ get_or [ 16, 64 * 4096, 32768, 8, 4 ] k 0
+  region_long = long stack heap guess first stack_zero heap_zero guess_zero first_zero old_place 0 shut
+
+  copied : Copied map mem place 4 new_place before after
+  copied = record {
+    there = omega;
+    may = refl;
+    same = λ j j_in. new_holds 4 j omega j_in ∙ sym (old_holds 4 j omega j_in);
+    apart = apart;
+    off_block = λ j j_in. inl (omega j_in);
+    off_stack = λ j j_in. inl (omega j_in);
+    rights = λ j j_in.
+      let may = writes_shared (new_place + j) omega (omega j_in) in
+      (reads_written (new_place + j) may, may, omega j_in) }
+    where
+      apart : (k j i : ℕ) → k < 5 → k ≢ 4 → j < 4 → i < size mem k → new_place + j ≢ place k + i
+      apart zero j i _ _ j_in i_in meet = omega (j_in, i_in, meet)
+      apart (suc zero) j i _ _ j_in i_in meet = omega (j_in, i_in, meet, region_long 1 omega)
+      apart (suc (suc zero)) j i _ _ j_in i_in meet = omega (j_in, i_in, meet, region_long 2 omega)
+      apart (suc (suc (suc zero))) j i _ _ j_in i_in meet = omega (j_in, i_in, meet)
+      apart (suc (suc (suc (suc zero)))) j i _ other _ _ _ = other refl
+      apart (suc (suc (suc (suc (suc _))))) j i never _ _ _ _ = omega never
+
+  -- the words in front of the counts hold 0 in both states
+  front_same : (i : ℕ) → i < 57 → word after (block_at - 55488 + 8 * i) ≡ word before (block_at - 55488 + 8 * i)
+  front_same i i_in =
+      there stack heap guess first stack_zero heap_zero guess_zero first_zero new_place 1 own_place 6 i omega i_in omega
+      ∙ sym (there stack heap guess first stack_zero heap_zero guess_zero first_zero old_place 0 shut 6 i omega i_in omega)
+
+  spares : Spares program map mem place (λ k. eqb k 4) before after
+  spares = record {
+    regions = stay;
+    saved = λ i i_in.
+      let at : block_at - 55488 + 8 * (6 + i) ≡ block_at - 55440 + 8 * i = omega in
+      subst (λ a. word after a ≡ word before a) at (front_same (6 + i) (omega i_in));
+    front = λ a low high.
+      let at : block_at - 55488 + (a - (block_at - 55488)) ≡ a = omega low in
+      subst (λ x. after x ≡ before x) at (same_bytes after before 8 (block_at - 55488)
+        (sample_small stack heap guess first stack_zero heap_zero guess_zero first_zero new_place 1 own_place)
+        (sample_small stack heap guess first stack_zero heap_zero guess_zero first_zero old_place 0 shut)
+        (front_same 0 omega) (a - (block_at - 55488)) (omega (low, high)));
+    table = λ j j_in.
+      byte_there stack heap guess first stack_zero heap_zero guess_zero first_zero new_place 1 own_place 5 j _ 0 omega refl
+        (omega j_in) omega refl omega
+      ∙ sym (byte_there stack heap guess first stack_zero heap_zero guess_zero first_zero old_place 0 shut 5 j _ 0 omega refl
+          (omega j_in) omega refl omega) }
+    where
+      stay : (k j : ℕ) → k < 5 → eqb k 4 ≡ false → j < size mem k → after (place k + j) ≡ before (place k + j)
+      stay zero j _ _ j_in = new_holds 0 j omega j_in ∙ sym (old_holds 0 j omega j_in)
+      stay (suc zero) j _ _ j_in = new_holds 1 j omega j_in ∙ sym (old_holds 1 j omega j_in)
+      stay (suc (suc zero)) j _ _ j_in = new_holds 2 j omega j_in ∙ sym (old_holds 2 j omega j_in)
+      stay (suc (suc (suc zero))) j _ _ j_in = new_holds 3 j omega j_in ∙ sym (old_holds 3 j omega j_in)
+      stay (suc (suc (suc (suc zero)))) j _ goes _ = grind_qf goes
+      stay (suc (suc (suc (suc (suc _))))) j never _ _ = absurd (omega never)
+
+  -- **Rust's notes fit again: the region is open and lies at its new place.**
+  pub sample_fits : Noted program map text (places (areas old_place 0) place 4 new_place) mem after
+  sample_fits =
+      moved_fits (refl, λ k _. (refl, refl, refl))
+        (sample_given stack heap guess first stack_zero heap_zero guess_zero first_zero old_place 0 shut)
+        (table_right stack heap guess first stack_zero heap_zero guess_zero first_zero old_place 0 shut)
+        (sample_lies stack heap guess first stack_zero heap_zero guess_zero first_zero old_place 0 shut)
+        reopens
+        (sample_lies stack heap guess first stack_zero heap_zero guess_zero first_zero new_place 1 own_place)
+        copied spares
+
+  -- **A handler that is called for a store of up to four bytes to this region, and leaves the memory like this, keeps
+  -- the contract of the statement.**
+  pub sample_moved : (x y : Cpu Real)
+      → x.bytes ≡ before
+      → y.bytes ≡ after
+      → 4 * 2 ^ 32 + 8 ≤ gpr x 6
+      → gpr x 6 + gpr x 2 ≤ 4 * 2 ^ 32 + 12
+      → gpr y 0 ≡ distance (4 * 2 ^ 32 + 8) new_place
+      → Returns map x y
+      → Moved program map text mem place (places (areas old_place 0) place 4 new_place) x y
+  sample_moved x y before_is after_is from to answer returns =
+      moved_right (refl, λ k _. (refl, refl, refl))
+        (subst (λ m. Given program map text place mem (areas old_place 0) m) (sym before_is)
+          (sample_given stack heap guess first stack_zero heap_zero guess_zero first_zero old_place 0 shut))
+        (table_right stack heap guess first stack_zero heap_zero guess_zero first_zero old_place 0 shut)
+        (subst (λ m. InMemory block_at m old_block) (sym before_is)
+          (sample_lies stack heap guess first stack_zero heap_zero guess_zero first_zero old_place 0 shut))
+        (λ a. omega (ap (λ m. m a) before_is,
+          sample_small stack heap guess first stack_zero heap_zero guess_zero first_zero old_place 0 shut a))
+        reopens
+        (subst (λ m. InMemory block_at m new_block) (sym after_is)
+          (sample_lies stack heap guess first stack_zero heap_zero guess_zero first_zero new_place 1 own_place))
+        answer from (omega to) returns
+        (subst (λ m. Copied map mem place 4 new_place m y.bytes) (sym before_is)
+          (subst (λ m. Copied map mem place 4 new_place before m) (sym after_is) copied))
+        (subst (λ m. Spares program map mem place (λ k. eqb k 4) m y.bytes) (sym before_is)
+          (subst (λ m. Spares program map mem place (λ k. eqb k 4) before m) (sym after_is) spares))

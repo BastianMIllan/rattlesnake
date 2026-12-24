@@ -1,0 +1,179 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A run never has 64 open calls, since the call that would be the 64th ends it. And a system call that is done stands
+-- in the program.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Calls use frame_of
+use Rattle.checker.specs.Lemmas.Runs as Runs
+from Rattle.checker.specs.Lemmas.SpecCalls use Costs, costs
+from Rattle.checker.specs.Lemmas.SpecGrows use what_once
+from Rattle.checker.specs.Lemmas.SpecStep use exceeds, overruns, stepped
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Run use Fair, Growth, Leads, Once, SystemCalls, behind, counted, no_step, one_step
+from Rattle.checker.specs.Theorem use Program
+from Rattle.handlers.specs.Lemmas.Ways use Stands, called, grown, reached
+from Rattle.vm.specs.Spec use
+    addr, after, apply, call_to, decode, execute, fetch, find, func, index, lookup, push, reg, region, rel, rel_ok,
+    sext, store, syscall, then, width
+from Rattle.vm.types use
+    Alu32, Alu64, CallImm, CallOutsideTextSegment, CallReg, DivZero, Exit, Exited, Faulted, Func, Insn, Invalid, Jump,
+    Jump32, Kind, Lddw, Load, Outcome, Res, Running, State, StoreImm, StoreReg, ToBe, ToLe, Unknown, Val
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, length-append, length-take_of_le, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+-- if the program goes on, it has less than 64 open calls
+abbrev Shallow : Outcome → Type 0
+Shallow (Running u) = length u.frames < 64
+Shallow (Exited r u) = Unit
+Shallow (Faulted f u) = Unit
+
+shallow_cond : (b : Bool) {x y : Outcome} → Shallow x → Shallow y → Shallow (cond b x y)
+shallow_cond true one two = one
+shallow_cond false one two = two
+
+shallow_apply : (s : State) (r : ℕ) (res : Res) → length s.frames < 64 → Shallow (apply s r res)
+shallow_apply s r (Val v) few = few
+shallow_apply s r DivZero few = tt
+shallow_apply s r Invalid few = tt
+
+shallow_store : (i : Insn) (v : ℕ) (s : State) → length s.frames < 64 → Shallow (store i v s)
+shallow_store i v s few =
+    let at = addr (reg s i.dst) i.off in
+    let k = find s.mem at (width i.opc) in
+    shallow_cond (ltb k (length s.mem) && (region s.mem k).writable) few tt
+
+shallow_push : (s : State) → length s.frames < 64 → Shallow (push s)
+shallow_push s few = by (eqb (length (s.frames ++ [ frame_of s ])) 64) refl
+  where
+    by : (b : Bool) → eqb (length (s.frames ++ [ frame_of s ])) 64 ≡ b → Shallow (push s)
+    by true full = rw full tt
+    by false room =
+        let long = length-append s.frames [ frame_of s ] in
+        let less : length (s.frames ++ [ frame_of s ]) < 64 = grind_qf (room, long, few) in
+        rw room less
+
+shallow_call : (prog : List ℕ) (target : ℕ) (s : State) → length s.frames < 64 → Shallow (call_to prog target s)
+shallow_call prog target s few = by (push s) (shallow_push s few)
+  where
+    by : (o : Outcome)
+        → Shallow o
+        → Shallow
+          (elim o [
+              Running u ↦ cond (leb (8 * suc target) (length prog)) (Running (record u { pc = target }))
+                            (Faulted CallOutsideTextSegment u)
+            | Exited r u ↦ Exited r u
+            | Faulted f u ↦ Faulted f u ])
+    by (Running u) it = shallow_cond (leb (8 * suc target) (length prog)) it tt
+    by (Exited r u) it = tt
+    by (Faulted f u) it = tt
+
+shallow_after : (prog : List ℕ) (funcs : List Func) (key : ℕ) (u : State)
+    → length u.frames < 64
+    → Shallow (after prog funcs key u)
+shallow_after prog funcs key u few =
+    shallow_cond (ltb (lookup funcs key) (length funcs)) (shallow_call prog (func funcs (lookup funcs key)).pc u few)
+      few
+
+shallow_system : (budget key : ℕ) (s : State) (k : State → Outcome)
+    → length s.frames < 64
+    → ((u : State) → length u.frames < 64 → Shallow (k u))
+    → Shallow (then (syscall budget key s) k)
+shallow_system budget key s k few later = by (syscall budget key s) (costs budget key s)
+  where
+    by : (o : Outcome) → Costs s (s.used + 10) o → Shallow (then o k)
+    by (Running u) paid = later u (omega (few, ap length paid.2))
+    by (Exited r u) paid = tt
+    by (Faulted f u) paid = tt
+
+shallow_execute : (v3 : Bool) (prog : List ℕ) (text : ℕ) (funcs : List Func) (sys : List ℕ) (budget : ℕ) (i : Insn)
+    (s : State)
+    → length s.frames < 64
+    → Shallow (execute v3 prog text funcs sys budget i s)
+shallow_execute v3 prog text funcs sys budget i s few = by (decode v3 i.opc) refl
+  where
+    calls : (v3 : Bool) → decode v3 i.opc ≡ CallImm → Shallow (execute v3 prog text funcs sys budget i s)
+    calls true is =
+        rw is
+          (shallow_cond (eqb i.src 0 && ltb (index sys i.imm) (length sys))
+            (shallow_system budget i.imm s _ few (λ u less. less))
+            (shallow_cond (eqb i.src 1 && rel_ok prog s.pc i.imm) (shallow_call prog (rel s.pc i.imm) s few) tt))
+    calls false is =
+        rw is
+          (shallow_cond (ltb (index sys i.imm) (length sys))
+            (shallow_system budget i.imm s _ few
+              (λ u less. shallow_after prog funcs i.imm (record u { regs = set u.regs 0 0; pc = s.pc }) less))
+            (shallow_cond (ltb (lookup funcs i.imm) (length funcs))
+              (shallow_call prog (func funcs (lookup funcs i.imm)).pc s few) tt))
+    by : (kind : Kind) → decode v3 i.opc ≡ kind → Shallow (execute v3 prog text funcs sys budget i s)
+    by (Alu32 op x) is = rw is (shallow_apply s i.dst _ few)
+    by (Alu64 op x) is = rw is (shallow_apply s i.dst _ few)
+    by ToLe is = rw is (shallow_apply s i.dst _ few)
+    by ToBe is = rw is (shallow_apply s i.dst _ few)
+    by Lddw is = rw is few
+    by Load is = rw is (shallow_cond (ltb (find s.mem (addr (reg s i.src) i.off) (width i.opc)) (length s.mem)) few tt)
+    by StoreImm is = rw is (shallow_store i (sext 32 i.imm) s few)
+    by StoreReg is = rw is (shallow_store i (reg s i.src) s few)
+    by (Jump c x) is = rw is few
+    by (Jump32 c x) is = rw is few
+    by CallImm is = calls v3 is
+    by CallReg is = rw is (shallow_call prog _ s few)
+    by Exit is =
+        let less = length-take_of_le (length s.frames - 1) s.frames omega in
+        rw is (shallow_cond (eqb (length s.frames) 0) tt (omega (less, few)))
+    by Unknown is = rw is tt
+
+shallow_step : (p : Program) (budget : ℕ) (s : State) → length s.frames < 64 → Shallow (stepped p budget s)
+shallow_step p budget s few = by-bool (leb budget s.used)
+    (λ over. subst Shallow (sym (exceeds p.v3 p.bytes p.text p.funcs p.sys budget s over)) tt)
+    (λ room. by-bool (leb (length p.bytes) (8 * s.pc))
+      (λ out. subst Shallow (sym (overruns p.v3 p.bytes p.text p.funcs p.sys budget s room out)) tt)
+      (λ inside.
+        subst Shallow (sym (Runs.counted p.v3 p.bytes p.text p.funcs p.sys budget s room inside))
+          (shallow_execute p.v3 p.bytes p.text p.funcs p.sys budget (fetch p.bytes s.pc) (counted s) few)))
+
+mod _ {p : Program} {budget : ℕ} {Does : SystemCalls} {Grows : Growth} (fair : Fair Does) where
+  shallow_once : {s : State} {o : Outcome} → Once p budget Does Grows s o → length s.frames < 64 → Shallow o
+  shallow_once {s} {o} once few = elim (what_once once) [
+    | inl is ↦ subst Shallow is (shallow_step p budget s few)
+    | inr (inl call) ↦ subst Shallow (sym call.4) (by call.1 call.3)
+    | inr (inr store) ↦ subst Shallow (sym store.7) (omega (few, ap (λ t. length t.frames) store.6.behind)) ]
+    where
+      by : {key : ℕ} (did : Outcome) → Does key (counted s) did → Shallow (then did (behind p key s.pc))
+      by {key} (Running y) does =
+          let less : length y.frames < 64 = omega (few, ap length (fair key (counted s) y does).1) in
+          shallow_cond p.v3 less (shallow_after p.bytes p.funcs key (record y { pc = s.pc }) less)
+      by (Exited r y) does = tt
+      by (Faulted f y) does = tt
+
+  shallow_leads : {s t : State} → Leads p budget Does Grows s t → length s.frames < 64 → length t.frames < 64
+  shallow_leads no_step few = few
+  shallow_leads (one_step once more) few = shallow_leads more (shallow_once once few)
+
+  -- **The state that the arguments stand for has less than 64 open calls.**
+  pub shallow : {u x : State} {done : Bool}
+      → Stands p budget Does Grows u done x
+      → length u.frames < 64
+      → length x.frames < 64
+  shallow (reached leads) few = shallow_leads leads few
+  shallow (called {last} {y} key leads room calls does) few =
+      omega (shallow_leads leads few, ap length (fair key (counted last) y does).1)
+  shallow (grown k more a n leads _ _ _ _) few = shallow_leads leads few
+
+past : (l : List ℕ) (i : ℕ) → length l ≤ i → get_or l i 0 ≡ 0
+past [] i less = refl
+past (x ∷ l) zero less = absurd (omega less)
+past (x ∷ l) (suc i) less = past l i (omega less)
+
+-- **If a system call is done there, pc is in the program.**
+pub in_program : {p : Program} {budget : ℕ} {Does : SystemCalls} {Grows : Growth} {u x : State}
+    → Stands p budget Does Grows u true x
+    → length p.bytes ≤ 8 * x.pc
+    → ⊥
+in_program {p} (called {last} key leads room calls does) out =
+    absurd (omega (calls.0, past p.bytes (8 * last.pc) out))

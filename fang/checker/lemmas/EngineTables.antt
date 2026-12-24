@@ -1,0 +1,111 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The theorem in the words of the engine (specs/Engine), with the tables of regions. `Ready` asks that the code finds
+-- the memory of the program (`World`) and that Rust has noted the run (`Fit`). `Called` asks instead for what Rust does
+-- before a call: the tables are filled for a list of areas (`Filled`, the promise of `fill`), they lie in the state
+-- block (`InMemory`), the areas are the regions of the program (`Given`), and what the tables keep closed of stack and
+-- heap is as the run has found it (`Clean`).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Door use Program, Shared
+from Rattle.checker.specs.Engine use Loaded, Of, Ready, Right
+from Rattle.checker.specs.Given use InOrder, TablesRight
+from Rattle.checker.specs.Lemmas.Found use noted
+from Rattle.checker.specs.Lemmas.Opening use Rest, with_notes
+from Rattle.checker.specs.Lemmas.Order use in_order
+from Rattle.checker.specs.Lemmas.Used use gets_to, keeps
+from Rattle.checker.specs.Lemmas.Worlds use cell_lies, heap_ends, heap_right, stack_right, world_right
+from Rattle.checker.specs.Run use Done, Run, Setting, Shows, ended, told, used_up
+from Rattle.checker.specs.Theorem use cell, gpr, half, heap_low, rip, word
+from Rattle.checker.specs.Used use Within
+from Rattle.tables.specs.Filled use area
+from Rattle.tables.types use Area
+from Rattle.vm.specs.Spec use reg
+from Rattle.vm.types use Outcome, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.List use get_or, length
+from std.List use List, []
+from std.Logic use inl
+from std.Path use ◌≡◌
+
+-- When Rust calls the code, for a program in state u with the regions `areas`, which lie at `place`
+pub record Called (p : Program) (e : Setting) (rest : Rest e.map) (place : ℕ → ℕ) (u : State) (areas : List Area)
+    (cpu : Cpu Real) : Type 0 where
+  -- memory
+  pub tables : TablesRight e.program e.map e.text place u.mem areas cpu.bytes
+  pub knows : rest.Knows place u.mem u.log cpu.bytes
+  -- the first frame is open, and the heap up to where the code writes without a look at the tables
+  pub frame_there : (area areas 1).host + 4096 ≤ word cpu.bytes (cell e.map.block 32)
+  pub heap_start : p.heap_end ≤ heap_low e.map cpu.bytes
+  -- all other parts are those of `Ready`
+  pub at : rip cpu ≡ e.entry
+  pub block_is : gpr cpu 7 ≡ e.map.block
+  pub stack_is : gpr cpu 4 ≡ e.map.top
+  pub way_low : word cpu.bytes e.map.top < 2 ^ 47
+  pub begins : u.pc ≡ p.entry
+  pub eleven : length u.regs ≡ 11
+  pub tenth : reg u 10 ≡ 2 ^ 33 + 4096
+  pub no_calls : u.frames ≡ []
+  pub registers : (i : ℕ) → i < 10 → word cpu.bytes (cell e.map.block i) ≡ reg u i
+  pub frame : word cpu.bytes (cell e.map.block 10) ≡ (reg u 10 + word cpu.bytes (cell e.map.block 33)) % 2 ^ 64
+  pub units : word cpu.bytes (cell e.map.block 11) + u.used ≡ e.budget
+  pub first : word cpu.bytes (cell e.map.block 29) ≡ p.at + p.first
+  pub functions : (i : ℕ)
+      → i < length p.entries.now
+      → half cpu.bytes (e.map.table + 4 * i) ≡ get_or p.entries.now i 0
+  pub small : (a : ℕ) → cpu.bytes a < 256
+
+mod _ {p : Program} {e : Setting} (rest : Rest e.map) where
+  pub ready : {place : ℕ → ℕ} {u : State} {areas : List Area} {cpu : Cpu Real}
+      → Called p e rest place u areas cpu
+      → Ready p (with_notes e rest) place u cpu
+  ready {place} {u} {areas} {cpu} c =
+      let right = c.tables in
+      let deepest = cell_lies right.3.above right.2 right.1.exact.ready.words_length 32 omega in
+      let ends = heap_ends right.3.above right.2 right.1.exact.ready.rows.rows_length in
+      record {
+        at = c.at;
+        block_is = c.block_is;
+        stack_is = c.stack_is;
+        way_low = c.way_low;
+        begins = c.begins;
+        eleven = c.eleven;
+        tenth = c.tenth;
+        no_calls = c.no_calls;
+        registers = c.registers;
+        frame = c.frame;
+        units = c.units;
+        first = c.first;
+        functions = c.functions;
+        world = world_right right.3 right.1 right.2 right.4;
+        frame_open = λ j j_in. stack_right right.3 right.1 right.2 right.4 j (omega (j_in, c.frame_there, deepest));
+        heap_open = λ j j_in _. heap_right right.3 right.1 right.2 right.4 j (inl (omega (j_in, c.heap_start, ends)));
+        notes = (noted right.3 right.1 right.2, c.knows);
+        small = c.small }
+
+  -- A handler that has told the outcome has left the lists in order, and the code does so itself.
+  shown_in_order : {place bytes : ℕ → ℕ} {o : Outcome}
+      → ((a : ℕ) → bytes a < 256)
+      → Shows (with_notes e rest) place bytes o
+      → InOrder e.map.block bytes
+  shown_in_order _ (told it) = it.2
+  shown_in_order small (ended fit _ _ world) = in_order fit.0 world small
+  shown_in_order small (used_up fit _ world) = in_order fit.0 world small
+
+  -- **If `accepts_program` has answered 0 and the tables are right, every run is one of the specification**, the state
+  -- block names all that it has left in stack and heap, and its lists are in order for the next run.
+  pub runs_right : {s : Shared}
+      → Right s p
+      → Of s p (with_notes e rest)
+      → Loaded (with_notes e rest)
+      → (place : ℕ → ℕ) (u : State) (areas : List Area) (cpu : Cpu Real)
+      → Called p e rest place u areas cpu
+      → Run (with_notes e rest)
+        (λ new after.
+          Done (with_notes e rest) u cpu new after × Within e.map after.bytes × InOrder e.map.block after.bytes)
+        place cpu
+  runs_right {s} right of loaded place u areas cpu called =
+      gets_to (λ _ _ it. (it.0, it.1, shown_in_order it.0.in_rust.small it.0.shows))
+        (keeps s p right (with_notes e rest) of loaded (λ _ _ told. told.1) place u cpu (ready called))

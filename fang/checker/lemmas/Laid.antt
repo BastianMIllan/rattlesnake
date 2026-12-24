@@ -1,0 +1,113 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Numbers in memory: what becomes of them when bytes are written, and the list that lies at an address.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Laid use Lies, taken
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use
+    load_bytes-lt, load_bytes-store_bytes, load_bytes-store_bytes_apart, load_bytes_alike, store_bytes_outside
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from native.Nat use mul-le-mul_left
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {bytes : ℕ → ℕ} {n at : ℕ} {xs : List ℕ} where
+
+  -- number i ends inside of the list
+  ends_in : (i : ℕ) → i < length xs → n * i + n ≤ n * length xs
+  ends_in i i_in = omega (mul-le-mul_left n i_in)
+
+  -- the same bytes
+  pub lies_alike : (after : ℕ → ℕ)
+      → ((a : ℕ) → at ≤ a → a < at + n * length xs → after a ≡ bytes a)
+      → Lies bytes n at xs
+      → Lies after n at xs
+  lies_alike after same lies i i_in =
+      load_bytes_alike after bytes n (at + n * i) (at + n * i)
+        (λ o o_in. same (at + n * i + o) omega (omega (o_in, ends_in i i_in)))
+      ∙ lies i i_in
+
+  -- a store somewhere else
+  pub lies_aside : (size h v : ℕ)
+      → (h + size ≤ at) ⊎ (at + n * length xs ≤ h)
+      → Lies bytes n at xs
+      → Lies (store_bytes bytes size h v) n at xs
+  lies_aside size h v away = lies_alike (store_bytes bytes size h v) λ a low high.
+      store_bytes_outside bytes size h v a (beside a low high away)
+    where
+      beside : (a : ℕ) → at ≤ a → a < at + n * length xs → (h + size ≤ at) ⊎ (at + n * length xs ≤ h)
+          → (a < h) ⊎ (h + size ≤ a)
+      beside a low high (inl under) = inr (omega (under, low))
+      beside a low high (inr over) = inl (omega (over, high))
+
+  -- a store of number i
+  pub lies_set : (i v : ℕ)
+      → i < length xs
+      → v < 256 ^ n
+      → Lies bytes n at xs
+      → Lies (store_bytes bytes n (at + n * i) v) n at (set xs i v)
+  lies_set i v i_in small lies j j_in = by (eqb i j) refl
+    where
+      by : (b : Bool) → eqb i j ≡ b
+          → load_bytes (store_bytes bytes n (at + n * i) v) n (at + n * j) ≡ get_or (set xs i v) j 0
+      by true same =
+          let is : i ≡ j = (eqb-eq-true_iff i j).0 same in
+          ap (λ k. load_bytes (store_bytes bytes n (at + n * i) v) n (at + n * k)) (sym is)
+          ∙ load_bytes-store_bytes bytes n (at + n * i) v small
+          ∙ sym (get_or-set_same xs i v 0 i_in)
+          ∙ ap (λ k. get_or (set xs i v) k 0) is
+      by false other =
+          let away : i ≢ j = (eqb-eq-false_iff i j).0 other in
+          load_bytes-store_bytes_apart bytes n (at + n * i) v n (at + n * j) (beside away)
+          ∙ lies j (omega (j_in, length-set xs i v))
+          ∙ sym (get_or-set-ne xs i j v 0 away)
+        where
+          beside : i ≢ j → (at + n * j + n ≤ at + n * i) ⊎ (at + n * i + n ≤ at + n * j)
+          beside away = grind (mul-le-mul_left n)
+
+-- the list that lies there
+pub length-taken : (bytes : ℕ → ℕ) (n at count : ℕ) → length (taken bytes n at count) ≡ count
+unfolding taken
+length-taken bytes n at zero = refl
+length-taken bytes n at (suc count) = ap suc (length-taken bytes n (at + n) count)
+
+pub get_or-taken : (bytes : ℕ → ℕ) (n at count i : ℕ)
+    → i < count
+    → get_or (taken bytes n at count) i 0 ≡ load_bytes bytes n (at + n * i)
+unfolding taken
+get_or-taken bytes n at zero i never = absurd (omega never)
+get_or-taken bytes n at (suc count) zero _ = ap (λ a. load_bytes bytes n a) omega
+get_or-taken bytes n at (suc count) (suc i) i_in =
+    get_or-taken bytes n (at + n) count i (omega i_in) ∙ ap (λ a. load_bytes bytes n a) omega
+
+pub lies_taken : (bytes : ℕ → ℕ) (n at count : ℕ) → Lies bytes n at (taken bytes n at count)
+lies_taken bytes n at count i i_in =
+    sym (get_or-taken bytes n at count i (omega (i_in, length-taken bytes n at count)))
+
+-- its numbers are small
+pub taken-lt : (bytes : ℕ → ℕ) (n at count i : ℕ)
+    → ((a : ℕ) → bytes a < 256)
+    → i < count
+    → get_or (taken bytes n at count) i 0 < 256 ^ n
+taken-lt bytes n at count i are_bytes i_in =
+    omega (get_or-taken bytes n at count i i_in, load_bytes-lt bytes are_bytes n (at + n * i))
+
+-- equal numbers consist of equal bytes
+pub same_bytes : (f g : ℕ → ℕ) (n at : ℕ)
+    → ((a : ℕ) → f a < 256)
+    → ((a : ℕ) → g a < 256)
+    → load_bytes f n at ≡ load_bytes g n at
+    → (o : ℕ) → o < n → f (at + o) ≡ g (at + o)
+unfolding load_bytes
+same_bytes f g zero at _ _ _ o never = absurd (omega never)
+same_bytes f g (suc n) at f_in g_in same zero _ =
+    let place : at ≡ at + 0 = omega in
+    subst (λ a. f a ≡ g a) place (omega (f_in at, g_in at, same))
+same_bytes f g (suc n) at f_in g_in same (suc o) o_in =
+    let place : suc at + o ≡ at + suc o = omega in
+    subst (λ a. f a ≡ g a) place (same_bytes f g n (suc at) f_in g_in (omega (f_in at, g_in at, same)) o (omega o_in))

@@ -27,7 +27,7 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## The frame and the heap
 
--- The 4096 bytes below r10 lie in the stack of the program, which is open.
+-- The 4096 bytes below r10 lie in the stack of the program, and they are open.
 pub frame_there : {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State}
     {bytes : ℕ → ℕ} (was : Stays p t m text place sp s bytes)
     → Checked place was.world.is_open s.mem true (reg s 10 - 4096) 4096 (word bytes (cell m.block 33))
@@ -39,7 +39,10 @@ frame_there {m} {place} {s} {bytes} was =
       low = omega (w.stack_is.1, was.deep);
       high = omega (w.stack_is.1, w.stack_is.2, was.deep, was.depth);
       leads = ap (λ a. (word bytes (cell m.block 33) + a) % 2 ^ 64) w.stack_is.1 ∙ w.stack_moves;
-      opened = λ _. w.stack_writes }
+      opened = λ _. (w.stack_writes.0, λ o o_in.
+        let at : reg s 10 - 4096 + o - (region s.mem w.stack).start ≡ 4096 * length s.frames + o =
+            omega (w.stack_is.1, was.deep) in
+        ap (λ j. w.is_open w.stack j) at ∙ was.frames_open (4096 * length s.frames + o) (omega o_in)) }
 
 -- r10 is far from both ends of the numbers
 pub tenth_low : {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ}
@@ -65,17 +68,6 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
 
   heap_low : (c : ℕ) → c < 32768 → word bytes (cell m.block 34) + c < 2 ^ 47
   heap_low c c_in = omega (w.heap_there, (w.reads w.heap c w.heap_is.0 (omega (c_in, w.heap_is.2))).1)
-
-  pub heap_there : Checked place w.is_open mem true (3 * 2 ^ 32) 32768 (heap_moves m bytes)
-  heap_there = record {
-    which = w.heap;
-    is_there = w.heap_is.0;
-    low = omega w.heap_is.1;
-    high = omega (w.heap_is.1, w.heap_is.2);
-    leads =
-      ap (λ a. (heap_moves m bytes + a) % 2 ^ 64) w.heap_is.1
-      ∙ omega (heap_low 0 omega, w.heap_there);
-    opened = λ _. w.heap_writes }
 
   -- The code has the host address of the heap in cell 34: its byte c lies there + c.
   pub heap_at : (c : ℕ)
@@ -128,6 +120,27 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
   stack_aside a b a_low a_high b_low b_high = elim w.aside [
     | inl under ↦ inr (omega (under, a_low, b_high))
     | inr over ↦ inl (omega (over, a_high, b_low)) ]
+
+-- n bytes in the first 32 KB of the heap. For a store they have to lie in front of `heap_end`: up to there the heap is
+-- open.
+pub heap_there : {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State}
+    {bytes : ℕ → ℕ} (was : Stays p t m text place sp s bytes) (stores : Bool) (c n : ℕ)
+    → c + n ≤ 32768
+    → (stores ≡ true → c + n ≤ t.heap_end)
+    → Checked place was.world.is_open s.mem stores (3 * 2 ^ 32 + c) n (heap_moves m bytes)
+heap_there {m} {s} {bytes} was stores c n inside front =
+    let w = was.world in
+    record {
+      which = w.heap;
+      is_there = w.heap_is.0;
+      low = omega w.heap_is.1;
+      high = omega (w.heap_is.1, w.heap_is.2, inside);
+      leads =
+        ap (λ a. (heap_moves m bytes + a) % 2 ^ 64) w.heap_is.1
+        ∙ omega (heap_low w 0 omega, w.heap_there);
+      opened = λ so. (w.heap_writes, λ o o_in.
+        let at : 3 * 2 ^ 32 + c + o - (region s.mem w.heap).start ≡ c + o = omega w.heap_is.1 in
+        ap (λ j. w.is_open w.heap j) at ∙ was.heap_open (c + o) (omega (front so, o_in)) (omega (inside, o_in))) }
 
 -- the word that `[rdi + d]` names, with d as 32 bits with a sign
 pub cell_address : (block i d : ℕ)
@@ -246,7 +259,7 @@ mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {first : List Region} {
     (before after : Cpu Real) (moved : Moved p m text first old new before after) (alike : Alike first s.mem)
     (ends : gpr before 4 ≤ sp) (was : Stays p t m text old sp s before.bytes) where
 
-  abbrev then_open : ℕ → Bool
+  abbrev then_open : ℕ → ℕ → Bool
   then_open = (moved.moves s.mem alike was.world).0.is_open
 
   pub stays_open : (stays_moved before after moved alike ends was).world.is_open ≡ then_open
@@ -257,7 +270,7 @@ mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {first : List Region} {
       → i < 15
       → Checked old was.world.is_open first stores a n (word before.bytes (cell m.block (spill i)))
       → Checked new then_open first stores a n (word after.bytes (cell m.block (spill i)))
-  slot_moved i i_in c =
+  slot_moved {a = a} i i_in c =
       let it = moved.moves s.mem alike was.world in
       let there : c.which < length s.mem = omega (c.is_there, alike.0) in
       let from : (region s.mem c.which).start ≡ (region first c.which).start = (alike.1 c.which c.is_there).0 in
@@ -270,7 +283,9 @@ mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {first : List Region} {
           ap (λ a. (word after.bytes (cell m.block (spill i)) + a) % 2 ^ 64) (sym from)
           ∙ it.1 i c.which i_in there
               (ap (λ a. (word before.bytes (cell m.block (spill i)) + a) % 2 ^ 64) from ∙ c.leads);
-        opened = λ so. ((c.opened so).0, it.3 c.which there (c.opened so).1) }
+        opened = λ so. ((c.opened so).0, λ o o_in.
+          it.3 c.which (a + o - (region first c.which).start) there
+            (omega (c.low, c.high, o_in, (alike.1 c.which c.is_there).1)) ((c.opened so).1 o o_in)) }
 
   -- the answer: no right, or the distance for the store
   pub answer : (gpr after 0 ≡ 0) ⊎ Checked new then_open first true (gpr before 6) (gpr before 2) (gpr after 0)
@@ -282,10 +297,11 @@ mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {first : List Region} {
       inr (record {
         which = it.0;
         is_there = there;
-        low = omega (it.4, same.0);
-        high = omega (it.5, same.0, same.1);
+        low = omega (it.3, same.0);
+        high = omega (it.4, same.0, same.1);
         leads = ap (λ a. (gpr after 0 + a) % 2 ^ 64) (sym same.0) ∙ it.6;
-        opened = λ _. (sym same.2 ∙ it.2, it.3) }) ]
+        opened = λ _. (sym same.2 ∙ it.2, λ o o_in.
+          ap (λ s. then_open it.0 (gpr before 6 + o - s)) (sym same.0) ∙ it.5 o o_in) }) ]
 
   -- what was pushed is still there
   pub pushed_kept : (a : ℕ) → gpr before 4 ≤ a → a + 8 ≤ m.top → word after.bytes a ≡ word before.bytes a

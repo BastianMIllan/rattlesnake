@@ -1,0 +1,608 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- **`slow` can do an instruction and go back into the code**, which goes on at the entry for the next one. Two
+-- instructions are shown, for every engine: `ja`, which the interpreter does itself (`one_jump`), and a system call
+-- that leaves memory as it is, which the handler makes between two calls of the interpreter (`one_call`). All that
+-- `GoesBack` asks holds then. So a handler of the example that does this keeps its promise (`jump_returns`,
+-- `call_returns`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.checker.specs.Door as door
+from Rattle.checker.specs.Door use Accepted, tables_of
+from Rattle.checker.specs.Engine use Loaded, Of
+from Rattle.checker.specs.Given use Given
+from Rattle.checker.specs.Lemmas.Access use alike_self
+from Rattle.checker.specs.Lemmas.Leaving use Room, slot, stored, stored_at, stored_other, stored_range
+from Rattle.checker.specs.Lemmas.LeavingCalls use Touched, touched_open, world_same
+from Rattle.checker.specs.Lemmas.Opening use Rest
+use Rattle.checker.specs.Lemmas.WholeMeets as meets
+from Rattle.checker.specs.Lemmas.WholeMeets use small_cond
+from Rattle.checker.specs.Lemmas.WholeAnswers use answer_is, returning, word_small
+from Rattle.checker.specs.Run use AsksSlow, Setting, code_stack, left_at, left_how
+from Rattle.checker.specs.Theorem use Alike, Is, Leave, Map, World, cell, half, rip, size, word
+from Rattle.whole.specs.Handlers use Described, GoesBack
+from Rattle.whole.specs.Lemmas.Answering use open_room, still_described, two_are_new
+from Rattle.whole.specs.Lemmas.Behind use at_call
+from Rattle.whole.specs.Lemmas.Example use
+    Handler, for_slow, is_loaded, log_64, logged_64, meant, rest, rights, setting
+from Rattle.whole.specs.Lemmas.ExampleMemory use Fits, bytes_for
+from Rattle.whole.specs.Lemmas.ExampleRights use block_at
+from Rattle.whole.specs.Lemmas.ExampleTables use Either, Sizes
+from Rattle.whole.specs.Lemmas.Notes use noted
+from Rattle.whole.specs.Lemmas.Spent use
+    areas_right, block_right, first, front_of, high_is, low_is, mapped, rows_program, rows_shared, takes, words_of
+from Rattle.handlers.specs.Handler use Block, Gets, Gives, Takes, begins, calls
+from Rattle.handlers.specs.Lemmas.Connection use Starts, slow_said, starts
+from Rattle.handlers.specs.Lemmas.Giving use given_other, given_register, given_units
+from Rattle.handlers.specs.Lemmas.Taking use Said
+from Rattle.handlers.specs.Rows use row_of
+from Rattle.steps.specs.Answer use Answers, halt, state
+from Rattle.steps.specs.Block use address, given, less
+from Rattle.steps.specs.Lemmas.Areas use all_same
+from Rattle.steps.specs.Lemmas.Run use path
+from Rattle.steps.specs.Lemmas.Step use plain, step_is
+from Rattle.steps.specs.Promise use calls_system, counted, none_yet, one_more, resumed
+from Rattle.steps.specs.State use Code, code_of, step_of
+use Rattle.steps.specs.State as interpreter
+from Rattle.steps.types use Call, Enter, Run
+from Rattle.vm.specs.Spec use execute, fetch, index, k_log64, lookup, reg, region, target
+from Rattle.vm.types use Insn, Ja, Jump, Running, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The two instructions
+
+-- `ja`
+jumps : (c : Code) (budget : ℕ) (i : Insn) (s : State)
+    → i.opc ≡ 5
+    → execute c.v3 c.bytes c.text c.funcs c.sys budget i s ≡ Running (record s { pc = target s.pc i.off })
+jumps c budget i s is = rw is refl
+
+-- Behind a system call with this key the next instruction follows: in version 3 always, and there the call has source
+-- 0; in version 0 if no function has the same key.
+abbrev pub Follows : Code → Insn → (key : ℕ) → Type 0
+Follows c i key =
+    ((c.v3 ≡ true) × (i.src ≡ 0)) ⊎ ((c.v3 ≡ false) × (ltb (lookup c.funcs key) (length c.funcs) ≡ false))
+
+source_right : (c : Code) (i : Insn) (key : ℕ) → Follows c i key → cond c.v3 (eqb i.src 0) true ≡ true
+source_right c i key (inl (three, zero_is)) = rw (three, zero_is) refl
+source_right c i key (inr (old, _)) = rw old refl
+
+goes_on : (c : Code) (v : State) (key : ℕ)
+    → (fetch c.bytes v.pc).imm ≡ key
+    → Follows c (fetch c.bytes v.pc) key
+    → resumed c v ≡ Running (record v { pc = suc v.pc })
+goes_on c v key has (inl (three, _)) = rw three refl
+goes_on c v key has (inr (old, none)) = rw (old, has, none) refl
+
+-- ## What the handler writes
+
+-- r0 in word 0, the units that are left in word 11, and in front the place where the code goes on
+abbrev pub back_words : List (ℕ × ℕ)
+back_words = [ (0, 55104), (11, 55192), (12, 32) ]
+
+abbrev pub back_values : (r left to : ℕ) → ℕ → ℕ
+back_values r left to n = cond (eqb n 0) r (cond (eqb n 11) left to)
+
+abbrev pub gone_on : (block : ℕ) → (cpu : Cpu Real) → (r left to : ℕ) → Cpu Real
+gone_on block cpu r left to = returning cpu 0 (stored block back_words (back_values r left to) cpu.bytes)
+
+-- The code was left in front of the instruction, and not behind a region check. Row k is an entry.
+mod _ {s : door.Shared} {p : door.Program} {e : Setting} {rest : Rest e.map} {depth : ℕ}
+    (of : Of s p (noted e rest depth)) (accepted : Accepted s p) (loaded : Loaded (noted e rest depth))
+    {place : ℕ → ℕ} {u : State} {before : Cpu Real} (framed : 1 ≤ depth)
+    (asks : AsksSlow (noted e rest depth) place u before) (how : half before.bytes (left_how e.map) ≢ 1) (k : ℕ)
+    (k_small : k < 2 ^ 32) (y : door.Enter) (listed : get_elem? p.enters.now k ≡ some y) where
+
+  abbrev it : Setting
+  it = noted e rest depth
+
+  -- ## The arguments of the interpreter
+
+  abbrev front : List ℕ
+  front = front_of e.map.block before.bytes
+
+  abbrev words : List ℕ
+  words = words_of e.map.block before.bytes
+
+  block_was : Block e.map before.bytes front words
+  block_was =
+      block_right {e = e} {rest = rest} {depth = depth} of accepted loaded asks.called.small asks.holds asks.near
+
+  said : Said it u before.bytes asks.x asks.x.owed
+  said = slow_said of accepted loaded asks
+
+  abbrev begin : Run
+  begin =
+      first {e = e} {rest = rest} {depth = depth} of accepted loaded asks.called.small asks.holds asks.near said how
+
+  took : Takes s p it place u.mem before.bytes begin
+  took =
+      takes {e = e} {rest = rest} {depth = depth} of accepted loaded asks.called.small asks.holds asks.near said how
+
+  began : Starts of accepted loaded u begin
+  began = starts of accepted loaded asks.called.small asks.holds asks.near said took
+
+  pc_is : begin.machine.pc ≡ u.pc
+  pc_is = ap (λ (v : State). v.pc) began.is
+
+  used_is : begin.machine.used ≡ u.used
+  used_is = ap (λ (v : State). v.used) began.is
+
+  -- ## What `hand_back` writes
+
+  row_there : get_elem? begin.program.now.enters.now k ≡ some (row_of y)
+  unfolding first
+  row_there = mapped row_of p.enters.now k y listed
+
+  -- the arguments when `run_on` says that the code can go on at entry k, for the instruction at pc
+  abbrev at_entry : (r pc used : ℕ) → Run
+  at_entry r pc used = record begin {
+    halt = halt 0 k 0 0;
+    machine = record begin.machine { regs = set begin.machine.regs 0 r; pc = pc; used = used } }
+
+  abbrev back_at : ℕ
+  back_at = address p.at y.place
+
+  mod _ (r pc used left : ℕ) (r_small : r < 2 ^ 64) (within : used ≤ e.budget) (left_is : left ≡ e.budget - used) where
+
+    abbrev done : Run
+    done = at_entry r pc used
+
+    given_there : Given e.program e.map e.text place u.mem asks.holds.notes.0.areas before.bytes
+    given_there = (at_call e rest depth framed asks.holds.notes asks.holds.stays asks.called.small).3
+
+    room : Room e.map
+    room = open_room loaded given_there
+
+    abbrev values : ℕ → ℕ
+    values = back_values r left back_at
+
+    abbrev new : ℕ → ℕ
+    new = stored e.map.block back_words values before.bytes
+
+    there : (i : ℕ)
+        → i < 3
+        → word new (slot e.map.block (get_or back_words i (0, 0)).1) ≡ values (get_or back_words i (0, 0)).0
+    there =
+        stored_at e.map.block back_words values before.bytes
+          (λ n _. small_cond (eqb n 0) r_small (small_cond (eqb n 11) (omega (left_is, loaded.budget_small)) omega))
+          refl
+
+    away : (a : ℕ) → (Touched e.map e.map.top a → ⊥) → new a ≡ before.bytes a
+    away = meets.elsewhere it room before back_words values refl e.map.top
+
+    closed : (a : ℕ) → e.map.writable a ≡ false → new a ≡ before.bytes a
+    closed a shut = away a λ is. false≢true (sym shut ∙ touched_open room a is)
+
+    now : World e.program e.map e.text place u.mem new
+    now = world_same new room asks.holds.stays.world away
+
+    answer_there : word new (cell e.map.block 0) ≡ r
+    answer_there = ap (λ a. word new a) (omega room.above) ∙ there 0 omega
+
+    units_are : word new (cell e.map.block 11) ≡ left
+    units_are = ap (λ a. word new a) (omega room.above) ∙ there 1 omega
+
+    between : (i : ℕ) → 0 < i → i < 11 → word new (cell e.map.block i) ≡ word before.bytes (cell e.map.block i)
+    between i more i_in =
+        meets.range it room before back_words values refl 55112 55192 8 (cell e.map.block i) refl
+          (omega (room.above, more)) (omega (room.above, i_in))
+
+    behind : (i : ℕ) → 11 < i → i < 63 → word new (cell e.map.block i) ≡ word before.bytes (cell e.map.block i)
+    behind i more i_in =
+        meets.range it room before back_words values refl 55200 55608 8 (cell e.map.block i) refl
+          (omega (room.above, more)) (omega (room.above, i_in))
+
+    long : length (given done 0 words) ≡ 63
+    long =
+        length-set _ 11 _ ∙ length-set _ 9 _ ∙ length-set _ 8 _ ∙ length-set _ 7 _ ∙ length-set _ 6 _ ∙ length-set _ 5 _
+        ∙ length-set _ 4 _ ∙ length-set _ 3 _ ∙ length-set _ 2 _ ∙ length-set _ 1 _ ∙ length-set _ 0 _ ∙ block_was.all
+
+    -- registers 1 to 9 are the words of the block
+    register_is : (i : ℕ) → 0 < i → i < 10 → get_or words i 0 ≡ get_or done.machine.regs i 0
+    unfolding first
+    register_is zero never _ = absurd (omega never)
+    register_is (suc zero) _ _ = refl
+    register_is (suc (suc zero)) _ _ = refl
+    register_is (suc (suc (suc zero))) _ _ = refl
+    register_is (suc (suc (suc (suc zero)))) _ _ = refl
+    register_is (suc (suc (suc (suc (suc zero))))) _ _ = refl
+    register_is (suc (suc (suc (suc (suc (suc zero)))))) _ _ = refl
+    register_is (suc (suc (suc (suc (suc (suc (suc zero))))))) _ _ = refl
+    register_is (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ _ = refl
+    register_is (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ _ = refl
+    register_is (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc i)))))))))) _ never = absurd (omega never)
+
+    first_register : r ≡ get_or done.machine.regs 0 0
+    unfolding first
+    first_register = refl
+
+    left_so : left ≡ less (less done.budget done.machine.used) 0 % 2 ^ 32
+    unfolding first
+    left_so = omega (left_is, within, loaded.budget_small)
+
+    word_is : (i : ℕ) → i < 63 → word new (cell e.map.block i) ≡ get_or (given done 0 words) i 0
+    word_is i i_in =
+        let cases : (i ≡ 0) ⊎ (i ≡ 11) ⊎ ((0 < i) × (i < 10)) ⊎ (i ≡ 10) ⊎ (11 < i) = omega in
+        let other : (10 ≤ i) → (11 ≡ i → ⊥) → word before.bytes (cell e.map.block i) ≡ get_or (given done 0 words) i 0 =
+            λ past no. block_was.others i i_in ∙ sym (given_other done 0 words long i past no) in
+        elim cases [
+          | inl is ↦
+            subst (λ n. word new (cell e.map.block n) ≡ get_or (given done 0 words) n 0) (sym is)
+              (answer_there ∙ first_register ∙ sym (given_register done 0 words long 0 omega))
+          | inr (inl is) ↦
+            subst (λ n. word new (cell e.map.block n) ≡ get_or (given done 0 words) n 0) (sym is)
+              (units_are ∙ left_so ∙ sym (given_units done 0 words long))
+          | inr (inr (inl low)) ↦
+            between i low.0 (omega low) ∙ block_was.others i i_in ∙ register_is i low.0 low.1
+            ∙ sym (given_register done 0 words long i low.1)
+          | inr (inr (inr (inl ten))) ↦
+            between i (omega ten) (omega ten) ∙ other (omega ten) (λ is. absurd (omega (is, ten)))
+          | inr (inr (inr (inr high))) ↦ behind i high i_in ∙ other (omega high) (λ is. absurd (omega (is, high))) ]
+
+    front_is : (i : ℕ) → i < 5 → word new (e.map.block - 55488 + 8 * i) ≡ get_or (set front 4 back_at) i 0
+    front_is i i_in =
+        let cases : (i ≡ 4) ⊎ (i < 4) = omega i_in in
+        elim cases [
+          | inl is ↦
+            subst (λ n. word new (e.map.block - 55488 + 8 * n) ≡ get_or (set front 4 back_at) n 0) (sym is)
+              (there 2 omega ∙ sym (get_or-set_same front 4 back_at 0 (omega block_was.five)))
+          | inr low ↦
+            meets.range it room before back_words values refl 0 32 8 (e.map.block - 55488 + 8 * i) refl omega
+              (omega low)
+            ∙ block_was.first_five i i_in ∙ sym (get_or-set-ne front 4 i back_at 0 (λ is. absurd (omega (is, low)))) ]
+
+    tenth_is : get_or done.machine.regs 10 0 ≡ less (get_or words 10 0) (get_or words 33 0)
+    unfolding first
+    tenth_is = refl
+
+    gives_back : Gives it before.bytes new done
+    unfolding first
+    gives_back =
+        let ten = block_was.others 10 omega in
+        let far = block_was.others 33 omega in
+        let ten_small = word_small before.bytes asks.called.small (cell e.map.block 10) in
+        let far_small = word_small before.bytes asks.called.small (cell e.map.block 33) in
+        let second : e.map.block - 55488 + 8 * 1 ≡ code_stack e.map = omega room.above in
+        record {
+          place = y.place;
+          owed = 0;
+          at = inl (refl, row_of y, row_there, refl, refl);
+          front = front;
+          words = words;
+          tenth = sym ten;
+          moves = sym far;
+          stack = sym (block_was.first_five 1 omega) ∙ ap (λ a. word before.bytes a) second;
+          fits = omega tenth_is;
+          same = omega (tenth_is, ten, far, ten_small, far_small);
+          block = record {
+            five = length-set front 4 back_at ∙ block_was.five;
+            all = long;
+            first_five = front_is;
+            others = word_is } }
+
+    -- **The answer.** `run_on` was called at least once, and what the engine has noted fits the log behind it, too.
+    goes_back : {outside : interpreter.Rest} {run : Run}
+        → Gets s p it u begin (word before.bytes (code_stack e.map)) before.bytes outside run
+        → Answers run done
+        → ((bytes : ℕ → ℕ) → rest.Knows place u.mem u.log bytes → rest.Knows place u.mem outside.log bytes)
+        → GoesBack s p e rest depth asks.holds.notes.0.areas place u before
+            (gone_on e.map.block before r left back_at) place
+    unfolding first
+    goes_back {outside} {run} gets answers log =
+        let tables = at_call e rest depth framed asks.holds.notes asks.holds.stays asks.called.small in
+        let areas = asks.holds.notes.0.areas in
+        let regions = areas_right u.mem in
+        let three : 2 < length u.mem = omega (given_there.count, tables.1.three) in
+        let stack_long : size u.mem 1 ≡ 64 * 4096 = given_there.lengths 1 (omega three) ∙ tables.1.stack_is.1 in
+        let heap_long : size u.mem 2 ≡ e.map.heap_size = given_there.lengths 2 three ∙ given_there.heap_long in
+        record {
+          answer = omega (answer_is before 0 new omega);
+          first = begin;
+          takes = took;
+          outside = outside;
+          run = run;
+          last = done;
+          gets = gets;
+          answers = answers;
+          gives = gives_back;
+          marks = record { stack = 0; front = 0; back = e.map.heap_size };
+          covers = record {
+            stack = omega (low_is u.mem 1);
+            front = omega (low_is u.mem 2);
+            back = omega (high_is u.mem 2, heap_long);
+            all = ap (λ m. length (region m 1).bytes) regions ∙ stack_long };
+          next = areas;
+          described =
+            subst (λ mem. Described e place mem areas new) (sym regions) (still_described given_there now.holds);
+          lists = two_are_new r left room.above given_there.heap_long
+            (λ a low high.
+              stored_range e.map.block back_words 40 55104 values before.bytes a refl (omega (low, room.above))
+                (omega (high, room.above)))
+            (λ a low high.
+              stored_range e.map.block back_words 55608 27318592 values before.bytes a refl (omega (low, room.above))
+                (omega (high, room.above)))
+            answer_there units_are between behind;
+          knows =
+            rest.lasts (log before.bytes asks.holds.notes.1.0)
+              (subst (λ mem. Alike u.mem mem) (sym regions) (alike_self u.mem)) closed;
+          quiet = record {
+            returned = meets.returned it room before back_words values refl asks.called (omega asks.holds.stays.stack);
+            stack = λ a low high.
+              stored_other e.map.block back_words values before.bytes a room.above refl
+                (omega (room.above, room.aside, asks.called.room, low, high));
+            table = λ a low high.
+              closed a
+                (ap (λ b. e.map.writable b) (omega low)
+                ∙ (given_there.table_stays (a - e.map.table) (omega (low, high))).1) } }
+
+  -- ## An instruction
+
+  abbrev the_code : Code
+  the_code = code_of begin.shared.now begin.program.now
+
+  -- `ja`, entry k is the place of its target, and units are left for it and for the next instruction
+  mod _ (inside : 8 * u.pc < length p.text.now) (is_jump : (fetch p.text.now u.pc).opc ≡ 5)
+      (next : y.pc ≡ target u.pc (fetch p.text.now u.pc).off) (enough : suc u.used < e.budget) where
+
+    -- r0 stays as it is
+    abbrev same_r0 : ℕ
+    same_r0 = word before.bytes (cell e.map.block 0)
+
+    abbrev there_pc : ℕ
+    there_pc = target begin.machine.pc (fetch p.text.now begin.machine.pc).off
+
+    abbrev jumped : Run
+    jumped = at_entry same_r0 there_pc (suc begin.machine.used)
+
+    is_there : (fetch p.text.now begin.machine.pc).opc ≡ 5
+    is_there = ap (λ n. (fetch p.text.now n).opc) pc_is ∙ is_jump
+
+    one_step : (r : interpreter.Rest) → step_of the_code e.budget (state r begin) ≡ Running (state r jumped)
+    unfolding first
+    one_step r =
+        step_is the_code e.budget (state r begin) (omega (used_is, enough)) (omega (pc_is, inside))
+        ∙ jumps the_code e.budget (fetch p.text.now begin.machine.pc) (counted (state r begin)) is_there
+        ∙ ap (λ v. Running (state r (at_entry v there_pc (suc begin.machine.used)))) (sym (block_was.others 0 omega))
+
+    does_one : Answers begin jumped
+    unfolding first
+    does_one = record {
+      why = Enter k;
+      halt = ap (λ n. halt 0 n 0 0) (omega k_small);
+      exact = tt;
+      ran = λ r.
+        let quiet = plain the_code e.budget (state r begin) (Jump Ja false) (rw is_there refl) (λ same. absurd cc) in
+        (refl, path (one_more none_yet quiet (one_step r)), record {
+          row = row_of y;
+          at = row_there;
+          small = k_small;
+          pc = next ∙ ap (λ n. target n (fetch p.text.now n).off) (sym pc_is);
+          left = omega (used_is, enough);
+          done = omega;
+          tenth = refl });
+      behind = λ yes. absurd (omega yes);
+      eleven = refl;
+      depth = λ _. refl;
+      areas = all_same begin.areas.old;
+      others = (refl, refl, refl, refl, refl, refl, refl, refl) }
+
+    pub one_jump : (left : ℕ)
+        → left ≡ e.budget - suc u.used
+        → GoesBack s p e rest depth asks.holds.notes.0.areas place u before
+            (gone_on e.map.block before same_r0 left back_at) place
+    one_jump left left_is =
+        goes_back same_r0 there_pc (suc begin.machine.used) left
+          (word_small before.bytes asks.called.small (cell e.map.block 0)) (omega (used_is, enough))
+          (omega (used_is, left_is)) begins does_one (λ _ knows. knows)
+
+  -- ## A system call
+
+  -- the program as the interpreter gets it
+  abbrev pub code_there : Code
+  code_there = code_of (rows_shared s) (rows_program p)
+
+  -- The call has returned `result` and has left memory as it is, entry k is the place of the next instruction, and
+  -- units are left for it.
+  mod _ (key : ℕ) (is_call : (fetch p.text.now u.pc).opc ≡ 133) (has_key : (fetch p.text.now u.pc).imm ≡ key)
+      (follows : Follows code_there (fetch p.text.now u.pc) key)
+      (in_table : index code_there.sys key < length code_there.sys) (next : y.pc ≡ suc u.pc)
+      (enough : u.used < e.budget) (result : State) (does : e.Does key (counted u) (Running result))
+      (same_memory : result.mem ≡ u.mem) (within : result.used < e.budget) (small : reg result 0 < 2 ^ 64) where
+
+    -- `run_on` stops at the call and has counted it,
+    abbrev at_stop : Run
+    at_stop = record begin {
+      halt = halt 4 (index the_code.sys key % 2 ^ 32) key 0;
+      machine = record begin.machine { used = suc begin.machine.used } }
+
+    calls_it : calls_system the_code begin.machine.pc key
+    unfolding first
+    calls_it =
+        subst (λ n. calls_system the_code n key) (sym pc_is)
+          (is_call, has_key, source_right code_there (fetch p.text.now u.pc) key follows, in_table)
+
+    stops_there : Answers begin at_stop
+    unfolding first
+    stops_there = record {
+      why = Call (index the_code.sys key) key;
+      halt = refl;
+      exact = tt;
+      ran = λ r. (state r begin, path none_yet, omega (used_is, enough), calls_it, refl, refl);
+      behind = λ yes. absurd (omega yes);
+      eleven = refl;
+      depth = λ _. refl;
+      areas = all_same begin.areas.old;
+      others = (refl, refl, refl, refl, refl, refl, refl, refl) }
+
+    -- the handler makes the call and writes down what has come back,
+    abbrev behind_call : Run
+    behind_call = record at_stop {
+      behind = 1;
+      machine = record at_stop.machine { regs = set begin.machine.regs 0 (reg result 0); used = result.used } }
+
+    abbrev outside_call : interpreter.Rest
+    outside_call = record { frames = u.frames; log = result.log }
+
+    registers_are : set begin.machine.regs 0 (reg result 0) ≡ result.regs
+    registers_are =
+        let ((r, regs_are), _, _) = e.fair key (counted u) result does in
+        let first_is : reg result 0 ≡ r =
+            ap (λ l. get_or l 0 0) regs_are ∙ get_or-set_same u.regs 0 r 0 (omega asks.holds.eleven) in
+        ap (λ v. set begin.machine.regs 0 v) first_is
+        ∙ ap (λ (v : State). set v.regs 0 r) began.is
+        ∙ sym regs_are
+
+    state_is : state outside_call behind_call ≡ record result { pc = at_stop.machine.pc }
+    unfolding first
+    state_is =
+        let ((r, regs_are), frames_are, _) = e.fair key (counted u) result does in
+        rw (registers_are, areas_right u.mem, sym same_memory, sym frames_are) refl
+
+    gets : Gets s p it u begin (word before.bytes (code_stack e.map)) before.bytes outside_call behind_call
+    unfolding first
+    gets =
+        calls begins stops_there refl
+          (subst (λ v. e.Does key v (Running result)) (sym (ap counted began.is)) does)
+          (record { rows = began.right.rows; budget = began.right.budget }) state_is refl (inr refl)
+          (record {
+            far = omega (high_is u.mem 1, ap (λ m. length (region m 1).bytes) (areas_right u.mem));
+            nearer = λ _ _ _. (omega, omega) })
+          (λ _ _ _ _ _ _. refl)
+
+    key_there : (fetch p.text.now begin.machine.pc).imm ≡ key
+    key_there = ap (λ n. (fetch p.text.now n).imm) pc_is ∙ has_key
+
+    follows_there : Follows code_there (fetch p.text.now begin.machine.pc) key
+    follows_there = subst (λ n. Follows code_there (fetch p.text.now n) key) (sym pc_is) follows
+
+    -- and `run_on` says that the code can go on behind it.
+    abbrev at_next : Run
+    at_next = at_entry (reg result 0) (suc begin.machine.pc) result.used
+
+    goes_on_there : Answers behind_call at_next
+    unfolding first
+    goes_on_there = record {
+      why = Enter k;
+      halt = ap (λ n. halt 0 n 0 0) (omega k_small);
+      exact = tt;
+      ran = λ r.
+        let begins = goes_on the_code (state r behind_call) key key_there follows_there in
+        (refl, record { first = state r at_next; begins = begins; went = none_yet }, record {
+          row = row_of y;
+          at = row_there;
+          small = k_small;
+          pc = next ∙ ap suc (sym pc_is);
+          left = within;
+          done = omega;
+          tenth = refl });
+      behind = λ yes. absurd (omega yes);
+      eleven = refl;
+      depth = λ _. refl;
+      areas = all_same begin.areas.old;
+      others = (refl, refl, refl, refl, refl, refl, refl, refl) }
+
+    pub one_call : (left : ℕ)
+        → left ≡ e.budget - result.used
+        → ((bytes : ℕ → ℕ) → rest.Knows place u.mem u.log bytes → rest.Knows place u.mem result.log bytes)
+        → GoesBack s p e rest depth asks.holds.notes.0.areas place u before
+            (gone_on e.map.block before (reg result 0) left back_at) place
+    one_call left left_is log =
+        goes_back (reg result 0) (suc begin.machine.pc) result.used left small (omega within) left_is gets
+          goes_on_there log
+
+-- ## In the example
+
+mod _ (s : door.Shared) (p : door.Program) (fits : Fits s p) (accepted : Accepted s p) (input shared : List ℕ)
+    (sizes : Sizes (bytes_for p input shared)) (units : ℕ) (few : units < 2 ^ 31) (host flag : ℕ)
+    (either : Either host flag) where
+
+  abbrev m : Map
+  m = rights s p fits accepted input shared sizes units few host flag either
+
+  -- The code was left at the stop x, no other stop has the name that it has left, and row k is an entry. The units are
+  -- not used up.
+  mod _ (before : Cpu Real) (x : Leave) (k : ℕ) (y : door.Enter) (at : rip before ≡ s.slow)
+      (how : half before.bytes (left_how m) ≡ 0)
+      (only : (z : Leave) → Is z (tables_of s p).stops → word before.bytes (left_at m) ≡ z.name → z ≡ x)
+      (k_small : k < 2 ^ 32) (listed : get_elem? p.enters.now k ≡ some y)
+      (paid : word before.bytes (cell block_at 11) < 2 ^ 31) (owed : x.owed < 2 ^ 31) where
+
+    -- the units that are left in front of the instruction
+    abbrev pub units_there : ℕ
+    units_there = word before.bytes (cell block_at 11) + x.owed
+
+    -- the handler writes r0 and the units, and goes back to the entry
+    abbrev Goes : (r left : ℕ) → Type 0
+    Goes r left =
+        Handler s p fits accepted input shared sizes units few host flag either before
+          (gone_on block_at before r left (address p.at y.place))
+
+    -- what is known of the state in which the code was left
+    left_there : {there : ℕ → ℕ} {u : State}
+        → (asks : AsksSlow (noted (setting s p fits accepted input shared sizes units few host flag either)
+            (rest s p fits accepted input shared sizes units few host flag either) 64) there u before)
+        → (u.pc ≡ x.pc) × (units_there + u.used ≡ units)
+    left_there asks =
+        let same : asks.x ≡ x =
+            elim asks.how [ inl stop ↦ only asks.x stop.1 stop.2 | inr site ↦ absurd (omega (how, site.0)) ] in
+        let owed_is : asks.x.owed ≡ x.owed = ap (λ (l : Leave). l.owed) same in
+        (sym asks.pc_is ∙ ap (λ (l : Leave). l.pc) same,
+         omega (asks.holds.meter, asks.near, owed_is, paid, owed, few))
+
+    -- **`slow` does a jump and goes back**, if units are there for it and for the next instruction.
+    pub jump_returns : 8 * x.pc < length p.text.now
+        → (fetch p.text.now x.pc).opc ≡ 5
+        → y.pc ≡ target x.pc (fetch p.text.now x.pc).off
+        → 1 < units_there
+        → Goes (word before.bytes (cell block_at 0)) (units_there - 1)
+    jump_returns inside is_jump next enough =
+        for_slow s p fits accepted input shared sizes units few host flag either at λ there u asks.
+          let known = left_there asks in
+          inl (there,
+            one_jump (meant s p fits accepted input shared sizes units few host flag either).rows accepted
+              (is_loaded s p fits accepted input shared sizes units few host flag either) omega asks
+              (λ is. omega (is, how)) k k_small y listed (omega (known.0, inside))
+              (ap (λ n. (fetch p.text.now n).opc) known.0 ∙ is_jump)
+              (next ∙ ap (λ n. target n (fetch p.text.now n).off) (sym known.0)) (omega (known.1, enough))
+              (units_there - 1) (omega (known.1, enough)))
+
+    -- **`slow` makes the system call `sol_log_64_` and goes back**, if its 101 units are there and one for the next
+    -- instruction.
+    pub call_returns : (let c = code_of (rows_shared s) (rows_program p) in
+          ((fetch p.text.now x.pc).opc ≡ 133)
+          × ((fetch p.text.now x.pc).imm ≡ k_log64)
+          × Follows c (fetch p.text.now x.pc) k_log64
+          × (index c.sys k_log64 < length c.sys))
+        → y.pc ≡ suc x.pc
+        → 101 < units_there
+        → Goes 0 (units_there - 101)
+    call_returns (is_call, has_key, follows, in_table) next enough =
+        for_slow s p fits accepted input shared sizes units few host flag either at λ there u asks.
+          let known = left_there asks in
+          let zero_is : reg (logged_64 u) 0 ≡ 0 = get_or-set_same u.regs 0 0 0 (omega asks.holds.eleven) in
+          let answer =
+              one_call (meant s p fits accepted input shared sizes units few host flag either).rows accepted
+                (is_loaded s p fits accepted input shared sizes units few host flag either) omega asks
+                (λ is. omega (is, how)) k k_small y listed k_log64
+                (ap (λ n. (fetch p.text.now n).opc) known.0 ∙ is_call)
+                (ap (λ n. (fetch p.text.now n).imm) known.0 ∙ has_key)
+                (subst (λ n. Follows (code_of (rows_shared s) (rows_program p)) (fetch p.text.now n) k_log64)
+                  (sym known.0) follows)
+                in_table (next ∙ ap suc (sym known.0)) (omega (known.1, enough)) (logged_64 u)
+                (log_64 units u (omega (known.1, enough))) refl (omega (known.1, enough)) (omega zero_is)
+                (units_there - 101) (omega (known.1, enough)) (λ _ knows. knows) in
+          inl (there,
+            subst (λ r. GoesBack s p (setting s p fits accepted input shared sizes units few host flag either)
+                (rest s p fits accepted input shared sizes units few host flag either) 64 asks.holds.notes.0.areas
+                there u before (gone_on block_at before r (units_there - 101) (address p.at y.place)) there) zero_is
+              answer)

@@ -1,0 +1,242 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- **Behind every handler the tables of regions are right.** They are right when it is called, that is a part of what
+-- holds between the machine code and the engine. The functions of the library keep them right for the regions of Agave,
+-- and the marks have every byte that was written past them.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use Clean, Given, InMemory, InOrder, TablesRight
+from Rattle.checker.specs.Lemmas.OpenAgain use stack_place
+from Rattle.checker.specs.Lemmas.Opening use Rest, called, tables_name
+from Rattle.checker.specs.Lemmas.Worlds use cell_lies, heap_ends
+from Rattle.checker.specs.Run use Setting
+from Rattle.checker.specs.Theorem use Stays, World, cell, size, word
+from Rattle.checker.specs.Used use Within
+from Rattle.whole.specs.Handlers use Described
+from Rattle.whole.specs.Lemmas.Follows use Follows, Open, leaves
+from Rattle.whole.specs.Lemmas.Notes use Frames, OfFrames, and_frames, noted
+from Rattle.whole.specs.Lists use Elsewhere, Leaves, Marks
+from Rattle.entry.specs.Entry use stack_of
+from Rattle.handlers.specs.Lemmas.Tables use clauses
+from Rattle.tables.specs.Filled use Block, Filled, HeapOpen, area, bytes_of, high, low, word as entry
+from Rattle.tables.types use Area
+from Rattle.vm.types use Region, State
+from native.Bool use ltb-eq-true_iff
+from native.List use length
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+mod _ (e : Setting) (rest : Rest e.map) (depth : ℕ) (some : 1 ≤ depth) {place : ℕ → ℕ} {sp : ℕ} {u : State}
+    {before : ℕ → ℕ} (fit : (noted e rest depth).notes.Fit place u before)
+    (stays : Stays e.program e.tables e.map e.text place sp u before) (are_bytes : (a : ℕ) → before a < 256) where
+
+  -- ## The tables when the handler is called
+
+  abbrev pub at_call : TablesRight e.program e.map e.text place u.mem fit.0.areas before
+  at_call = called e (and_frames rest depth) u place before fit stays.world are_bytes
+
+  word_was : (i : ℕ) → i < 63 → word before (cell e.map.block i) ≡ entry at_call.0 i
+  word_was = cell_lies at_call.3.above at_call.2 at_call.1.exact.ready.words_length
+
+  closed : (a : ℕ) → OfFrames e.map a → e.map.writable a ≡ false
+  closed a (inl it) = at_call.3.closed a (inr (inr (inl (omega (it.0), omega (it.1)))))
+  closed a (inr it) = at_call.3.closed a (inr (inr (inr (inl (omega (it.0), omega (it.1))))))
+
+  last_frame : entry at_call.0 22 ≡ stack_of at_call.0.words + 4096 * depth
+  last_frame =
+      sym (word_was 22 omega) ∙ fit.1.1 closed
+      ∙ ap (λ w. (w + 2 ^ 33) % 2 ^ 64 + 4096 * depth) (word_was 33 omega)
+
+  -- ## and when it returns
+
+  mod _ {marks : Marks} {next : List Area} {after : ℕ → ℕ}
+      (lists : (x : Block)
+        → Filled fit.0.areas x
+        → InMemory e.map.block before x
+        → Leaves depth marks fit.0.areas next x e.map.block after) where
+
+    abbrev left : Leaves depth marks fit.0.areas next at_call.0 e.map.block after
+    left = lists at_call.0 at_call.1 at_call.2
+
+    pub both : Follows fit.0.areas at_call.0 next left.last × Open marks (bytes_of (area fit.0.areas 2)) left.last
+    both = leaves at_call.1 some last_frame left
+
+    word_is : (i : ℕ) → i < 63 → word after (cell e.map.block i) ≡ entry left.last i
+    word_is = cell_lies at_call.3.above left.lie both.0.filled.exact.ready.words_length
+
+    -- words 18 to 62 are the same, but for the deepest frame
+    pub same_word : (i : ℕ)
+        → 18 ≤ i
+        → i < 63
+        → (i ≡ 32 → ⊥)
+        → word after (cell e.map.block i) ≡ word before (cell e.map.block i)
+    same_word i low i_in other = word_is i i_in ∙ both.0.others i low i_in other ∙ sym (word_was i i_in)
+
+    -- the stack and the heap have not moved
+    pub stack_stays : (area next 1).host ≡ (area fit.0.areas 1).host
+    stack_stays =
+        sym both.0.filled.stack_moves
+        ∙ ap (λ w. (w + 2 ^ 33) % 2 ^ 64) (both.0.others 33 omega omega (λ is. absurd (omega is)))
+        ∙ at_call.1.stack_moves
+
+    pub heap_stays : (area next 2).host ≡ (area fit.0.areas 2).host
+    heap_stays =
+        sym both.0.filled.heap_there ∙ both.0.others 34 omega omega (λ is. absurd (omega is)) ∙ at_call.1.heap_there
+
+    pub many : 2 < length u.mem
+    many = omega (at_call.3.count, at_call.1.three)
+
+    pub stack_at : place 1 ≡ (area fit.0.areas 1).host
+    stack_at = at_call.3.placed 1 (omega many) (omega (at_call.3.lengths 1 (omega many), at_call.1.stack_is.1))
+
+    pub heap_at : place 2 ≡ (area fit.0.areas 2).host
+    heap_at = at_call.3.placed 2 many (omega (at_call.3.lengths 2 many, at_call.1.heap_is.1))
+
+    -- Agave's regions are the memory of the program, so what the marks do not name is there too.
+    pub elsewhere_there : {new : ℕ → ℕ} {mem : List Region}
+        → Described e new mem next after
+        → Elsewhere marks e.map.heap_size place mem after
+    elsewhere_there {new} {mem} described =
+        let same = described.same in
+        let enough : 2 < length mem = omega (same.count, both.0.filled.three) in
+        let stack_long : size mem 1 ≡ 64 * 4096 = same.lengths 1 (omega enough) ∙ both.0.filled.stack_is.1 in
+        let heap_long : size mem 2 ≡ e.map.heap_size = same.lengths 2 enough ∙ both.0.long ∙ at_call.3.heap_long in
+        let some_heap : 0 < size mem 2 = omega (same.lengths 2 enough, both.0.filled.heap_is.1) in
+        record {
+          stack = λ j _ j_in.
+            ap (λ a. after (a + j)) (stack_at ∙ sym stack_stays ∙ sym (same.placed 1 (omega enough) (omega stack_long)))
+            ∙ same.holds 1 j (omega enough) (omega (stack_long, j_in));
+          heap = λ j _ _ j_in.
+            ap (λ a. after (a + j)) (heap_at ∙ sym heap_stays ∙ sym (same.placed 2 enough some_heap))
+            ∙ same.holds 2 j enough (omega (heap_long, j_in)) }
+
+    -- the note about the frames holds on
+    pub framed : Frames e.map depth after
+    framed _ =
+        same_word 22 omega omega (λ is. absurd (omega is))
+        ∙ fit.1.1 closed
+        ∙ ap (λ w. (w + 2 ^ 33) % 2 ^ 64 + 4096 * depth)
+          (sym (same_word 33 omega omega (λ is. absurd (omega is))))
+
+    mod _ (elsewhere : Elsewhere marks e.map.heap_size place u.mem after) where
+
+      -- **What the tables keep closed is as the run has found it.**
+      clean : Clean e.map.found next left.last after
+      clean = record {
+        stack = λ j j_in deep.
+          let cases : (j < marks.stack) ⊎ (marks.stack ≤ j) = omega in
+          let quiet : marks.stack ≤ j = elim cases [
+            | inl written ↦ absurd (omega (both.1.stack j written, both.0.filled.stack_moves, deep))
+            | inr other ↦ other ] in
+          ap (λ a. after (a + j)) (stack_stays ∙ sym stack_at)
+          ∙ elsewhere.stack j quiet j_in
+          ∙ sym (at_call.3.holds 1 j (omega many)
+              (omega (at_call.3.lengths 1 (omega many), at_call.1.stack_is.1, j_in)))
+          ∙ ap (λ a. before (a + j)) stack_at
+          ∙ at_call.4.stack j j_in (omega (deep, stack_stays, both.0.deepest))
+          ∙ ap (λ a. e.map.found (a + j)) (sym stack_stays);
+        heap = λ j from to.
+          let j_in : j < bytes_of (area fit.0.areas 2) = omega (to, both.0.filled.exact.heap.order.1, both.0.long) in
+          let shut : HeapOpen left.last.rows j → ⊥ = λ is. omega (is, from, to) in
+          let cases : ((j < marks.front) ⊎ (marks.back ≤ j)) ⊎ ((marks.front ≤ j) × (j < marks.back)) = omega in
+          let quiet : (marks.front ≤ j) × (j < marks.back) = elim cases [
+            | inl written ↦ absurd (shut (both.1.heap j j_in written))
+            | inr other ↦ other ] in
+          let was : HeapOpen at_call.0.rows j ⊎ ((low at_call.0.rows ≤ j) × (j < high at_call.0.rows)) = omega in
+          let gap : (low at_call.0.rows ≤ j) × (j < high at_call.0.rows) = elim was [
+            | inl is ↦ absurd (shut (both.0.heap j j_in is))
+            | inr it ↦ it ] in
+          ap (λ a. after (a + j)) (heap_stays ∙ sym heap_at)
+          ∙ elsewhere.heap j quiet.0 quiet.1 (omega (j_in, at_call.3.heap_long))
+          ∙ sym (at_call.3.holds 2 j many (omega (at_call.3.lengths 2 many, j_in)))
+          ∙ ap (λ a. before (a + j)) heap_at
+          ∙ at_call.4.heap j gap.0 gap.1
+          ∙ ap (λ a. e.map.found (a + j)) (sym heap_stays) }
+
+      -- **The state block names every byte that the run has changed**, and its lists are in order for the next run,
+      -- also if this one is over.
+      pub all_named : Within e.map after × InOrder e.map.block after
+      all_named = tables_name at_call.3.above (both.0.long ∙ at_call.3.heap_long) both.0.filled left.lie clean
+
+      -- ## The program goes on
+
+      mod _ {new : ℕ → ℕ} {mem : List Region} (described : Described e new mem next after) where
+
+        given : Given e.program e.map e.text new mem next after
+        given =
+            let same = described.same in
+            let apart = described.apart in
+            let rights = described.rights in
+            let was = at_call.3 in
+            record {
+              count = same.count;
+              starts = same.starts;
+              lengths = same.lengths;
+              placed = same.placed;
+              allowed = same.allowed;
+              holds = same.holds;
+              single = same.single;
+              own_is = same.own_is;
+              own_closed = same.own_closed;
+              heap_long = both.0.long ∙ was.heap_long;
+              code_at = same_word 19 omega omega (λ is. absurd (omega is)) ∙ was.code_at;
+              text_at = same_word 20 omega omega (λ is. absurd (omega is)) ∙ was.text_at;
+              count_at = same_word 28 omega omega (λ is. absurd (omega is)) ∙ was.count_at;
+              table_at = same_word 18 omega omega (λ is. absurd (omega is)) ∙ was.table_at;
+              apart = apart.apart;
+              off_block = apart.off_block;
+              off_stack = apart.off_stack;
+              above = apart.above;
+              aside = apart.aside;
+              reads = rights.reads;
+              writes = rights.writes;
+              block_open = rights.block_open;
+              own_open = rights.own_open;
+              stack_open = rights.stack_open;
+              code_stays = rights.code_stays;
+              shared_stays = rights.shared_stays;
+              table_stays = rights.table_stays;
+              closed = rights.closed }
+
+        -- **The tables are right for the regions behind the handler.**
+        pub right : TablesRight e.program e.map e.text new mem next after
+        right = (left.last, both.0.filled, left.lie, given, clean)
+
+        frames_open : (area next 1).host + 4096 * suc (length u.frames) ≤ word after (cell e.map.block 32)
+        frames_open =
+            let j : ℕ = 4096 * suc (length u.frames) - 1 in
+            let j_in : j < 64 * 4096 = omega (stays.depth) in
+            let deep : (place stays.world.stack + j) < word before (cell e.map.block 32) =
+                (ltb-eq-true_iff _ _).0
+                  (sym (stays.world.stack_opens j j_in) ∙ stays.frames_open j omega) in
+            omega (deep, stack_place at_call.3 at_call.1 stays.world, stack_stays, word_was 32 omega, word_is 32 omega,
+              both.0.deepest)
+
+        heap_open : (j : ℕ) → j < e.tables.heap_end → j < 32768 → HeapOpen left.last.rows j
+        heap_open j j_in less =
+            let long : j < bytes_of (area fit.0.areas 2) =
+                omega (less, stays.world.heap_is.2, stays.world.heap_long, at_call.3.heap_long) in
+            let ends = heap_ends at_call.3.above at_call.2 at_call.1.exact.ready.rows.rows_length in
+            both.0.heap j long
+              (omega (stays.world.heap_opens j (omega (less, stays.world.heap_is.2)) (stays.heap_open j j_in less),
+                  ends))
+
+        -- **Memory and notes are as the code needs them**, if the program is in state `then_state` then.
+        pub opens : (then_state : State)
+            → then_state.mem ≡ mem
+            → rest.Knows new then_state.mem then_state.log after
+            → (world : World e.program e.map e.text new then_state.mem after)
+              × (noted e rest depth).notes.Fit new then_state after
+              × ((j : ℕ) → j < 4096 * suc (length u.frames) → world.is_open world.stack j ≡ true)
+              × ((j : ℕ) → j < e.tables.heap_end → j < 32768 → world.is_open world.heap j ≡ true)
+        opens then_state is knows =
+            let ends = heap_ends at_call.3.above left.lie both.0.filled.exact.ready.rows.rows_length in
+            let there : TablesRight e.program e.map e.text new then_state.mem next after = rw is right in
+            clauses e (and_frames rest depth) {u = u} {next = then_state} {areas = next} (record {
+              right = there;
+              knows = (knows, framed);
+              frames = frames_open;
+              heap = λ j j_in less. omega (heap_open j j_in less, ends) })

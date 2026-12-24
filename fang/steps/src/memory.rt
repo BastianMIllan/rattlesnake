@@ -1,0 +1,146 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Loads and stores on the bytes that the caller lends.
+
+ghost { from native.List use length, set };
+ghost { from std.Bool use true };
+ghost { use Rattle.vm.specs.Spec as sbpf };
+
+use crate::Area;
+use vm::{read, width};
+
+/// Whether bytes a to a + n all lie in the area.
+#[inline(always)]
+fn fits(r: &Area<'_>, a: u64, n: u64) -> bool
+    ensures { result ≡ sbpf.fits (specs.region_of r.now) a n }
+{
+    let len = if r.own.len() == 0 { r.fixed.len() } else { r.own.len() } as u64;
+    r.start <= a && a - r.start <= len && n <= len - (a - r.start)
+}
+
+/// The first area that holds bytes a to a + n, or the number of areas if none does.
+fn scan(areas: &[Area<'_>], a: u64, n: u64) -> usize
+    ensures { result ≡ sbpf.find (specs.mem_of areas.now) a n }
+{
+    let mut k: usize = 0;
+    'areas: while k < areas.len() {
+        if fits(&areas[k], a, n) {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// `scan` by halves, for areas that lie apart: only the last one that begins at a or below it can hold the bytes.
+fn halve(areas: &[Area<'_>], a: u64, n: u64) -> usize
+    requires apart { specs.Apart (specs.mem_of areas.now) }
+    requires some { 0 < n }
+    ensures { result ≡ sbpf.find (specs.mem_of areas.now) a n }
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = areas.len();
+    'halves: while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if areas[mid].start <= a {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo != 0 && fits(&areas[lo - 1], a, n) {
+        return lo - 1;
+    }
+    areas.len()
+}
+
+/// The first area that holds bytes a to a + n, or the number of areas if none does. `near` is a guess.
+#[inline(always)]
+pub fn find(areas: &[Area<'_>], apart: bool, near: usize, a: u64, n: u64) -> usize
+    requires apart { apart ≡ true → specs.Apart (specs.mem_of areas.now) }
+    requires some { 0 < n }
+    ensures { result ≡ sbpf.find (specs.mem_of areas.now) a n }
+    ensures held { result < length areas.now → sbpf.fits (specs.area areas.now result) a n ≡ true }
+{
+    if !apart {
+        return scan(areas, a, n);
+    }
+    if near < areas.len() && fits(&areas[near], a, n) {
+        return near;
+    }
+    halve(areas, a, n)
+}
+
+/// The number at a, as many bytes as `opc` says, all in area k.
+#[inline(always)]
+pub fn load(areas: &[Area<'_>], k: usize, a: u64, opc: u64) -> u64
+    requires inside { k < length areas.now }
+    requires held { sbpf.fits (specs.area areas.now k) a (sbpf.width opc) ≡ true }
+    ensures { result ≡ specs.loaded (specs.area areas.now k) a opc }
+{
+    let r = &areas[k];
+    let at = (a - r.start) as u128;
+    if r.own.len() == 0 { read(r.fixed, at, opc) } else { read(&*r.own, at, opc) }
+}
+
+/// Writes the low bytes of v from k on, little-endian, as many as `opc` says.
+#[inline(always)]
+fn write(bytes: &mut [u8], k: usize, opc: u64, v: u64)
+    requires { k + sbpf.width opc ≤ length bytes.old }
+    ensures { bytes.new ≡ sbpf.put bytes.old k (sbpf.width opc) v }
+{
+    let sz = opc / 8 % 4;
+    bytes[k] = (v % 256) as u8;
+    if sz == 2 {
+        return;
+    }
+    bytes[k + 1] = (v / 256 % 256) as u8;
+    if sz == 1 {
+        return;
+    }
+    bytes[k + 2] = (v / 256 / 256 % 256) as u8;
+    bytes[k + 3] = (v / 256 / 256 / 256 % 256) as u8;
+    if sz == 0 {
+        return;
+    }
+    bytes[k + 4] = (v / 256 / 256 / 256 / 256 % 256) as u8;
+    bytes[k + 5] = (v / 256 / 256 / 256 / 256 / 256 % 256) as u8;
+    bytes[k + 6] = (v / 256 / 256 / 256 / 256 / 256 / 256 % 256) as u8;
+    bytes[k + 7] = (v / 256 / 256 / 256 / 256 / 256 / 256 / 256 % 256) as u8;
+}
+
+/// Writes the low bytes of v at a, as many as `opc` says, all in the area, which has bytes of its own. The gap of bytes
+/// that were never written loses its smaller end.
+#[inline(always)]
+fn put(r: &mut Area<'_>, a: u64, opc: u64, v: u64)
+    requires held { sbpf.fits (specs.region_of r.old) a (sbpf.width opc) ≡ true }
+    requires own { 0 < length r.old.own.old }
+    ensures region { specs.region_of r.new ≡ specs.stored (specs.region_of r.old) a opc v }
+    ensures kept { specs.Kept r.old r.new }
+{
+    let at = a - r.start;
+    let end = at + width(opc);
+    if r.low < end && at < r.high {
+        if end - r.low <= r.high - at {
+            r.low = end;
+        } else {
+            r.high = at;
+        }
+    }
+    write(&mut *r.own, at as usize, opc, v);
+}
+
+/// `put` in area k.
+#[inline(always)]
+pub fn store(areas: &mut [Area<'_>], k: usize, a: u64, opc: u64, v: u64)
+    requires inside { k < length areas.old }
+    requires held { sbpf.fits (specs.area areas.old k) a (sbpf.width opc) ≡ true }
+    requires own { 0 < specs.own_size areas.old k }
+    ensures mem {
+        specs.mem_of areas.new ≡ set (specs.mem_of areas.old) k (specs.stored (specs.area areas.old k) a opc v)
+    }
+    ensures kept { specs.AllKept areas.old areas.new }
+{
+    put(&mut areas[k], a, opc, v);
+}

@@ -1,0 +1,128 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A memory that is made of numbers, for examples: from `at` on lie `count` numbers of n bytes, number i is f i.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike, load_bytes_of_digits
+from native.Bool use leb, ltb
+from native.List use get_or, length
+from native.Nat use div-eq_of_lt, mod-eq_of_lt, mod-lt, mul-add-div, mul-add-mod_self_left, mul-le-mul_left
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inr, ◌⊎◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- whether the n bytes from lo on hold this one
+abbrev pub within : (lo n a : ℕ) → Bool
+within lo n a = leb lo a && ltb a (lo + n)
+
+pub put : (n at count : ℕ) (f rest : ℕ → ℕ) → ℕ → ℕ
+put n at count f rest a =
+    cond (within at (n * count) a) (f ((a - at) / n) / 256 ^ ((a - at) % n) % 256) (rest a)
+
+pub is_within : (lo n a : ℕ) → lo ≤ a → a < lo + n → within lo n a ≡ true
+is_within lo n a low high = grind_qf (low, high)
+
+pub not_within : (lo n a : ℕ) → (a < lo) ⊎ (lo + n ≤ a) → within lo n a ≡ false
+not_within lo n a outside = grind_qf outside
+
+mod _ (n at count : ℕ) (f rest : ℕ → ℕ) where
+
+  pub put_outside : (a : ℕ) → (a < at) ⊎ (at + n * count ≤ a) → put n at count f rest a ≡ rest a
+  unfolding put
+  put_outside a outside =
+      ap (λ c. cond c (f ((a - at) / n) / 256 ^ ((a - at) % n) % 256) (rest a)) (not_within at (n * count) a outside)
+
+  put_inside : (i o : ℕ) → i < count → o < n → put n at count f rest (at + n * i + o) ≡ f i / 256 ^ o % 256
+  unfolding put
+  put_inside i o i_in o_in =
+      let some : 0 < n = omega o_in in
+      let ends : n * i + n ≤ n * count = omega (mul-le-mul_left n i_in) in
+      let away : at + n * i + o - at ≡ n * i + o = omega in
+      let which : (at + n * i + o - at) / n ≡ i =
+          ap (λ v. v / n) away ∙ mul-add-div some i o ∙ ap (λ v. i + v) (div-eq_of_lt o_in) ∙ omega in
+      let digit : (at + n * i + o - at) % n ≡ o =
+          ap (λ v. v % n) away ∙ mul-add-mod_self_left n i o ∙ mod-eq_of_lt o_in in
+      ap (λ c. cond c (f ((at + n * i + o - at) / n) / 256 ^ ((at + n * i + o - at) % n) % 256)
+          (rest (at + n * i + o)))
+        (is_within at (n * count) (at + n * i + o) omega (omega (ends, o_in)))
+      ∙ ap (λ v. f v / 256 ^ ((at + n * i + o - at) % n) % 256) which
+      ∙ ap (λ v. f i / 256 ^ v % 256) digit
+
+  -- number i lies there
+  pub put_number : (i : ℕ) → i < count → f i < 256 ^ n → load_bytes (put n at count f rest) n (at + n * i) ≡ f i
+  put_number i i_in small =
+      load_bytes_of_digits (put n at count f rest) n (at + n * i) (f i) small λ o o_in. put_inside i o i_in o_in
+
+  -- everything else is as before
+  pub put_aside : (k a : ℕ)
+      → (a + k ≤ at) ⊎ (at + n * count ≤ a)
+      → load_bytes (put n at count f rest) k a ≡ load_bytes rest k a
+  put_aside k a aside =
+      load_bytes_alike (put n at count f rest) rest k a a λ o o_in. put_outside (a + o) (omega (aside, o_in))
+
+  pub put-lt : ((a : ℕ) → rest a < 256) → (a : ℕ) → put n at count f rest a < 256
+  unfolding put
+  put-lt small a = by (within at (n * count) a)
+    where
+      by : (c : Bool) → cond c (f ((a - at) / n) / 256 ^ ((a - at) % n) % 256) (rest a) < 256
+      by true = mod-lt (f ((a - at) / n) / 256 ^ ((a - at) % n)) omega
+      by false = small a
+
+-- ## A whole memory
+
+-- `count` numbers of n bytes from `at` on
+pub record Part : Type 0 where
+  pub n : ℕ
+  pub at : ℕ
+  pub count : ℕ
+  pub f : ℕ → ℕ
+
+abbrev pub no_part : Part
+no_part = record { n = 0; at = 0; count = 0; f = λ _. 0 }
+
+abbrev pub ends : Part → ℕ
+ends x = x.at + x.n * x.count
+
+pub lay : List Part → ℕ → ℕ
+lay [] = λ _. 0
+lay (x ∷ rest) = put x.n x.at x.count x.f (lay rest)
+
+-- the parts lie one behind the other, the first one not before `low`
+abbrev pub Behind : (low : ℕ) → List Part → Type 0
+Behind low [] = Unit
+Behind low (x ∷ rest) = (low ≤ x.at) × Behind (ends x) rest
+
+behind_low : (low : ℕ) (parts : List Part) → Behind low parts → (j : ℕ) → j < length parts → low ≤ (get_or parts j no_part).at
+behind_low low [] _ j never = absurd (omega never)
+behind_low low (x ∷ rest) order zero _ = order.0
+behind_low low (x ∷ rest) order (suc j) j_in =
+    omega (order.0, behind_low (ends x) rest order.1 j (omega j_in))
+
+-- Every number lies where it was laid.
+pub lay_there : (low : ℕ) (parts : List Part) → Behind low parts → (j i : ℕ)
+    → j < length parts
+    → i < (get_or parts j no_part).count
+    → (get_or parts j no_part).f i < 256 ^ (get_or parts j no_part).n
+    → load_bytes (lay parts) (get_or parts j no_part).n ((get_or parts j no_part).at + (get_or parts j no_part).n * i)
+      ≡ (get_or parts j no_part).f i
+unfolding lay
+lay_there low [] _ j i never _ _ = absurd (omega never)
+lay_there low (x ∷ rest) order zero i _ i_in small = put_number x.n x.at x.count x.f (lay rest) i i_in small
+lay_there low (x ∷ rest) order (suc j) i j_in i_in small =
+    let y = get_or rest j no_part in
+    put_aside x.n x.at x.count x.f (lay rest) y.n (y.at + y.n * i)
+      (inr (omega (behind_low (ends x) rest order.1 j (omega j_in))))
+    ∙ lay_there (ends x) rest order.1 j i (omega j_in) i_in small
+
+pub lay-lt : (parts : List Part) (a : ℕ) → lay parts a < 256
+unfolding lay
+lay-lt [] a = omega
+lay-lt (x ∷ rest) a = put-lt x.n x.at x.count x.f (lay rest) (lay-lt rest) a
+
+-- a single byte
+pub one_byte : (bytes : ℕ → ℕ) (a v : ℕ) → load_bytes bytes 1 a ≡ v → bytes a ≡ v
+unfolding load_bytes
+one_byte bytes a v is = omega is

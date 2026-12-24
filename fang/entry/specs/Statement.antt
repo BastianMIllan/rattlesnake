@@ -1,0 +1,239 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A whole run, from `prepare` to `outcome`. `prepare` has answered true, so b, the lists that it has left in the state
+-- block, are `Prepared`. What nobody but the engine can promise stands here in five parts, `Promises`. And here stands
+-- what the engine learns at the end, `Learns`, what it has to clear for the next program, `Named`, and what every
+-- program has to find, `Empty`. Definitions only, there is no proof here.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Door use Program
+from Rattle.checker.specs.Given use InMemory, InOrder, OfRust, RowLies
+from Rattle.checker.specs.Laid use Lies
+from Rattle.checker.specs.Lemmas.Opening use Rest
+from Rattle.checker.specs.Run use InRust, Runs, Setting
+from Rattle.checker.specs.Theorem use Map, Text, World, gpr, own_place, own_size, rip, size, word
+use Rattle.checker.specs.Theorem as theorem
+from Rattle.checker.specs.Used use KeptOrZero, Zero
+from Rattle.entry.specs.Entry use end_of
+from Rattle.entry.types use Call, End
+from Rattle.tables.specs.Filled use Block, area, bytes_of, is_open, row_at
+from Rattle.tables.types use Area, Row
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Entry, ExceededMaxInstructions, Exited, Faulted, Outcome, Region, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.List use get_or, length
+from std.Bool use false, true
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- The state of the specification in which the program starts: at the instruction that the loader has named, with these
+-- registers, no unit used and no call open
+abbrev pub start_of : Program → Call → List Region → List Entry → State
+start_of p c mem log = record { regs = c.registers; pc = p.entry; used = 0; mem = mem; frames = []; log = log }
+
+-- ## What only the engine can promise
+
+-- 1. The machine code is called like a function in C at the routine `entry` of the shared part. The state block is the
+-- argument, the address of the return lies on top of the stack.
+pub record CalledAsC (e : Setting) (cpu : Cpu Real) : Type 0 where
+  pub at : rip cpu ≡ e.entry
+  pub block_is : gpr cpu 7 ≡ e.map.block
+  pub stack_is : gpr cpu 4 ≡ e.map.top
+  pub way_low : word cpu.bytes e.map.top < 2 ^ 47
+  pub small : (a : ℕ) → cpu.bytes a < 256
+
+-- 2. Memory still holds what `prepare` has left in the state block, and at `table` lie the numbers of `entries`.
+pub record StillThere (m : Map) (p : Program) (c : Call) (b : Block) (bytes : ℕ → ℕ) : Type 0 where
+  pub block_lies : InMemory m.block bytes b
+  pub table_is : c.table ≡ m.table
+  pub entries_lie : Lies bytes 4 c.table p.entries.now
+
+-- 3. The areas are the memory of the program, as Agave has laid it out: area k is region k, whose bytes lie in the host
+-- from `place k` on, and it is open only if the program may write there. No two regions share an address. The first is
+-- the read-only bytes that the loader has made.
+pub record Regions (p : theorem.Program) (place : ℕ → ℕ) (mem : List Region) (areas : List Area)
+    (bytes : ℕ → ℕ) : Type 0 where
+  pub count : length mem ≡ length areas
+  pub starts : (k : ℕ) → k < length mem → (region mem k).start ≡ (area areas k).start
+  pub lengths : (k : ℕ) → k < length mem → size mem k ≡ bytes_of (area areas k)
+  pub placed : (k : ℕ) → k < length mem → 0 < size mem k → place k ≡ (area areas k).host
+  pub allowed : (k : ℕ) → k < length mem → is_open (area areas k) ≡ true → (region mem k).writable ≡ true
+  pub holds : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → bytes (place k + j) ≡ get_or (region mem k).bytes j 0
+  pub single : (k l a : ℕ)
+      → k < length mem
+      → l < length mem
+      → (region mem k).start ≤ a
+      → a < (region mem k).start + size mem k
+      → (region mem l).start ≤ a
+      → a < (region mem l).start + size mem l
+      → k ≡ l
+  pub own_is : ((region mem 0).start ≡ p.ro) × ((region mem 0).bytes ≡ p.constants)
+  pub own_closed : (region mem 0).writable ≡ false
+
+-- 4. Every byte of the host has one owner: the regions, the state block and the stack of the thread do not meet.
+pub record Apart (m : Map) (place : ℕ → ℕ) (mem : List Region) : Type 0 where
+  pub apart : (k l j i : ℕ)
+      → k < length mem
+      → l < length mem
+      → j < size mem k
+      → i < size mem l
+      → place k + j ≡ place l + i
+      → (k ≡ l) × (j ≡ i)
+  pub off_block : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → (place k + j < m.block - 55488) ⊎ (m.block + 27263104 ≤ place k + j)
+  pub off_stack : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → (place k + j < m.top - 8192) ⊎ (m.top + 8 ≤ place k + j)
+  pub above : 55488 < m.block
+  pub aside : (m.top + 8 ≤ m.block - 55488) ⊎ (m.block + 27263104 ≤ m.top - 8192)
+
+-- 5. The rights of the process: regions, state block and stack may be read, and open regions and the stack written.
+-- Nobody writes the code and the table `entries`; and in the state block the code has no right to the parts of Rust.
+pub record Rights (p : theorem.Program) (m : Map) (text : Text) (place : ℕ → ℕ) (mem : List Region)
+    (areas : List Area) : Type 0 where
+  pub reads : (k j : ℕ) → k < length mem → j < size mem k → (m.readable (place k + j) ≡ true) × (place k + j < 2 ^ 47)
+  pub writes : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → is_open (area areas k) ≡ true
+      → m.writable (place k + j) ≡ true
+  pub block_open : (a : ℕ) → m.block - 55488 ≤ a → a < m.block + 27263104 → (m.readable a ≡ true) × (a < 2 ^ 47)
+  pub own_open : (i j : ℕ) → i < 7 → j < own_size i → m.writable (own_place m.block i + j) ≡ true
+  pub stack_open : (a : ℕ)
+      → m.top - 8192 ≤ a
+      → a < m.top
+      → (m.readable a ≡ true) × (m.writable a ≡ true) × (a < 2 ^ 47)
+  pub code_stays : (j : ℕ) → j < length text.code → m.writable (m.start + text.at + j) ≡ false
+  pub shared_stays : (j : ℕ) → j < length text.shared → m.writable (m.start + text.far + j) ≡ false
+  pub table_stays : (j : ℕ)
+      → j < 4 * (length p.bytes / 8)
+      → (m.readable (m.table + j) ≡ true) × (m.writable (m.table + j) ≡ false) × (m.table + j < 2 ^ 47)
+  pub closed : (a : ℕ) → OfRust m.block a → m.writable a ≡ false
+
+-- `found` has the bytes that lie in the stack and the heap when the program starts. It is only a name for them, which
+-- the engine does not know: nothing is asked of it here.
+pub record Found (c : Call) (found bytes : ℕ → ℕ) : Type 0 where
+  pub stack : (j : ℕ) → j < 64 * 4096 → found ((area c.areas.now 1).host + j) ≡ bytes ((area c.areas.now 1).host + j)
+  pub heap : (j : ℕ)
+      → j < bytes_of (area c.areas.now 2)
+      → found ((area c.areas.now 2).host + j) ≡ bytes ((area c.areas.now 2).host + j)
+
+-- All five, for a program with this memory and this log. The budget of the specification is `units`, and its heap is
+-- that of the call.
+pub record Promises (p : Program) (e : Setting) (rest : Rest e.map) (place : ℕ → ℕ) (mem : List Region)
+    (log : List Entry) (c : Call) (b : Block) (cpu : Cpu Real) : Type 0 where
+  pub called : CalledAsC e cpu
+  pub still_there : StillThere e.map p c b cpu.bytes
+  pub regions : Regions e.program place mem c.areas.now cpu.bytes
+  pub apart : Apart e.map place mem
+  pub rights : Rights e.program e.map e.text place mem c.areas.now
+  pub found_is : Found c e.map.found cpu.bytes
+  pub budget_is : e.budget ≡ c.units
+  pub heap_is : e.map.heap_size ≡ bytes_of (area c.areas.now 2)
+  pub knows : rest.Knows place mem log cpu.bytes
+
+-- ## What the engine learns
+
+-- The run from s has ended, and `end` is the answer of `outcome`. Either a handler has told an outcome of the
+-- specification. Or none is told, and `end` has one: the program has ended with this r0 and has used so many units, its
+-- memory is what lies in the regions; or its units were used up.
+pub data Learns (e : Setting) (s : State) (place : ℕ → ℕ) (bytes : ℕ → ℕ) (end : End) : Type 0 where
+  told : {o : Outcome} → Runs e.program e.budget e.Does e.Grows s o → e.notes.Told o bytes → Learns e s place bytes end
+  ended : {u : State}
+      → end.ended ≡ 1
+      → Runs e.program e.budget e.Does e.Grows s (Exited end.value u)
+      → end.used ≡ u.used
+      → World e.program e.map e.text place u.mem bytes
+      → e.notes.Fit place u bytes
+      → Learns e s place bytes end
+  used_up : {u : State}
+      → end.ended ≡ 0
+      → Runs e.program e.budget e.Does e.Grows s (Faulted ExceededMaxInstructions u)
+      → e.notes.Fit place u bytes
+      → Learns e s place bytes end
+
+-- `end` names some bytes of the stack and the heap: the first `stack` bytes of the one, and of the other the first
+-- `low` bytes and all from `high` on. These numbers do not leave the two regions, and every other byte of both is as it
+-- was when the run began.
+pub record Named (c : Call) (start bytes : ℕ → ℕ) (end : End) : Type 0 where
+  pub inside : (end.stack ≤ 64 * 4096) × (end.low ≤ end.high) × (end.high ≤ bytes_of (area c.areas.now 2))
+  pub stack : (j : ℕ)
+      → end.stack ≤ j
+      → j < 64 * 4096
+      → bytes ((area c.areas.now 1).host + j) ≡ start ((area c.areas.now 1).host + j)
+  pub heap : (j : ℕ)
+      → end.low ≤ j
+      → j < end.high
+      → bytes ((area c.areas.now 2).host + j) ≡ start ((area c.areas.now 2).host + j)
+
+-- Every program has to find its stack and its heap all 0. `Promises` does not ask for it: the machine code does what the
+-- specification says for the bytes that are there, whatever they are. The engine sees to it by clearing behind each run
+-- what `outcome` has named: `empty_again` in lemmas/Clean.antt.
+pub record Empty (c : Call) (bytes : ℕ → ℕ) : Type 0 where
+  pub stack : Zero bytes (area c.areas.now 1).host (64 * 4096)
+  pub heap : Zero bytes (area c.areas.now 2).host (bytes_of (area c.areas.now 2))
+
+-- The engine clears them before the next call: it writes 0 to all that is named, and nobody writes anything but 0 to
+-- the rest of the two regions. Of all other memory nothing is asked.
+pub record Clears (c : Call) (end : End) (before after : ℕ → ℕ) : Type 0 where
+  pub stack : (j : ℕ) → j < end.stack → after ((area c.areas.now 1).host + j) ≡ 0
+  pub heap : (j : ℕ)
+      → j < bytes_of (area c.areas.now 2)
+      → (j < end.low) ⊎ (end.high ≤ j)
+      → after ((area c.areas.now 2).host + j) ≡ 0
+  pub stack_rest : (j : ℕ) → j < 64 * 4096 → KeptOrZero before after ((area c.areas.now 1).host + j)
+  pub heap_rest : (j : ℕ) → j < bytes_of (area c.areas.now 2) → KeptOrZero before after ((area c.areas.now 2).host + j)
+
+-- The two lists are the stack and the heap of this call, with the bytes that lie there: so `clear` gets them.
+pub record Lent (c : Call) (bytes : ℕ → ℕ) (stack heap : List ℕ) : Type 0 where
+  pub long : (length stack ≡ 64 * 4096) × (length heap ≡ bytes_of (area c.areas.now 2))
+  pub stack_is : (j : ℕ) → j < 64 * 4096 → get_or stack j 0 ≡ bytes ((area c.areas.now 1).host + j)
+  pub heap_is : (j : ℕ) → j < bytes_of (area c.areas.now 2) → get_or heap j 0 ≡ bytes ((area c.areas.now 2).host + j)
+
+-- The runtime hands the same memory from one program to the next one: a stack, and at most `most` bytes for a heap
+pub record Pool : Type 0 where
+  pub stack : ℕ
+  pub heap : ℕ
+  pub most : ℕ
+
+pub record From (m : Pool) (c : Call) : Type 0 where
+  pub stack : (area c.areas.now 1).host ≡ m.stack
+  pub heap : (area c.areas.now 2).host ≡ m.heap
+  pub fits : bytes_of (area c.areas.now 2) ≤ m.most
+
+-- all of it is 0
+pub record Blank (m : Pool) (bytes : ℕ → ℕ) : Type 0 where
+  pub stack : Zero bytes m.stack (64 * 4096)
+  pub heap : Zero bytes m.heap m.most
+
+-- The meter of the runtime counts when a system call comes, and `meter` is what was left when it has done so last. It
+-- has not counted more than the program has used. With `due` it has all: what the program has used, or all that it had.
+abbrev pub Counts : (c : Call) (meter : ℕ) (end : End) → Type 0
+Counts c meter end =
+    (end.ended ≡ 1 → c.units - meter + end.due ≡ end.used) × (end.ended ≡ 0 → c.units - meter + end.due ≡ c.units)
+
+-- What `outcome` reads: words and rows as they lie in the state block then
+pub record Reads (m : Map) (bytes : ℕ → ℕ) (words : List ℕ) (rows : List Row) : Type 0 where
+  pub many : (length words ≡ 63) × (length rows ≡ 620)
+  pub words_lie : Lies bytes 8 (m.block - 384) words
+  pub rows_lie : (k : ℕ) → k < 620 → RowLies bytes (m.block - 40064 + 64 * k) (row_at rows k)
+
+-- The thread is back in Rust, and what `outcome` says then is right. The lists in the state block are in order for
+-- the next run, however this one has ended.
+pub record Finished (e : Setting) (s : State) (c : Call) (start : Cpu Real) (place : ℕ → ℕ)
+    (cpu : Cpu Real) : Type 0 where
+  pub in_rust : InRust e start cpu
+  pub in_order : InOrder e.map.block cpu.bytes
+  pub learns : (meter : ℕ) (words : List ℕ) (rows : List Row)
+      → Reads e.map cpu.bytes words rows
+      → Learns e s place cpu.bytes (end_of c meter words rows)
+        × Named c start.bytes cpu.bytes (end_of c meter words rows)

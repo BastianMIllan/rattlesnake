@@ -1,0 +1,171 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A run: instructions until something is in the way.
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from native.List use get_or, length };
+ghost { from std.Bool use false, true };
+ghost { from std.List use List, map };
+ghost { from std.Option use none, some };
+
+use crate::one::{call, one};
+use crate::rows;
+use crate::{Area, Function, Machine, Row, System, Why};
+use vm::fetch;
+
+/// Goes on behind the system call at pc, which is done. In version 0 a function with the same key is called there.
+fn resume(
+    v3: bool,
+    prog: &[u8],
+    text: u64,
+    funcs: &[Function],
+    sys: &[System],
+    ascend: bool,
+    whole: bool,
+    m: &mut Machine,
+) -> Option<Why>
+    requires functions { ascend ≡ true → specs.Ascend (map specs.func_key funcs.now) }
+    requires inside { 8 * m.old.pc < length prog.now }
+    requires room { whole ≡ true → m.old.depth < 64 }
+    ensures {
+        (rest : specs.Rest) (areas : List types.Area) →
+          specs.Resumes (specs.code v3 prog.now text funcs.now sys.now) whole (specs.state_of whole rest m.old areas)
+            (specs.state_of whole rest m.new areas) result
+    }
+    ensures room { whole ≡ true → result ≡ none → m.new.depth < 64 }
+    ensures depth { whole ≡ false → m.new.depth ≡ m.old.depth }
+    ensures unmoved { whole ≡ false → (why : types.Why) → result ≡ some why → specs.Unmoved why }
+    ensures used { m.new.used ≡ m.old.used }
+    ensures tenth { whole ≡ false → get_or m.new.regs 10 0 ≡ get_or m.old.regs 10 0 }
+    ensures exact { (why : types.Why) → result ≡ some why → specs.Exact why }
+{
+    if !v3 {
+        let k = rows::function(funcs, ascend, fetch(prog, m.pc).imm);
+        if k < funcs.len() {
+            if !whole {
+                return Some(Why::Frames);
+            }
+            let t = funcs[k].pc as u64;
+            return call(prog, t, m);
+        }
+    }
+    m.pc += 1;
+    None
+}
+
+/// The row of the next instruction in `leaves` or `enters`, if there is one.
+#[inline(always)]
+fn entry(leaves: &[Row], enters: &[Row], pc: u64) -> Option<Why>
+    ensures { specs.Found leaves.now enters.now pc result }
+    ensures exact { (why : types.Why) → result ≡ some why → specs.Exact why }
+{
+    let k = rows::row(leaves, pc);
+    if k < leaves.len() && k < 0x1_0000_0000 {
+        return Some(Why::Leave(k));
+    }
+    let k = rows::row(enters, pc);
+    if k < enters.len() && k < 0x1_0000_0000 {
+        return Some(Why::Enter(k));
+    }
+    None
+}
+
+/// Does instructions until something is in the way. Without `whole` this may be an entry of the machine code.
+pub fn go_on(
+    v3: bool,
+    prog: &[u8],
+    text: u64,
+    funcs: &[Function],
+    sys: &[System],
+    leaves: &[Row],
+    enters: &[Row],
+    ascend: bool,
+    budget: u64,
+    whole: bool,
+    m: &mut Machine,
+    areas: &mut [Area<'_>],
+    apart: bool,
+) -> Why
+    requires functions { ascend ≡ true → specs.Ascend (map specs.func_key funcs.now) }
+    requires system { ascend ≡ true → specs.Ascend (map specs.key_of sys.now) }
+    requires apart { apart ≡ true → specs.Apart (specs.mem_of areas.old) }
+    requires room { whole ≡ true → m.old.depth < 64 }
+    ensures {
+        (rest : specs.Rest) →
+          specs.Ran (specs.code v3 prog.now text funcs.now sys.now) budget whole false false leaves.now enters.now
+            areas.new
+            (specs.state_of whole rest m.old areas.old) (specs.state_of whole rest m.new areas.new) result
+    }
+    ensures kept { specs.AllKept areas.old areas.new }
+    ensures depth { whole ≡ false → m.new.depth ≡ m.old.depth }
+    ensures exact { specs.Exact result }
+{
+    let tenth = m.regs[10];
+    let mut near: usize = 0;
+    'steps: loop {
+        match one(v3, prog, text, funcs, sys, ascend, budget, whole, &mut *m, &mut *areas, apart, &mut near) {
+            Some(why) => return why,
+            None => {}
+        }
+        if !whole && m.used < budget && m.regs[10] == tenth {
+            match entry(leaves, enters, m.pc) {
+                Some(why) => return why,
+                None => {}
+            }
+        }
+    }
+}
+
+/// `go_on` for any arguments. With `behind` the system call at pc is done already; if that is still to be said to the
+/// next call, it comes back as `true`.
+pub fn begin(
+    v3: bool,
+    prog: &[u8],
+    text: u64,
+    funcs: &[Function],
+    sys: &[System],
+    leaves: &[Row],
+    enters: &[Row],
+    ascend: bool,
+    budget: u64,
+    whole: bool,
+    behind: bool,
+    m: &mut Machine,
+    areas: &mut [Area<'_>],
+    apart: bool,
+) -> (Why, bool)
+    requires functions { ascend ≡ true → specs.Ascend (map specs.func_key funcs.now) }
+    requires system { ascend ≡ true → specs.Ascend (map specs.key_of sys.now) }
+    requires apart { apart ≡ true → specs.Apart (specs.mem_of areas.old) }
+    ensures {
+        (rest : specs.Rest) →
+          specs.Ran (specs.code v3 prog.now text funcs.now sys.now) budget whole behind result.1 leaves.now enters.now
+            areas.new
+            (specs.state_of whole rest m.old areas.old) (specs.state_of whole rest m.new areas.new) result.0
+    }
+    ensures still { result.1 ≡ true → specs.Unmoved result.0 }
+    ensures kept { specs.AllKept areas.old areas.new }
+    ensures depth { whole ≡ false → m.new.depth ≡ m.old.depth }
+    ensures exact { specs.Exact result.0 }
+{
+    if whole && m.depth >= 64 {
+        return (Why::Refused, behind);
+    }
+    if behind {
+        if prog.len() as u128 <= 8 * (m.pc as u128) {
+            return (Why::Refused, true);
+        }
+        match resume(v3, prog, text, funcs, sys, ascend, whole, &mut *m) {
+            Some(why) => return (why, !whole),
+            None => {}
+        }
+        if !whole && m.used < budget {
+            match entry(leaves, enters, m.pc) {
+                Some(why) => return (why, false),
+                None => {}
+            }
+        }
+    }
+    (go_on(v3, prog, text, funcs, sys, leaves, enters, ascend, budget, whole, m, areas, apart), false)
+}

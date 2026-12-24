@@ -1,0 +1,227 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- **The contracts of the two handlers that interpret a program.** If `slow` and `finish` have done what stands in
+-- specs/Handler.antt, their answers are those that the theorem about whole runs supposes, `GoesOn`, `Refuses` and
+-- `Over` of specs/Run.antt in the crate of the checker.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.checker.specs.Door as door
+from Rattle.checker.specs.Door use Accepted
+from Rattle.checker.specs.Engine use Loaded, Of
+from Rattle.checker.specs.Run use
+    AsksFinish, AsksSlow, GoesOn, Holds, Over, Refuses, Runs, Setting, Tells, code_stack, left_at, left_how
+from Rattle.checker.specs.Theorem use Is, Leave, gpr, half, word
+from Rattle.handlers.specs.Handler use Ends, Finish, For, Slow, Takes
+from Rattle.handlers.specs.Lemmas.Gets use arrived, frames_open, good, is_outcome, still_right
+from Rattle.handlers.specs.Lemmas.Giving use free_row, goes_on_there, holds_there, paid_row, stack_same
+from Rattle.handlers.specs.Lemmas.Taking use Said, calls_are, frames_are, how_is, mark_is, place_known, state_is
+from Rattle.handlers.specs.Lemmas.Ways use used_up_at
+from Rattle.steps.specs.Answer use state
+from Rattle.steps.specs.Block use GoesOnAt, LeftAt, Opened, address
+from Rattle.steps.types use Row, Run
+from Rattle.vm.types use ExceededMaxInstructions, Faulted, Outcome, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_elem?, get_or, length, take
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {s : door.Shared} {p : door.Program} {e : Setting} (of : Of s p e) (accepted : Accepted s p) (loaded : Loaded e)
+    where
+
+  -- ## The start
+
+  -- what is known of the arguments behind `take_over`
+  pub record Starts (u : State) (first : Run) : Type 0 where
+    pub right : For s p e first
+    pub is : state (record { frames = u.frames; log = u.log }) first ≡ u
+    pub not_read : first.to_the_end ≡ 0
+    pub nothing_done : first.behind ≡ 0
+    pub depth : first.machine.depth ≡ length u.frames
+
+  mod _ {place : ℕ → ℕ} {u : State} {bytes : ℕ → ℕ} {x : Leave} {owed : ℕ} (small : (a : ℕ) → bytes a < 256)
+      (holds : Holds e place owed u bytes) (near : u.used + owed ≤ e.budget + 2 ^ 31) (said : Said e u bytes x owed)
+        {first : Run}
+      (takes : Takes s p e place u.mem bytes first) where
+
+    pub starts : Starts u first
+    starts =
+        let block = takes.block in
+        let left : LeftAt takes.blank.program.now (half bytes (left_how e.map)) (word bytes (left_at e.map)) takes.pc
+          takes.owed =
+            subst (λ h. LeftAt takes.blank.program.now h (word bytes (left_at e.map)) takes.pc takes.owed)
+              (how_is of accepted loaded small holds near block)
+              (subst (λ m. LeftAt takes.blank.program.now (get_or takes.front 3 0 % 2 ^ 32) m takes.pc takes.owed)
+                (mark_is of accepted loaded small holds near block) takes.left) in
+        let known = place_known of accepted loaded takes.right.rows {u = u} {x = x} takes.pc takes.owed left said in
+        record {
+          right = subst (λ r. For s p e r) (sym takes.first_is) (record { rows = takes.right.rows;
+            budget = takes.right.budget });
+          is =
+            ap (λ r. state (record { frames = u.frames; log = u.log }) r) takes.first_is
+            ∙ state_is of accepted loaded small holds near takes.right takes.lent block known.0 known.1;
+          not_read = ap (λ r. r.to_the_end) takes.first_is;
+          nothing_done = ap (λ r. r.behind) takes.first_is;
+          depth =
+            ap (λ r. r.machine.depth) takes.first_is
+            ∙ calls_are of accepted loaded small holds near takes.right takes.lent block known.0 known.1 }
+
+    -- `open_calls` finds the frames of u
+    pub calls_right : (asked after : Run) (depth : ℕ)
+        → For s p e asked
+        → length asked.stack.now ≡ 5 * first.machine.depth
+        → ((i : ℕ) → i < length asked.stack.now
+          → get_or asked.stack.now i 0 ≡ word bytes (word bytes (code_stack e.map) + 8 * i))
+        → Opened asked after depth
+        → take after.machine.depth after.machine.frames ≡ u.frames
+    calls_right asked after depth right size words opened =
+        frames_are of accepted loaded small holds near asked after depth right (size
+          ∙ ap (λ n. 5 * n) starts.depth) words opened
+
+    -- ## The outcome is told
+
+    tells : (outcome : Outcome)
+        → Ends s p e u first (word bytes (code_stack e.map)) bytes outcome
+        → (after : ℕ → ℕ)
+        → e.notes.Told outcome after
+        → ((v w : State)
+            → v.log ≡ w.log
+            → e.notes.Told (Faulted ExceededMaxInstructions w) after
+            → e.notes.Told (Faulted ExceededMaxInstructions v) after)
+        → Tells e u after
+    tells outcome ends after told only_log = by (ltb u.used e.budget) refl
+      where
+        runs : Runs e.program e.budget e.Does e.Grows u outcome
+        runs = is_outcome of starts.right starts.is starts.not_read starts.nothing_done calls_right ends
+        by : (b : Bool) → ltb u.used e.budget ≡ b → Tells e u after
+        by true is = inl ((ltb-eq-true_iff u.used e.budget).0 is, outcome, runs, told)
+        by false is =
+            let over = (ltb-eq-false_iff u.used e.budget).0 is in
+            inr (over, λ v log. only_log v u log (subst (λ o. e.notes.Told o after) (used_up_at over runs) told))
+
+  -- the entry at which `run_on` has stopped, with the place and the units that `hand_back` gives it
+  entry_is : {run last : Run} {place owed : ℕ}
+      → For s p e last
+      → last.program ≡ run.program
+      → (((last.halt.kind ≡ 0)
+          × (y : Row)
+          × (get_elem? run.program.now.enters.now last.halt.number ≡ some y)
+          × (y.pc ≡ last.machine.pc))
+        ⊎ ((last.halt.kind ≡ 1)
+          × (y : Row)
+          × (get_elem? run.program.now.leaves.now last.halt.number ≡ some y)
+          × (y.pc ≡ last.machine.pc)))
+      → GoesOnAt last.program.now last.halt place owed
+      → Is (record { name = p.at + place; pc = last.machine.pc; owed = owed }) e.tables.enters
+  entry_is {run} {last} {place} {owed} right same (inl a) (inl b) =
+      let one : a.1 ≡ b.1 =
+          some_inj.0 (sym a.2 ∙ sym (ap (λ q. get_elem? q.now.enters.now last.halt.number) same) ∙ b.2) in
+      subst (λ n. Is (record { name = p.at + n; pc = last.machine.pc; owed = owed }) e.tables.enters) b.3
+        (subst (λ n. Is (record { name = p.at + b.1.place; pc = n; owed = owed }) e.tables.enters)
+          (sym (ap (λ y. y.pc) one) ∙ a.3)
+          (subst (λ n. Is (record { name = p.at + b.1.place; pc = b.1.pc; owed = n }) e.tables.enters) (sym b.4)
+            (free_row of right.rows last.halt.number b.1 b.2)))
+  entry_is right same (inl a) (inr b) = absurd (omega (a.0, b.0))
+  entry_is right same (inr a) (inl b) = absurd (omega (a.0, b.0))
+  entry_is {run} {last} {place} {owed} right same (inr a) (inr b) =
+      let one : a.1 ≡ b.1 =
+          some_inj.0 (sym a.2 ∙ sym (ap (λ q. get_elem? q.now.leaves.now last.halt.number) same) ∙ b.2) in
+      subst (λ n. Is (record { name = p.at + n; pc = last.machine.pc; owed = owed }) e.tables.enters) b.3
+        (subst (λ n. Is (record { name = p.at + b.1.place; pc = n; owed = owed }) e.tables.enters)
+          (sym (ap (λ y. y.pc) one) ∙ a.3)
+          (subst (λ n. Is (record { name = p.at + b.1.place; pc = b.1.pc; owed = n }) e.tables.enters) (sym b.4)
+            (paid_row of right.rows last.halt.number b.1 b.2)))
+
+  -- ## The three sentences
+
+  -- how the code has said where it was left
+  pub finish_said : {place : ℕ → ℕ} {u : State} {before : Cpu Real} (asks : AsksFinish e place u before)
+      → Said e u before.bytes asks.x asks.owed
+  finish_said asks = elim asks.how [
+    | inl stop ↦ inl (inr stop.0, stop.1, stop.2, stop.3, stop.4)
+    | inr call ↦ inr (inr call) ]
+
+  pub slow_said : {place : ℕ → ℕ} {u : State} {before : Cpu Real} (asks : AsksSlow e place u before)
+      → Said e u before.bytes asks.x asks.x.owed
+  slow_said asks = elim asks.how [
+    | inl stop ↦ inl (inl stop.0, stop.1, stop.2, asks.pc_is, refl)
+    | inr site ↦ inr (inl (site.0, site.1, site.2, asks.pc_is, refl)) ]
+
+  -- **`finish`: the outcome that it tells is one of the run.**
+  pub finish_right : {place : ℕ → ℕ} {u : State} {before after : Cpu Real}
+      → AsksFinish e place u before
+      → Finish s p e place u before after
+      → Over e u before after
+  finish_right {u = u} {before} {after} asks did = record {
+    returned = did.returned;
+    told =
+      tells asks.called.small asks.holds asks.near (finish_said asks) did.takes did.outcome did.ends after.bytes
+        did.told
+        did.only_log }
+
+  -- **`slow` with an answer other than 0: the same.**
+  pub slow_refuses : {place : ℕ → ℕ} {u : State} {before after : Cpu Real}
+      → AsksSlow e place u before
+      → Finish s p e place u before after
+      → gpr after 0 % 2 ^ 32 ≢ 0
+      → Refuses e u before after
+  slow_refuses {after = after} asks did other = record {
+    answer = other;
+    over = record {
+      returned = did.returned;
+      told =
+        tells asks.called.small asks.holds asks.near (slow_said asks) did.takes did.outcome did.ends after.bytes
+          did.told
+          did.only_log } }
+
+  -- **`slow` with the answer 0: some instructions were done, and the code goes on at an entry for the next one.**
+  pub slow_goes_on : {place new : ℕ → ℕ} {u : State} {before after : Cpu Real}
+      → AsksSlow e place u before
+      → Slow s p e place new u before after
+      → GoesOn e u new before after
+  slow_goes_on {place} {new} {u} {before} {after} asks did =
+      let small = asks.called.small in
+      let start = starts small asks.holds asks.near (slow_said asks) did.takes in
+      let was = good of start.right start.is start.not_read start.nothing_done
+          (calls_right small asks.holds asks.near (slow_said asks) did.takes) did.gets in
+      let right : For s p e did.last = still_right of {rest = did.rest} was.right did.answers in
+      let gives = did.gives in
+      let kind : (did.last.halt.kind < 2) × (gives.owed < 2) = elim gives.at [
+        | inl enter ↦ (omega (enter.0), omega (enter.4))
+        | inr leave ↦ (omega (leave.0), omega (leave.4)) ] in
+      let there = arrived of was.right did.answers was.stands kind.0 in
+      let not_read : did.last.to_the_end ≢ 1 = λ one. there.0 (sym did.answers.others.7 ∙ one) in
+      let frames : (state did.rest did.last).frames ≡ u.frames =
+          frames_open of start.right start.is start.not_read start.nothing_done
+            (calls_right small asks.holds asks.near (slow_said asks) did.takes) did.rest did.last not_read
+          ∙ was.frames there.0 in
+      let x : Leave = record { name = p.at + gives.place; pc = did.last.machine.pc; owed = gives.owed } in
+      let known : Is x e.tables.enters =
+          entry_is {run = did.run} right did.answers.others.1 there.4 gives.at in
+      let low : p.at + gives.place < 2 ^ 47 =
+          accepted.near x (inl (subst (λ t. Is x t.enters) of.tables_are known)) in
+      let address_is : address did.last.program.now.at gives.place ≡ e.map.start + (p.at + gives.place) =
+          omega (right.rows.at, of.from_zero, low) in
+      let holds = holds_there of accepted loaded asks.called asks.holds right gives did.answers.eleven there.3 frames
+        did.quiet
+          did.world did.notes did.frames_open did.heap_open kind.1 in
+      record {
+        answer = did.answer;
+        returned = did.quiet.returned;
+        next = state did.rest did.last;
+        leads = there.1;
+        some = (there.2, omega (there.3));
+        x = x;
+        known = known;
+        pc_is = refl;
+        goes_on = goes_on_there of accepted loaded asks.called asks.holds right gives did.answers.eleven there.3
+          frames did.quiet
+            did.world did.notes did.frames_open did.heap_open kind.1 ∙ address_is;
+        stack_same = stack_same of accepted loaded asks.called asks.holds right gives did.answers.eleven there.3
+          frames did.quiet
+            did.world did.notes did.frames_open did.heap_open kind.1;
+        holds = holds }

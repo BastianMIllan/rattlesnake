@@ -1,0 +1,201 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The tables for the regions of a program.
+
+ghost { from Rattle.tables.specs.Filled use Filled };
+
+use crate::index;
+use crate::rows::{follow, give_up, made, own_row, row_of};
+use crate::{Area, Counts, Row};
+
+/// The bytes of the stack: 64 frames.
+const STACK: u64 = 64 * 4096;
+
+/// Whether the first three regions are what every program has: read-only bytes in the first 8 GB or none, the stack of
+/// 64 frames, and a heap of at least 32 KB. The stack doesn't wrap, and none of the others reaches into the 4 GB of
+/// the next.
+#[inline]
+fn known(constants: Area, stack: Area, heap: Area) -> bool
+    ensures { result ≡ specs.known constants stack heap }
+{
+    (constants.start < 1 << 33
+        && (constants.size % 2 == 0
+            && constants.start % (1 << 32) + constants.size / 2 <= 1 << 32))
+        && ((stack.start == 1 << 33 && (stack.size == 2 * STACK + 1 && stack.host <= u64::MAX - STACK))
+            && (heap.start == 3 << 32
+                && (heap.size % 2 == 1 && (1 << 15 <= heap.size / 2 && heap.size / 2 <= 1 << 32))))
+}
+
+/// Whether they lie where they lay when rows 2 to 5 were made.
+#[inline]
+fn unmoved(constants: Area, stack: Area, heap: Area, rows: &[Row; 620], words: &[u64; 63]) -> bool
+    ensures { result ≡ true → specs.Unmoved constants stack heap rows.now words.now }
+{
+    let own = own_row(constants, words[33]);
+    (own.start == rows[2].start && (own.delta == rows[2].delta && own.loads[0] == rows[2].loads[0]))
+        && (stack.host.wrapping_sub(stack.start) == words[33]
+            && (heap.host == words[34] && heap.size / 2 == rows[4].loads[0]))
+}
+
+/// A row from 6 on for each region of the input that has bytes, and the pages that name it. Returns the number behind the
+/// last row, the number of pages, and whether every region has a row. `false`: there are too many, or they don't lie one
+/// behind the other in the 4 GB that have pages.
+fn lay(
+    given: &[Area],
+    kept: &mut [Area; 620],
+    rows: &mut [Row; 620],
+    guess: &mut [u32; 4194304],
+    first: &mut [u32; 2621440],
+) -> (usize, usize, bool)
+    requires { 3 ≤ length given.now }
+    ensures right {
+        (n delta : ℕ)
+        → 6 ≤ n
+        → specs.Rows kept.old rows.old n delta
+        → specs.Rows kept.new rows.new (max n result.0) delta
+    }
+    ensures bounds { 6 ≤ result.0 × result.0 ≤ 618 × result.1 ≤ 2 ^ 19 }
+    ensures others { take 6 rows.new ≡ take 6 rows.old }
+    ensures ordered { specs.Ordered kept.new result.0 }
+    ensures input { result.2 ≡ true → drop 6 (take result.0 kept.new) ≡ specs.with_bytes (drop 3 given.now) }
+    ensures guesses { specs.Index 619 guess.old → specs.Index 619 guess.new }
+    ensures firsts { specs.Index 618 first.old → specs.Index 618 first.new }
+{
+    let mut r: usize = 6;
+    let mut page: usize = 0;
+    if 615 < given.len() {
+        return (r, page, false);
+    }
+    let mut from: u64 = 4 << 32;
+    let mut i: usize = 3;
+    'regions: while i < given.len() {
+        let a = given[i];
+        i += 1;
+        if a.size / 2 != 0 {
+            let to = a.start.wrapping_add(a.size / 2);
+            if a.start < from || to < a.start || 5 << 32 < to {
+                return (r, page, false);
+            }
+            kept[r] = a;
+            rows[r] = row_of(a);
+            page = index::reach(guess, first, page, to, r);
+            from = to;
+            r += 1;
+        }
+    }
+    (r, page, true)
+}
+
+/// The tables for the regions of the input, which are those from the fourth on. `false`: `lay` has no row for one of
+/// them. Then no row is in use for the input, and no page has an entry.
+fn input(
+    given: &[Area],
+    kept: &mut [Area; 620],
+    rows: &mut [Row; 620],
+    words: &[u64; 63],
+    guess: &mut [u32; 4194304],
+    first: &mut [u32; 2621440],
+    counts: &mut Counts,
+) -> bool
+    requires three { 3 ≤ length given.now }
+    requires ready { specs.Ready (specs.block kept.old rows.old words.now guess.old first.old counts.old) }
+    ensures ready { specs.Ready (specs.block kept.new rows.new words.now guess.new first.new counts.new) }
+    ensures others { take 6 rows.new ≡ take 6 rows.old }
+    ensures input { result ≡ true → drop 6 (take counts.new.rows kept.new) ≡ specs.with_bytes (drop 3 given.now) }
+{
+    let (r, page, all) = lay(given, kept, rows, guess, first);
+    let (last, pages) = if all { (r, page) } else { (6, 0) };
+    give_up(kept, rows, last, counts.rows.max(r), words[33]);
+    let before = counts.pages.max(page);
+    if pages < before {
+        index::pages(guess, first, pages, before, 0);
+    }
+    counts.rows = last;
+    counts.pages = pages;
+    all
+}
+
+/// Rows 2 to 5 and the words for the first three regions. One frame is allowed, and all of the heap may be written.
+fn begin(
+    constants: Area,
+    stack: Area,
+    heap: Area,
+    rows: &mut [Row; 620],
+    words: &mut [u64; 63],
+    guess: &mut [u32; 4194304],
+    first: &mut [u32; 2621440],
+    counts: &mut Counts,
+)
+    requires known { specs.known constants stack heap ≡ true }
+    requires bounds { 6 ≤ counts.old.rows × counts.old.rows ≤ 618 }
+    ensures ready {
+        (kept : List types.Area)
+        → specs.Ready (specs.block kept rows.old words.old guess.old first.old counts.old)
+        → specs.Ready (specs.block kept rows.new words.new guess.new first.new counts.new)
+    }
+    ensures front { specs.Front [ constants, stack, heap ] rows.new words.new }
+{
+    let delta = stack.host.wrapping_sub(stack.start);
+    if words[33] != delta {
+        follow(rows, counts.rows, delta);
+        words[33] = delta;
+    }
+    words[34] = heap.host;
+    words[32] = stack.host + 4096;
+    words[22] = stack.host + 4096;
+    rows[2] = own_row(constants, delta);
+    rows[3] = made(stack.start, delta, STACK, 4096);
+    let bytes = heap.size / 2;
+    let there = heap.host.wrapping_sub(heap.start);
+    rows[4] = made(heap.start, there, bytes, bytes);
+    rows[5] = made(heap.start + bytes, there, 0, 0);
+    let pages = ((constants.start % (1 << 32) + constants.size / 2 + 8191) / 8192) as usize;
+    if counts.constants < pages {
+        index::constants(guess, counts.constants, pages);
+        index::constants(first, counts.constants, pages);
+        counts.constants = pages;
+    }
+}
+
+/// Fills the tables for these regions. `first_time`: for a program that begins. Otherwise a system call has just ended,
+/// the first three regions must be the same as before, and heap and stack keep what the program may write.
+///
+/// `false`: these are no regions of a program that the machine code can run. Nothing of it may run then, and the next
+/// call has to be one with `first_time`.
+pub fn fill(
+    given: &[Area],
+    first_time: bool,
+    kept: &mut [Area; 620],
+    rows: &mut [Row; 620],
+    words: &mut [u64; 63],
+    guess: &mut [u32; 4194304],
+    first: &mut [u32; 2621440],
+    counts: &mut Counts,
+) -> bool
+    requires ready { specs.Ready (specs.block kept.old rows.old words.old guess.old first.old counts.old) }
+    requires again {
+        first_time ≡ false
+        → (before : List types.Area)
+            × Filled before (specs.block kept.old rows.old words.old guess.old first.old counts.old)
+    }
+    ensures ready { specs.Ready (specs.block kept.new rows.new words.new guess.new first.new counts.new) }
+    ensures filled {
+        result ≡ true → Filled given.now (specs.block kept.new rows.new words.new guess.new first.new counts.new)
+    }
+    ensures same { first_time ≡ false → words.new ≡ words.old × take 6 rows.new ≡ take 6 rows.old }
+{
+    if given.len() < 3 {
+        return false;
+    }
+    let (constants, stack, heap) = (given[0], given[1], given[2]);
+    if !known(constants, stack, heap) {
+        return false;
+    }
+    if first_time {
+        begin(constants, stack, heap, rows, words, guess, first, counts);
+    } else if !unmoved(constants, stack, heap, rows, words) {
+        return false;
+    }
+    input(given, kept, rows, words, guess, first, counts)
+}

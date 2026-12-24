@@ -1,0 +1,170 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the instructions that were done, and what stopped the last one, to the promise of a run.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.steps.specs.Lemmas.Areas use own_kept
+from Rattle.steps.specs.Promise use
+    Did, Does, Entered, Found, Path, Plain, Ran, Resumes, Stops, Went, Writes, counted, one_more, resumed
+from Rattle.steps.specs.State use AllKept, Code, own_size, step_of
+from Rattle.steps.types use Area, Call, Closed, Ended, Enter, Frames, Leave, Missed, Refused, Row, Why, Wrong
+use Rattle.vm.specs.Spec as sbpf
+from Rattle.vm.types use AccessViolation, Exited, Faulted, Running, State
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the instructions from s on
+pub path : {c : Code} {budget : ℕ} {s t : State} → Went c budget s t → Path c budget false s t
+path went = record { first = _; begins = refl; went = went }
+
+-- In the next two, t is another name for the state u behind the instruction at `last`.
+pub went_on : (c : Code) (budget : ℕ) (whole : Bool) (areas : List Area) (s last u t : State) (out : Option Why)
+    → Went c budget s last
+    → out ≡ none
+    → Did c budget whole areas last u out
+    → u ≡ t
+    → Went c budget s t
+went_on c budget whole areas s last u t out went is did same =
+    let done = subst (λ o. Did c budget whole areas last u o) is did in
+    one_more went done.1 (done.2 ∙ ap Running same)
+
+-- It was not done, or was the last one.
+pub stopped : (c : Code) (budget : ℕ) (whole : Bool) (leaves enters : List Row) (before after : List Area)
+    (s last u t : State)
+        (out : Option Why) (why : Why)
+    → Went c budget s last
+    → AllKept before after
+    → out ≡ some why
+    → Did c budget whole before last u out
+    → u ≡ t
+    → Ran c budget whole false false leaves enters after s t why
+stopped c budget whole leaves enters before after s last u t out why went kept is did same =
+    go why (subst (λ o. Did c budget whole before last t o) is
+      (subst (λ x. Did c budget whole before last x out) same did))
+  where
+    to : t ≡ last → Path c budget false s t
+    to same = subst (λ x. Path c budget false s x) (sym same) (path went)
+    go : (why : Why) → Stops c budget whole before last t why
+      → Ran c budget whole false false leaves enters after s t why
+    go (Enter k) does = absurd does
+    go (Leave k) does = absurd does
+    go (Ended r) does = (last, path went, does.0, does.1)
+    go (Wrong f) does = inl (last, path went, does.0, does.1)
+    go (Call k key) does = (last, path went, does.0, does.1, does.2, does.3)
+    go (Closed k a n) does =
+        subst
+          (λ x.
+            Path c budget false s x
+            × Plain c budget x
+            × (k < length after)
+            × (own_size after k ≡ 0)
+            × (sbpf.find x.mem a n ≡ k)
+            × ((sbpf.region x.mem k).writable ≡ true)
+            × Writes c x a n)
+          (sym does.1)
+          (path went, does.0, omega (does.2, kept.0), own_kept before after k kept does.2 ∙ does.3, does.4, does.5,
+            does.6)
+    go (Missed a n) does =
+        subst
+          (λ x.
+            Path c budget false s x
+            × Plain c budget x
+            × (x.used < budget)
+            × (step_of c budget x ≡ Faulted (AccessViolation true a n) (counted x))
+            × Writes c x a n)
+          (sym does.1) (path went, does.0, does.2, does.3, does.4)
+    go Frames does = (does.0, inl (to does.1, refl))
+    go Refused does = absurd does
+
+-- An entry was found for the instruction at t.
+pub arrived : (c : Code) (budget : ℕ) (whole behind : Bool) (leaves enters : List Row) (areas : List Area) (s t : State)
+        (out : Option Why) (why : Why)
+    → whole ≡ false
+    → Path c budget behind s t
+    → t.used < budget
+    → s.used + cond behind 0 1 ≤ t.used
+    → sbpf.reg t 10 ≡ sbpf.reg s 10
+    → out ≡ some why
+    → Found leaves enters t.pc out
+    → Ran c budget whole behind false leaves enters areas s t why
+arrived c budget whole behind leaves enters areas s t out why unknown way left done tenth is found =
+    go why (subst (λ o. Found leaves enters t.pc o) is found)
+  where
+    go : (why : Why) → Found leaves enters t.pc (some why) → Ran c budget whole behind false leaves enters areas s t why
+    go (Enter k) found = (unknown, way, record {
+      row = found.0; at = found.1; small = found.2; pc = found.3; left = left; done = done; tenth = tenth })
+    go (Leave k) found = (unknown, way, record {
+      row = found.0; at = found.1; small = found.2; pc = found.3; left = left; done = done; tenth = tenth })
+    go (Ended r) found = absurd found
+    go (Wrong f) found = absurd found
+    go (Call k key) found = absurd found
+    go (Closed k a n) found = absurd found
+    go (Missed a n) found = absurd found
+    go Frames found = absurd found
+    go Refused found = absurd found
+
+-- A call never ends the program.
+call_goes : (bytes : List ℕ) (t r : ℕ) (s u : State) → sbpf.call_to bytes t s ≡ Exited r u → ⊥
+call_goes bytes t r s u is = grind
+
+-- behind a system call a function with the same key was called
+pub calls_on : (c : Code) (whole : Bool) (target : ℕ) (s t : State) (out : Option Why)
+    → resumed c s ≡ sbpf.call_to c.bytes target s
+    → Does (sbpf.call_to c.bytes target s) t out
+    → Resumes c whole s t out
+calls_on c whole target s t out is does = go out does
+  where
+    go : (out : Option Why) → Does (sbpf.call_to c.bytes target s) t out → Resumes c whole s t out
+    go none does = is ∙ does
+    go (some (Wrong f)) does = is ∙ does
+    go (some (Ended r)) does = absurd (call_goes c.bytes target r s t does)
+    go (some (Enter k)) does = absurd does
+    go (some (Leave k)) does = absurd does
+    go (some (Call k key)) does = absurd does
+    go (some (Closed k a n)) does = absurd does
+    go (some (Missed a n)) does = absurd does
+    go (some Frames) does = absurd does
+    go (some Refused) does = absurd does
+
+-- ## A run that begins behind a system call
+
+-- A run from `first`, which is what follows the system call at s, is one from s.
+pub later : (c : Code) (budget : ℕ) (whole : Bool) (leaves enters : List Row) (areas : List Area) (s first t : State)
+    (why : Why)
+    → resumed c s ≡ Running first
+    → first.used ≡ s.used
+    → (whole ≡ false → sbpf.reg first 10 ≡ sbpf.reg s 10)
+    → (whole ≡ true → length first.frames < 64)
+    → Ran c budget whole false false leaves enters areas first t why
+    → Ran c budget whole true false leaves enters areas s t why
+later c budget whole leaves enters areas s first t why is same tenth room = go why
+  where
+    to : {x : State} → Path c budget false first x → Path c budget true s x
+    to p = record { first = p.first; begins = is ∙ p.begins; went = p.went }
+    into : {rows : List Row} {k : ℕ}
+        → whole ≡ false
+        → Entered budget false rows k first t
+        → Entered budget true rows k s t
+    into unknown e = record {
+      row = e.row; at = e.at; small = e.small; pc = e.pc; left = e.left; done = omega (e.done, same);
+      tenth = e.tenth ∙ tenth unknown }
+    go : (why : Why)
+        → Ran c budget whole false false leaves enters areas first t why
+        → Ran c budget whole true false leaves enters areas s t why
+    go (Enter k) ran = (ran.0, to ran.1, into ran.0 ran.2)
+    go (Leave k) ran = (ran.0, to ran.1, into ran.0 ran.2)
+    go (Ended r) ran = (ran.0, to ran.1, ran.2, ran.3)
+    go (Wrong f) (inl ran) = inl (ran.0, to ran.1, ran.2, ran.3)
+    go (Wrong f) (inr ran) = absurd (false≢true ran.0)
+    go (Call k key) ran = (ran.0, to ran.1, ran.2, ran.3, ran.4, ran.5)
+    go (Closed k a n) ran = (to ran.0, ran.1, ran.2, ran.3, ran.4, ran.5, ran.6)
+    go (Missed a n) ran = (to ran.0, ran.1, ran.2, ran.3, ran.4)
+    go Frames (unknown, inl ran) = (unknown, inl (to ran.0, refl))
+    go Frames (unknown, inr ran) = absurd (false≢true ran.0)
+    go Refused (same_state, _, inl ran) = absurd (omega (room ran.0, ran.1))
+    go Refused (same_state, _, inr ran) = absurd (false≢true ran.0)

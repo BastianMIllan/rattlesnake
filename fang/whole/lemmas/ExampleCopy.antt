@@ -1,0 +1,661 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- **The first write to the shared region of the example.** The handler does what the engine does: it copies the bytes
+-- to their new place, and names this place in the lists: in the area that was kept for row 7, in row 7 itself, and in
+-- each slot of the machine code that holds the old distance. Here are the memory behind it, the lists in this memory,
+-- and at the end that such a handler keeps its promise (`copy_returns`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Door use Accepted, Program, Shared, program_of
+from Rattle.checker.specs.Given use AreaLies, InMemory, RowLies
+from Rattle.checker.specs.Handler use Copied, Spares, places
+from Rattle.checker.specs.Laid use Lies
+from Rattle.checker.specs.Lemmas.Put use one_byte, put, put-lt, put_aside, put_number, put_outside
+from Rattle.checker.specs.Lemmas.Tables use answer_is, first_reopens, first_within
+from Rattle.checker.specs.Lemmas.WholeAnswers use answer_is as rax_is, home_kept, returning, stack_is, word_small
+from Rattle.checker.specs.Theorem use Alike, Map, gpr, rip, size, word
+from Rattle.whole.specs.Handlers use copied
+from Rattle.whole.specs.Lemmas.Example use Handler, first_low, for_stores, lies
+from Rattle.whole.specs.Lemmas.ExampleMemory use
+    Fits, area_small, area_word, bytes_for, count_of, lists, lists_lie, memory, note_at, note_closed, note_is,
+    of_area, rights_right, row_word, short
+from Rattle.whole.specs.Lemmas.ExampleRights use block_at, map, never_written, table_at
+from Rattle.whole.specs.Lemmas.ExampleTables use Either, Sizes, areas, copy_at, regions, shared_at
+from Rattle.whole.specs.Lists use DoneBy, FoundRow
+from Rattle.tables.specs.Filled use
+    Block, Filled, area, blank, bytes_of, distance, high, is_open, is_slot, low, nowhere, opened, row, row_of,
+    word as entry
+from Rattle.tables.specs.Lemmas.First use found, reopened
+from Rattle.tables.types use Area
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Region
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The slots
+
+-- word i of the state block, when a region has the distance `now` that had the distance `was`
+abbrev pub renamed : (was now i w : ℕ) → ℕ
+renamed was now i w = cond (is_slot i && eqb w was) now w
+
+abbrev pub renames : (was now i : ℕ) → List ℕ → List ℕ
+renames was now i [] = []
+renames was now i (w ∷ rest) = renamed was now i w ∷ renames was now (suc i) rest
+
+renames_long : (was now i : ℕ) (words : List ℕ) → length (renames was now i words) ≡ length words
+renames_long was now i [] = refl
+renames_long was now i (w ∷ rest) = ap (λ n. suc n) (renames_long was now (suc i) rest)
+
+renames_at : (was now i : ℕ) (words : List ℕ) (k : ℕ)
+    → k < length words
+    → get_or (renames was now i words) k 0 ≡ renamed was now (i + k) (get_or words k 0)
+renames_at was now i [] k never = absurd (omega never)
+renames_at was now i (w ∷ rest) zero _ = let first : i ≡ i + 0 = omega in ap (λ n. renamed was now n w) first
+renames_at was now i (w ∷ rest) (suc k) k_in =
+    let next : suc i + k ≡ i + suc k = omega in
+    renames_at was now (suc i) rest k (omega k_in) ∙ ap (λ n. renamed was now n (get_or rest k 0)) next
+
+behind_end : (words : List ℕ) (k : ℕ) → length words ≤ k → get_or words k 0 ≡ 0
+behind_end [] k _ = refl
+behind_end (w ∷ rest) zero never = absurd (omega never)
+behind_end (w ∷ rest) (suc k) long = behind_end rest k (omega long)
+
+no_slot : (i : ℕ) → (i < 40) ⊎ (63 ≤ i) → is_slot i ≡ false
+no_slot i out = grind_qf out
+
+not_renamed : (was now i w : ℕ) → (i < 40) ⊎ (63 ≤ i) → renamed was now i w ≡ w
+not_renamed was now i w out = rw (no_slot i out) refl
+
+one_of : (c : Bool) {a b n : ℕ} → a < n → b < n → cond c a b < n
+one_of true one _ = one
+one_of false _ two = two
+
+-- ## The memory
+
+-- the region at its new place
+abbrev pub at_copy : (start long : ℕ) → Area
+at_copy start long = record { start = start; host = copy_at; size = 2 * long + 1 }
+
+mod _ (old : ℕ → ℕ) (start long : ℕ) where
+
+  abbrev pub copy : Area
+  copy = at_copy start long
+
+  abbrev pub was : ℕ
+  was = distance start (2 ^ 45)
+
+  abbrev pub now : ℕ
+  now = distance start copy_at
+
+  abbrev slots : ℕ → ℕ
+  slots i = renamed was now (40 + i) (word old (block_at - 64 + 8 * i))
+
+  -- the slots, row 7, what was kept for it, the bytes, and what the engine notes
+  abbrev pub with_copy : ℕ → ℕ
+  with_copy =
+      put 1 note_at 1 (λ _. 8)
+        (put 1 copy_at long (λ i. old (2 ^ 45 + i))
+          (put 8 (block_at - 54816) 3 (area_word copy)
+            (put 8 (block_at - 39616) 8 (row_word (row_of copy)) (put 8 (block_at - 64) 23 slots old))))
+
+  mod _ (small : (a : ℕ) → old a < 256) (start_low : start < 2 ^ 35) (size : (0 < long) × (long ≤ 2 ^ 20)) where
+
+    pub copy_small : (a : ℕ) → with_copy a < 256
+    copy_small =
+        put-lt 1 note_at 1 _ _ (put-lt 1 copy_at long _ _ (put-lt 8 (block_at - 54816) 3 _ _
+          (put-lt 8 (block_at - 39616) 8 _ _ (put-lt 8 (block_at - 64) 23 _ _ small))))
+
+    -- n bytes from a on lie where nothing is written
+    abbrev pub Aside : (n a : ℕ) → Type 0
+    Aside n a =
+        ((a + n ≤ note_at) ⊎ (note_at + 1 ≤ a))
+        × ((a + n ≤ copy_at) ⊎ (copy_at + 2 ^ 20 ≤ a))
+        × ((a + n ≤ block_at - 54816) ⊎ (block_at - 54792 ≤ a))
+        × ((a + n ≤ block_at - 39616) ⊎ (block_at - 39552 ≤ a))
+        × ((a + n ≤ block_at - 64) ⊎ (block_at + 120 ≤ a))
+
+    pub same : (a : ℕ) → Aside 1 a → with_copy a ≡ old a
+    same a it =
+        put_outside 1 note_at 1 _ _ a (omega it.0)
+        ∙ put_outside 1 copy_at long _ _ a (omega (it.1, size))
+        ∙ put_outside 8 (block_at - 54816) 3 _ _ a (omega it.2)
+        ∙ put_outside 8 (block_at - 39616) 8 _ _ a (omega it.3)
+        ∙ put_outside 8 (block_at - 64) 23 _ _ a (omega it.4)
+
+    pub same_number : (n a : ℕ) → Aside n a → load_bytes with_copy n a ≡ load_bytes old n a
+    same_number n a it =
+        put_aside 1 note_at 1 _ _ n a (omega it.0)
+        ∙ put_aside 1 copy_at long _ _ n a (omega (it.1, size))
+        ∙ put_aside 8 (block_at - 54816) 3 _ _ n a (omega it.2)
+        ∙ put_aside 8 (block_at - 39616) 8 _ _ n a (omega it.3)
+        ∙ put_aside 8 (block_at - 64) 23 _ _ n a (omega it.4)
+
+    pub note_there : with_copy note_at ≡ 8
+    note_there =
+        let at : note_at ≡ note_at + 1 * 0 = omega in
+        one_byte with_copy note_at 8 (ap (λ a. load_bytes with_copy 1 a) at ∙ put_number 1 note_at 1 _ _ 0 omega omega)
+
+    pub bytes_there : (j : ℕ) → j < long → with_copy (copy_at + j) ≡ old (2 ^ 45 + j)
+    bytes_there j j_in =
+        let at : copy_at + j ≡ copy_at + 1 * j = omega in
+        one_byte with_copy (copy_at + j) (old (2 ^ 45 + j))
+          (ap (λ a. load_bytes with_copy 1 a) at
+            ∙ put_aside 1 note_at 1 _ _ 1 (copy_at + 1 * j) (inl (omega (j_in, size)))
+            ∙ put_number 1 copy_at long _ _ j j_in (omega (small (2 ^ 45 + j))))
+
+    kept_there : (i : ℕ) → i < 3 → word with_copy (block_at - 54816 + 8 * i) ≡ area_word copy i
+    kept_there i i_in =
+        put_aside 1 note_at 1 _ _ 8 (block_at - 54816 + 8 * i) (inl (omega i_in))
+        ∙ put_aside 1 copy_at long _ _ 8 (block_at - 54816 + 8 * i) (inr (omega size))
+        ∙ put_number 8 (block_at - 54816) 3 _ _ i i_in (area_small copy (omega start_low) omega (omega size) i)
+
+    row_there : (i : ℕ) → i < 8 → word with_copy (block_at - 39616 + 8 * i) ≡ row_word (row_of copy) i
+    row_there i i_in =
+        put_aside 1 note_at 1 _ _ 8 (block_at - 39616 + 8 * i) (inl (omega i_in))
+        ∙ put_aside 1 copy_at long _ _ 8 (block_at - 39616 + 8 * i) (inr (omega size))
+        ∙ put_aside 8 (block_at - 54816) 3 _ _ 8 (block_at - 39616 + 8 * i) (inr omega)
+        ∙ put_number 8 (block_at - 39616) 8 _ _ i i_in (of_area copy (omega start_low) (omega size) i)
+
+    slot_there : (i : ℕ) → i < 23 → word with_copy (block_at - 64 + 8 * i) ≡ slots i
+    slot_there i i_in =
+        put_aside 1 note_at 1 _ _ 8 (block_at - 64 + 8 * i) (inl (omega i_in))
+        ∙ put_aside 1 copy_at long _ _ 8 (block_at - 64 + 8 * i) (inr (omega size))
+        ∙ put_aside 8 (block_at - 54816) 3 _ _ 8 (block_at - 64 + 8 * i) (inr omega)
+        ∙ put_aside 8 (block_at - 39616) 8 _ _ 8 (block_at - 64 + 8 * i) (inr omega)
+        ∙ put_number 8 (block_at - 64) 23 _ _ i i_in
+            (one_of (is_slot (40 + i) && eqb (word old (block_at - 64 + 8 * i)) was) omega
+              (word_small old small (block_at - 64 + 8 * i)))
+
+    -- in the state block, and not in what is written
+    in_block : (n a : ℕ)
+        → block_at - 55488 ≤ a
+        → a + n ≤ block_at + 27263104
+        → (a + n ≤ block_at - 54816) ⊎ (block_at - 54792 ≤ a)
+        → (a + n ≤ block_at - 39616) ⊎ (block_at - 39552 ≤ a)
+        → (a + n ≤ block_at - 64) ⊎ (block_at + 120 ≤ a)
+        → Aside n a
+    in_block n a low high kept rows words = (inl (omega high), inr (omega low), kept, rows, words)
+
+    -- ## The lists
+
+    -- x are the lists before. Row 7 is the last one, and belongs to the shared region at its first place.
+    mod _ {areas : List Area} (x : Block) (f : Filled areas x) (lie : InMemory block_at old x)
+        (last : x.counts.rows ≡ 8)
+        (first_place : AreaLies old (block_at - 54816) (record {
+          start = start;
+          host = 2 ^ 45;
+          size = 2 * long })) where
+
+      kept_long : length x.kept ≡ 620
+      kept_long = f.exact.ready.rows.kept_length
+
+      rows_long : length x.rows ≡ 620
+      rows_long = f.exact.ready.rows.rows_length
+
+      words_long : length x.words ≡ 63
+      words_long = f.exact.ready.words_length
+
+      start_is : (area x.kept 7).start ≡ start
+      start_is = sym (lie.kept_lie 7 (omega kept_long)).start ∙ first_place.start
+
+      host_is : (area x.kept 7).host ≡ 2 ^ 45
+      host_is = sym (lie.kept_lie 7 (omega kept_long)).host ∙ first_place.host
+
+      size_is : (area x.kept 7).size ≡ 2 * long
+      size_is = sym (lie.kept_lie 7 (omega kept_long)).size ∙ first_place.size
+
+      bytes_are : bytes_of (area x.kept 7) ≡ long
+      bytes_are = omega size_is
+
+      is_copy : opened (area x.kept 7) copy_at ≡ copy
+      is_copy = ap (λ s. at_copy s (bytes_of (area x.kept 7))) start_is ∙ ap (λ n. at_copy start n) bytes_are
+
+      -- the lists behind it
+      abbrev pub y : Block
+      y = record x { kept = set x.kept 7 copy; rows = set x.rows 7 (row_of copy); words = renames was now 0 x.words }
+
+      word_is : (i : ℕ) → i < 63 → entry y i ≡ renamed was now i (entry x i)
+      word_is i i_in =
+          let same_place : 0 + i ≡ i = omega in
+          renames_at was now 0 x.words i (omega (i_in, words_long)) ∙ ap (λ n. renamed was now n (entry x i)) same_place
+
+      kept_lies : (k : ℕ) → k < length y.kept → AreaLies with_copy (block_at - 54984 + 24 * k) (area y.kept k)
+      kept_lies k k_in =
+          let less : k < 620 = omega (k_in, length-set x.kept 7 copy, kept_long) in
+          let which : (k ≡ 7) ⊎ (k ≢ 7) = omega in
+          elim which [
+            | inl seven ↦
+              subst (λ n. AreaLies with_copy (block_at - 54984 + 24 * n) (area y.kept n)) (sym seven)
+                (subst (λ a. AreaLies with_copy (block_at - 54816) a)
+                  (sym (get_or-set_same x.kept 7 copy nowhere (omega kept_long)))
+                  (record { start = kept_there 0 omega; host = kept_there 1 omega; size = kept_there 2 omega }))
+            | inr other ↦
+              let at : ℕ = block_at - 54984 + 24 * k in
+              let was_there = lie.kept_lie k (omega (less, kept_long)) in
+              let same_there : (a : ℕ) → at ≤ a → a + 8 ≤ at + 24 → word with_copy a ≡ word old a =
+                  λ a low high. same_number 8 a
+                    (in_block 8 a (omega low) (omega (high, less)) (omega (other, low, high)) (inl (omega (high, less)))
+                      (inl (omega (high, less)))) in
+              subst (λ a. AreaLies with_copy at a) (sym (get_or-set-ne x.kept 7 k copy nowhere (λ is. other (sym is))))
+                (record {
+                  start = same_there at omega omega ∙ was_there.start;
+                  host = same_there (at + 8) omega omega ∙ was_there.host;
+                  size = same_there (at + 16) omega omega ∙ was_there.size }) ]
+
+      row_lies : RowLies with_copy (block_at - 39616) (row_of copy)
+      row_lies = record { start = row_there 0 omega; delta = row_there 1 omega; loads = loads; stores = stores }
+        where
+          loads : (i : ℕ) → i < 3 → word with_copy (block_at - 39616 + 16 + 8 * i) ≡ get_or (row_of copy).loads i 0
+          loads zero _ = row_there 2 omega
+          loads (suc zero) _ = row_there 3 omega
+          loads (suc (suc zero)) _ = row_there 4 omega
+          loads (suc (suc (suc _))) never = absurd (omega never)
+          stores : (i : ℕ) → i < 3 → word with_copy (block_at - 39616 + 40 + 8 * i) ≡ get_or (row_of copy).stores i 0
+          stores zero _ = row_there 5 omega
+          stores (suc zero) _ = row_there 6 omega
+          stores (suc (suc zero)) _ = row_there 7 omega
+          stores (suc (suc (suc _))) never = absurd (omega never)
+
+      rows_lie : (k : ℕ) → k < length y.rows → RowLies with_copy (block_at - 40064 + 64 * k) (row y k)
+      rows_lie k k_in =
+          let less : k < 620 = omega (k_in, length-set x.rows 7 (row_of copy), rows_long) in
+          let which : (k ≡ 7) ⊎ (k ≢ 7) = omega in
+          elim which [
+            | inl seven ↦
+              subst (λ n. RowLies with_copy (block_at - 40064 + 64 * n) (row y n)) (sym seven)
+                (subst (λ r. RowLies with_copy (block_at - 39616) r)
+                  (sym (get_or-set_same x.rows 7 (row_of copy) blank (omega rows_long))) row_lies)
+            | inr other ↦
+              let at : ℕ = block_at - 40064 + 64 * k in
+              let was_there = lie.rows_lie k (omega (less, rows_long)) in
+              let same_there : (a : ℕ) → at ≤ a → a + 8 ≤ at + 64 → word with_copy a ≡ word old a =
+                  λ a low high. same_number 8 a
+                    (in_block 8 a (omega low) (omega (high, less)) (inr (omega low)) (omega (other, low, high))
+                      (inl (omega (high, less)))) in
+              subst (λ r. RowLies with_copy at r)
+                  (sym (get_or-set-ne x.rows 7 k (row_of copy) blank (λ is. other (sym is))))
+                (record {
+                  start = same_there at omega omega ∙ was_there.start;
+                  delta = same_there (at + 8) omega omega ∙ was_there.delta;
+                  loads = λ i i_in. same_there (at + 16 + 8 * i) omega (omega i_in) ∙ was_there.loads i i_in;
+                  stores = λ i i_in. same_there (at + 40 + 8 * i) omega (omega i_in) ∙ was_there.stores i i_in }) ]
+
+      words_lie : Lies with_copy 8 (block_at - 384) y.words
+      words_lie i i_in =
+          let less : i < 63 = omega (i_in, renames_long was now 0 x.words, words_long) in
+          let there = lie.words_lie i (omega (less, words_long)) in
+          let which : (i < 40) ⊎ (40 ≤ i) = omega in
+          elim which [
+            | inl low ↦
+              same_number 8 (block_at - 384 + 8 * i)
+                (in_block 8 (block_at - 384 + 8 * i) omega (omega low) (inr omega) (inr omega) (inl (omega low)))
+              ∙ there ∙ sym (word_is i less ∙ not_renamed was now i (entry x i) (inl low))
+            | inr high ↦
+              let at : block_at - 384 + 8 * i ≡ block_at - 64 + 8 * (i - 40) = omega high in
+              let place_is : 40 + (i - 40) ≡ i = omega high in
+              ap (λ a. word with_copy a) at ∙ slot_there (i - 40) (omega (less, high))
+              ∙ ap (λ n. renamed was now n (word old (block_at - 64 + 8 * (i - 40)))) place_is
+              ∙ ap (λ w. renamed was now i w) (ap (λ a. word old a) (sym at) ∙ there) ∙ sym (word_is i less) ]
+
+      -- **They lie in the state block.**
+      pub lists_lie_behind : InMemory block_at with_copy y
+      lists_lie_behind = record {
+        counts_lie =
+          (count 0 omega ∙ lie.counts_lie.0, count 1 omega ∙ lie.counts_lie.1, count 2 omega ∙ lie.counts_lie.2);
+        kept_lie = kept_lies;
+        rows_lie = rows_lie;
+        words_lie = words_lie;
+        guess_lie = λ i i_in.
+          let less : i < 2 ^ 22 = omega (i_in, f.exact.ready.guess_length) in
+          index (block_at + 124 + 4 * i) omega (omega less) ∙ lie.guess_lie i i_in;
+        first_lie = λ i i_in.
+          let less : i < 5 * 2 ^ 19 = omega (i_in, f.exact.ready.first_length) in
+          index (block_at + 16777344 + 4 * i) omega (omega less) ∙ lie.first_lie i i_in }
+        where
+          count : (i : ℕ) → i < 3 → word with_copy (block_at - 55032 + 8 * i) ≡ word old (block_at - 55032 + 8 * i)
+          count i i_in =
+              same_number 8 (block_at - 55032 + 8 * i)
+                (in_block 8 (block_at - 55032 + 8 * i) omega (omega i_in) (inl (omega i_in)) (inl (omega i_in))
+                  (inl (omega i_in)))
+          index : (a : ℕ) → block_at + 124 ≤ a → a + 4 ≤ block_at + 27263104
+              → load_bytes with_copy 4 a ≡ load_bytes old 4 a
+          index a low high =
+              same_number 4 a (in_block 4 a (omega low) high (inr (omega low)) (inr (omega low)) (inr (omega low)))
+
+      -- ## The two functions
+
+      in_use : row x 7 ≡ row_of (area x.kept 7)
+      in_use = (f.exact.ready.rows.used 7 omega (omega last)).1
+
+      delta_is : (row x 7).delta ≡ was
+      delta_is =
+          ap (λ r. r.delta) in_use ∙ ap (λ s. distance s (area x.kept 7).host) start_is
+              ∙ ap (λ h. distance start h) host_is
+
+      far : (i : ℕ) → 63 ≤ i → entry y i ≡ entry x i
+      far i out =
+          behind_end y.words i (omega (out, renames_long was now 0 x.words, words_long))
+          ∙ sym (behind_end x.words i (omega (out, words_long)))
+
+      other_words : (i : ℕ) → is_slot i ≡ false → entry y i ≡ entry x i
+      other_words i shut =
+          let which : (i < 63) ⊎ (63 ≤ i) = omega in
+          elim which [ | inl less ↦ word_is i less ∙ rw shut refl | inr out ↦ far i out ]
+
+      slots_are : (i : ℕ) → entry y i ≡ renamed (row x 7).delta now i (entry x i)
+      slots_are i =
+          let which : (i < 63) ⊎ (63 ≤ i) = omega in
+          elim which [
+            | inl less ↦ word_is i less ∙ ap (λ d. renamed d now i (entry x i)) (sym delta_is)
+            | inr out ↦ far i out ∙ sym (not_renamed (row x 7).delta now i (entry x i) (inr out)) ]
+
+      heap_rows : (low y.rows ≡ low x.rows) × (high y.rows ≡ high x.rows)
+      heap_rows =
+          (ap (λ r. get_or r.stores 0 0) (get_or-set-ne x.rows 7 4 (row_of copy) blank (λ is. absurd (omega is))),
+           ap (λ r. r.start - 3 * 2 ^ 32) (get_or-set-ne x.rows 7 5 (row_of copy) blank (λ is. absurd (omega is))))
+
+      -- **`first_done` keeps its promise with these lists.**
+      pub done : DoneBy 7 copy_at now x y
+      done regions filled closed =
+          let words_new : List ℕ = renames was now 0 x.words in
+          let new_regions : List Area = set regions closed.which (opened (area x.kept 7) copy_at) in
+          let again : Filled new_regions y =
+              subst (λ a. Filled new_regions
+                  (record x { kept = set x.kept 7 a; rows = set x.rows 7 (row_of a); words = words_new }))
+                is_copy
+                (reopened regions x filled 7 copy_at closed words_new omega
+                  (renames_long was now 0 x.words ∙ words_long) other_words) in
+          let answers : now ≡ distance (area x.kept 7).start copy_at = ap (λ s. distance s copy_at) (sym start_is) in
+          (first_reopens filled closed again answers heap_rows slots_are,
+           answer_is filled closed again answers heap_rows slots_are)
+
+      -- **And `first_find` finds row 7**, if no other row has its distance.
+      pub finds : {address bytes : ℕ}
+          → ((k : ℕ) → 2 ≤ k → k < 7 → (row x k).delta ≢ was)
+          → start ≤ address
+          → address + bytes ≤ start + long
+          → 0 < bytes
+          → FoundRow address bytes x 7
+      finds {address} {bytes} others low high some regions filled =
+          let shut : is_open (area x.kept 7) ≡ false =
+              (eqb-eq-false_iff ((area x.kept 7).size % 2) 1).1 (omega size_is) in
+          let none : get_or (row x 7).stores 0 0 ≡ 0 =
+              ap (λ r. get_or r.stores 0 0) in_use ∙ ap (λ c. cond c (bytes_of (area x.kept 7)) 0) shut in
+          let begins : (row x 7).start ≡ start = ap (λ r. r.start) in_use ∙ start_is in
+          let loads : get_or (row x 7).loads 0 0 ≡ long = ap (λ r. get_or r.loads 0 0) in_use ∙ bytes_are in
+          let it = found regions x filled 7 address bytes (address - start) long omega omega
+              (omega (high, start_low, size)) none (omega (begins, low, high, start_low, size)) (sym loads)
+              (omega (low, high, some)) (omega (low, high))
+              (λ k from k_in other same. absurd (others k from (omega (k_in, last, other)) (same ∙ delta_is))) in
+          (it.0, first_within it.0 it.1)
+
+-- ## The example
+
+-- the shared region is closed and lies at 2^45
+abbrev closed : Either (2 ^ 45) 0
+closed = inl (refl, refl)
+
+mod _ (s : Shared) (p : Program) (fits : Fits s p) (accepted : Accepted s p) (input shared : List ℕ)
+    (sizes : Sizes (bytes_for p input shared)) (units : ℕ) (few : units < 2 ^ 31) where
+
+  -- where the shared region begins
+  abbrev begins_at : ℕ
+  begins_at = shared_at (bytes_for p input shared)
+
+  abbrev near : p.at + p.first < 2 ^ 47
+  near = first_low s p fits accepted input shared sizes units few (2 ^ 45) 0 closed
+
+  abbrev m : Map
+  m = map (bytes_for p input shared) (count_of p)
+
+  abbrev b : Block
+  b = lists p (bytes_for p input shared) units (2 ^ 45) 0
+
+  abbrev at_start : ℕ → ℕ
+  at_start = memory s p (bytes_for p input shared) (2 ^ 45) b
+
+  abbrev five : List Region
+  five = regions (bytes_for p input shared)
+
+  -- where the regions lie at first
+  abbrev place : ℕ → ℕ
+  place k = (area (areas (bytes_for p input shared) (2 ^ 45) 0) k).host
+
+  start_low : begins_at < 2 ^ 35
+  start_low = omega sizes.input_long
+
+  -- the other regions lie in front of the shared one
+  in_front : (k j : ℕ) → k < 5 → k ≢ 4 → j < size five k → place k + j < 2 ^ 45
+  in_front k j k_in other j_in =
+      by k other (short s p fits accepted.entries near input shared sizes units few (2 ^ 45) 0 closed k j k_in j_in)
+    where
+      by : (k : ℕ) → k ≢ 4 → j < 2 ^ 20 → place k + j < 2 ^ 45
+      by zero _ less = omega less
+      by (suc zero) _ less = omega less
+      by (suc (suc zero)) _ less = omega less
+      by (suc (suc (suc zero))) _ less = omega less
+      by (suc (suc (suc (suc zero)))) never _ = absurd (never refl)
+      by (suc (suc (suc (suc (suc _))))) _ less = omega less
+
+  -- The memory `old` when the handler is called: what only Rust may write is as `prepare` has left it.
+  mod _ (old : ℕ → ℕ) (small : (a : ℕ) → old a < 256)
+      (unchanged : (a : ℕ) → m.writable a ≡ false → old a ≡ at_start a) where
+
+    abbrev with_it : ℕ → ℕ
+    with_it = with_copy old begins_at (length shared)
+
+    of_rust : (a : ℕ)
+        → ((block_at - 55032 ≤ a) × (a + 8 ≤ block_at - 39832)) ⊎ ((block_at - 39808 ≤ a) × (a + 8 ≤ block_at - 384))
+        → word old a ≡ word at_start a
+    of_rust a it =
+        load_bytes_alike old at_start 8 a a λ o o_in.
+          unchanged (a + o)
+            (never_written (bytes_for p input shared) (count_of p) sizes (a + o) (inr (inr (omega (it, o_in)))))
+
+    there : InMemory block_at at_start b
+    there = lists_lie s p fits accepted.entries near input shared sizes units few (2 ^ 45) 0 closed
+
+    -- **The lists behind the copy are those that the two functions make.**
+    pub renewed : {given : List Area} {address bytes : ℕ}
+        → begins_at ≤ address
+        → address + bytes ≤ begins_at + length shared
+        → 0 < bytes
+        → (x : Block)
+        → Filled given x
+        → InMemory block_at old x
+        → (r : ℕ)
+          × FoundRow address bytes x r
+          × (y : Block)
+          × DoneBy r copy_at (distance begins_at copy_at) x y
+          × InMemory block_at with_it y
+    renewed low high some x f lie =
+        (7,
+         finds old begins_at (length shared) small start_low sizes.shared_long x f lie last first_place others low high
+           some,
+         y old begins_at (length shared) small start_low sizes.shared_long x f lie last first_place,
+         done old begins_at (length shared) small start_low sizes.shared_long x f lie last first_place,
+         lists_lie_behind old begins_at (length shared) small start_low sizes.shared_long x f lie last first_place)
+      where
+        last : x.counts.rows ≡ 8
+        last = sym lie.counts_lie.0 ∙ of_rust (block_at - 55032) (inl (omega, omega)) ∙ there.counts_lie.0
+        first_place : AreaLies old (block_at - 54816)
+          (record { start = begins_at; host = 2 ^ 45; size = 2 * length shared })
+        first_place =
+            let it = there.kept_lie 7 omega in
+            record {
+              start = of_rust (block_at - 54816) (inl (omega, omega)) ∙ it.start;
+              host = of_rust (block_at - 54808) (inl (omega, omega)) ∙ it.host;
+              size = of_rust (block_at - 54800) (inl (omega, omega)) ∙ it.size ∙ omega }
+        delta_is : (k : ℕ) → k < 7 → 2 ≤ k → (row x k).delta ≡ (row b k).delta
+        delta_is k k_in from =
+            sym (lie.rows_lie k (omega (k_in, f.exact.ready.rows.rows_length))).delta
+            ∙ of_rust (block_at - 40064 + 64 * k + 8) (omega (k_in, from))
+            ∙ (there.rows_lie k (omega k_in)).delta
+        others : (k : ℕ) → 2 ≤ k → k < 7 → (row x k).delta ≢ was old begins_at (length shared)
+        others zero never _ _ = omega never
+        others (suc zero) never _ _ = omega never
+        others (suc (suc zero)) _ _ same = omega (same, delta_is 2 omega omega, sizes.constants_there, sizes.input_long)
+        others (suc (suc (suc zero))) _ _ same = omega (same, delta_is 3 omega omega, sizes.input_long)
+        others (suc (suc (suc (suc zero)))) _ _ same = omega (same, delta_is 4 omega omega, sizes.input_long)
+        others (suc (suc (suc (suc (suc zero))))) _ _ same = omega (same, delta_is 5 omega omega, sizes.input_long)
+        others (suc (suc (suc (suc (suc (suc zero)))))) _ _ same =
+            omega (same, delta_is 6 omega omega, sizes.input_long)
+        others (suc (suc (suc (suc (suc (suc (suc _))))))) _ never _ = omega never
+
+    -- ## The regions
+
+    -- The program has the memory `mem` then, and its regions still lie where they lay at first.
+    mod _ {mem : List Region} {at : ℕ → ℕ} (alike : Alike five mem) (still : (k : ℕ) → k < 5 → at k ≡ place k) where
+
+      long_there : size mem 4 ≡ length shared
+      long_there = (alike.1 4 omega).1
+
+      inside : {k : ℕ} → k < length mem → k < 5
+      inside k_in = omega (k_in, alike.0)
+
+      -- **Agave has copied the shared region.**
+      pub is_copied : Copied m mem at 4 copy_at old with_it
+      is_copied = record {
+        there = omega alike.0;
+        may = (alike.1 4 omega).2;
+        same = λ j j_in.
+          bytes_there old begins_at (length shared) small start_low sizes.shared_long j (omega (j_in, long_there))
+          ∙ ap (λ a. old (a + j)) (sym (still 4 omega));
+        apart = λ k j i k_in other j_in i_in same.
+          let front = in_front k i (inside k_in) other (omega (i_in, (alike.1 k (inside k_in)).1)) in
+          omega (front, still k (inside k_in), same);
+        off_block = λ j j_in. inl (omega (j_in, long_there, sizes.shared_long));
+        off_stack = λ j j_in. inl (omega (j_in, long_there, sizes.shared_long));
+        rights = λ j j_in.
+          let right = rights_right s p fits accepted.entries near input shared sizes units few copy_at 1
+              (inr (refl, refl)) in
+          let less : j < length shared = omega (j_in, long_there) in
+          let odd : eqb ((2 * length shared + 1) % 2) 1 ≡ true =
+              (eqb-eq-true_iff ((2 * length shared + 1) % 2) 1).1 omega in
+          ((right.reads 4 j omega less).0, right.writes 4 j omega less odd, (right.reads 4 j omega less).1) }
+
+      -- **Nothing else of the program has changed.**
+      pub is_spared : Spares (program_of s p) m mem at (λ k. eqb k 4) old with_it
+      is_spared = record {
+        regions = λ k j k_in other j_in.
+          let not_it : k ≢ 4 = (eqb-eq-false_iff k 4).0 other in
+          let front : place k + j < 2 ^ 45 =
+              in_front k j (inside k_in) not_it (omega (j_in, (alike.1 k (inside k_in)).1)) in
+          alone (at k + j) (inl (omega (front, still k (inside k_in))));
+        saved = λ i i_in.
+          same_number old begins_at (length shared) small start_low sizes.shared_long 8 (block_at - 55440 + 8 * i)
+            (inl (omega i_in), inr omega, inl (omega i_in), inl (omega i_in), inl (omega i_in));
+        front = λ a low high. alone a (inr (inl (omega low, omega high)));
+        table = λ j j_in. alone (table_at + j) (inr (inl (omega, omega (j_in, fits.few)))) }
+        where
+          alone : (a : ℕ)
+              → (a < 2 ^ 45) ⊎ ((2 ^ 46 ≤ a) × (a < block_at - 54816)) ⊎ ((block_at + 2 ^ 27 ≤ a) × (a < note_at))
+              → with_it a ≡ old a
+          alone a it =
+              same old begins_at (length shared) small start_low sizes.shared_long a
+                (inl (omega it), omega it, omega it, omega it, omega it)
+
+      -- **It lies at its new place, and the others lie where they lay**: `places` is how the library says it.
+      pub lies_there : {given : List Area}
+          → ((k : ℕ) → k < 5 → (area given k).start ≡ (region five k).start)
+          → (area given 4).host ≡ 2 ^ 45
+          → (k : ℕ) → k < 5 → places given at 4 copy_at k ≡ cond (eqb k 4) copy_at (place k)
+      lies_there {given} starts host k k_in = by k k_in (starts k k_in) (still k k_in)
+        where
+          move : ℕ → ℕ
+          move host = distance (area given 4).start host
+          stays : (k : ℕ)
+              → (move (area given 4).host + (area given k).start) % 2 ^ 64 ≢ at k
+              → places given at 4 copy_at k ≡ at k
+          stays k other =
+              rw ((eqb-eq-false_iff ((move (area given 4).host + (area given k).start) % 2 ^ 64) (at k)).1 other) refl
+          by : (k : ℕ)
+              → k < 5
+              → (area given k).start ≡ (region five k).start
+              → at k ≡ place k
+              → places given at 4 copy_at k ≡ cond (eqb k 4) copy_at (place k)
+          by zero _ from is =
+              stays 0
+                (λ same. omega (same, from, is, host, starts 4 omega, sizes.constants_there, sizes.input_long))
+              ∙ is
+          by (suc zero) _ from is =
+              stays 1 (λ same. omega (same, from, is, host, starts 4 omega, sizes.input_long)) ∙ is
+          by (suc (suc zero)) _ from is =
+              stays 2 (λ same. omega (same, from, is, host, starts 4 omega, sizes.input_long)) ∙ is
+          by (suc (suc (suc zero))) _ from is =
+              stays 3 (λ same. omega (same, from, is, host, starts 4 omega, sizes.input_long)) ∙ is
+          by (suc (suc (suc (suc zero)))) _ from is =
+              let here : eqb ((move (area given 4).host + (area given 4).start) % 2 ^ 64) (at 4) ≡ true =
+                  (eqb-eq-true_iff _ _).1 (omega (from, is, host, sizes.input_long)) in
+              rw here (omega (from, sizes.input_long))
+          by (suc (suc (suc (suc (suc _))))) never _ _ = absurd (omega never)
+
+  -- ## The answer
+
+  -- **At the first store to the shared region the handler copies it** and names its new place in the lists. The store
+  -- is the first thing that the program leaves to a handler, so what only Rust may write is as `prepare` has left it.
+  pub copy_returns : (before : Cpu Real)
+      → rip before ≡ s.first_write
+      → ((a : ℕ) → m.writable a ≡ false → before.bytes a ≡ at_start a)
+      → begins_at ≤ gpr before 6
+      → gpr before 6 + gpr before 2 ≤ begins_at + length shared
+      → Handler s p fits accepted input shared sizes units few (2 ^ 45) 0 closed before
+          (returning before (distance begins_at copy_at) (with_copy before.bytes begins_at (length shared)))
+  copy_returns before at unchanged from to =
+      for_stores s p fits accepted input shared sizes units few (2 ^ 45) 0 closed at λ was_at u asked fit small.
+        let known = fit.0 in
+        let alike : Alike five u.mem = fit.1.0.1 in
+        let after : ℕ → ℕ = with_copy before.bytes begins_at (length shared) in
+        let not_yet : before.bytes note_at ≡ 0 =
+            unchanged note_at
+              (note_closed s p fits accepted.entries near input shared sizes units few (2 ^ 45) 0 closed)
+            ∙ note_is s p fits accepted.entries near input shared sizes units few (2 ^ 45) 0 closed in
+        let noted : after note_at ≡ 8 =
+            note_there before.bytes begins_at (length shared) small start_low sizes.shared_long in
+        let still : (k : ℕ) → k < 5 → was_at k ≡ place k =
+            λ k k_in. fit.1.0.2 k k_in ∙ ap (λ n. lies_then n k) not_yet in
+        -- the regions that the lists were made for are these five
+        let left : (k : ℕ) → k < 5 → k < length known.left_mem = λ k k_in. omega (k_in, known.alike.0, alike.0) in
+        let starts : (k : ℕ) → k < 5 → (area known.areas k).start ≡ (region five k).start =
+            λ k k_in. sym (known.given.starts k (left k k_in)) ∙ sym (known.alike.1 k (left k k_in)).0
+                ∙ (alike.1 k k_in).0 in
+        let long : size known.left_mem 4 ≡ length shared =
+            sym (known.alike.1 4 (left 4 omega)).1 ∙ (alike.1 4 omega).1 in
+        let bytes_are : bytes_of (area known.areas 4) ≡ length shared =
+            sym (known.given.lengths 4 (left 4 omega)) ∙ long in
+        let host : (area known.areas 4).host ≡ 2 ^ 45 =
+            sym (known.given.placed 4 (left 4 omega) (omega (long, sizes.shared_long))) ∙ still 4 omega in
+        let answered = rax_is before (distance begins_at copy_at) after omega in
+        record {
+          new = places known.areas was_at 4 copy_at;
+          room = copied 4 copy_at (omega (starts 4 omega, from), omega (starts 4 omega, bytes_are, to))
+            (is_copied before.bytes small unchanged alike still)
+            (λ x f lie.
+              let it = renewed before.bytes small unchanged from to asked.some.0 x f lie in
+              (it.0, it.1, it.2, subst (λ a. DoneBy it.0 copy_at a x it.2) (sym answered) it.3, it.4))
+            (is_spared before.bytes small unchanged alike still);
+          knows = (inr noted, alike, λ k k_in.
+            lies_there before.bytes small unchanged alike still starts host k k_in
+                ∙ ap (λ n. lies_then n k) (sym noted));
+          returns = record {
+            back = (toNat-ofNat_of_lt 64 _ (word_small before.bytes small (gpr before 4)),
+              stack_is before (distance begins_at copy_at) after (omega asked.room));
+            kept = home_kept before (distance begins_at copy_at) after;
+            stack_kept = λ a low high.
+              same before.bytes begins_at (length shared) small start_low sizes.shared_long a
+                (inl (omega high), inr (omega (low, asked.room)), inr (omega (low, asked.room)),
+                  inr (omega (low, asked.room)), inr (omega (low, asked.room)));
+            small = copy_small before.bytes begins_at (length shared) small start_low sizes.shared_long } }
+    where
+      lies_then : (note : ℕ) → ℕ → ℕ
+      lies_then = lies s p fits accepted input shared sizes units few (2 ^ 45) 0 closed

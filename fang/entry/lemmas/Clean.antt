@@ -1,0 +1,142 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `outcome` names of the stack and the heap: every other byte is as it was when the run began, so if the program
+-- has found zeros it is enough to clear these. And a system call that writes there by itself has to have its bytes named
+-- with `written`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use Clean
+from Rattle.checker.specs.Theorem use Map, cell, heap_high, heap_low, word
+from Rattle.checker.specs.Used use HeapPart, KeptOrZero, StackPart, Within, heap_at, stack_at
+from Rattle.entry.specs.Entry use Deeper, Wider, end_of, same_places
+from Rattle.entry.specs.Lemmas.Ends use other_end, places_are, same_end
+from Rattle.entry.specs.Statement use Clears, Empty, Found, Named, Reads
+from Rattle.entry.types use Call, End
+from Rattle.tables.specs.Filled use Block, Filled, area, bytes_of, high, low, row_at, word as entry
+from Rattle.tables.types use Area, Row
+from native.List use get_or
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Behind the run
+
+mod _ {m : Map} {bytes : ℕ → ℕ} {words : List ℕ} {rows : List Row} (reads : Reads m bytes words rows)
+    (above : 55488 < m.block) where
+
+  pub found : (i : ℕ) → i < 63 → word bytes (cell m.block i) ≡ get_or words i 0
+  found i i_in = ap (λ a. word bytes a) (omega above) ∙ reads.words_lie i (omega (i_in, reads.many.0))
+
+  low_is : heap_low m bytes ≡ low rows
+  low_is = ap (λ a. word bytes a) (omega above) ∙ (reads.rows_lie 4 omega).stores 0 omega
+
+  high_is : heap_high m bytes ≡ high rows
+  high_is = ap (λ w. w - 3 * 2 ^ 32) (ap (λ a. word bytes a) (omega above) ∙ (reads.rows_lie 5 omega).start)
+
+  -- a byte outside of a part that has all bytes that have changed
+  as_before : (a : ℕ) (Part : Type 0) → (bytes a ≢ m.found a → Part) → (Part → ⊥) → bytes a ≡ m.found a
+  as_before a Part some never =
+      let cases : (bytes a ≡ m.found a) ⊎ (bytes a ≢ m.found a) = omega in
+      elim cases [ | inl same ↦ same | inr is ↦ absurd (never (some is)) ]
+
+  -- **Every byte that `outcome` does not name is as it was when the run began.**
+  pub named : (c : Call) (meter : ℕ) {start : ℕ → ℕ}
+      → m.heap_size ≡ bytes_of (area c.areas.now 2)
+      → Found c m.found start
+      → Within m bytes
+      → Named c start bytes (end_of c meter words rows)
+  named c meter {start} long was within = by (same_places c words) refl
+    where
+      by : (b : Bool) → same_places c words ≡ b → Named c start bytes (end_of c meter words rows)
+      by true is =
+          let places = places_are c words is in
+          let ends = same_end c words meter rows is in
+          let stack_is : stack_at m bytes ≡ (area c.areas.now 1).host =
+              ap (λ w. (w + 2 ^ 33) % 2 ^ 64) (found 33 omega) ∙ places.0 in
+          let heap_is : heap_at m bytes ≡ (area c.areas.now 2).host = found 34 omega ∙ places.1 in
+          record {
+            inside = (omega ends, omega ends, omega ends);
+            stack = λ j from to.
+              ap (λ a. bytes (a + j)) (sym stack_is)
+              ∙ as_before (stack_at m bytes + j) (StackPart m bytes j) (within.stack j to)
+                (λ part. omega (part, stack_is, found 32 omega, places.0, ends.0, from, to))
+              ∙ ap (λ a. m.found (a + j)) stack_is
+              ∙ was.stack j to;
+            heap = λ j from to.
+              ap (λ a. bytes (a + j)) (sym heap_is)
+              ∙ as_before (heap_at m bytes + j) (HeapPart m bytes j) (within.heap j (omega (to, long, ends.2)))
+                (λ part. omega (part, low_is, high_is, ends, from, to))
+              ∙ ap (λ a. m.found (a + j)) heap_is
+              ∙ was.heap j (omega (to, ends.2)) }
+      by false is =
+          let ends = other_end c words meter rows is in
+          record {
+            inside = (omega ends, omega ends, omega ends);
+            stack = λ j from to. absurd (omega (ends.0, from, to));
+            heap = λ j from to. absurd (omega (ends, from, to)) }
+
+-- **If the program has found zeros and the engine has cleared what is named, stack and heap are all 0**, and the next
+-- program finds zeros too.
+pub empty_again : {c : Call} {end : End} {start before after : ℕ → ℕ}
+    → Empty c start
+    → Named c start before end
+    → Clears c end before after
+    → Empty c after
+empty_again {c} {end} {start} {before} {after} empty named clears = record {
+  stack = λ j j_in.
+    let cases : (j < end.stack) ⊎ (end.stack ≤ j) = omega in
+    elim cases [
+      | inl there ↦ clears.stack j there
+      | inr other ↦ still (named.stack j other j_in ∙ empty.stack j j_in) (clears.stack_rest j j_in) ];
+  heap = λ j j_in.
+    let cases : ((j < end.low) ⊎ (end.high ≤ j)) ⊎ ((end.low ≤ j) × (j < end.high)) = omega in
+    elim cases [
+      | inl there ↦ clears.heap j j_in there
+      | inr other ↦ still (named.heap j other.0 other.1 ∙ empty.heap j j_in) (clears.heap_rest j j_in) ] }
+  where
+    still : {a : ℕ} → before a ≡ 0 → KeptOrZero before after a → after a ≡ 0
+    still zero rest = elim rest [ | inl same ↦ same ∙ zero | inr is ↦ is ]
+
+-- ## Behind a system call
+
+-- **What a system call has written to stack and heap by itself is open behind `written`**, so what is closed is still
+-- as the run has found it. It has written in the first `stack` bytes of the stack, within the frames that the program
+-- may have, and in the heap in the first `front` bytes or from byte `back` on.
+pub still_clean : {given : List Area} {b : Block} {rows : List Row} {words : List ℕ} {stack front back : ℕ}
+    {start before after : ℕ → ℕ}
+    → Filled given b
+    → Filled given (record b { rows = rows; words = words })
+    → Deeper stack b.words words
+    → Wider front back b.rows rows
+    → (area given 1).host + stack ≤ entry b 22
+    → ((j : ℕ) → stack ≤ j → j < 64 * 4096 → after ((area given 1).host + j) ≡ before ((area given 1).host + j))
+    → ((j : ℕ) → front ≤ j → j < back → after ((area given 2).host + j) ≡ before ((area given 2).host + j))
+    → Clean start given b before
+    → Clean start given (record b { rows = rows; words = words }) after
+still_clean {given} {b} {rows} {words} {stack} {front} {back} {before} {after} old new deeper wider within stack_same
+    heap_same clean =
+    record {
+      stack = λ j j_in closed.
+        let cases : (j < stack) ⊎ (stack ≤ j) = omega in
+        elim cases [
+          | inl written ↦
+            absurd (omega (deeper.enough j written (omega (old.stack_moves, within, written)), new.stack_moves, closed))
+          | inr other ↦ stack_same j other j_in ∙ clean.stack j j_in (omega (closed, deeper.no_less)) ];
+      heap = λ j from to.
+        let long : get_or (row_at rows 4).loads 0 0 ≡ bytes_of (area given 2) =
+            ap (λ r. get_or r.loads 0 0) new.exact.heap.front in
+        let j_in : j < get_or (row_at rows 4).loads 0 0 = omega (long, to, new.exact.heap.order.1) in
+        let was : (low b.rows ≤ j) × (j < high b.rows) = shut j (λ is. omega (wider.no_less j j_in is, from, to)) in
+        let quiet : (front ≤ j) × (j < back) = between j (λ is. omega (wider.enough j j_in is, from, to)) in
+        heap_same j quiet.0 quiet.1 ∙ clean.heap j was.0 was.1 }
+  where
+    shut : (j : ℕ) → ((j < low b.rows) ⊎ (high b.rows ≤ j) → ⊥) → (low b.rows ≤ j) × (j < high b.rows)
+    shut j never =
+        let cases : ((j < low b.rows) ⊎ (high b.rows ≤ j)) ⊎ ((low b.rows ≤ j) × (j < high b.rows)) = omega in
+        elim cases [ | inl is ↦ absurd (never is) | inr it ↦ it ]
+    between : (j : ℕ) → ((j < front) ⊎ (back ≤ j) → ⊥) → (front ≤ j) × (j < back)
+    between j never =
+        let cases : ((j < front) ⊎ (back ≤ j)) ⊎ ((front ≤ j) × (j < back)) = omega in
+        elim cases [ | inl is ↦ absurd (never is) | inr it ↦ it ]

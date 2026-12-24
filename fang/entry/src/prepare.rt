@@ -1,0 +1,97 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Before a run.
+
+ghost { from Rattle.entry.specs.Entry use Covered, Others, Prepared, Words, stack_of };
+ghost { from Rattle.tables.specs.Filled use Ready as TablesReady, block };
+
+use crate::Call;
+use checker::door::Program;
+use tables::fill::fill;
+use tables::rows::{limits, made};
+use tables::{Area, Counts, Row};
+
+/// r10 at the start: the end of the first frame.
+const FRAME: u64 = (2 << 32) + 4096;
+
+/// Where the heap begins.
+const HEAP: u64 = 3 << 32;
+
+/// So many bytes at the end of the heap may be written from the start. Programs take their memory from there.
+const LAST: u64 = 1024;
+
+/// Whether the theorem about the code covers such a call: the units fit into 31 bits, the stack pointer is that of the
+/// first frame, there are 1 to 64 frames, and the place where the code begins is a number of 64 bits.
+#[inline]
+fn covered(program: &Program, call: &Call) -> bool
+    ensures { result ≡ true → Covered program.now call.now }
+{
+    call.units < 1 << 31
+        && call.registers[10] == FRAME
+        && 1 <= call.depth
+        && call.depth <= 64
+        && program.at <= u64::MAX - program.first as u64
+}
+
+/// Registers, units, frames, and what the code reads about itself.
+#[inline]
+fn write(program: &Program, call: &Call, words: &mut [u64; 63])
+    requires covered { Covered program.now call.now }
+    requires room { stack_of words.old + 64 * 4096 < 2 ^ 64 }
+    ensures words { Words program.now call.now words.new }
+    ensures others { Others words.old words.new }
+{
+    let mut i: usize = 0;
+    'registers: while i < 10 {
+        words[i] = call.registers[i];
+        i += 1;
+    }
+    let frame = words[33].wrapping_add(FRAME);
+    words[10] = frame;
+    words[11] = call.units;
+    words[18] = call.table;
+    words[19] = program.at;
+    words[20] = program.text_at;
+    words[22] = frame + 4096 * (call.depth - 1);
+    words[28] = program.text.len() as u64 / 8;
+    words[29] = program.at + program.first as u64;
+    words[32] = frame;
+}
+
+/// Writes everything into the state block that the code of the program expects there. False: this program must not run
+/// with these regions, or not from this start. In both cases the block is ready for the next program.
+pub fn prepare(
+    program: &Program,
+    call: &Call,
+    kept: &mut [Area; 620],
+    rows: &mut [Row; 620],
+    words: &mut [u64; 63],
+    guess: &mut [u32; 4194304],
+    first: &mut [u32; 2621440],
+    counts: &mut Counts,
+) -> bool
+    requires ready { TablesReady (block kept.old rows.old words.old guess.old first.old counts.old) }
+    ensures ready { TablesReady (block kept.new rows.new words.new guess.new first.new counts.new) }
+    ensures prepared {
+        result ≡ true → Prepared program.now call.now (block kept.new rows.new words.new guess.new first.new counts.new)
+    }
+{
+    if !covered(program, call) || !fill(call.areas, true, kept, rows, words, guess, first, counts) {
+        return false;
+    }
+    let len = call.areas[2].size / 2;
+    let unchecked = program.heap_end as u64;
+    if len < unchecked {
+        return false;
+    }
+    // The code writes below `heap_end` without a check. And the limit is not 0: only then the heap can grow from there.
+    let low = ((unchecked.max(call.heap.min(len)).max(1) + 63) / 64 * 64).min(len);
+    let high = len.saturating_sub(LAST).max(low);
+    let distance = rows[4].delta;
+    rows[4].stores = limits(low);
+    rows[5] = made(HEAP + high, distance, len - high, len - high);
+    rows[3].stores = limits(4096);
+    write(program, call, words);
+    true
+}

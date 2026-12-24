@@ -1,0 +1,138 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the functions of src/door.rt promise.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from Rattle.steps.specs.Promise use Ran, Unmoved
+from Rattle.steps.specs.State use AllKept, Ascend, Rest, code_of, func_key, key_of, state_of
+from Rattle.steps.types use
+    Call, Closed, Ended, Enter, Frames, Halt, Leave, Missed, Program, Refused, Run, Shared, Why, Wrong
+from Rattle.vm.types use
+    Aborted, AccessViolation, BudgetExceeded, CallDepthExceeded, CallOutsideTextSegment, CopyOverlapping, DivideByZero,
+    ExceededMaxInstructions, ExecutionOverrun, Fault, InvalidInstruction, InvalidLength, InvalidString, NotModeled,
+    Panicked, State, SyscallAccessViolation, TooManySlices, UnalignedPointer, UnsupportedInstruction
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, false
+from std.List use map
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## The answer in numbers
+
+-- The first eight can be the outcome of an instruction, the others only that of a system call.
+abbrev pub number : Fault → ℕ
+number ExceededMaxInstructions = 1
+number ExecutionOverrun = 2
+number DivideByZero = 3
+number InvalidInstruction = 4
+number UnsupportedInstruction = 5
+number (AccessViolation w a n) = 6
+number CallDepthExceeded = 7
+number CallOutsideTextSegment = 8
+number Aborted = 9
+number Panicked = 9
+number InvalidString = 9
+number CopyOverlapping = 9
+number TooManySlices = 9
+number BudgetExceeded = 9
+number UnalignedPointer = 9
+number InvalidLength = 9
+number (SyscallAccessViolation w a n) = 9
+number (NotModeled key) = 9
+
+-- address and length of an access
+abbrev pub access : Fault → ℕ × ℕ
+access ExceededMaxInstructions = (0, 0)
+access ExecutionOverrun = (0, 0)
+access DivideByZero = (0, 0)
+access InvalidInstruction = (0, 0)
+access UnsupportedInstruction = (0, 0)
+access (AccessViolation w a n) = (a, n)
+access CallDepthExceeded = (0, 0)
+access CallOutsideTextSegment = (0, 0)
+access Aborted = (0, 0)
+access Panicked = (0, 0)
+access InvalidString = (0, 0)
+access CopyOverlapping = (0, 0)
+access TooManySlices = (0, 0)
+access BudgetExceeded = (0, 0)
+access UnalignedPointer = (0, 0)
+access InvalidLength = (0, 0)
+access (SyscallAccessViolation w a n) = (0, 0)
+access (NotModeled key) = (0, 0)
+
+-- The error of kind 3 with this number. An access is always that of a load: a store that fails is left to the caller.
+abbrev pub meant : (number a b : ℕ) → Fault
+meant number a b =
+    cond (eqb number 1) ExceededMaxInstructions
+      (cond (eqb number 2) ExecutionOverrun
+        (cond (eqb number 3) DivideByZero
+          (cond (eqb number 4) InvalidInstruction
+            (cond (eqb number 5) UnsupportedInstruction
+              (cond (eqb number 6) (AccessViolation false a b)
+                (cond (eqb number 7) CallDepthExceeded CallOutsideTextSegment))))))
+
+-- The numbers say which error it is.
+abbrev pub Exact : Why → Type 0
+Exact = elim [
+  | Enter k ↦ Unit
+  | Leave k ↦ Unit
+  | Ended r ↦ Unit
+  | Wrong f ↦ meant (number f) (access f).0 (access f).1 ≡ f
+  | Call k key ↦ Unit
+  | Closed k a n ↦ Unit
+  | Missed a n ↦ Unit
+  | Frames ↦ Unit
+  | Refused ↦ Unit ]
+
+abbrev pub halt : (kind number a b : ℕ) → Halt
+halt kind number a b = record { kind = kind; number = number; a = a; b = b }
+
+-- A row has a number of 32 bits here.
+abbrev pub told : Why → Halt
+told (Enter k) = halt 0 (k % 2 ^ 32) 0 0
+told (Leave k) = halt 1 (k % 2 ^ 32) 0 0
+told (Ended r) = halt 2 0 r 0
+told (Wrong f) = halt 3 (number f) (access f).0 (access f).1
+told (Call k key) = halt 4 (k % 2 ^ 32) key 0
+told (Closed k a n) = halt 5 (k % 2 ^ 32) a n
+told (Missed a n) = halt 6 0 a n
+told Frames = halt 7 0 0 0
+told Refused = halt 8 0 0 0
+
+-- ## `run_on`
+
+abbrev pub RowsAscend : Shared → Program → Type 0
+RowsAscend s p = Ascend (map func_key p.functions.now) × Ascend (map key_of s.system.now)
+
+-- the state that the arguments stand for
+abbrev pub state : Rest → Run → State
+state rest r = state_of (eqb r.to_the_end 1) rest r.machine r.areas.old
+
+-- `before` are the arguments, `after` is what they are behind the call.
+pub record Answers (before after : Run) : Type 0 where
+  pub why : Why
+  pub halt : after.halt ≡ told why
+  pub exact : Exact why
+  pub ran : (rest : Rest)
+      → Ran (code_of before.shared.now before.program.now) before.budget (eqb before.to_the_end 1) (eqb before.behind 1)
+          (eqb after.behind 1) before.program.now.leaves.now before.program.now.enters.now after.areas.old
+            (state rest before)
+          (state rest after) why
+  pub behind : after.behind ≡ 1 → Unmoved why
+  pub eleven : length after.machine.regs ≡ 11
+  -- `to_the_end = 0`: `depth` is what the caller has written there.
+  pub depth : before.to_the_end ≢ 1 → after.machine.depth ≡ before.machine.depth
+  pub areas : AllKept before.areas.old after.areas.old
+  -- Nothing else has changed, and the caller gets the areas back.
+  pub others :
+      (after.shared ≡ before.shared)
+      × (after.program ≡ before.program)
+      × (after.areas.new ≡ before.areas.new)
+      × (after.stack ≡ before.stack)
+      × (after.budget ≡ before.budget)
+      × (after.rows_ascend ≡ before.rows_ascend)
+      × (after.areas_ascend ≡ before.areas_ascend)
+      × (after.to_the_end ≡ before.to_the_end)

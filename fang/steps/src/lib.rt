@@ -1,0 +1,220 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! An sBPF interpreter that works on memory of its caller. The engine calls it when the machine code of a program meets
+//! something that it does not do itself.
+//!
+//! The arguments stand for one state of the specification: `specs/State.antt` says which. `run_on` does instructions,
+//! each of them a `step` of `vm/specs/Spec.antt`, until it has to stop, and `specs/Promise.antt` says what holds there.
+//! System calls, and bytes that have to be copied or made longer first, are the caller's work. Nothing is allocated,
+//! and nothing is kept between two calls.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod block;
+pub mod door;
+pub mod memory;
+pub mod one;
+pub mod rows;
+pub mod run;
+
+use vm::{Fault, Frame};
+
+/// A function that a call by its key reaches: where it starts.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Function {
+    pub key: u32,
+    pub pc: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Check {
+    pub place: u32,
+    pub second: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Stop {
+    pub pc: u32,
+    pub units: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Site {
+    pub place: u32,
+    pub pc: u32,
+    pub units: u32,
+}
+
+/// The place behind a call in the machine code, and the instruction there.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Return {
+    pub place: u32,
+    pub pc: u32,
+}
+
+/// An instruction in front of which the machine code can be entered, and the place.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Row {
+    pub pc: u32,
+    pub place: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Block {
+    pub pc: u32,
+    pub start: u32,
+    pub end: u32,
+    pub rare: u32,
+    pub rare_end: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct System {
+    pub key: u64,
+    pub function: u64,
+    pub place: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Places {
+    pub fail: u32,
+    pub sysr: u32,
+    pub slow_ix: u32,
+    pub slow_ra: u32,
+    pub fin_ix: u32,
+    pub finret: u32,
+    pub deepr: u32,
+    pub callxr: u32,
+    pub firstr: u32,
+    pub entry: u32,
+    pub ended: u32,
+    pub memcpy: u32,
+    pub memcmp: u32,
+    pub memset: u32,
+    pub memmove: u32,
+}
+
+/// What all programs share: here only the system calls are read.
+#[repr(C)]
+pub struct Shared<'a> {
+    pub code: &'a [u8],
+    pub far: u64,
+    pub sys: u64,
+    pub slow: u64,
+    pub finish: u64,
+    pub first_write: u64,
+    pub places: Places,
+    pub zero: u32,
+    pub checks: &'a [Check],
+    pub system: &'a [System],
+}
+
+/// A program with its machine code and the tables of its code, as the checker has read them.
+#[repr(C)]
+pub struct Program<'a> {
+    pub text: &'a [u8],
+    pub constants: &'a [u8],
+    pub text_at: u64,
+    pub constants_at: u64,
+    pub version: u32,
+    pub entry: u32,
+    pub functions: &'a [Function],
+    pub code: &'a [u8],
+    pub at: u64,
+    pub stops: &'a [Stop],
+    pub sites: &'a [Site],
+    pub returns: &'a [Return],
+    pub enters: &'a [Row],
+    pub leaves: &'a [Row],
+    pub entries: &'a [u32],
+    pub first: u32,
+    pub heap_end: u32,
+    pub blocks: &'a [Block],
+}
+
+/// The registers, the counters and the open calls. The outermost call comes first in `frames`.
+#[repr(C)]
+pub struct Machine {
+    pub regs: [u64; 11],
+    pub pc: u64,
+    pub used: u64,
+    pub depth: u64,
+    pub frames: [Frame; 64],
+}
+
+/// A region of the program's memory. Its bytes are those in `own`, which may be written, or, if there are none, those
+/// in `fixed`.
+#[repr(C)]
+pub struct Area<'a> {
+    pub start: u64,
+    pub fixed: &'a [u8],
+    pub own: &'a mut [u8],
+    /// The bytes of `own` from `low` up to `high` have not been written.
+    pub low: u64,
+    pub high: u64,
+    /// 1: the program may write here.
+    pub writable: u64,
+}
+
+/// Why the interpreter has stopped. `LINK.md` has the numbers.
+#[derive(Clone, Copy)]
+pub enum Why {
+    /// The next instruction is that of this row of `enters`, or of `leaves`.
+    Enter(usize),
+    Leave(usize),
+    /// The program has ended, with r0.
+    Ended(u64),
+    Wrong(Fault),
+    /// The next instruction is a system call: its row, and its key.
+    Call(usize, u64),
+    /// The next instruction is a store to a region that may be written, but has no bytes in `own`: region, address,
+    /// length.
+    Closed(usize, u64, u64),
+    /// The next instruction is a store that no region takes: address, length.
+    Missed(u64, u64),
+    /// The next instruction needs the open calls.
+    Frames,
+    Refused,
+}
+
+/// The same in numbers.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Halt {
+    pub kind: u32,
+    pub number: u32,
+    pub a: u64,
+    pub b: u64,
+}
+
+/// What the interpreter gets, and what it changes: the machine, the areas with their bytes, `behind` and `halt`.
+#[repr(C)]
+pub struct Run<'a> {
+    pub shared: &'a Shared<'a>,
+    pub program: &'a Program<'a>,
+    pub areas: &'a mut [Area<'a>],
+    /// Five words for each open call, from the stack pointer of the machine code on.
+    pub stack: &'a [u64],
+    pub budget: u64,
+    /// 1: `rows_ascend` has said so for this program.
+    pub rows_ascend: u32,
+    /// 1: `areas_ascend` has said so for these areas.
+    pub areas_ascend: u32,
+    /// 1: the machine has the open calls, and the run goes on to its end.
+    pub to_the_end: u32,
+    /// 1: the system call at pc is done, and the run goes on behind it.
+    pub behind: u32,
+    pub halt: Halt,
+    pub machine: Machine,
+}

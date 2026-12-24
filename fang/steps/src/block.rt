@@ -1,0 +1,232 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the machine code leaves in its state block and on its stack, and what it finds there when it goes on.
+
+ghost { from native.List use get_elem?, get_or, length, set };
+ghost { from std.Logic use ◌≢◌ };
+ghost { from std.Option use none, some };
+
+use crate::{Halt, Program, Return, Run, Site};
+use vm::{sext32, Frame};
+
+/// The row at this place, or the number of rows if there is none. It is found by halves if the places ascend.
+fn site(rows: &[Site], place: u64) -> usize
+    ensures found { (x : types.Site) → get_elem? rows.now result ≡ some x → x.place ≡ place }
+    ensures not_found {
+        length rows.now ≤ result → (k : ℕ) (x : types.Site) → get_elem? rows.now k ≡ some x → x.place ≢ place
+    }
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = rows.len();
+    'halves: while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let here = rows[mid].place as u64;
+        if here == place {
+            return mid;
+        }
+        if here < place {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut k: usize = 0;
+    'rows: while k < rows.len() {
+        if rows[k].place as u64 == place {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// The same for the places behind calls.
+fn way_back(rows: &[Return], place: u64) -> usize
+    ensures found { (x : types.Return) → get_elem? rows.now result ≡ some x → x.place ≡ place }
+    ensures not_found {
+        length rows.now ≤ result → (k : ℕ) (x : types.Return) → get_elem? rows.now k ≡ some x → x.place ≢ place
+    }
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = rows.len();
+    'halves: while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let here = rows[mid].place as u64;
+        if here == place {
+            return mid;
+        }
+        if here < place {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut k: usize = 0;
+    'rows: while k < rows.len() {
+        if rows[k].place as u64 == place {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// The instruction where the code was left, and the units that are owed there.
+fn left_at(p: &Program<'_>, how: u64, mark: u64) -> Option<(u64, u64)>
+    ensures found { (x : ℕ × ℕ) → result ≡ some x → specs.LeftAt p.now how mark x.0 x.1 }
+    ensures not_found { result ≡ none → (pc owed : ℕ) → specs.LeftAt p.now how mark pc owed → ⊥ }
+{
+    if how == 0 || how == 2 {
+        if mark >= p.stops.len() as u64 {
+            return None;
+        }
+        let x = p.stops[mark as usize];
+        return Some((x.pc as u64, x.units as u64));
+    }
+    if how == 1 {
+        let k = site(p.sites, mark.wrapping_sub(p.at));
+        if k >= p.sites.len() {
+            return None;
+        }
+        return Some((p.sites[k].pc as u64, p.sites[k].units as u64));
+    }
+    if how == 3 {
+        let k = way_back(p.returns, mark.wrapping_sub(p.at));
+        if k >= p.returns.len() {
+            return None;
+        }
+        return Some(((p.returns[k].pc as u64).saturating_sub(1), 1));
+    }
+    None
+}
+
+/// How many calls are open when r10 has this value, or 64 if it is not the end of a frame.
+fn depth(tenth: u64) -> u64
+    ensures { result ≡ specs.depth_of tenth }
+{
+    let up = tenth.wrapping_sub(0x2_0000_0000);
+    if up % 4096 == 0 && up >= 4096 && up <= 65 * 4096 { up / 4096 - 1 } else { 64 }
+}
+
+/// Takes the state from the block of a code that was left. 1: done, 0: there is no such stop.
+pub fn take_over(front: &[u64; 5], words: &[u64; 63], run: &mut Run<'_>) -> u32
+    ensures found {
+        result ≡ 1 →
+          (pc : ℕ) × (owed : ℕ)
+          × specs.LeftAt run.old.program.now (get_or front.now 3 0 % 2 ^ 32) (get_or front.now 2 0) pc owed
+          × (run.new ≡ specs.taken run.old words.now pc owed)
+    }
+    ensures not_found {
+        result ≢ 1 → (pc owed : ℕ) →
+          specs.LeftAt run.old.program.now (get_or front.now 3 0 % 2 ^ 32) (get_or front.now 2 0) pc owed → ⊥
+    }
+{
+    match left_at(run.program, front[3] % 0x1_0000_0000, front[2]) {
+        None => 0,
+        Some((pc, owed)) => {
+            let tenth = words[10].wrapping_sub(words[33]);
+            run.machine.regs = [
+                words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[8], words[9],
+                tenth,
+            ];
+            run.machine.pc = pc;
+            run.machine.used = run.budget.wrapping_sub(sext32(words[11] % 0x1_0000_0000).wrapping_add(owed));
+            run.machine.depth = depth(tenth);
+            run.to_the_end = 0;
+            run.behind = 0;
+            1
+        }
+    }
+}
+
+/// Gives the state back to the machine code, behind a stop at one of its entries. 1: done, 0: the code cannot go on,
+/// because r10 is no longer that of its frame, or the answer names no entry. Nothing is written then.
+pub fn hand_back(run: &Run<'_>, front: &mut [u64; 5], words: &mut [u64; 63]) -> u32
+    ensures done {
+        result ≡ 1 →
+          (place : ℕ) × (owed : ℕ)
+          × specs.GoesOnAt run.now.program.now run.now.halt place owed
+          × (get_or run.now.machine.regs 10 0 < 2 ^ 64)
+          × (get_or words.old 10 0 ≡ (get_or run.now.machine.regs 10 0 + get_or words.old 33 0) % 2 ^ 64)
+          × (front.new ≡ set front.old 4 (specs.address run.now.program.now.at place))
+          × (words.new ≡ specs.given run.now owed words.old)
+    }
+    ensures not_done { result ≢ 1 → (front.new ≡ front.old) × (words.new ≡ words.old) }
+{
+    let p = run.program;
+    let k = run.halt.number as usize;
+    let mut place: u32 = 0;
+    let mut owed: u64 = 0;
+    if words[10] != run.machine.regs[10].wrapping_add(words[33]) {
+        return 0;
+    }
+    if run.halt.kind == 0 && k < p.enters.len() {
+        place = p.enters[k].place;
+    } else if run.halt.kind == 1 && k < p.leaves.len() {
+        place = p.leaves[k].place;
+        owed = 1;
+    } else {
+        return 0;
+    }
+    front[4] = p.at.wrapping_add(place as u64);
+    words[0] = run.machine.regs[0];
+    words[1] = run.machine.regs[1];
+    words[2] = run.machine.regs[2];
+    words[3] = run.machine.regs[3];
+    words[4] = run.machine.regs[4];
+    words[5] = run.machine.regs[5];
+    words[6] = run.machine.regs[6];
+    words[7] = run.machine.regs[7];
+    words[8] = run.machine.regs[8];
+    words[9] = run.machine.regs[9];
+    words[11] = run.budget.wrapping_sub(run.machine.used).wrapping_sub(owed) % 0x1_0000_0000;
+    1
+}
+
+/// The frame of open call i of `depth`, the innermost is number 0. None: its last word is no way back.
+fn open_call(p: &Program<'_>, words: &[u64], depth: usize, i: usize) -> Option<Frame>
+    requires few { depth ≤ 64 }
+    requires inside { i < depth }
+    requires all { 5 * depth ≤ length words.now }
+    ensures { specs.Read p.now words.now depth i result }
+{
+    let at = 5 * i;
+    let k = way_back(p.returns, words[at + 4].wrapping_sub(p.at));
+    if k >= p.returns.len() {
+        return None;
+    }
+    Some(Frame {
+        r6: words[at + 3],
+        r7: words[at + 2],
+        r8: words[at + 1],
+        r9: words[at],
+        fp: 0x2_0000_0000 + 4096 * (depth - i) as u64,
+        ret: p.returns[k].pc as u64,
+    })
+}
+
+/// Reads the open calls from the stack of the machine code. 1: done, 0: these are not the words of open calls.
+pub fn open_calls(run: &mut Run<'_>) -> u32
+    ensures found { result ≡ 1 → (depth : ℕ) × specs.Opened run.old run.new depth }
+    ensures not_found {
+        result ≢ 1 → (depth : ℕ) → 5 * depth ≡ length run.old.stack.now → depth ≤ 64 →
+          ((i : ℕ) → i < depth → specs.WayBack run.old.program.now run.old.stack.now i) → ⊥
+    }
+{
+    let n = run.stack.len();
+    if n % 5 != 0 || n > 320 {
+        return 0;
+    }
+    let depth = n / 5;
+    let mut i: usize = 0;
+    'calls: while i < depth {
+        match open_call(run.program, run.stack, depth, i) {
+            None => return 0,
+            Some(f) => run.machine.frames[depth - 1 - i] = f,
+        }
+        i += 1;
+    }
+    run.machine.depth = depth as u64;
+    1
+}

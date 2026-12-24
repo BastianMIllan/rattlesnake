@@ -1,0 +1,181 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- **Whatever a handler does with the lists, they are right for the regions behind it.** What was open of the stack and
+-- the heap stays open, and what the marks name is open too.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Served use registers_change
+from Rattle.whole.specs.Lists use
+    Leaves, Lists, Marks, Names, called, grown, known, moved, refilled, registers, untouched, written
+from Rattle.entry.specs.Entry use Framed, stack_of
+from Rattle.entry.specs.Lemmas.Start use frames_last
+from Rattle.tables.specs.Filled use Block, Filled, HeapOpen, area, bytes_of, high, low, row_at, word as entry
+from Rattle.tables.specs.Lemmas.Front use same_rows
+from Rattle.tables.types use Area
+from native.List use get_or, take
+from std.List use List
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Some steps
+
+-- from the lists x for `regions` to the lists y for `next`
+pub record Follows (regions : List Area) (x : Block) (next : List Area) (y : Block) : Type 0 where
+  pub filled : Filled next y
+  pub others : (i : ℕ) → 18 ≤ i → i < 63 → i ≢ 32 → entry y i ≡ entry x i
+  pub deepest : entry x 32 ≤ entry y 32
+  pub heap : (j : ℕ) → j < bytes_of (area regions 2) → HeapOpen x.rows j → HeapOpen y.rows j
+  pub long : bytes_of (area next 2) ≡ bytes_of (area regions 2)
+
+-- the length of the heap stands in its row
+pub heap_row : {regions : List Area} {x : Block}
+    → Filled regions x
+    → get_or (row_at x.rows 4).loads 0 0 ≡ bytes_of (area regions 2)
+heap_row f = ap (λ r. get_or r.loads 0 0) f.exact.heap.front
+
+same_stack : {regions next : List Area} {x y : Block}
+    → Follows regions x next y
+    → stack_of y.words ≡ stack_of x.words
+same_stack to = ap (λ w. (w + 2 ^ 33) % 2 ^ 64) (to.others 33 omega omega (λ is. absurd (omega is)))
+
+still_framed : {regions next : List Area} {x y : Block}
+    → Follows regions x next y
+    → Framed x.words
+    → Framed y.words
+still_framed {x} {y} to framed =
+    frames_last {old = x.words} {new = y.words} (to.others 22 omega omega (λ is. absurd (omega is)))
+      (to.others 33 omega omega (λ is. absurd (omega is))) framed
+
+onto : {regions between next : List Area} {x y z : Block}
+    → Follows regions x between y
+    → Follows between y next z
+    → Follows regions x next z
+onto one two = record {
+  filled = two.filled;
+  others = λ i low i_in other. two.others i low i_in other ∙ one.others i low i_in other;
+  deepest = omega (one.deepest, two.deepest);
+  heap = λ j j_in is. two.heap j (omega (one.long, j_in)) (one.heap j j_in is);
+  long = two.long ∙ one.long }
+
+-- The first six rows are the same ones, so the heap is as open as before and as long.
+same_heap : {between next : List Area} {y z : Block}
+    → Filled between y
+    → Filled next z
+    → take 6 z.rows ≡ take 6 y.rows
+    → ((j : ℕ) → HeapOpen y.rows j → HeapOpen z.rows j) × (bytes_of (area next 2) ≡ bytes_of (area between 2))
+same_heap {y} {z} was now same =
+    let four = same_rows y.rows z.rows same 4 omega in
+    let front : low z.rows ≡ low y.rows = ap (λ r. get_or r.stores 0 0) four in
+    let back : high z.rows ≡ high y.rows = ap (λ r. r.start - 3 * 2 ^ 32) (same_rows y.rows z.rows same 5 omega) in
+    (λ j is. omega (front, back, is), sym (heap_row now) ∙ ap (λ r. get_or r.loads 0 0) four ∙ heap_row was)
+
+stays : {regions : List Area} {x : Block} → Filled regions x → Follows regions x regions x
+stays f = record {
+  filled = f;
+  others = λ i _ _ _. refl;
+  deepest = omega;
+  heap = λ j _ is. is;
+  long = refl }
+
+pub follows : {regions : List Area} {x : Block} {next : List Area} {y : Block}
+    → Filled regions x
+    → Framed x.words
+    → Lists regions x next y
+    → Follows regions x next y
+follows f framed untouched = stays f
+follows f framed (written {next} {y} {rows} {words} m lists did) =
+    let was = follows f framed lists in
+    let it = did next was.filled (still_framed was framed) in
+    onto was (record {
+      filled = it.0;
+      others = λ i _ _ other. it.1.others i other;
+      deepest = it.1.no_less;
+      heap = λ j j_in is. it.2.no_less j (omega (heap_row it.0, j_in)) is;
+      long = refl })
+follows f framed (refilled {next} {last} {y} {z} lists did) =
+    let was = follows f framed lists in
+    let it = did next was.filled in
+    let heap = same_heap was.filled it.0 it.2 in
+    onto was (record {
+      filled = it.0;
+      others = λ i _ _ _. ap (λ w. get_or w i 0) it.1;
+      deepest = omega (ap (λ w. get_or w 32 0) it.1);
+      heap = λ j _ is. heap.0 j is;
+      long = heap.1 })
+follows f framed (moved {next} {y} {kept} {rows} which a lists in_place did) =
+    let was = follows f framed lists in
+    let it = did next was.filled which in_place in
+    let heap = same_heap was.filled it.0 it.1 in
+    onto was (record {
+      filled = it.0;
+      others = λ i _ _ _. refl;
+      deepest = omega;
+      heap = λ j _ is. heap.0 j is;
+      long = heap.1 })
+follows f framed (grown {next} address bytes answer lists did) =
+    let was = follows f framed lists in
+    let it = did next was.filled in
+    onto was (record {
+      filled = it.filled;
+      others = λ i _ _ _. refl;
+      deepest = omega;
+      heap = it.wider;
+      long = refl })
+follows f framed (registers {next} {y} words lists long same) =
+    let was = follows f framed lists in
+    onto was (record {
+      filled = registers_change words was.filled long same;
+      others = λ i low i_in _. same i low i_in;
+      deepest = omega (same 32 omega omega);
+      heap = λ j _ is. is;
+      long = refl })
+
+-- ## The marks
+
+-- All that the marks name is open, of the stack and of a heap of so many bytes.
+pub record Open (m : Marks) (long : ℕ) (x : Block) : Type 0 where
+  pub stack : (j : ℕ) → j < m.stack → stack_of x.words + j < entry x 32
+  pub heap : (j : ℕ) → j < long → (j < m.front) ⊎ (m.back ≤ j) → HeapOpen x.rows j
+
+named : {depth : ℕ} {m : Marks} {regions : List Area} {x y : Block}
+    → Filled regions x
+    → Framed x.words
+    → entry x 22 ≡ stack_of x.words + 4096 * depth
+    → m.stack ≤ 4096 * depth
+    → Names m x y
+    → Follows regions x regions y × Open m (bytes_of (area regions 2)) y
+named {depth} {m} {regions} {x} f framed last within (called {rows} {words} did) =
+    let it = did regions f framed in
+    let to : Follows regions x regions (record x { rows = rows; words = words }) = record {
+          filled = it.0;
+          others = λ i _ _ other. it.1.others i other;
+          deepest = it.1.no_less;
+          heap = λ j j_in is. it.2.no_less j (omega (heap_row it.0, j_in)) is;
+          long = refl } in
+    (to, record {
+      stack = λ j j_in. omega (it.1.enough j j_in (omega (last, within, j_in)), same_stack to);
+      heap = λ j j_in is. it.2.enough j (omega (heap_row it.0, j_in)) is })
+named f framed last within (known stack heap) =
+    (stays f, record { stack = stack; heap = λ j j_in is. heap j (omega (heap_row f, j_in)) is })
+
+-- ## The end of a handler
+
+pub leaves : {depth : ℕ} {m : Marks} {regions next : List Area} {x : Block} {block : ℕ} {bytes : ℕ → ℕ}
+    → Filled regions x
+    → 1 ≤ depth
+    → entry x 22 ≡ stack_of x.words + 4096 * depth
+    → (it : Leaves depth m regions next x block bytes)
+    → Follows regions x next it.last × Open m (bytes_of (area regions 2)) it.last
+leaves {depth} {m} {regions} {next} {x} f some last it =
+    let framed : Framed x.words = (depth, some, last) in
+    let before = follows f framed it.before in
+    let then_framed = still_framed before framed in
+    let last_then : entry it.y 22 ≡ stack_of it.y.words + 4096 * depth =
+        before.others 22 omega omega (λ is. absurd (omega is)) ∙ last
+            ∙ ap (λ s. s + 4096 * depth) (sym (same_stack before)) in
+    let marked = named before.filled then_framed last_then it.within it.names in
+    let behind = follows marked.0.filled (still_framed marked.0 then_framed) it.behind in
+    (onto before (onto marked.0 behind), record {
+      stack = λ j j_in. omega (marked.1.stack j j_in, same_stack behind, behind.deepest);
+      heap = λ j j_in is. behind.heap j (omega (before.long, j_in)) (marked.1.heap j (omega (before.long, j_in)) is) })

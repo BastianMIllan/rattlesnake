@@ -1,0 +1,117 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `World` says about open bytes, in the words of the tables. The machine code opens the stack by itself, frame by
+-- frame; what it leaves closed of stack and heap is as the run has found it.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use Clean, Given, InMemory
+from Rattle.checker.specs.Lemmas.RowsOpen use heap_byte, open_byte, other_byte
+from Rattle.checker.specs.Lemmas.Worlds use cell_lies, heap_ends
+from Rattle.checker.specs.Theorem use Map, Program, Text, World, cell, size, word
+from Rattle.tables.specs.Filled use Block, Filled, HeapOpen, area, bytes_of, high, low, word as entry
+from Rattle.tables.types use Area
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Region
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {areas : List Area} {b : Block}
+    {bytes : ℕ → ℕ} (g : Given p m text place mem areas bytes) (f : Filled areas b)
+    (w : World p m text place mem bytes) where
+
+  -- regions 1 and 2 are the ones that `World` knows as the stack and the heap
+  pub stack_first : w.stack ≡ 1
+  stack_first =
+      let there : 1 < length mem = omega (g.count, f.three) in
+      let start : (region mem 1).start ≡ 2 ^ 33 = g.starts 1 there ∙ f.stack_is.0 in
+      let long : size mem 1 ≡ 64 * 4096 = g.lengths 1 there ∙ f.stack_is.1 in
+      w.single w.stack 1 (2 ^ 33) w.stack_is.0 there (omega w.stack_is.1) (omega (w.stack_is.1, w.stack_is.2))
+        (omega start) (omega (start, long))
+
+  pub heap_first : w.heap ≡ 2
+  heap_first =
+      let there : 2 < length mem = omega (g.count, f.three) in
+      let start : (region mem 2).start ≡ 3 * 2 ^ 32 = g.starts 2 there ∙ f.heap_is.0 in
+      let long : 32768 ≤ size mem 2 = omega (g.lengths 2 there, f.heap_is.1) in
+      w.single w.heap 2 (3 * 2 ^ 32) w.heap_is.0 there (omega w.heap_is.1) (omega (w.heap_is.1, w.heap_is.2))
+        (omega start) (omega (start, long))
+
+  pub stack_place : place w.stack ≡ (area areas 1).host
+  stack_place =
+      let there : 1 < length mem = omega (g.count, f.three) in
+      ap place stack_first ∙ g.placed 1 there (omega (g.lengths 1 there, f.stack_is.1))
+
+  heap_place : place w.heap ≡ (area areas 2).host
+  heap_place =
+      let there : 2 < length mem = omega (g.count, f.three) in
+      ap place heap_first ∙ g.placed 2 there (omega (g.lengths 2 there, f.heap_is.1))
+
+  heap_long : size mem w.heap ≡ bytes_of (area areas 2)
+  heap_long = ap (λ k. size mem k) heap_first ∙ g.lengths 2 (omega (g.count, f.three))
+
+  mod _ (l : InMemory m.block bytes b) where
+    deepest : word bytes (cell m.block 32) ≡ entry b 32
+    deepest = cell_lies g.above l f.exact.ready.words_length 32 omega
+
+    stack_knows : (j : ℕ) → j < 64 * 4096 → w.is_open w.stack j ≡ ltb ((area areas 1).host + j) (entry b 32)
+    stack_knows j j_in = w.stack_opens j j_in ∙ λ i. ltb (stack_place i + j) (deepest i)
+
+    heap_knows : (j : ℕ) → j < bytes_of (area areas 2) → w.is_open w.heap j ≡ true → HeapOpen b.rows j
+    heap_knows j j_in it =
+        omega (w.heap_opens j (omega (j_in, heap_long)) it, heap_ends g.above l f.exact.ready.rows.rows_length)
+
+    -- **What the machine code has left closed is as the run has found it.**
+    pub clean_again : Clean m.found areas b bytes
+    clean_again = record {
+      stack = λ j j_in deep.
+        ap (λ a. bytes (a + j)) (sym stack_place)
+        ∙ w.clean w.stack j (inl refl) (omega (w.stack_is.2, j_in))
+            (stack_knows j j_in ∙ (ltb-eq-false_iff _ _).1 deep)
+        ∙ ap (λ a. m.found (a + j)) stack_place;
+      heap = λ j from to. each j from to (omega (to, f.exact.heap.order.1)) (w.is_open w.heap j) refl }
+      where
+        each : (j : ℕ)
+            → low b.rows ≤ j
+            → j < high b.rows
+            → j < bytes_of (area areas 2)
+            → (is : Bool) → w.is_open w.heap j ≡ is
+            → bytes ((area areas 2).host + j) ≡ m.found ((area areas 2).host + j)
+        each j from to j_in true it = absurd (omega (heap_knows j j_in it, from, to))
+        each j from to j_in false it =
+            ap (λ a. bytes (a + j)) (sym heap_place)
+            ∙ w.clean w.heap j (inr refl) (omega (j_in, heap_long)) it
+            ∙ ap (λ a. m.found (a + j)) heap_place
+
+    -- What was open before Rust has changed the tables is open by the new ones,
+    -- if the stack lies where it was, its deepest frame is not above the old one, and the heap is open where it was.
+    pub still_open : {now : List Area} {new : Block} {knew : ℕ → ℕ → Bool}
+        → (area now 1).host ≡ (area areas 1).host
+        → entry b 32 ≤ entry new 32
+        → ((j : ℕ) → j < bytes_of (area areas 2) → HeapOpen b.rows j → HeapOpen new.rows j)
+        → ((k j : ℕ) → w.is_open k j ≡ true → knew k j ≡ true)
+        → (k j : ℕ)
+        → k < length mem
+        → j < size mem k
+        → w.is_open k j ≡ true
+        → open_byte now new knew k j ≡ true
+    still_open {now} {new} {knew} host deep wider more k j k_in j_in it = by (eqb k 1) (eqb k 2) refl refl
+      where
+        by : (one two : Bool) → eqb k 1 ≡ one → eqb k 2 ≡ two → open_byte now new knew k j ≡ true
+        by true _ is _ =
+            let one : k ≡ w.stack = (eqb-eq-true_iff k 1).0 is ∙ sym stack_first in
+            let inside : j < 64 * 4096 = omega (subst (λ k. j < size mem k) one j_in, w.stack_is.2) in
+            let less : (area areas 1).host + j < entry b 32 =
+                (ltb-eq-true_iff _ _).0 (sym (stack_knows j inside) ∙ ap (λ k. w.is_open k j) (sym one) ∙ it) in
+            subst (λ k. open_byte now new knew k j ≡ true) (sym ((eqb-eq-true_iff k 1).0 is))
+              ((ltb-eq-true_iff _ _).1 (omega (host, deep, less)))
+        by false true _ is =
+            let two : k ≡ w.heap = (eqb-eq-true_iff k 2).0 is ∙ sym heap_first in
+            let inside : j < bytes_of (area areas 2) = omega (subst (λ k. j < size mem k) two j_in, heap_long) in
+            subst (λ k. open_byte now new knew k j ≡ true) (sym ((eqb-eq-true_iff k 2).0 is))
+              (heap_byte new.rows j (wider j inside (heap_knows j inside (ap (λ k. w.is_open k j) (sym two) ∙ it))))
+        by false false one two = other_byte {areas = now} {b = new} knew k j one two ∙ more k j it

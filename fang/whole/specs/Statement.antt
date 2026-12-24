@@ -1,0 +1,127 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- **A whole run in the engine.** The checker has accepted a program, `prepare` has answered true, and the engine calls
+-- the machine code. `Promises` lists all that the engine and Agave have to keep for the theorem in lemmas/Whole.antt,
+-- in the order in which it happens. Definitions only, there is no proof here.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+use Rattle.checker.specs.Door as door
+from Rattle.checker.specs.Engine use Loaded, Of
+from Rattle.checker.specs.Lemmas.Opening use Rest
+from Rattle.checker.specs.Run use AsksFinish, AsksSlow, AsksSystem, Fair, Setting
+from Rattle.checker.specs.Theorem use Asked, gpr, rip
+from Rattle.whole.specs.Handlers use Answered, GoesBack, Opens, Refused, Stops
+from Rattle.whole.specs.Lemmas.Notes use noted
+from Rattle.entry.specs.Statement use Apart, CalledAsC, Found, Regions, Rights, StillThere
+from Rattle.entry.types use Call
+from Rattle.tables.specs.Filled use Block, area, bytes_of
+from Rattle.vm.types use Entry, Region, State
+from Rattle.x86_processor.specs.Instruction use MayRun, Registers as Real, Step
+from RattleFunction.Processor use Cpu, plain
+from std.List use List
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## The thread
+
+-- The addresses of the four handlers
+abbrev pub IsHandler : Setting → (address : ℕ) → Type 0
+IsHandler e address =
+    (address ≡ e.handlers.slow) ⊎ (address ≡ e.handlers.finish) ⊎ (address ≡ e.handlers.sys)
+    ⊎ (address ≡ e.tables.first)
+
+-- A thread on the model of the processor that gets to a goal, whatever the model leaves open. `MayRun` says that the
+-- next instruction exists, may run and does nothing that it has no right to, and `Step` relates the states before and
+-- after it. At the address of a handler Rust goes on: `Handler` says in which states the handler may return that was
+-- called in this one, and the thread gets to the goal from all of them.
+pub data Thread (e : Setting) (Handler : Cpu Real → Cpu Real → Type 0) (Goal : Cpu Real → Type 0) : Cpu Real → Type 0
+  where
+  arrived : {cpu : Cpu Real} → Goal cpu → Thread e Handler Goal cpu
+  steps : {cpu : Cpu Real}
+      → MayRun e.host e.image (plain e.map.readable e.map.writable) cpu
+      → ((after : Cpu Real)
+          → Step e.host e.image (plain e.map.readable e.map.writable) cpu after
+          → Thread e Handler Goal after)
+      → Thread e Handler Goal cpu
+  calls : {cpu : Cpu Real}
+      → IsHandler e (rip cpu)
+      → ((after : Cpu Real) → Handler cpu after → Thread e Handler Goal after)
+      → Thread e Handler Goal cpu
+
+-- ## Names
+
+-- The setting e of the specification is the one of this program and this call. These are names, and nothing is asked of
+-- the engine here: the rows that the checker has read, the units and the heap of the call, and `found` for the bytes
+-- that lie in the stack and the heap when the program starts.
+pub record Meant (s : door.Shared) (p : door.Program) (e : Setting) (rest : Rest e.map) (c : Call)
+    (cpu : Cpu Real) : Type 0 where
+  pub rows : Of s p (noted e rest c.depth)
+  pub units : e.budget ≡ c.units
+  pub heap : e.map.heap_size ≡ bytes_of (area c.areas.now 2)
+  pub found : Found c e.map.found cpu.bytes
+
+-- ## The promises
+
+-- **Everything that has to be believed of the engine and of Agave.** `c` is what the engine has given to `prepare`, and
+-- b are the lists that `prepare` has left in the state block. `rest` is how the engine keeps its own notes.
+-- The program starts with the memory `mem` and this log, and the processor is in state `cpu`.
+pub record Promises (s : door.Shared) (p : door.Program) (e : Setting) (rest : Rest e.map) (c : Call) (b : Block)
+    (place : ℕ → ℕ) (mem : List Region) (log : List Entry) (Handler : Cpu Real → Cpu Real → Type 0)
+    (cpu : Cpu Real) : Type 0 where
+  -- ### When the program is loaded
+
+  -- 1. The code that was checked is the code that runs: its bytes lie at the addresses that the checker was told. The
+  -- processor has the instructions of x86-64-v3. The code may write the front of the state block, but not the address
+  -- of its return. And the four system calls that copy, compare and fill memory do what the specification says.
+  pub loaded : e.budget < 2 ^ 31 → Loaded (noted e rest c.depth)
+  -- 2. A system call that returns has changed nothing of the program but r0, the memory, the log and the units. (The
+  -- setting of the specification asks for this too; it stands here so that the list has everything.)
+  pub fair : Fair e.Does
+
+  -- ### When the code is called
+
+  -- 3. It is called like a function in C, with the state block as its argument.
+  pub called : CalledAsC e cpu
+  -- 4. Memory holds what `prepare` has written, and the table of the entries of the program's functions.
+  pub still_there : StillThere e.map p c b cpu.bytes
+  -- 5. The regions that `prepare` was given are the memory of the program, as Agave's mapping has it.
+  pub regions : Regions e.program place mem c.areas.now cpu.bytes
+  -- 6. Every byte has one owner: the regions, the state block and the stack of the thread do not meet.
+  pub apart : Apart e.map place mem
+  -- 7. The process may read and write what it has to, and nobody may write the code and its tables.
+  pub rights : Rights e.program e.map e.text place mem c.areas.now
+  -- 8. The engine knows which regions there are and where they lie, and the log so far. It keeps this and the outcome
+  -- where the code may not write, and does not take one for the other: `Rest` asks for that. The rights are the same
+  -- during the whole run, so memory that an open region has had and left in this run is no place for it.
+  pub knows : rest.Knows place mem log cpu.bytes
+
+  -- ### When the code calls a handler
+
+  -- 9. A store that no row allows: more of the heap is opened, or the region gets a copy of its own, or it is left to
+  -- the interpreter.
+  pub first : {there : ℕ → ℕ} {u : State} {before after : Cpu Real}
+      → rip before ≡ e.tables.first
+      → Asked e.program e.map e.text u.mem there before
+      → (fit : (noted e rest c.depth).notes.Fit there u before.bytes)
+      → ((a : ℕ) → before.bytes a < 256)
+      → Handler before after
+      → Opens s p e rest c.depth fit.0.areas there u before after
+  -- 10. A system call: its function is called, and what it has written is named to the library.
+  pub system : {there : ℕ → ℕ} {key sp : ℕ} {u : State} {before after : Cpu Real}
+      → (asks : AsksSystem (noted e rest c.depth) there key sp u before)
+      → Handler before after
+      → ((new : ℕ → ℕ) × Answered s p e rest c.depth asks.notes.0.areas there u before after key new)
+        ⊎ Refused s p e rest c.depth asks.notes.0.areas there u before after key
+  -- 11. An instruction that the code does not do itself: the library interprets the program up to a place where the
+  -- code goes on, or to its end.
+  pub slow : {there : ℕ → ℕ} {u : State} {before after : Cpu Real}
+      → (asks : AsksSlow (noted e rest c.depth) there u before)
+      → Handler before after
+      → ((new : ℕ → ℕ) × GoesBack s p e rest c.depth asks.holds.notes.0.areas there u before after new)
+        ⊎ ((gpr after 0 % 2 ^ 32 ≢ 0) × Stops s p e rest c.depth asks.holds.notes.0.areas there u before after)
+  -- 12. The same, always to the end.
+  pub finish : {there : ℕ → ℕ} {u : State} {before after : Cpu Real}
+      → (asks : AsksFinish (noted e rest c.depth) there u before)
+      → Handler before after
+      → Stops s p e rest c.depth asks.holds.notes.0.areas there u before after

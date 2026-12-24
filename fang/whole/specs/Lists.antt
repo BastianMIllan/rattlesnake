@@ -1,0 +1,140 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What becomes of the lists in the state block while a handler works. The machine code finds the regions of the program
+-- in these lists. Only functions of the library write them, and here stands which ones, in the words of their
+-- contracts. Definitions only, there is no proof here.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Given use InMemory
+from Rattle.checker.specs.Handler use Grown, Reopened
+from Rattle.entry.specs.Entry use Deeper, Framed, Wider, stack_of
+from Rattle.tables.specs.Filled use
+    Block, Closed, Filled, HeapOpen, Replaces, Within, area, distance, row_at, word as entry
+from Rattle.tables.types use Area, Row
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Region
+from native.List use get_or, length, set, take
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## The marks
+
+-- What the interpreter or a system call has written of the stack and the heap: the stack in its first `stack` bytes,
+-- the heap in its first `front` bytes and from byte `back` on. Agave's mapping keeps these numbers.
+pub record Marks : Type 0 where
+  pub stack : ℕ
+  pub front : ℕ
+  pub back : ℕ
+
+-- Elsewhere the two hold the bytes of `mem`. The stack is region 1 of every program, and the heap region 2 with `long`
+-- bytes.
+pub record Elsewhere (m : Marks) (long : ℕ) (place : ℕ → ℕ) (mem : List Region) (bytes : ℕ → ℕ) : Type 0 where
+  pub stack : (j : ℕ) → m.stack ≤ j → j < 64 * 4096 → bytes (place 1 + j) ≡ get_or (region mem 1).bytes j 0
+  pub heap : (j : ℕ)
+      → m.front ≤ j
+      → j < m.back
+      → j < long
+      → bytes (place 2 + j) ≡ get_or (region mem 2).bytes j 0
+
+-- ## The functions of the library
+
+-- `written` (src/written.rt in the crate `entry`) was called with these marks and with the lists x. `rows` and `words`
+-- are what it has made of two of them.
+abbrev pub Written : Marks → (x : Block) → (rows : List Row) → (words : List ℕ) → Type 0
+Written m x rows words = (regions : List Area)
+    → Filled regions x
+    → Framed x.words
+    → Filled regions (record x { rows = rows; words = words })
+      × Deeper m.stack x.words words
+      × Wider m.front m.back x.rows rows
+
+-- `fill` (src/fill.rt in the crate `tables`) was called for the regions `next`, and has answered true.
+abbrev pub Refilled : (next : List Area) → (x y : Block) → Type 0
+Refilled next x y = (regions : List Area)
+    → Filled regions x
+    → Filled next y × (y.words ≡ x.words) × (take 6 y.rows ≡ take 6 x.rows)
+
+-- `moved` (src/moved.rt in `tables`) was called for the region a, and has answered true.
+abbrev pub MovedBy : (a : Area) → (x : Block) → (kept : List Area) → (rows : List Row) → Type 0
+MovedBy a x kept rows = (regions : List Area)
+    → Filled regions x
+    → (which : ℕ)
+    → Replaces regions which a
+    → Filled (set regions which a) (record x { kept = kept; rows = rows }) × (take 6 rows ≡ take 6 x.rows)
+
+-- `heap_grow` (src/heap.rt in `tables`) was called for a store of `bytes` bytes at `address`.
+abbrev pub GrownBy : (address bytes answer : ℕ) → (x : Block) → (rows : List Row) → Type 0
+GrownBy address bytes answer x rows = (regions : List Area)
+    → Filled regions x
+    → Grown regions address bytes answer x (record x { rows = rows })
+
+-- `first_find` (src/first.rt in `tables`) has answered row r for this store.
+abbrev pub FoundRow : (address bytes : ℕ) → (x : Block) → (r : ℕ) → Type 0
+FoundRow address bytes x r = (regions : List Area)
+    → Filled regions x
+    → (closed : Closed regions x r) × Within (area regions closed.which) address bytes
+
+-- `first_done` (src/first.rt in `tables`) was called for row r, whose region lies at `host` from then on.
+abbrev pub DoneBy : (r host answer : ℕ) → (x y : Block) → Type 0
+DoneBy r host answer x y = (regions : List Area)
+    → Filled regions x
+    → (closed : Closed regions x r)
+    → Reopened regions closed.which host x y × (answer ≡ distance (area regions closed.which).start host)
+
+-- ## What a handler does with the lists
+
+-- The lists x were made for `regions`, and y, which lie there later, for `next`.
+pub data Lists (regions : List Area) (x : Block) : (next : List Area) → (y : Block) → Type 0 where
+  untouched : Lists regions x regions x
+  written : {next : List Area} {y : Block} {rows : List Row} {words : List ℕ} (m : Marks)
+      → Lists regions x next y
+      → Written m y rows words
+      → Lists regions x next (record y { rows = rows; words = words })
+  refilled : {next last : List Area} {y z : Block}
+      → Lists regions x next y
+      → Refilled last y z
+      → Lists regions x last z
+  -- one region lies somewhere else, or has another right
+  moved : {next : List Area} {y : Block} {kept : List Area} {rows : List Row} (which : ℕ) (a : Area)
+      → Lists regions x next y
+      → Replaces next which a
+      → MovedBy a y kept rows
+      → Lists regions x (set next which a) (record y { kept = kept; rows = rows })
+  grown : {next : List Area} {y : Block} {rows : List Row} (address bytes answer : ℕ)
+      → Lists regions x next y
+      → GrownBy address bytes answer y rows
+      → Lists regions x next (record y { rows = rows })
+  -- Words 0 to 17 hold registers and units, which a handler writes itself.
+  registers : {next : List Area} {y : Block} (words : List ℕ)
+      → Lists regions x next y
+      → length words ≡ 63
+      → ((i : ℕ) → 18 ≤ i → i < 63 → get_or words i 0 ≡ entry y i)
+      → Lists regions x next (record y { words = words })
+
+-- The marks are in the lists: `written` was called with them,
+pub data Names (m : Marks) (x : Block) : Block → Type 0 where
+  called : {rows : List Row} {words : List ℕ}
+      → Written m x rows words
+      → Names m x (record x { rows = rows; words = words })
+  -- or it was not called because the lists had them already.
+  known : ((j : ℕ) → j < m.stack → stack_of x.words + j < entry x 32)
+      → ((j : ℕ) → j < get_or (row_at x.rows 4).loads 0 0 → (j < m.front) ⊎ (m.back ≤ j) → HeapOpen x.rows j)
+      → Names m x x
+
+-- **The lists when a handler returns.** It has found the lists x, made for `regions`.
+pub record Leaves (depth : ℕ) (m : Marks) (regions next : List Area) (x : Block) (block : ℕ)
+    (bytes : ℕ → ℕ) : Type 0 where
+  pub between : List Area
+  pub y : Block
+  pub z : Block
+  pub before : Lists regions x between y
+  -- The marks are named behind everything that has written to the stack or the heap.
+  pub names : Names m y z
+  pub last : Block
+  pub behind : Lists between z next last
+  -- The stack is written only in the frames that the program may have.
+  pub within : m.stack ≤ 4096 * depth
+  -- The lists lie in the state block as the functions have left them.
+  pub lie : InMemory block bytes last

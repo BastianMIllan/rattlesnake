@@ -1,0 +1,123 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The state block of the machine code and its stack, as lists of words: what they say about the program when the code
+-- is left, and what the code finds when it is entered again.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.steps.types use Halt, Program, Return, Row, Run, Site, Stop
+use Rattle.vm.specs.Spec as sbpf
+from Rattle.vm.types use Frame
+from native.Bool use eqb, leb
+from native.List use get_elem?, get_or, length, set
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Where the code was left
+
+-- the address of a place in the code
+abbrev pub address : (at place : ℕ) → ℕ
+address at place = (at + place) % 2 ^ 64
+
+-- The code says how it was left, and at which mark: the number of a stop (0 and 2), the address behind a region check
+-- (1), or the address behind a call that it does not make itself (3). `owed` units are paid for the instruction at pc
+-- and those behind it.
+abbrev pub LeftAt : Program → (how mark pc owed : ℕ) → Type 0
+LeftAt p how mark pc owed =
+    (((how ≡ 0) ⊎ (how ≡ 2)) × (x : Stop) × (get_elem? p.stops.now mark ≡ some x) × (x.pc ≡ pc) × (x.units ≡ owed))
+    ⊎ ((how ≡ 1)
+        × (k : ℕ)
+        × (x : Site)
+        × (get_elem? p.sites.now k ≡ some x)
+        × (x.place < 2 ^ 32)
+        × (address p.at x.place ≡ mark)
+        × (x.pc ≡ pc)
+        × (x.units ≡ owed))
+    ⊎ ((how ≡ 3)
+        × (k : ℕ)
+        × (x : Return)
+        × (get_elem? p.returns.now k ≡ some x)
+        × (address p.at x.place ≡ mark)
+        × (pc ≡ x.pc - 1)
+        × (owed ≡ 1))
+
+-- a - b, as the processor subtracts
+abbrev pub less : (a b : ℕ) → ℕ
+less a b = (a + 2 ^ 64 - b) % 2 ^ 64
+
+-- how many calls are open when r10 has this value, or 64 if it is not the end of a frame
+abbrev pub depth_of : (tenth : ℕ) → ℕ
+depth_of tenth =
+    let up = less tenth (2 ^ 33) in
+    cond (eqb (up % 4096) 0 && (leb 4096 up && leb up (65 * 4096))) (up / 4096 - 1) 64
+
+-- The arguments behind `take_over`. Words 0 to 10 are the registers, r10 as an address of the host, and word 33 is the
+-- distance from the program's addresses. Word 11 has the units that are left, without those that are owed, in 32 bits
+-- with a sign.
+abbrev pub taken : Run → (words : List ℕ) → (pc owed : ℕ) → Run
+taken r words pc owed =
+    let w = λ (i : ℕ). get_or words i 0 in
+    let tenth = less (w 10) (w 33) in
+    record r {
+      to_the_end = 0;
+      behind = 0;
+      machine = record r.machine {
+        regs = [ w 0, w 1, w 2, w 3, w 4, w 5, w 6, w 7, w 8, w 9, tenth ];
+        pc = pc;
+        used = less r.budget ((sbpf.sext 32 (w 11 % 2 ^ 32) + owed) % 2 ^ 64);
+        depth = depth_of tenth } }
+
+-- ## Where it goes on
+
+-- the entry that `run_on` has named, and the units that are owed there
+abbrev pub GoesOnAt : Program → Halt → (place owed : ℕ) → Type 0
+GoesOnAt p h place owed =
+    ((h.kind ≡ 0) × (x : Row) × (get_elem? p.enters.now h.number ≡ some x) × (x.place ≡ place) × (owed ≡ 0))
+    ⊎ ((h.kind ≡ 1) × (x : Row) × (get_elem? p.leaves.now h.number ≡ some x) × (x.place ≡ place) × (owed ≡ 1))
+
+-- the words of the state block behind `hand_back`: 0 to 9 are the registers, and 11 has the units
+abbrev pub given : Run → (owed : ℕ) → (words : List ℕ) → List ℕ
+given r owed words =
+    let g = λ (i : ℕ). get_or r.machine.regs i 0 in
+    set (set (set (set (set (set (set (set (set (set (set words 0 (g 0)) 1 (g 1)) 2 (g 2)) 3 (g 3)) 4 (g 4)) 5 (g 5))
+      6 (g 6))
+      7 (g 7)) 8 (g 8)) 9 (g 9)) 11 (less (less r.budget r.machine.used) owed % 2 ^ 32)
+
+-- ## The open calls
+
+-- The row of the way back that the words of open call i have. The innermost call is number 0, and has the first five
+-- words.
+pub record WayBack (p : Program) (words : List ℕ) (i : ℕ) : Type 0 where
+  pub k : ℕ
+  pub row : Return
+  pub known : get_elem? p.returns.now k ≡ some row
+  pub leads : get_or words (5 * i + 4) 0 ≡ address p.at row.place
+
+-- the frame of open call i of `depth`
+pub record OpenCall (p : Program) (words : List ℕ) (depth i : ℕ) (f : Frame) : Type 0 where
+  pub ninth : f.r9 ≡ get_or words (5 * i) 0
+  pub eighth : f.r8 ≡ get_or words (5 * i + 1) 0
+  pub seventh : f.r7 ≡ get_or words (5 * i + 2) 0
+  pub sixth : f.r6 ≡ get_or words (5 * i + 3) 0
+  pub tenth : f.fp ≡ 2 ^ 33 + 4096 * (depth - i)
+  pub back : WayBack p words i
+  pub goes_on : f.ret ≡ back.row.pc
+
+-- what was read for open call i
+abbrev pub Read : Program → (words : List ℕ) → (depth i : ℕ) → Option Frame → Type 0
+Read p words depth i = elim [
+  | none ↦ WayBack p words i → ⊥
+  | some f ↦ OpenCall p words depth i f ]
+
+-- The machine behind `open_calls` has the frames of all calls, the outermost first.
+pub record Opened (before after : Run) (depth : ℕ) : Type 0 where
+  pub all : 5 * depth ≡ length before.stack.now
+  pub few : depth ≤ 64
+  pub room : length after.machine.frames ≡ 64
+  pub frames : (i : ℕ)
+      → i < depth
+      → OpenCall before.program.now before.stack.now depth i (get_or after.machine.frames (depth - 1 - i) sbpf.noframe)
+  pub same : after ≡ record before { machine = record before.machine { depth = depth; frames = after.machine.frames } }

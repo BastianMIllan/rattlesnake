@@ -94,6 +94,7 @@ theorems=(
     Memory.load_leads MemoryStores.store_reg_leads RoutinesWhole.routine_right
     Control.jump_ends Control.stop_right Calling.by_call Calling.by_exit Fronts.calls_through SharedRight.right
     Native.natives_run
+    Used.keeps Used.cleared Order.in_order Order.read_in_order
 )
 for name in "${theorems[@]}"; do
     names+=("$name")

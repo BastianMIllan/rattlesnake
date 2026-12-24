@@ -1,0 +1,155 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Stack and heap behind a run are as the run has found them outside of the part that the state block names. If it has
+-- found zeros, then clearing this part makes both ready for the next program. All of it follows from two clauses of
+-- `World`: `clean`, and what is open.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Door use Program as Rows, Shared
+from Rattle.checker.specs.Engine use Right
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Run use
+    AsksFinish, AsksSlow, AsksSystem, Run, Setting, Shows, done, ended, finish, first, instruction, slow, system, told,
+    used_up
+from Rattle.checker.specs.Theorem use Asked, Map, Program, Text, World, cell, heap_high, heap_low, size, word
+from Rattle.checker.specs.Used use
+    Cleared, FoundZero, HeapPart, Keeps, KeptOrZero, Noting, StackPart, Within, Zero, heap_at, stack_at
+from Rattle.vm.types use Outcome, Region, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use ltb-eq-true_iff
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What a `World` says about it
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ}
+    (w : World p m text place mem bytes) where
+
+  -- a byte of stack or heap that is not as the run has found it is open
+  not_closed : (k j : ℕ)
+      → (k ≡ w.stack) ⊎ (k ≡ w.heap)
+      → j < size mem k
+      → bytes (place k + j) ≢ m.found (place k + j)
+      → w.is_open k j ≡ true
+  not_closed k j is j_in some = by-bool (w.is_open k j) (λ so. so) (λ closed. absurd (some (w.clean k j is j_in closed)))
+
+  pub within : Within m bytes
+  within = record {
+    stack = λ j j_in some.
+      let there : stack_at m bytes ≡ place w.stack = w.stack_moves in
+      let so : w.is_open w.stack j ≡ true =
+          not_closed w.stack j (inl refl) (omega (j_in, w.stack_is.2))
+            (subst (λ a. bytes (a + j) ≢ m.found (a + j)) there some) in
+      let less : place w.stack + j < word bytes (cell m.block 32) =
+          (ltb-eq-true_iff (place w.stack + j) (word bytes (cell m.block 32))).0 (sym (w.stack_opens j j_in) ∙ so) in
+      omega (there, less);
+    heap = λ j j_in some.
+      let inside : j < size mem w.heap = omega (j_in, w.heap_long) in
+      w.heap_opens j inside
+        (not_closed w.heap j (inr refl) inside
+          (subst (λ a. bytes (a + j) ≢ m.found (a + j)) w.heap_there some)) }
+
+-- Whoever writes neither to stack and heap nor to the words that name the part leaves it as it was.
+pub within_stays : {m : Map} {before after : ℕ → ℕ}
+    → ((i : ℕ) → 32 ≤ i → i < 35 → word after (cell m.block i) ≡ word before (cell m.block i))
+    → heap_low m after ≡ heap_low m before
+    → heap_high m after ≡ heap_high m before
+    → ((j : ℕ) → j < 64 * 4096 → after (stack_at m before + j) ≡ before (stack_at m before + j))
+    → ((j : ℕ) → j < m.heap_size → after (heap_at m before + j) ≡ before (heap_at m before + j))
+    → Within m before
+    → Within m after
+within_stays {m} {before} {after} words low high deep wide it = record {
+  stack = λ j j_in some.
+    let there : stack_at m after ≡ stack_at m before = ap (λ w. (w + 2 ^ 33) % 2 ^ 64) (words 33 omega omega) in
+    let part = it.stack j j_in λ none.
+          some (ap (λ a. after (a + j)) there ∙ deep j j_in ∙ none ∙ ap (λ a. m.found (a + j)) (sym there)) in
+    omega (there, part, words 32 omega omega);
+  heap = λ j j_in some.
+    let there : heap_at m after ≡ heap_at m before = words 34 omega omega in
+    let part = it.heap j j_in λ none.
+          some (ap (λ a. after (a + j)) there ∙ wide j j_in ∙ none ∙ ap (λ a. m.found (a + j)) (sym there)) in
+    omega (part, low, high) }
+
+-- ## What a handler gets to know when it is called
+
+mod _ {e : Setting} {place : ℕ → ℕ} {u : State} {cpu : Cpu Real} where
+  pub slow_finds : AsksSlow e place u cpu → Within e.map cpu.bytes
+  slow_finds asks = within asks.holds.stays.world
+
+  pub finish_finds : AsksFinish e place u cpu → Within e.map cpu.bytes
+  finish_finds asks = within asks.holds.stays.world
+
+  pub system_finds : {key sp : ℕ} → AsksSystem e place key sp u cpu → Within e.map cpu.bytes
+  system_finds asks = within asks.stays.world
+
+pub first_finds : {p : Program} {m : Map} {text : Text} {mem : List Region} {place : ℕ → ℕ} {cpu : Cpu Real}
+    → Asked p m text mem place cpu
+    → Within m cpu.bytes
+first_finds asked = within asked.world
+
+-- ## The whole run
+
+-- An outcome that the state block shows comes with it, and so does one that a handler has told, if Rust notes what it
+-- writes.
+pub shows_within : {e : Setting} {place bytes : ℕ → ℕ} {o : Outcome}
+    → Noting e
+    → Shows e place bytes o
+    → Within e.map bytes
+shows_within {bytes} {o} noting (told tells) = noting o bytes tells
+shows_within _ (ended _ _ _ w) = within w
+shows_within _ (used_up _ _ w) = within w
+
+-- A run that gets to a goal gets to everything that follows from it.
+pub gets_to : {e : Setting} {Goal Other : (place : ℕ → ℕ) → Cpu Real → Type 0} {place : ℕ → ℕ} {cpu : Cpu Real}
+    → ((place : ℕ → ℕ) (cpu : Cpu Real) → Goal place cpu → Other place cpu)
+    → Run e Goal place cpu
+    → Run e Other place cpu
+gets_to {place} {cpu} follows (done goal) = done (follows place cpu goal)
+gets_to follows (instruction may next) = instruction may λ after step. gets_to follows (next after step)
+gets_to follows (slow u asks goes refuses) =
+    slow u asks (λ new after it. gets_to follows (goes new after it)) (λ after it. gets_to follows (refuses after it))
+gets_to follows (finish u asks over) = finish u asks λ after it. gets_to follows (over after it)
+gets_to follows (system key sp u asks answers refuses) =
+    system key sp u asks (λ new after it. gets_to follows (answers new after it))
+      (λ after it. gets_to follows (refuses after it))
+gets_to follows (first u at asked fit small opens) =
+    first u at asked fit small λ new after it. gets_to follows (opens new after it)
+
+-- **What is accepted keeps to the part of stack and heap that the state block names.**
+pub keeps : (s : Shared) (p : Rows) → Right s p → Keeps s p
+keeps s p right e of loaded noting place u cpu ready =
+    gets_to (λ new after it. (it, shows_within noting it.shows)) (right e of loaded place u cpu ready)
+
+-- ## From one program to the next
+
+-- Behind a run that has found zeros Rust clears the named part. Then stack and heap are all 0, and the next program
+-- finds zeros too.
+pub cleared : {m : Map} {before after : ℕ → ℕ}
+    → FoundZero m before
+    → Within m before
+    → Cleared m before after
+    → Zero after (stack_at m before) (64 * 4096) × Zero after (heap_at m before) m.heap_size
+cleared {m} {before} {after} zero it clears =
+    (λ j j_in.
+      each (StackPart m before j) (stack_at m before + j) (zero.stack j j_in) (it.stack j j_in) (clears.stack j j_in)
+        (clears.stack_rest j j_in),
+     λ j j_in.
+      each (HeapPart m before j) (heap_at m before + j) (zero.heap j j_in) (it.heap j j_in) (clears.heap j j_in)
+        (clears.heap_rest j j_in))
+  where
+    -- a byte that is still 0, or that belongs to the part
+    each : (Part : Type 0) (a : ℕ)
+        → m.found a ≡ 0
+        → (before a ≢ m.found a → Part)
+        → (Part → after a ≡ 0)
+        → KeptOrZero before after a
+        → after a ≡ 0
+    each Part a was some clear rest =
+        let cases : (before a ≡ m.found a) ⊎ (before a ≢ m.found a) = omega in
+        elim cases [
+          | inl same ↦ elim rest [ | inl kept ↦ kept ∙ same ∙ was | inr zero ↦ zero ]
+          | inr is ↦ clear (some is) ]

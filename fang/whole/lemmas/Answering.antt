@@ -1,0 +1,383 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- **The handlers can answer.** `Thread` speaks of all states in which a handler may return, so by itself it would also
+-- hold if there were none. Here is the other half: if the handlers answer each call, the thread gets to its goal
+-- (`arrives`). And there are answers that keep the promises: to every store that no row allows, for it may be left to
+-- the interpreter (`left_alone`), and to every system call that returns and leaves memory as it is (`served`). For the
+-- other two handlers there is one when the units are used up (lemmas/Spent.antt), and `slow` can do an instruction and
+-- go back into the code (lemmas/ExampleBack.antt).
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.checker.specs.Door as door
+from Rattle.checker.specs.Engine use Loaded
+from Rattle.checker.specs.Given use Given, InMemory
+from Rattle.checker.specs.Laid use Lies
+from Rattle.checker.specs.Lemmas.Access use alike_self
+from Rattle.checker.specs.Lemmas.Alive use can_step
+from Rattle.checker.specs.Lemmas.Leaving use Room, slot, stored, stored_at, stored_other, stored_range
+from Rattle.checker.specs.Lemmas.LeavingCalls use Touched, touched_open, world_same
+from Rattle.checker.specs.Lemmas.Opening use Rest
+use Rattle.checker.specs.Lemmas.WholeMeets as meets
+from Rattle.checker.specs.Lemmas.WholeMeets use small_cond, system_values, system_words
+from Rattle.checker.specs.Lemmas.WholeAnswers use answer_is, home_kept, returning, stack_is, word_small
+from Rattle.checker.specs.Lemmas.WholeThread use Alive
+from Rattle.checker.specs.Lemmas.Worlds use cell_lies
+from Rattle.checker.specs.Run use AsksSystem, Called, Returned, Saves, Setting, counted
+from Rattle.checker.specs.Theorem use Map, World, cell, gpr, rip, size, word
+from Rattle.whole.specs.Handlers use Answered, Described, Opens, nothing
+from Rattle.whole.specs.Lemmas.Behind use at_call
+from Rattle.whole.specs.Lemmas.Follows use heap_row
+from Rattle.whole.specs.Lemmas.Notes use noted
+from Rattle.whole.specs.Lists use Leaves, known, registers, untouched
+from Rattle.whole.specs.Statement use IsHandler, Thread, arrived, calls, steps
+from Rattle.tables.specs.Filled use Block, Filled, area, bytes_of, word as entry
+from Rattle.tables.types use Area
+from Rattle.vm.specs.Spec use reg, region
+from Rattle.vm.types use Region, Running, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from native.Bool use eqb
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use false, false≢true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The thread
+
+-- The handlers have to return, and to leave the direction flag clear and the code alone, as every function in C.
+pub arrives : {e : Setting} {Handler : Cpu Real → Cpu Real → Type 0} {Goal : Cpu Real → Type 0}
+    → ((cpu : Cpu Real)
+      → IsHandler e (rip cpu)
+      → Alive e cpu
+      → (after : Cpu Real) × Handler cpu after × Alive e after)
+    → {cpu : Cpu Real}
+    → Thread e Handler Goal cpu
+    → Alive e cpu
+    → (now : Cpu Real) × Goal now
+arrives answer {cpu} (arrived goal) _ = (cpu, goal)
+arrives answer (steps may next) alive =
+    let (after, taken, still) = can_step alive may in
+    arrives answer (next after taken) still
+arrives answer {cpu} (calls at later) alive =
+    let (after, did, still) = answer cpu at alive in
+    arrives answer (later after did) still
+
+-- ## A store that is left to the interpreter
+
+mod _ (s : door.Shared) (p : door.Program) (e : Setting) (rest : Rest e.map) (depth : ℕ) where
+
+  pub left_alone : (regions : List Area) (place : ℕ → ℕ) (u : State) (cpu : Cpu Real)
+      → rest.Knows place u.mem u.log cpu.bytes
+      → ((a : ℕ) → cpu.bytes a < 256)
+      → gpr cpu 4 < 2 ^ 47
+      → Opens s p e rest depth regions place u cpu (returning cpu 0 cpu.bytes)
+  left_alone regions place u cpu knows small low = record {
+    new = place;
+    room = nothing (answer_is cpu 0 cpu.bytes omega) (λ _ _ lie. lie) (record {
+      regions = λ _ _ _ _ _. refl;
+      saved = λ _ _. refl;
+      front = λ _ _ _. refl;
+      table = λ _ _. refl });
+    knows = knows;
+    returns = record {
+      back = (toNat-ofNat_of_lt 64 _ (word_small cpu.bytes small (gpr cpu 4)), stack_is cpu 0 cpu.bytes (omega low));
+      kept = home_kept cpu 0 cpu.bytes;
+      stack_kept = λ _ _ _. refl;
+      small = small } }
+
+-- ## A return
+
+-- The handler has written neither the stack of its callers nor what `entry` has saved.
+pub returned_with : {m : Map} {handler sp : ℕ} {before : Cpu Real} (answer : ℕ) (bytes : ℕ → ℕ)
+    → Called m handler sp before
+    → gpr before 4 < 2 ^ 47
+    → ((a : ℕ) → gpr before 4 + 8 ≤ a → a < m.top + 8 → bytes a ≡ before.bytes a)
+    → ((a : ℕ) → Saves m a → bytes a ≡ before.bytes a)
+    → ((a : ℕ) → bytes a < 256)
+    → Returned m before (returning before answer bytes)
+returned_with {before = before} answer bytes called low stack saved small = record {
+  back = (toNat-ofNat_of_lt 64 _ (word_small before.bytes called.small (gpr before 4)),
+    stack_is before answer bytes (omega low));
+  kept = home_kept before answer bytes;
+  stack_kept = stack;
+  saved_kept = saved;
+  small = small }
+
+-- ## The lists behind an answer
+
+-- The lists lie where they were if only the words have changed.
+words_change : {block : ℕ} {before after : ℕ → ℕ} {regions : List Area} {x : Block} (words : List ℕ)
+    → 55488 < block
+    → Filled regions x
+    → InMemory block before x
+    → ((a : ℕ) → block - 55032 ≤ a → a < block - 384 → after a ≡ before a)
+    → ((a : ℕ) → block + 120 ≤ a → a < block + 27263104 → after a ≡ before a)
+    → Lies after 8 (block - 384) words
+    → InMemory block after (record x { words = words })
+words_change {block} {before} {after} {regions} {x} words above f lie front back now =
+    let it = f.exact.ready in
+    record {
+      counts_lie = (same (block - 55032) omega omega ∙ lie.counts_lie.0,
+        same (block - 55024) omega omega ∙ lie.counts_lie.1,
+        same (block - 55016) omega omega ∙ lie.counts_lie.2);
+      kept_lie = λ k k_in.
+        let less : k < 620 = omega (k_in, it.rows.kept_length) in
+        let at : ℕ = block - 54984 + 24 * k in
+        let old = lie.kept_lie k k_in in
+        record {
+          start = same at omega (omega (less, above)) ∙ old.start;
+          host = same (at + 8) omega (omega (less, above)) ∙ old.host;
+          size = same (at + 16) omega (omega (less, above)) ∙ old.size };
+      rows_lie = λ k k_in.
+        let less : k < 620 = omega (k_in, it.rows.rows_length) in
+        let at : ℕ = block - 40064 + 64 * k in
+        let old = lie.rows_lie k k_in in
+        record {
+          start = same at omega (omega (less, above)) ∙ old.start;
+          delta = same (at + 8) omega (omega (less, above)) ∙ old.delta;
+          loads = λ i i_in. same (at + 16 + 8 * i) omega (omega (less, above, i_in)) ∙ old.loads i i_in;
+          stores = λ i i_in. same (at + 40 + 8 * i) omega (omega (less, above, i_in)) ∙ old.stores i i_in };
+      words_lie = now;
+      guess_lie = λ i i_in.
+        let less : i < 2 ^ 22 = omega (i_in, it.guess_length) in
+        half_same (block + 124 + 4 * i) omega (omega less) ∙ lie.guess_lie i i_in;
+      first_lie = λ i i_in.
+        let less : i < 5 * 2 ^ 19 = omega (i_in, it.first_length) in
+        half_same (block + 16777344 + 4 * i) omega (omega less) ∙ lie.first_lie i i_in }
+  where
+    same : (a : ℕ) → block - 55032 ≤ a → a + 8 ≤ block - 384 → word after a ≡ word before a
+    same a low high = load_bytes_alike after before 8 a a λ o o_in. front (a + o) (omega low) (omega (high, o_in))
+    half_same : (a : ℕ)
+        → block + 120 ≤ a
+        → a + 4 ≤ block + 27263104
+        → load_bytes after 4 a ≡ load_bytes before 4 a
+    half_same a low high = load_bytes_alike after before 4 a a λ o o_in. back (a + o) (omega low) (omega (high, o_in))
+
+-- The lists lie where they were if nothing of the state block has changed.
+pub lists_stay : {block : ℕ} {before after : ℕ → ℕ} {regions : List Area} {x : Block}
+    → 55488 < block
+    → Filled regions x
+    → InMemory block before x
+    → ((a : ℕ) → block - 55488 ≤ a → a < block + 27263104 → after a ≡ before a)
+    → InMemory block after x
+lists_stay {block} {before} {after} {regions} {x} above f lie same =
+    let it = f.exact.ready in
+    words_change x.words above f lie (λ a low high. same a (omega low) (omega (high, above)))
+        (λ a low high. same a (omega low) high)
+      λ i i_in.
+        let small : i < 63 = omega (i_in, it.words_length) in
+        load_bytes_alike after before 8 (block - 384 + 8 * i) (block - 384 + 8 * i)
+          (λ o o_in. same (block - 384 + 8 * i + o) (omega above) (omega (above, small, o_in)))
+        ∙ lie.words_lie i i_in
+
+-- Words 0 and 11 are new.
+two_words : {block : ℕ} {before after : ℕ → ℕ} (words : List ℕ) (r left : ℕ)
+    → 384 ≤ block
+    → length words ≡ 63
+    → ((i : ℕ) → i < 63 → word before (cell block i) ≡ get_or words i 0)
+    → word after (cell block 0) ≡ r
+    → word after (cell block 11) ≡ left
+    → ((i : ℕ) → 0 < i → i < 11 → word after (cell block i) ≡ word before (cell block i))
+    → ((i : ℕ) → 11 < i → i < 63 → word after (cell block i) ≡ word before (cell block i))
+    → Lies after 8 (block - 384) (set (set words 0 r) 11 left)
+two_words {block} {before} {after} words r left above long was first meter low high i i_in =
+    let first_set : List ℕ = set words 0 r in
+    let many : length first_set ≡ 63 = length-set words 0 r ∙ long in
+    let small : i < 63 = omega (i_in, length-set first_set 11 left, many) in
+    let at : word after (block - 384 + 8 * i) ≡ word after (cell block i) = ap (λ a. word after a) omega in
+    let cases : (i ≡ 0) ⊎ (i ≡ 11) ⊎ ((0 < i) × (i < 11)) ⊎ (11 < i) = omega in
+    let other : (0 ≡ i → ⊥) → (11 ≡ i → ⊥) → get_or (set first_set 11 left) i 0 ≡ get_or words i 0 =
+        λ one two. get_or-set-ne first_set 11 i left 0 two ∙ get_or-set-ne words 0 i r 0 one in
+    elim cases [
+      | inl zero ↦
+        at ∙ ap (λ k. word after (cell block k)) zero ∙ first
+        ∙ sym (ap (λ k. get_or (set first_set 11 left) k 0) zero
+          ∙ get_or-set-ne first_set 11 0 left 0 (λ is. absurd (omega is))
+          ∙ get_or-set_same words 0 r 0 (omega long))
+      | inr (inl eleven) ↦
+        at ∙ ap (λ k. word after (cell block k)) eleven ∙ meter
+        ∙ sym (ap (λ k. get_or (set first_set 11 left) k 0) eleven ∙ get_or-set_same first_set 11 left 0 (omega many))
+      | inr (inr (inl between)) ↦
+        at ∙ low i between.0 between.1 ∙ was i small
+        ∙ sym (other (λ is. absurd (omega (is, between))) (λ is. absurd (omega (is, between))))
+      | inr (inr (inr behind)) ↦
+        at ∙ high i behind small ∙ was i small
+        ∙ sym (other (λ is. absurd (omega (is, behind))) (λ is. absurd (omega (is, behind)))) ]
+
+-- **What a handler does with the lists that writes words 0 and 11 and leaves the stack and the heap alone.** The marks
+-- name nothing.
+pub two_are_new : {regions : List Area} {depth block heap : ℕ} {before after : ℕ → ℕ} (r left : ℕ)
+    → 55488 < block
+    → bytes_of (area regions 2) ≡ heap
+    → ((a : ℕ) → block - 55032 ≤ a → a < block - 384 → after a ≡ before a)
+    → ((a : ℕ) → block + 120 ≤ a → a < block + 27263104 → after a ≡ before a)
+    → word after (cell block 0) ≡ r
+    → word after (cell block 11) ≡ left
+    → ((i : ℕ) → 0 < i → i < 11 → word after (cell block i) ≡ word before (cell block i))
+    → ((i : ℕ) → 11 < i → i < 63 → word after (cell block i) ≡ word before (cell block i))
+    → (x : Block)
+    → Filled regions x
+    → InMemory block before x
+    → Leaves depth (record { stack = 0; front = 0; back = heap }) regions regions x block after
+two_are_new {regions} r left above heap_long front back first meter between behind x filled lie =
+    let words : List ℕ = set (set x.words 0 r) 11 left in
+    let was : length x.words ≡ 63 = filled.exact.ready.words_length in
+    let long : length words ≡ 63 = length-set (set x.words 0 r) 11 left ∙ length-set x.words 0 r ∙ was in
+    let others : (i : ℕ) → (0 ≡ i → ⊥) → (11 ≡ i → ⊥) → get_or words i 0 ≡ entry x i =
+        λ i one two. get_or-set-ne (set x.words 0 r) 11 i left 0 two ∙ get_or-set-ne x.words 0 i r 0 one in
+    record {
+      between = regions;
+      y = record x { words = words };
+      z = record x { words = words };
+      before = registers words untouched long
+        (λ i low _. others i (λ is. absurd (omega (is, low))) (λ is. absurd (omega (is, low))));
+      names = known (λ j never. absurd (omega never))
+        (λ j j_in is. absurd (omega (is, j_in, heap_row filled, heap_long)));
+      last = record x { words = words };
+      behind = untouched;
+      within = omega;
+      lie = words_change words above filled lie front back
+        (two_words x.words r left (omega above) was (cell_lies above lie was) first meter between behind) }
+
+-- ## Agave's regions
+
+-- They are the same ones as long as they hold the same bytes.
+pub still_described : {e : Setting} {place : ℕ → ℕ} {mem : List Region} {areas : List Area} {before after : ℕ → ℕ}
+    → Given e.program e.map e.text place mem areas before
+    → ((k j : ℕ) → k < length mem → j < size mem k → after (place k + j) ≡ get_or (region mem k).bytes j 0)
+    → Described e place mem areas after
+still_described given holds = record {
+  same = record {
+    count = given.count;
+    starts = given.starts;
+    lengths = given.lengths;
+    placed = given.placed;
+    allowed = given.allowed;
+    holds = holds;
+    single = given.single;
+    own_is = given.own_is;
+    own_closed = given.own_closed };
+  apart = record {
+    apart = given.apart;
+    off_block = given.off_block;
+    off_stack = given.off_stack;
+    above = given.above;
+    aside = given.aside };
+  rights = record {
+    reads = given.reads;
+    writes = given.writes;
+    block_open = given.block_open;
+    own_open = given.own_open;
+    stack_open = given.stack_open;
+    code_stays = given.code_stays;
+    shared_stays = given.shared_stays;
+    table_stays = given.table_stays;
+    closed = given.closed } }
+
+-- ## A system call that returns
+
+-- The state in which the handler returns: r0 is in word 0, and the units that are left are in word 11.
+abbrev pub behind : (block : ℕ) → (cpu : Cpu Real) → (r left : ℕ) → Cpu Real
+behind block cpu r left = returning cpu 0 (stored block system_words (system_values r left) cpu.bytes)
+
+-- What the handler writes lies where the engine may write.
+pub open_room : {e : Setting} {place : ℕ → ℕ} {mem : List Region} {areas : List Area} {bytes : ℕ → ℕ}
+    → Loaded e
+    → Given e.program e.map e.text place mem areas bytes
+    → Room e.map
+open_room loaded w = record {
+    above = w.above;
+    block_open = λ a low high. w.block_open a low (omega high);
+    own_open = λ a noted. elim noted [
+      | inl front ↦ loaded.front_open a front.0 (omega (front.1, w.above))
+      | inr words ↦ loaded.words_open a (omega (words.0, w.above)) (omega (words.1, w.above)) ];
+    stack_open = w.stack_open;
+    caller_open = λ i i_in. ((loaded.way_back i i_in).0, (loaded.way_back i i_in).2);
+    aside = elim w.aside [
+      | inl below ↦ inl (omega below)
+      | inr after ↦ inr (omega after) ] }
+
+mod _ {s : door.Shared} {p : door.Program} {e : Setting} {rest : Rest e.map} {depth : ℕ} (some : 1 ≤ depth)
+    (loaded : Loaded (noted e rest depth)) where
+
+  -- **What such a system call does keeps its promise.** `key` is the call, and `next` the state in which it returns.
+  pub served : {place : ℕ → ℕ} {key sp : ℕ} {u next : State} {cpu : Cpu Real} {r left : ℕ}
+      → (asks : AsksSystem (noted e rest depth) place key sp u cpu)
+      → e.Does key (counted u) (Running next)
+      → next.used ≤ e.budget
+      → r ≡ reg next 0
+      → left ≡ e.budget - next.used
+      → next.mem ≡ u.mem
+      → r < 2 ^ 64
+      -- what the engine has noted fits the next state, too
+      → ((bytes : ℕ → ℕ) → rest.Knows place u.mem u.log bytes → rest.Knows place next.mem next.log bytes)
+      → Answered s p e rest depth asks.notes.0.areas place u cpu (behind e.map.block cpu r left) key place
+  served {place} {key} {sp} {u} {next} {cpu} {r} {left} asks does within r_is left_is mem_is small knows =
+      let was = asks.stays.world in
+      let areas = asks.notes.0.areas in
+      let tables = at_call e rest depth some asks.notes asks.stays asks.called.small in
+      let given = tables.3 in
+      let room : Room e.map = open_room loaded given in
+      let f : ℕ → ℕ = system_values r left in
+      let new : ℕ → ℕ = stored e.map.block system_words f cpu.bytes in
+      let there : (i : ℕ) → i < 2 → word new (slot e.map.block (get_or system_words i (0, 0)).1)
+            ≡ f (get_or system_words i (0, 0)).0 =
+          stored_at e.map.block system_words f cpu.bytes
+            (λ n _. small_cond (eqb n 0) small (omega (left_is, loaded.budget_small))) refl in
+      let away : (a : ℕ) → (Touched e.map e.map.top a → ⊥) → new a ≡ cpu.bytes a =
+          meets.elsewhere (noted e rest depth) room cpu system_words f refl e.map.top in
+      let closed : (a : ℕ) → e.map.writable a ≡ false → new a ≡ cpu.bytes a =
+          λ a shut. away a λ it. false≢true (sym shut ∙ touched_open room a it) in
+      let now : World e.program e.map e.text place u.mem new = world_same new room was away in
+      let first : word new (cell e.map.block 0) ≡ r =
+          ap (λ a. word new a) (omega room.above) ∙ there 0 omega in
+      let meter : word new (cell e.map.block 11) ≡ left =
+          ap (λ a. word new a) (omega room.above) ∙ there 1 omega in
+      let between : (i : ℕ) → 0 < i → i < 11
+            → word new (cell e.map.block i) ≡ word cpu.bytes (cell e.map.block i) =
+          λ i more i_in. meets.range (noted e rest depth) room cpu system_words f refl 55112 55192 8
+              (cell e.map.block i)
+            refl (omega (room.above, more)) (omega (room.above, i_in)) in
+      let behind : (i : ℕ) → 11 < i → i < 63
+            → word new (cell e.map.block i) ≡ word cpu.bytes (cell e.map.block i) =
+          λ i more i_in. meets.range (noted e rest depth) room cpu system_words f refl 55200 55608 8
+              (cell e.map.block i)
+            refl (omega (room.above, more)) (omega (room.above, i_in)) in
+      let three : 2 < length u.mem = omega (given.count, tables.1.three) in
+      record {
+        answer = omega (answer_is cpu 0 new omega);
+        result = next;
+        does = does;
+        within = within;
+        first = first ∙ r_is;
+        others = λ i more i_in. between i more (omega i_in);
+        left = meter ∙ left_is;
+        marks = record { stack = 0; front = 0; back = e.map.heap_size };
+        elsewhere = record {
+          stack = λ j _ j_in.
+            now.holds 1 j (omega three) (omega (given.lengths 1 (omega three), tables.1.stack_is.1, j_in));
+          heap = λ j _ _ j_in. now.holds 2 j three (omega (given.lengths 2 three, given.heap_long, j_in)) };
+        next = areas;
+        described =
+          subst (λ mem. Described e place mem areas new) (sym mem_is) (still_described given now.holds);
+        lists = two_are_new r left room.above given.heap_long
+          (λ a low high.
+            stored_range e.map.block system_words 0 55104 f cpu.bytes a refl (omega low) (omega (high, room.above)))
+          (λ a low high.
+            stored_range e.map.block system_words 55608 27318592 f cpu.bytes a refl (omega (low, room.above))
+              (omega (high, room.above)))
+          first meter between behind;
+        knows = knows new (rest.lasts asks.notes.1.0 (alike_self u.mem) closed);
+        quiet = record {
+          returned = meets.returned (noted e rest depth) room cpu system_words f refl asks.called
+              (omega asks.stays.stack);
+          stack = λ a low high.
+            stored_other e.map.block system_words f cpu.bytes a room.above refl
+              (omega (room.above, room.aside, asks.called.room, low, high));
+          table = λ a low high. closed a
+            (ap (λ b. e.map.writable b) (omega low) ∙ (given.table_stays (a - e.map.table) (omega (low, high))).1) } }

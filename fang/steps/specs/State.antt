@@ -1,0 +1,117 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which program and which state of the specification the arguments of the functions stand for.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.steps.types use Area, Function, Machine, Program, Shared, System
+use Rattle.vm.specs.Spec as sbpf
+from Rattle.vm.types use Entry, Frame, Func, Outcome, Region, State
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, take
+from std.Bool use Bool, cond
+from std.List use List, map
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ## The program
+
+-- what an instruction depends on
+pub record Code : Type 0 where
+  pub v3 : Bool
+  pub bytes : List ℕ
+  pub text : ℕ
+  pub funcs : List Func
+  pub sys : List ℕ
+
+abbrev pub func_of : Function → Func
+func_of f = record { key = f.key; pc = f.pc }
+
+abbrev pub func_key : Function → ℕ
+func_key f = f.key
+
+abbrev pub key_of : System → ℕ
+key_of x = x.key
+
+abbrev pub code : (v3 : Bool) → (bytes : List ℕ) → (text : ℕ) → List Function → List System → Code
+code v3 bytes text funcs sys = record { v3 = v3; bytes = bytes; text = text; funcs = map func_of funcs;
+    sys = map key_of sys }
+
+abbrev pub code_of : Shared → Program → Code
+code_of s p = code (eqb p.version 3) p.text.now p.text_at p.functions.now s.system.now
+
+abbrev pub step_of : Code → (budget : ℕ) → State → Outcome
+step_of c budget s = sbpf.step c.v3 c.bytes c.text c.funcs c.sys budget s
+
+-- Keys that ascend.
+abbrev pub Ascend : List ℕ → Type 0
+Ascend keys = (i j : ℕ) → i < j → j < length keys → get_or keys i 0 < get_or keys j 0
+
+-- ## The state
+
+abbrev pub bytes_of : Area → List ℕ
+bytes_of a = cond (eqb (length a.own.old) 0) a.fixed.now a.own.old
+
+abbrev pub region_of : Area → Region
+region_of a = record { start = a.start; bytes = bytes_of a; writable = eqb a.writable 1 }
+
+abbrev pub mem_of : List Area → List Region
+mem_of areas = map region_of areas
+
+-- area k as a region
+abbrev pub area : List Area → (k : ℕ) → Region
+area areas k = sbpf.region (mem_of areas) k
+
+-- What the arguments leave open: the log, and the open calls if the run may not touch them.
+pub record Rest : Type 0 where
+  pub frames : List Frame
+  pub log : List Entry
+
+-- With `whole` the open calls are those of the machine.
+abbrev pub state_of : (whole : Bool) → Rest → Machine → List Area → State
+state_of whole rest m areas = record {
+  regs = m.regs;
+  pc = m.pc;
+  used = m.used;
+  mem = mem_of areas;
+  frames = cond whole (take m.depth m.frames) rest.frames;
+  log = rest.log }
+
+-- ## The areas
+
+-- Each region begins behind the end of the one before it.
+abbrev pub Apart : List Region → Type 0
+Apart mem = (i j : ℕ)
+    → i < j
+    → j < length mem
+    → (sbpf.region mem i).start + length (sbpf.region mem i).bytes ≤ (sbpf.region mem j).start
+
+-- the number that a load reads at a, and the region behind a store there
+abbrev pub loaded : Region → (a opc : ℕ) → ℕ
+loaded r a opc = sbpf.le_bytes r.bytes (a - r.start) (sbpf.width opc)
+
+abbrev pub stored : Region → (a opc v : ℕ) → Region
+stored r a opc v = record r { bytes = sbpf.put r.bytes (a - r.start) (sbpf.width opc) v }
+
+-- how many bytes of its own area k has
+abbrev pub own_size : List Area → (k : ℕ) → ℕ
+own_size areas k = get_or (map (λ a. length a.own.old) areas) k 0
+
+-- What a run keeps of an area, a before it and b behind it. The gap between `low` and `high` can only become smaller,
+-- and the bytes that are still in it are the same.
+pub record Kept (a b : Area) : Type 0 where
+  pub start : b.start ≡ a.start
+  pub fixed : b.fixed ≡ a.fixed
+  pub writable : b.writable ≡ a.writable
+  pub lent : b.own.new ≡ a.own.new
+  pub size : length b.own.old ≡ length a.own.old
+  pub low : a.low ≤ b.low
+  pub high : b.high ≤ a.high
+  -- an upper end that lies far behind the bytes stays where it is
+  pub far : 2 * length a.own.old ≤ a.high → b.high ≡ a.high
+  pub gap : (i : ℕ) → b.low ≤ i → i < b.high → get_or b.own.old i 0 ≡ get_or a.own.old i 0
+
+abbrev pub AllKept : (before after : List Area) → Type 0
+AllKept before after =
+    (length after ≡ length before)
+    × ((k : ℕ) (a b : Area) → get_elem? before k ≡ some a → get_elem? after k ≡ some b → Kept a b)

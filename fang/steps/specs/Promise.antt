@@ -1,0 +1,226 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a run promises: how it got to where it stopped, and what holds there.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.steps.specs.State use Code, own_size, step_of
+from Rattle.steps.types use Area, Call, Closed, Ended, Enter, Frames, Leave, Missed, Refused, Row, Why, Wrong
+use Rattle.vm.specs.Spec as sbpf
+from Rattle.vm.types use AccessViolation, Exited, Faulted, Insn, Outcome, Running, State, StoreImm, StoreReg
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- one more unit used
+abbrev pub counted : State → State
+counted s = record s { used = suc s.used }
+
+-- the instruction at pc is a call of the system call with this key
+abbrev pub calls_system : Code → (pc key : ℕ) → Type 0
+calls_system c pc key =
+    ((sbpf.fetch c.bytes pc).opc ≡ 133)
+    × ((sbpf.fetch c.bytes pc).imm ≡ key)
+    × (cond c.v3 (eqb (sbpf.fetch c.bytes pc).src 0) true ≡ true)
+    × (sbpf.index c.sys key < length c.sys)
+
+-- no system call is next
+abbrev pub Plain : Code → (budget : ℕ) → State → Type 0
+Plain c budget s = s.used < budget → (key : ℕ) → calls_system c s.pc key → ⊥
+
+-- i reads or writes the n bytes from the address a on.
+abbrev pub Aims : Insn → State → (a n : ℕ) → Type 0
+Aims i s a n = (sbpf.addr (sbpf.reg s i.dst) i.off ≡ a) × (sbpf.width i.opc ≡ n)
+
+-- The instruction at s is a store of n bytes at the address a.
+abbrev pub Writes : Code → State → (a n : ℕ) → Type 0
+Writes c s a n =
+    let i = sbpf.fetch c.bytes s.pc in
+    ((sbpf.decode c.v3 i.opc ≡ StoreImm) ⊎ (sbpf.decode c.v3 i.opc ≡ StoreReg))
+    × (sbpf.addr (sbpf.reg s i.dst) i.off ≡ a)
+    × (sbpf.width i.opc ≡ n)
+
+-- Steps of the specification, none of them a system call.
+pub data Went (c : Code) (budget : ℕ) (s : State) : State → Type 0 where
+  none_yet : Went c budget s s
+  one_more : {t u : State} → Went c budget s t → Plain c budget t → step_of c budget t ≡ Running u → Went c budget s u
+
+-- Why the instruction at s was not done, or was the last one. Behind it the arguments stand for t.
+abbrev pub Stops : Code → (budget : ℕ) → (whole : Bool) → List Area → (s t : State) → Why → Type 0
+Stops c budget whole areas s t = elim [
+  | Enter k ↦ ⊥
+  | Leave k ↦ ⊥
+  | Ended r ↦ Plain c budget s × (step_of c budget s ≡ Exited r t)
+  | Wrong f ↦ Plain c budget s × (step_of c budget s ≡ Faulted f t)
+  | Call k key ↦ (s.used < budget) × calls_system c s.pc key × (sbpf.index c.sys key ≡ k) × (t ≡ counted s)
+  -- Region k holds the bytes and may be written, but there is no place to write to.
+  | Closed k a n ↦ Plain c budget s × (t ≡ s) × (k < length areas) × (own_size areas k ≡ 0) × (sbpf.find s.mem a n ≡ k)
+      × ((sbpf.region s.mem k).writable ≡ true) × Writes c s a n
+  | Missed a n ↦ Plain c budget s × (t ≡ s) × (s.used < budget)
+      × (step_of c budget s ≡ Faulted (AccessViolation true a n) (counted s)) × Writes c s a n
+  | Frames ↦ (whole ≡ false) × (t ≡ s)
+  | Refused ↦ ⊥ ]
+
+-- One instruction, from s to t.
+abbrev pub Did : Code → (budget : ℕ) → (whole : Bool) → List Area → (s t : State) → Option Why → Type 0
+Did c budget whole areas s t = elim [
+  | none ↦ (s.used < budget) × Plain c budget s × (step_of c budget s ≡ Running t)
+  | some why ↦ Stops c budget whole areas s t why ]
+
+-- ## The parts of an instruction
+
+-- The counted instruction gives this outcome, and the arguments stand for t behind it.
+abbrev pub Does : Outcome → (t : State) → Option Why → Type 0
+Does o t = elim [
+  | none ↦ o ≡ Running t
+  | some why ↦ elim why [
+      | Enter k ↦ ⊥
+      | Leave k ↦ ⊥
+      | Ended r ↦ o ≡ Exited r t
+      | Wrong f ↦ o ≡ Faulted f t
+      | Call k key ↦ ⊥
+      | Closed k a n ↦ ⊥
+      | Missed a n ↦ ⊥
+      | Frames ↦ ⊥
+      | Refused ↦ ⊥ ] ]
+
+-- s without the instruction that it counts already
+abbrev pub uncounted : State → State
+uncounted s = record s { used = s.used - 1 }
+
+-- The same for the store i at s, which may also be left to the caller.
+abbrev pub Stores : List Area → Insn → Outcome → (s t : State) → Option Why → Type 0
+Stores areas i o s t = elim [
+  | none ↦ o ≡ Running t
+  | some why ↦ elim why [
+      | Enter k ↦ ⊥
+      | Leave k ↦ ⊥
+      | Ended r ↦ ⊥
+      | Wrong f ↦ ⊥
+      | Call k key ↦ ⊥
+      | Closed k a n ↦ (t ≡ uncounted s) × (k < length areas) × (own_size areas k ≡ 0) × (sbpf.find s.mem a n ≡ k)
+          × ((sbpf.region s.mem k).writable ≡ true) × Aims i s a n
+      | Missed a n ↦ (t ≡ uncounted s) × (o ≡ Faulted (AccessViolation true a n) s) × Aims i s a n
+      | Frames ↦ ⊥
+      | Refused ↦ ⊥ ] ]
+
+-- ## A run
+
+-- Behind a system call at s that is done, the next instruction follows, or in version 0 a function that has the same
+-- key.
+abbrev pub resumed : Code → State → Outcome
+resumed c s = cond c.v3 (Running (record s { pc =
+    suc s.pc })) (sbpf.after c.bytes c.funcs (sbpf.fetch c.bytes s.pc).imm s)
+
+-- The way from s to t: what follows the system call at s, if that is `behind` the run already, and then instructions.
+pub record Path (c : Code) (budget : ℕ) (behind : Bool) (s t : State) : Type 0 where
+  pub first : State
+  pub begins : cond behind (resumed c s) (Running s) ≡ Running first
+  pub went : Went c budget first t
+
+-- Row k has the next instruction, units are left for it, something was done, and r10 is as it was.
+pub record Entered (budget : ℕ) (behind : Bool) (rows : List Row) (k : ℕ) (s t : State) : Type 0 where
+  pub row : Row
+  pub at : get_elem? rows k ≡ some row
+  pub small : k < 2 ^ 32
+  pub pc : row.pc ≡ t.pc
+  pub left : t.used < budget
+  pub done : s.used + cond behind 0 1 ≤ t.used
+  pub tenth : sbpf.reg t 10 ≡ sbpf.reg s 10
+
+-- A run from s on. It has stopped for the reason `why`, and the arguments stand for t. `areas` are those behind the
+-- run. `still` says that the system call at t is done, as `behind` says it of s.
+abbrev pub Ran : Code
+    → (budget : ℕ)
+    → (whole behind still : Bool)
+    → (leaves enters : List Row)
+    → List Area
+    → (s t : State)
+    → Why
+    → Type 0
+Ran c budget whole behind still leaves enters areas s t = elim [
+  | Enter k ↦ (whole ≡ false) × Path c budget behind s t × Entered budget behind enters k s t
+  | Leave k ↦ (whole ≡ false) × Path c budget behind s t × Entered budget behind leaves k s t
+  | Ended r ↦ (last : State) × Path c budget behind s last × Plain c budget last × (step_of c budget last ≡ Exited r t)
+  | Wrong f ↦
+      ((last : State) × Path c budget behind s last × Plain c budget last × (step_of c budget last ≡ Faulted f t))
+      ⊎ ((behind ≡ true) × (resumed c s ≡ Faulted f t))
+  | Call k key ↦
+      (last : State)
+      × Path c budget behind s last
+      × (last.used < budget)
+      × calls_system c last.pc key
+      × (sbpf.index c.sys key ≡ k)
+      × (t ≡ counted last)
+  -- Region k holds the bytes of the store at t and may be written, but there is no place to write to.
+  | Closed k a n ↦
+      Path c budget behind s t
+      × Plain c budget t
+      × (k < length areas)
+      × (own_size areas k ≡ 0)
+      × (sbpf.find t.mem a n ≡ k)
+      × ((sbpf.region t.mem k).writable ≡ true)
+      × Writes c t a n
+  | Missed a n ↦
+      Path c budget behind s t
+      × Plain c budget t
+      × (t.used < budget)
+      × (step_of c budget t ≡ Faulted (AccessViolation true a n) (counted t))
+      × Writes c t a n
+  -- The open calls are needed. The functions say so in front of a call or an exit, and if a function follows the system
+  -- call at s; that it is one of these is not promised, and a caller that goes on with the open calls does not need it.
+  | Frames ↦
+      (whole ≡ false)
+      × ((Path c budget behind s t × (still ≡ false)) ⊎ ((behind ≡ true) × (t ≡ s) × (still ≡ true)))
+  -- More open calls than there can be, or `behind` at a place that has no instruction. That a system call is done stays
+  -- said.
+  | Refused ↦
+      (t ≡ s) × (still ≡ behind) × (((whole ≡ true) × (64 ≤ length s.frames)) ⊎ ((behind ≡ true)
+        × (length c.bytes ≤ 8 * s.pc))) ]
+
+-- the two kinds that leave the arguments as they were
+abbrev pub Unmoved : Why → Type 0
+Unmoved = elim [
+  | Enter k ↦ ⊥
+  | Leave k ↦ ⊥
+  | Ended r ↦ ⊥
+  | Wrong f ↦ ⊥
+  | Call k key ↦ ⊥
+  | Closed k a n ↦ ⊥
+  | Missed a n ↦ ⊥
+  | Frames ↦ Unit
+  | Refused ↦ Unit ]
+
+-- What follows a system call at s, that the arguments stand for t behind it, or why this is left to the caller.
+abbrev pub Resumes : Code → (whole : Bool) → (s t : State) → Option Why → Type 0
+Resumes c whole s t = elim [
+  | none ↦ resumed c s ≡ Running t
+  | some why ↦ elim why [
+      | Enter k ↦ ⊥
+      | Leave k ↦ ⊥
+      | Ended r ↦ ⊥
+      | Wrong f ↦ resumed c s ≡ Faulted f t
+      | Call k key ↦ ⊥
+      | Closed k a n ↦ ⊥
+      | Missed a n ↦ ⊥
+      | Frames ↦ (whole ≡ false) × (t ≡ s)
+      | Refused ↦ ⊥ ] ]
+
+-- what a search for the instruction at pc in both lists of entries gives
+abbrev pub Found : (leaves enters : List Row) → (pc : ℕ) → Option Why → Type 0
+Found leaves enters pc = elim [
+  | none ↦ Unit
+  | some why ↦ elim why [
+      | Enter k ↦ (x : Row) × (get_elem? enters k ≡ some x) × (k < 2 ^ 32) × (x.pc ≡ pc)
+      | Leave k ↦ (x : Row) × (get_elem? leaves k ≡ some x) × (k < 2 ^ 32) × (x.pc ≡ pc)
+      | Ended r ↦ ⊥
+      | Wrong f ↦ ⊥
+      | Call k key ↦ ⊥
+      | Closed k a n ↦ ⊥
+      | Missed a n ↦ ⊥
+      | Frames ↦ ⊥
+      | Refused ↦ ⊥ ] ]

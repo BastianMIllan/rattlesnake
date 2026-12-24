@@ -64,7 +64,7 @@ By the theorem, an accepted change cannot make a run wrong. We tried 85,000 chan
   afterwards, so a wrong guess costs time and nothing else.
 - 49: the first 64 bytes, all `int3`, which never run.
 - 23 others: a value that nothing uses (17), a jump to the other one of the two routines that hand over to
-  Agave's interpreter (3), another form of the same instruction (2), a register set to 0 that is 0 already (1).
+  the interpreter (3), another form of the same instruction (2), a register set to 0 that is 0 already (1).
 
 ## The files
 

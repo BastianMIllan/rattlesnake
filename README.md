@@ -17,11 +17,12 @@ also faster than Agave's own interpreter.
 In a replay of 128 mainnet blocks on one core, with all programs compiled before the clock and the
 same small memory allocator for both, it was 4.4 times as fast as Agave, its compiler alone 1.7
 times. With Agave's own allocator and signature checks in both, and without our account table, it
-was 2.2 times. Its machine code has a [proof](fang): a checker, itself proved, reads the code that
-Fang's compiler makes for a program before it runs. The rest of Fang is tested, not proved. The
-engine of that race ran without the checker. The one of the [hour](#one-hour-on-several-cores), on
-several cores, ran with it, and so does the one in [`fang/engine`](fang/engine).
-[The results page](https://rattlesnake.codes/race).
+was 2.2 times. When Fang runs a program itself, every instruction is done by machine code that a
+[proved](fang) checker has accepted, or by a proved interpreter. This holds if the Rust code around
+keeps twelve promises. They are tested, not proved, and so is the rest of Fang. The engine of that
+race ran without the checker, and the one of the [hour](#one-hour-on-several-cores), on several
+cores, ran with it. The engine with all proved parts is newer than both, in
+[`fang/library`](fang/library). [The results page](https://rattlesnake.codes/race).
 
 ## The theorem
 
@@ -91,7 +92,7 @@ refuses them. [`difftest/`](difftest) has every script.
 **One rule of mainnet is missing in the specification.** When a program stores right behind the end
 of an account's data, Agave can make the account longer. The specification stops there with an
 error. These tests do not show it, because the accounts of their cases cannot grow. Fang's theorem
-allows both, the error and the longer account ([more](fang/README.md#what-the-proof-rests-on)).
+allows both, the error and the longer account ([more](fang/README.md#what-has-to-be-believed)).
 
 ## Speed
 
@@ -122,22 +123,25 @@ The JIT compiles programs to native code, which no interpreter is meant to match
 
 Fang is a separate engine and the next step of this project: a compiler from sBPF to x86-64 machine
 code, and new code for the work around the programs, which is calls between them, loading accounts,
-system calls and signature checks. It is written in Rust, as changes to Agave 4.5.1 and solana-sbpf
-0.27.0. It runs without the proved interpreter; only its checker, which is written in Rattle, shares
-some functions with that interpreter, for example the one that decodes an instruction. **Fang is a
-prototype. Its machine code has a proof of its own. The code around it is tested, not proved.**
+system calls and signature checks. Most of it is written in Rust, as changes to Agave 4.5.1 and
+solana-sbpf 0.27.0. Three pieces are written in Rattle: a checker that reads the machine code, an
+interpreter for what this code leaves over, and the functions that prepare a run and read its result.
+They share some functions with the interpreter of this page, for example the one that decodes an
+instruction. **Fang is a prototype. How it runs a program has a proof of its own, with conditions. The
+compiler, the scheduler and most of the code are tested, not proved.**
 
 The proof is in [`fang/`](fang). We did not prove the compiler. Instead, a checker reads the machine
 code of a program next to the program, before the code is used, and accepts it or refuses it. The
-checker is proved: whatever it accepts does what the specification of this repository says. The
-program ends with the same result, the same memory and the same compute units, or it fails with the
-same error. One case is left to Rust: a store right behind the end of an account's data, which Agave
-allows and the specification refuses. The checker accepts the machine code of all 622 mainnet
+checker is proved: whatever it accepts does what the specification of this repository says. What the
+machine code does not do itself goes to a proved interpreter. The program ends with the same result,
+the same memory and the same compute units, or it fails with the same error. One case is left to
+Rust: a store right behind the end of an account's data, which Agave allows and the specification
+refuses. The first published version of the checker accepted the machine code of all 622 mainnet
 programs for which Fang writes code in the 16 blocks that Fang was tuned on, the 128 blocks of the
-race and the 64 blocks before them. The theorem supposes that the Rust code around the machine
-code keeps its part, and
-[the page](fang/README.md#what-the-proof-rests-on) lists what that is. Signature checks, the loading
-of accounts and system calls have no proof. With the checker in front, a newer version of the engine
+race and the 64 blocks before them. The theorem supposes that the Rust code around keeps twelve
+promises, and [the page](fang/README.md#what-has-to-be-believed) lists them, with all the rest that
+has to be believed. Signature checks, the loading of accounts and system calls have no proof. With
+the checker in front, a newer version of the engine
 ([`fang/engine`](fang/engine)) was as fast on the raced blocks as without it: 4.27 times as fast as
 Agave with the checker (95 % interval 4.11 to 4.45), 4.25 times with the checker turned off (4.09 to
 4.40, [table](research/block-race/results/after-the-race/with-checker.txt)). Programs are compiled and
@@ -249,8 +253,8 @@ test does not show.
 - **The runner around the VM.** [`runner/`](runner) reads test cases and ELF files and prints
   the answers. It is written in Rattle's Rust dialect, so it is proved memory safe, but its ELF
   loader is not proved to match Agave's; the differential tests compare the two loaders instead.
-- **For the proof of Fang's machine code:** also Rattle's model of the x86-64 processor, and what
-  [this list](fang/README.md#what-the-proof-rests-on) names.
+- **For the proof in [`fang/`](fang):** also Rattle's model of the x86-64 processor, and what
+  [this list](fang/README.md#what-has-to-be-believed) names, first of all twelve promises of Rust code.
   [`fang/memory`](fang/memory/README.md#what-is-not-proved) says what this model supposes.
 
 ## Layout
@@ -262,7 +266,7 @@ test does not show.
 | [`agave/`](agave) | `agave-run`, a harness that runs the same cases on Agave 4.5.1's interpreter and JIT |
 | [`difftest/`](difftest) | The case generators, the differential tests and the bug hunt |
 | [`bench/`](bench) | The benchmarks |
-| [`fang/`](fang) | The proof of Fang's machine code: the checker, a smaller theorem about the memory check, and the engine with the checker in front |
+| [`fang/`](fang) | The proof of how Fang runs a program: the checker, the interpreter behind the machine code, the functions before and behind a run, the theorem about all of it, and the engine that uses them |
 | [`research/block-race/`](research/block-race) | Fang, the experimental engine, as it raced on 128 blocks on one core, without the checker |
 | [`research/one-hour/`](research/one-hour) | One hour of mainnet (59 minutes and 15 seconds), replayed with Agave 4.5.1, Fang and Emberdancer on several cores: the tools for the data, the replay program, the patch of the engine, every run of the race |
 | [`research/validator/`](research/validator) | Fang's crates inside the validator of Agave 4.5.1, in a private cluster on one PC: the patch, the scripts, the load, the results |
@@ -288,7 +292,7 @@ You need x86-64 Linux with AVX2, [Bazelisk](https://bazel.build/install/bazelisk
    ```
 
    The build fails if any proof does not check. The proofs in [`fang/`](fang) are targets of their
-   own: `bazel build //fang/memory:memory //fang/checker:checker //fang/example:check`.
+   own: `bazel build //fang/...`.
 
 3. Build Agave's harness and the case generator. `cargo fetch` also brings the prebuilt Solana
    programs and the test ELFs that the scripts read:
@@ -311,10 +315,10 @@ You need x86-64 Linux with AVX2, [Bazelisk](https://bazel.build/install/bazelisk
 ## Status
 
 rattlesnake is a research project. It builds on Rattle, which is itself a research preview. The
-proofs cover the interpreter and the verifier in `vm/`. Fang is a prototype. Its machine code has a
-proof, as [`fang/`](fang) says, and the code around it has none. The project is not affiliated with
-Anthropic, Anza or the Solana Foundation, it has not been audited, and it is not meant to run in
-production.
+proofs cover the interpreter and the verifier in `vm/`. Fang is a prototype. How it runs a program
+has a proof, with the conditions that [`fang/`](fang) names, and most of its code has none. The
+project is not affiliated with Anthropic, Anza or the Solana Foundation, it has not been audited,
+and it is not meant to run in production.
 
 ## License
 

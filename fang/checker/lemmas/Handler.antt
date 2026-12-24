@@ -1,0 +1,751 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The handler of a first write keeps its contract `Moved`, if its functions for the tables keep theirs and the rest of
+-- it does what `Returns`, `Spares` and `Copied` say.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use Clean, Given, InMemory, Noted
+from Rattle.checker.specs.Handler use
+    Copied, Grown, Reopened, Returns, Spares, Wider, distance_of, places, reopened
+from Rattle.checker.specs.Lemmas.Again use given_again
+from Rattle.checker.specs.Lemmas.Found use noted, noted_lasts
+from Rattle.checker.specs.Lemmas.Laid use same_bytes
+from Rattle.checker.specs.Lemmas.OpenAgain use clean_again, still_open
+from Rattle.checker.specs.Lemmas.RowsOpen use heap_byte, open_byte, other_byte
+from Rattle.checker.specs.Lemmas.Spaces use spill_in, spill_is
+from Rattle.checker.specs.Lemmas.Worlds use cell_lies, opened_by, world_with
+from Rattle.checker.specs.Theorem use Alike, Map, Moved, Program, Text, World, cell, gpr, size, spill, word
+from Rattle.tables.specs.Filled use
+    Block, Filled, HeapOpen, area, bytes_of, distance, high, is_open, is_slot, low, opened, word as entry
+from Rattle.tables.types use Area
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Region
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- two later states of the same regions
+between : {first old new : List Region} → Alike first old → Alike first new → Alike old new
+between {first} a b = (omega (a.0, b.0), λ k k_in.
+    let there : k < length first = omega (k_in, a.0) in
+    ((b.1 k there).0 ∙ sym (a.1 k there).0, omega ((b.1 k there).1, (a.1 k there).1),
+     (b.1 k there).2 ∙ sym (a.1 k there).2))
+
+-- ## Distances
+
+-- adding the start again gives the host address
+there_again : (s h : ℕ) → s ≤ 2 ^ 64 → h < 2 ^ 64 → (distance s h + s) % 2 ^ 64 ≡ h
+there_again s h s_in h_in = omega (s_in, h_in)
+
+-- and only one distance does
+only_one : (d s h : ℕ) → d < 2 ^ 64 → s ≤ 2 ^ 64 → (d + s) % 2 ^ 64 ≡ h → distance s h ≡ d
+only_one d s h d_in s_in is = omega (d_in, s_in, is)
+
+two_same : (d e s : ℕ) → d < 2 ^ 64 → e < 2 ^ 64 → (d + s) % 2 ^ 64 ≡ (e + s) % 2 ^ 64 → d ≡ e
+two_same d e s d_in e_in is = omega (d_in, e_in, is)
+
+-- What is closed of the heap was closed before
+closed_before : (areas : List Area) {old new : Block}
+    → Wider areas old new
+    → (j : ℕ)
+    → j < bytes_of (area areas 2)
+    → low new.rows ≤ j
+    → j < high new.rows
+    → (low old.rows ≤ j) × (j < high old.rows)
+closed_before areas {old} wider j j_in from to =
+    let cases : HeapOpen old.rows j ⊎ ((low old.rows ≤ j) × (j < high old.rows)) = omega in
+    elim cases [ | inl was ↦ absurd (omega (wider j j_in was, from, to)) | inr it ↦ it ]
+
+-- ## The list of regions after a first write
+
+mod _ (areas : List Area) (which host : ℕ) (which_in : which < length areas) where
+
+  this_area : area (reopened areas which host) which ≡ opened (area areas which) host
+  this_area = get_or-set_same areas which (opened (area areas which) host) _ which_in
+
+  other_area : (k : ℕ) → k ≢ which → area (reopened areas which host) k ≡ area areas k
+  other_area k other = get_or-set-ne areas which k (opened (area areas which) host) _ λ is. other (sym is)
+
+  -- starts and lengths are as before
+  same_shape : (k : ℕ)
+      → ((area (reopened areas which host) k).start ≡ (area areas k).start)
+        × (bytes_of (area (reopened areas which host) k) ≡ bytes_of (area areas k))
+  same_shape k = by (eqb k which) refl
+    where
+      by : (test : Bool) → eqb k which ≡ test
+          → ((area (reopened areas which host) k).start ≡ (area areas k).start)
+            × (bytes_of (area (reopened areas which host) k) ≡ bytes_of (area areas k))
+      by true same =
+          let is : k ≡ which = (eqb-eq-true_iff k which).0 same in
+          subst (λ i. ((area (reopened areas which host) i).start ≡ (area areas i).start)
+              × (bytes_of (area (reopened areas which host) i) ≡ bytes_of (area areas i))) (sym is)
+            (ap (λ a. a.start) this_area, ap (λ a. bytes_of a) this_area ∙ omega)
+      by false other =
+          let it = other_area k ((eqb-eq-false_iff k which).0 other) in
+          (ap (λ a. a.start) it, ap (λ a. bytes_of a) it)
+
+-- ## One region has moved
+
+mod _ {p : Program} {m : Map} {text : Text} {first mem : List Region} {old : ℕ → ℕ} {areas : List Area} {b new : Block}
+    {before after : ℕ → ℕ} {which host : ℕ} (alike : Alike first mem) (g : Given p m text old mem areas before)
+    (f : Filled areas b) (l : InMemory m.block before b) (done : Reopened areas which host b new)
+    (now : InMemory m.block after new) (copied : Copied m first old which host before after)
+    (spares : Spares p m first old (λ k. eqb k which) before after) where
+
+  abbrev place : ℕ → ℕ
+  place = places areas old which host
+
+  same_size : (k : ℕ) → k < length mem → (k < length first) × (size mem k ≡ size first k)
+  same_size k k_in =
+      let there : k < length first = omega (k_in, alike.0) in
+      (there, (alike.1 k there).1)
+
+  which_there : which < length mem
+  which_there = omega (copied.there, alike.0)
+
+  which_some : 0 < size mem which
+  which_some = omega (g.lengths which which_there, done.some)
+
+  -- every area begins and ends within 64 bits
+  start_low : (k : ℕ) → k < length mem → (area areas k).start ≤ 2 ^ 64
+  start_low k k_in = omega (f.exact.fits k).0
+
+  host_low : (k : ℕ) → k < length mem → 0 < size mem k → (area areas k).host < 2 ^ 64
+  host_low k k_in some = omega (g.placed k k_in some, (g.reads k 0 k_in some).1)
+
+  -- the region goes to its new place,
+  goes_there : place which ≡ host
+  goes_there =
+      let old_place : (distance_of areas which + (area areas which).start) % 2 ^ 64 ≡ old which =
+          there_again (area areas which).start (area areas which).host (start_low which which_there)
+            (host_low which which_there which_some)
+          ∙ sym (g.placed which which_there which_some) in
+      let new_low : host < 2 ^ 64 =
+          omega (copied.rights 0 (omega (which_some, (same_size which which_there).1))).2 in
+      ap (λ c. cond c ((distance (area areas which).start host + (area areas which).start) % 2 ^ 64) (old which))
+        ((eqb-eq-true_iff _ _).1 old_place)
+      ∙ there_again (area areas which).start host (start_low which which_there) new_low
+
+  -- and every other one with bytes stays
+  stays_there : (k : ℕ) → k < length mem → k ≢ which → 0 < size mem k → place k ≡ old k
+  stays_there k k_in other some =
+      ap (λ c. cond c ((distance (area areas which).start host + (area areas k).start) % 2 ^ 64) (old k))
+        ((eqb-eq-false_iff _ _).1 λ is.
+          done.alone k (omega (k_in, g.count)) other (omega (g.lengths k k_in, some))
+            (only_one (distance_of areas which) (area areas k).start (area areas k).host omega (start_low k k_in)
+              (is ∙ g.placed k k_in some)))
+
+  each : (k : ℕ)
+      → k < length mem
+      → 0 < size mem k
+      → ((k ≡ which) × (place k ≡ host)) ⊎ ((k ≢ which) × (place k ≡ old k))
+  each k k_in some = by (eqb k which) refl
+    where
+      by : (test : Bool) → eqb k which ≡ test
+          → ((k ≡ which) × (place k ≡ host)) ⊎ ((k ≢ which) × (place k ≡ old k))
+      by true same =
+          let is : k ≡ which = (eqb-eq-true_iff k which).0 same in
+          inl (is, ap place is ∙ goes_there)
+      by false differs =
+          let other : k ≢ which = (eqb-eq-false_iff k which).0 differs in
+          inr (other, stays_there k k_in other some)
+
+  -- ### Memory
+
+  holds_now : (k j : ℕ) → k < length mem → j < size mem k → after (place k + j) ≡ get_or (region mem k).bytes j 0
+  holds_now k j k_in j_in = by (each k k_in (omega j_in))
+    where
+      there : (k < length first) × (size mem k ≡ size first k)
+      there = same_size k k_in
+      by : ((k ≡ which) × (place k ≡ host)) ⊎ ((k ≢ which) × (place k ≡ old k))
+          → after (place k + j) ≡ get_or (region mem k).bytes j 0
+      by (inl it) =
+          ap (λ a. after (a + j)) it.1
+          ∙ copied.same j (omega (j_in, there.1, ap (λ i. size first i) it.0))
+          ∙ ap (λ i. before (old i + j)) (sym it.0)
+          ∙ g.holds k j k_in j_in
+      by (inr it) =
+          ap (λ a. after (a + j)) it.1
+          ∙ spares.regions k j there.0 ((eqb-eq-false_iff k which).1 it.0) (omega (j_in, there.1))
+          ∙ g.holds k j k_in j_in
+
+  apart_now : (k l j i : ℕ)
+      → k < length mem
+      → l < length mem
+      → j < size mem k
+      → i < size mem l
+      → place k + j ≡ place l + i
+      → (k ≡ l) × (j ≡ i)
+  apart_now k l j i k_in l_in j_in i_in meet = by (each k k_in (omega j_in)) (each l l_in (omega i_in))
+    where
+      here : (k < length first) × (size mem k ≡ size first k)
+      here = same_size k k_in
+      there : (l < length first) × (size mem l ≡ size first l)
+      there = same_size l l_in
+      by : ((k ≡ which) × (place k ≡ host)) ⊎ ((k ≢ which) × (place k ≡ old k))
+          → ((l ≡ which) × (place l ≡ host)) ⊎ ((l ≢ which) × (place l ≡ old l))
+          → (k ≡ l) × (j ≡ i)
+      by (inl x) (inl y) = (x.0 ∙ sym y.0, omega (meet, x.1, y.1))
+      by (inl x) (inr y) =
+          absurd (copied.apart l j i there.0 y.0 (omega (j_in, here.1, ap (λ n. size first n) x.0))
+            (omega (i_in, there.1)) (omega (meet, x.1, y.1)))
+      by (inr x) (inl y) =
+          absurd (copied.apart k i j here.0 x.0 (omega (i_in, there.1, ap (λ n. size first n) y.0))
+            (omega (j_in, here.1)) (omega (meet, x.1, y.1)))
+      by (inr x) (inr y) = g.apart k l j i k_in l_in j_in i_in (omega (meet, x.1, y.1))
+
+  off_block_now : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → (place k + j < m.block - 55488) ⊎ (m.block + 27263104 ≤ place k + j)
+  off_block_now k j k_in j_in = by (each k k_in (omega j_in))
+    where
+      by : ((k ≡ which) × (place k ≡ host)) ⊎ ((k ≢ which) × (place k ≡ old k))
+          → (place k + j < m.block - 55488) ⊎ (m.block + 27263104 ≤ place k + j)
+      by (inl it) =
+          omega (copied.off_block j (omega (j_in, (same_size k k_in).1, ap (λ n. size first n) it.0)), it.1)
+      by (inr it) = omega (g.off_block k j k_in j_in, it.1)
+
+  off_stack_now : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → (place k + j < m.top - 8192) ⊎ (m.top + 8 ≤ place k + j)
+  off_stack_now k j k_in j_in = by (each k k_in (omega j_in))
+    where
+      by : ((k ≡ which) × (place k ≡ host)) ⊎ ((k ≢ which) × (place k ≡ old k))
+          → (place k + j < m.top - 8192) ⊎ (m.top + 8 ≤ place k + j)
+      by (inl it) =
+          omega (copied.off_stack j (omega (j_in, (same_size k k_in).1, ap (λ n. size first n) it.0)), it.1)
+      by (inr it) = omega (g.off_stack k j k_in j_in, it.1)
+
+  reads_now : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → (m.readable (place k + j) ≡ true) × (place k + j < 2 ^ 47)
+  reads_now k j k_in j_in = by (each k k_in (omega j_in))
+    where
+      by : ((k ≡ which) × (place k ≡ host)) ⊎ ((k ≢ which) × (place k ≡ old k))
+          → (m.readable (place k + j) ≡ true) × (place k + j < 2 ^ 47)
+      by (inl it) =
+          let may = copied.rights j (omega (j_in, (same_size k k_in).1, ap (λ n. size first n) it.0)) in
+          subst (λ a. (m.readable (a + j) ≡ true) × (a + j < 2 ^ 47)) (sym it.1) (may.0, may.2)
+      by (inr it) =
+          subst (λ a. (m.readable (a + j) ≡ true) × (a + j < 2 ^ 47)) (sym it.1) (g.reads k j k_in j_in)
+
+  -- A region that could be written before, by the list or by what the code knew, can be written, and the moved one too.
+  writes_now : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → (k ≢ which → m.writable (old k + j) ≡ true)
+      → m.writable (place k + j) ≡ true
+  writes_now k j k_in j_in before_too = by (each k k_in (omega j_in))
+    where
+      by : ((k ≡ which) × (place k ≡ host)) ⊎ ((k ≢ which) × (place k ≡ old k)) → m.writable (place k + j) ≡ true
+      by (inl it) =
+          ap (λ a. m.writable (a + j)) it.1
+          ∙ (copied.rights j (omega (j_in, (same_size k k_in).1, ap (λ n. size first n) it.0))).1
+      by (inr it) = ap (λ a. m.writable (a + j)) it.1 ∙ before_too it.0
+
+  -- ### Words of the state block
+
+  word_before : (i : ℕ) → i < 63 → word before (cell m.block i) ≡ entry b i
+  word_before = cell_lies g.above l f.exact.ready.words_length
+
+  word_after : (i : ℕ) → i < 63 → word after (cell m.block i) ≡ entry new i
+  word_after = cell_lies g.above now done.filled.exact.ready.words_length
+
+  cell_kept : (i : ℕ) → i < 63 → is_slot i ≡ false → word after (cell m.block i) ≡ word before (cell m.block i)
+  cell_kept i i_in none =
+      word_after i i_in ∙ done.words i i_in
+      ∙ ap (λ c. cond (c && eqb (entry b i) (distance_of areas which)) (distance (area areas which).start host)
+          (entry b i)) none
+      ∙ sym (word_before i i_in)
+
+  -- **Agave's list and the memory still belong together.**
+  pub given_now : Given p m text place mem (reopened areas which host) after
+  given_now =
+      let shape = same_shape areas which host (omega (which_there, g.count)) in
+      record {
+        count = g.count ∙ sym (length-set areas which (opened (area areas which) host));
+        starts = λ k k_in. g.starts k k_in ∙ sym (shape k).0;
+        lengths = λ k k_in. g.lengths k k_in ∙ sym (shape k).1;
+        placed = λ k k_in some. placed_now k k_in (each k k_in some) some;
+        allowed = allowed_now;
+        holds = holds_now;
+        single = g.single;
+        own_is = g.own_is;
+        own_closed = g.own_closed;
+        heap_long = (shape 2).1 ∙ g.heap_long;
+        code_at = cell_kept 19 omega refl ∙ g.code_at;
+        text_at = cell_kept 20 omega refl ∙ g.text_at;
+        count_at = cell_kept 28 omega refl ∙ g.count_at;
+        table_at = cell_kept 18 omega refl ∙ g.table_at;
+        apart = apart_now;
+        off_block = off_block_now;
+        off_stack = off_stack_now;
+        above = g.above;
+        aside = g.aside;
+        reads = reads_now;
+        writes = λ k j k_in j_in it.
+          writes_now k j k_in j_in λ other.
+            g.writes k j k_in j_in (ap (λ a. is_open a) (sym (other_area areas which host which_area k other)) ∙ it);
+        block_open = g.block_open;
+        own_open = g.own_open;
+        stack_open = g.stack_open;
+        code_stays = g.code_stays;
+        shared_stays = g.shared_stays;
+        table_stays = g.table_stays;
+        closed = g.closed }
+    where
+      which_area : which < length areas
+      which_area = omega (which_there, g.count)
+      placed_now : (k : ℕ)
+          → k < length mem
+          → ((k ≡ which) × (place k ≡ host)) ⊎ ((k ≢ which) × (place k ≡ old k))
+          → 0 < size mem k
+          → place k ≡ (area (reopened areas which host) k).host
+      placed_now k k_in (inl it) some =
+          it.1
+          ∙ sym (ap (λ a. a.host) (this_area areas which host which_area))
+          ∙ ap (λ i. (area (reopened areas which host) i).host) (sym it.0)
+      placed_now k k_in (inr it) some =
+          it.1 ∙ g.placed k k_in some ∙ sym (ap (λ a. a.host) (other_area areas which host which_area k it.0))
+      allowed_now : (k : ℕ)
+          → k < length mem
+          → is_open (area (reopened areas which host) k) ≡ true
+          → (region mem k).writable ≡ true
+      allowed_now k k_in it = by (eqb k which) refl
+        where
+          by : (test : Bool) → eqb k which ≡ test → (region mem k).writable ≡ true
+          by true same =
+              let is : k ≡ which = (eqb-eq-true_iff k which).0 same in
+              ap (λ i. (region mem i).writable) is ∙ (alike.1 which copied.there).2 ∙ copied.may
+          by false differs =
+              g.allowed k k_in
+                (ap (λ a. is_open a)
+                  (sym (other_area areas which host which_area k ((eqb-eq-false_iff k which).0 differs)))
+                ∙ it)
+
+  -- ### What is closed is as the run has found it
+
+  -- region k lies where it was, with the same bytes
+  as_before : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → k ≢ which
+      → (area (reopened areas which host) k ≡ area areas k)
+        × (after ((area areas k).host + j) ≡ before ((area areas k).host + j))
+  as_before k j k_in j_in other =
+      let there = same_size k k_in in
+      let here : old k ≡ (area areas k).host = g.placed k k_in (omega j_in) in
+      (other_area areas which host (omega (which_there, g.count)) k other,
+       subst (λ a. after (a + j) ≡ before (a + j)) here
+         (spares.regions k j there.0 ((eqb-eq-false_iff k which).1 other) (omega (j_in, there.1))))
+
+  host_kept : (area (reopened areas which host) 1).host ≡ (area areas 1).host
+  host_kept =
+      ap (λ a. a.host) (other_area areas which host (omega (which_there, g.count)) 1 λ is. omega (is, done.input))
+
+  clean_now : Clean m.found areas b before → Clean m.found (reopened areas which host) new after
+  clean_now clean = record {
+    stack = λ j j_in deep.
+      let there : 1 < length mem = omega (g.count, f.three) in
+      let it = as_before 1 j there (omega (j_in, g.lengths 1 there, f.stack_is.1)) (λ is. omega (is, done.input)) in
+      ap (λ a. after (a.host + j)) it.0
+      ∙ it.1
+      ∙ clean.stack j j_in (omega (deep, done.words 32 omega, host_kept))
+      ∙ ap (λ a. m.found (a.host + j)) (sym it.0);
+    heap = λ j from to.
+      let there : 2 < length mem = omega (g.count, f.three) in
+      let same : bytes_of (area (reopened areas which host) 2) ≡ bytes_of (area areas 2) =
+          (same_shape areas which host (omega (which_there, g.count)) 2).1 in
+      let j_in : j < bytes_of (area areas 2) = omega (to, done.filled.exact.heap.order.1, same) in
+      let it = as_before 2 j there (omega (j_in, g.lengths 2 there)) (λ is. omega (is, done.input)) in
+      let was = closed_before areas {old = b} {new = new} done.wider j j_in from to in
+      ap (λ a. after (a.host + j)) it.0
+      ∙ it.1
+      ∙ clean.heap j was.0 was.1
+      ∙ ap (λ a. m.found (a.host + j)) (sym it.0) }
+
+  -- ### What the code knows
+
+  abbrev knows_open : (ℕ → ℕ → Bool) → ℕ → ℕ → Bool
+  knows_open knew k j = knew k j || is_open (area (reopened areas which host) k)
+
+  module_open : (knew : ℕ → ℕ → Bool) (k j : ℕ)
+      → is_open (area (reopened areas which host) k) ≡ true
+      → knows_open knew k j ≡ true
+  module_open knew k j it = grind_qf it
+
+  world_now : (was : World p m text old mem before) → World p m text place mem after
+  world_now was =
+      world_with given_now done.filled now (knows_open was.is_open) (module_open was.is_open)
+        (clean_now (clean_again g f was l))
+        λ k j k_in j_in it. writes_now k j k_in j_in λ other. by k j k_in j_in other (was.is_open k j) refl it
+    where
+      which_area : which < length areas
+      which_area = omega (which_there, g.count)
+      by : (k j : ℕ)
+          → k < length mem
+          → j < size mem k
+          → k ≢ which
+          → (knew : Bool) → was.is_open k j ≡ knew
+          → knew || is_open (area (reopened areas which host) k) ≡ true
+          → m.writable (old k + j) ≡ true
+      by k j k_in j_in other true knew it = was.writes k j k_in j_in knew
+      by k j k_in j_in other false knew it =
+          g.writes k j k_in j_in (ap (λ a. is_open a) (sym (other_area areas which host which_area k other)) ∙ it)
+
+  -- a slot that was right for a region is right for it again
+  slot_right : ((a : ℕ) → before a < 256)
+      → (i k : ℕ)
+      → i < 15
+      → k < length mem
+      → (word before (cell m.block (spill i)) + (region mem k).start) % 2 ^ 64 ≡ old k
+      → (word after (cell m.block (spill i)) + (region mem k).start) % 2 ^ 64 ≡ place k
+  slot_right are_bytes i k i_in k_in right = by (eqb (entry b (spill i)) (distance_of areas which)) refl
+    where
+      here : spill i < 63
+      here = (spill_in i i_in).1
+      slot : is_slot (spill i) ≡ true
+      slot = grind_qf (spill_is i i_in)
+      from : ℕ
+      from = (area areas k).start
+      holds_right : (entry b (spill i) + from) % 2 ^ 64 ≡ old k
+      holds_right =
+          ap (λ v. (v + from) % 2 ^ 64) (sym (word_before (spill i) here))
+          ∙ ap (λ v. (word before (cell m.block (spill i)) + v) % 2 ^ 64) (sym (g.starts k k_in))
+          ∙ right
+      value : word after (cell m.block (spill i))
+          ≡ cond (eqb (entry b (spill i)) (distance_of areas which)) (distance (area areas which).start host)
+              (entry b (spill i))
+      value =
+          word_after (spill i) here ∙ done.words (spill i) here
+          ∙ ap (λ c. cond (c && eqb (entry b (spill i)) (distance_of areas which))
+              (distance (area areas which).start host) (entry b (spill i))) slot
+      by : (test : Bool) → eqb (entry b (spill i)) (distance_of areas which) ≡ test
+          → (word after (cell m.block (spill i)) + (region mem k).start) % 2 ^ 64 ≡ place k
+      by true same =
+          let is : entry b (spill i) ≡ distance_of areas which = (eqb-eq-true_iff _ _).0 same in
+          let goes : (distance_of areas which + from) % 2 ^ 64 ≡ old k =
+              ap (λ v. (v + from) % 2 ^ 64) (sym is) ∙ holds_right in
+          ap (λ v. (v + (region mem k).start) % 2 ^ 64)
+            (value ∙ ap (λ c. cond c (distance (area areas which).start host) (entry b (spill i))) same)
+          ∙ ap (λ v. (distance (area areas which).start host + v) % 2 ^ 64) (g.starts k k_in)
+          ∙ sym (ap (λ c. cond c ((distance (area areas which).start host + from) % 2 ^ 64) (old k))
+              ((eqb-eq-true_iff _ _).1 goes))
+      by false differs =
+          let other : entry b (spill i) ≢ distance_of areas which = (eqb-eq-false_iff _ _).0 differs in
+          let small : entry b (spill i) < 2 ^ 64 =
+              omega (word_before (spill i) here, load_bytes-lt before are_bytes 8 (cell m.block (spill i))) in
+          ap (λ v. (v + (region mem k).start) % 2 ^ 64)
+            (value ∙ ap (λ c. cond c (distance (area areas which).start host) (entry b (spill i))) differs
+              ∙ sym (word_before (spill i) here))
+          ∙ right
+          ∙ sym (ap (λ c. cond c ((distance (area areas which).start host + from) % 2 ^ 64) (old k))
+              ((eqb-eq-false_iff _ _).1 λ goes.
+                other (two_same (entry b (spill i)) (distance_of areas which) from small omega
+                  (holds_right ∙ sym goes))))
+
+  open_there : is_open (area (reopened areas which host) which) ≡ true
+  open_there =
+      ap (λ a. is_open a) (this_area areas which host (omega (which_there, g.count)))
+      ∙ (eqb-eq-true_iff _ _).1 omega
+
+  open_now : (was : World p m text old mem before) (k j : ℕ)
+      → (world_now was).is_open k j ≡ open_byte (reopened areas which host) new (knows_open was.is_open) k j
+  unfolding world_now
+  open_now was k j = opened_by given_now done.filled now (knows_open was.is_open) _ _ _ k j
+
+  -- all bytes of the moved region are open,
+  moved_open : (was : World p m text old mem before) (j : ℕ) → (world_now was).is_open which j ≡ true
+  moved_open was j =
+      open_now was which j
+      ∙ other_byte {areas = reopened areas which host} {b = new} (knows_open was.is_open) which j
+          ((eqb-eq-false_iff which 1).1 λ is. omega (is, done.input))
+          ((eqb-eq-false_iff which 2).1 λ is. omega (is, done.input))
+      ∙ module_open was.is_open which j open_there
+
+  -- and all that were open before
+  stays_open : (was : World p m text old mem before) (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → was.is_open k j ≡ true
+      → (world_now was).is_open k j ≡ true
+  stays_open was k j k_in j_in it =
+      open_now was k j
+      ∙ still_open g f was l {now = reopened areas which host} {new = new} {knew = knows_open was.is_open} host_kept
+          (omega (done.words 32 omega)) done.wider (λ k j it. grind_qf it) k j k_in j_in it
+
+  answer_right : (distance (area areas which).start host + (region mem which).start) % 2 ^ 64 ≡ place which
+  answer_right =
+      ap (λ v. (distance (area areas which).start host + v) % 2 ^ 64) (g.starts which which_there)
+      ∙ there_again (area areas which).start host (start_low which which_there)
+          (omega (copied.rights 0 (omega (which_some, (same_size which which_there).1))).2)
+      ∙ sym goes_there
+
+-- ## No region has moved
+
+mod _ {p : Program} {m : Map} {text : Text} {first mem : List Region} {old : ℕ → ℕ} {areas : List Area} {b new : Block}
+    {before after : ℕ → ℕ} (alike : Alike first mem) (g : Given p m text old mem areas before) (f : Filled areas b)
+    (l : InMemory m.block before b) (filled : Filled areas new)
+    (same : (i : ℕ) → i < 63 → entry new i ≡ entry b i) (wider : Wider areas b new) (now : InMemory m.block after new)
+    (spares : Spares p m first old (λ _. false) before after) where
+
+  cell_same : (i : ℕ) → i < 63 → word after (cell m.block i) ≡ word before (cell m.block i)
+  cell_same i i_in =
+      cell_lies g.above now filled.exact.ready.words_length i i_in ∙ same i i_in
+      ∙ sym (cell_lies g.above l f.exact.ready.words_length i i_in)
+
+  given_same : Given p m text old mem areas after
+  given_same = record {
+    count = g.count;
+    starts = g.starts;
+    lengths = g.lengths;
+    placed = g.placed;
+    allowed = g.allowed;
+    holds = λ k j k_in j_in.
+      let there : k < length first = omega (k_in, alike.0) in
+      spares.regions k j there refl (omega (j_in, (alike.1 k there).1)) ∙ g.holds k j k_in j_in;
+    single = g.single;
+    own_is = g.own_is;
+    own_closed = g.own_closed;
+    heap_long = g.heap_long;
+    code_at = cell_same 19 omega ∙ g.code_at;
+    text_at = cell_same 20 omega ∙ g.text_at;
+    count_at = cell_same 28 omega ∙ g.count_at;
+    table_at = cell_same 18 omega ∙ g.table_at;
+    apart = g.apart;
+    off_block = g.off_block;
+    off_stack = g.off_stack;
+    above = g.above;
+    aside = g.aside;
+    reads = g.reads;
+    writes = g.writes;
+    block_open = g.block_open;
+    own_open = g.own_open;
+    stack_open = g.stack_open;
+    code_stays = g.code_stays;
+    shared_stays = g.shared_stays;
+    table_stays = g.table_stays;
+    closed = g.closed }
+
+  clean_same : Clean m.found areas b before → Clean m.found areas new after
+  clean_same clean = record {
+    stack = λ j j_in deep.
+      let there : 1 < length mem = omega (g.count, f.three) in
+      same_byte 1 j there (omega (j_in, g.lengths 1 there, f.stack_is.1))
+      ∙ clean.stack j j_in (omega (deep, same 32 omega));
+    heap = λ j from to.
+      let there : 2 < length mem = omega (g.count, f.three) in
+      let j_in : j < bytes_of (area areas 2) = omega (to, filled.exact.heap.order.1) in
+      let was = closed_before areas {old = b} {new = new} wider j j_in from to in
+      same_byte 2 j there (omega (j_in, g.lengths 2 there)) ∙ clean.heap j was.0 was.1 }
+    where
+      same_byte : (k j : ℕ)
+          → k < length mem
+          → j < size mem k
+          → after ((area areas k).host + j) ≡ before ((area areas k).host + j)
+      same_byte k j k_in j_in =
+          let there : k < length first = omega (k_in, alike.0) in
+          subst (λ a. after (a + j) ≡ before (a + j)) (g.placed k k_in (omega j_in))
+            (spares.regions k j there refl (omega (j_in, (alike.1 k there).1)))
+
+  abbrev knew_open : (ℕ → ℕ → Bool) → ℕ → ℕ → Bool
+  knew_open knew k j = knew k j || is_open (area areas k)
+
+  world_same : World p m text old mem before → World p m text old mem after
+  world_same was =
+      world_with given_same filled now (knew_open was.is_open) (λ k j it. grind_qf it) (clean_same (clean_again g f was l))
+        λ k j k_in j_in it. by k j k_in j_in (was.is_open k j) refl it
+    where
+      by : (k j : ℕ)
+          → k < length mem
+          → j < size mem k
+          → (knew : Bool) → was.is_open k j ≡ knew
+          → knew || is_open (area areas k) ≡ true
+          → m.writable (old k + j) ≡ true
+      by k j k_in j_in true knew it = was.writes k j k_in j_in knew
+      by k j k_in j_in false knew it = g.writes k j k_in j_in it
+
+  open_same : (was : World p m text old mem before) (k j : ℕ)
+      → (world_same was).is_open k j ≡ open_byte areas new (knew_open was.is_open) k j
+  unfolding world_same
+  open_same was k j = opened_by given_same filled now (knew_open was.is_open) _ _ _ k j
+
+  same_open : (was : World p m text old mem before) (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → was.is_open k j ≡ true
+      → (world_same was).is_open k j ≡ true
+  same_open was k j k_in j_in it =
+      open_same was k j
+      ∙ still_open g f was l {now = areas} {new = new} {knew = knew_open was.is_open} refl (omega (same 32 omega)) wider
+          (λ k j it. grind_qf it) k j k_in j_in it
+
+  heap_open : (was : World p m text old mem before) (j : ℕ) → HeapOpen new.rows j → (world_same was).is_open 2 j ≡ true
+  heap_open was j it = open_same was 2 j ∙ heap_byte new.rows j it
+
+-- ## The contract
+
+-- **After a first write to region `which`**
+pub moved_right : {p : Program} {m : Map} {text : Text} {first mem : List Region} {old : ℕ → ℕ} {areas : List Area}
+    {b new : Block} {before after : Cpu Real} {which host : ℕ}
+    -- the tables were right when the handler was called: `right_again` in lemmas/Found
+    → Alike first mem
+    → Given p m text old mem areas before.bytes
+    → Filled areas b
+    → InMemory m.block before.bytes b
+    → ((a : ℕ) → before.bytes a < 256)
+    -- its functions have kept their promises
+    → Reopened areas which host b new
+    → InMemory m.block after.bytes new
+    → gpr after 0 ≡ distance (area areas which).start host
+    → (area areas which).start ≤ gpr before 6
+    → gpr before 6 + gpr before 2 ≤ (area areas which).start + bytes_of (area areas which)
+    -- and so has the rest
+    → Returns m before after
+    → Copied m first old which host before.bytes after.bytes
+    → Spares p m first old (λ k. eqb k which) before.bytes after.bytes
+    → Moved p m text first old (places areas old which host) before after
+moved_right {first} {old} {areas} {before} {which} begun g0 f l are_bytes done now answer low high returns copied spares =
+  record {
+  back = returns.back;
+  kept = returns.kept;
+  stack_kept = λ a low high. returns.stack_kept a low (omega high);
+  table_kept = spares.table;
+  small = returns.small;
+  saved_kept = spares.saved;
+  words_kept = λ i i_in.
+    cell_kept begun g0 f l done now copied spares i (omega i_in) (grind_qf i_in);
+  moves = λ mem alike was.
+    let g = given_again f.three g0 (between begun alike) was in
+    let there = which_there alike g f l done now copied spares in
+    (world_now alike g f l done now copied spares was,
+     slot_right alike g f l done now copied spares are_bytes,
+     inr (which, there, (alike.1 which copied.there).2 ∙ copied.may,
+       omega (g.starts which there, low), omega (g.starts which there, g.lengths which there, high),
+       λ o _. moved_open alike g f l done now copied spares was (gpr before 6 + o - (region mem which).start),
+       ap (λ v. (v + (region mem which).start) % 2 ^ 64) answer
+         ∙ answer_right alike g f l done now copied spares),
+     stays_open alike g f l done now copied spares was) }
+
+-- **After the written part of the heap has grown**, and also if the handler has refused the store
+pub grown_right : {p : Program} {m : Map} {text : Text} {first mem : List Region} {old : ℕ → ℕ} {areas : List Area}
+    {b new : Block} {before after : Cpu Real}
+    → Alike first mem
+    → Given p m text old mem areas before.bytes
+    → Filled areas b
+    → InMemory m.block before.bytes b
+    → Grown areas (gpr before 6) (gpr before 2) (gpr after 0) b new
+    → InMemory m.block after.bytes new
+    → Returns m before after
+    → Spares p m first old (λ _. false) before.bytes after.bytes
+    → Moved p m text first old old before after
+grown_right {p} {m} {first} {old} {areas} {b} {before} {after} begun g0 f l grown now returns spares = record {
+  back = returns.back;
+  kept = returns.kept;
+  stack_kept = λ a low high. returns.stack_kept a low (omega high);
+  table_kept = spares.table;
+  small = returns.small;
+  saved_kept = spares.saved;
+  words_kept = λ i i_in. cell_same begun g0 f l grown.filled grown.words grown.wider now spares i (omega i_in);
+  moves = λ mem alike was.
+    let g = given_again f.three g0 (between begun alike) was in
+    let same = cell_same alike g f l grown.filled grown.words grown.wider now spares in
+    let there : 2 < length mem = omega (g.count, f.three) in
+    let some : 0 < size mem 2 = omega (g.lengths 2 there, f.heap_is.1) in
+    (world_same alike g f l grown.filled grown.words grown.wider now spares was,
+     λ i k i_in k_in right.
+       ap (λ v. (v + (region mem k).start) % 2 ^ 64) (same (spill i) (spill_in i i_in).1) ∙ right,
+     elim grown.answers [
+       | inl none ↦ inl none
+       | inr it ↦ inr (2, there, g.allowed 2 there f.heap_is.2,
+           omega (g.starts 2 there, it.1), omega (g.starts 2 there, g.lengths 2 there, it.2),
+           λ o o_in. heap_open alike g f l grown.filled grown.words grown.wider now spares was
+             (gpr before 6 + o - (region mem 2).start) (omega (it.3 o o_in, g.starts 2 there)),
+           ap (λ v. (v + (region mem 2).start) % 2 ^ 64) it.0
+             ∙ ap (λ v. (distance_of areas 2 + v) % 2 ^ 64) (g.starts 2 there)
+             ∙ there_again (area areas 2).start (area areas 2).host (omega f.heap_is.0)
+                 (omega (g.placed 2 there some, (g.reads 2 0 there some).1))
+             ∙ sym (g.placed 2 there some)) ],
+     same_open alike g f l grown.filled grown.words grown.wider now spares was) }
+
+-- ## The run goes on
+
+-- What `Moved` does not say and the next call of Rust needs: its notes fit the places where the regions lie. And the
+-- bytes of the first 40 words are kept, so also those that hold what Rust has saved.
+
+abbrev later : {first mem : List Region} → Alike first mem → Alike mem first
+later begun = between begun (refl, λ k _. (refl, refl, refl))
+
+pub moved_fits : {p : Program} {m : Map} {text : Text} {first mem : List Region} {old : ℕ → ℕ} {areas : List Area}
+    {b new : Block} {before after : ℕ → ℕ} {which host : ℕ}
+    → Alike first mem
+    → Given p m text old mem areas before
+    → Filled areas b
+    → InMemory m.block before b
+    → Reopened areas which host b new
+    → InMemory m.block after new
+    → Copied m first old which host before after
+    → Spares p m first old (λ k. eqb k which) before after
+    → Noted p m text (places areas old which host) first after
+moved_fits begun g f l done now copied spares =
+    noted_lasts (noted (given_now begun g f l done now copied spares) done.filled now) (later begun) λ a _. refl
+
+pub grown_fits : {p : Program} {m : Map} {text : Text} {first mem : List Region} {old : ℕ → ℕ} {areas : List Area}
+    {b new : Block} {address bytes answer : ℕ} {before after : ℕ → ℕ}
+    → Alike first mem
+    → Given p m text old mem areas before
+    → Filled areas b
+    → InMemory m.block before b
+    → Grown areas address bytes answer b new
+    → InMemory m.block after new
+    → Spares p m first old (λ _. false) before after
+    → Noted p m text old first after
+grown_fits begun g f l grown now spares =
+    let still = given_same begun g f l grown.filled grown.words grown.wider now spares in
+    noted_lasts (noted still grown.filled now) (later begun) λ a _. refl
+
+-- words that are the same consist of the same bytes
+pub cells_kept : {m : Map} {before after : ℕ → ℕ} {n : ℕ}
+    → 55488 < m.block
+    → ((a : ℕ) → before a < 256)
+    → ((a : ℕ) → after a < 256)
+    → ((i : ℕ) → i < n → word after (cell m.block i) ≡ word before (cell m.block i))
+    → (a : ℕ) → cell m.block 0 ≤ a → a < cell m.block n → after a ≡ before a
+cells_kept {m} {before} {after} above before_in after_in same a low high =
+    let i : ℕ = (a - cell m.block 0) / 8 in
+    let o : ℕ = (a - cell m.block 0) % 8 in
+    let place : cell m.block i + o ≡ a = omega (above, low) in
+    subst (λ x. after x ≡ before x) place
+      (same_bytes after before 8 (cell m.block i) after_in before_in (same i (omega (above, low, high))) o omega)
+
+-- `entry` has saved the stack pointer of Rust in the first word of the state block, and rbx, rbp, r12 to r15 in words
+-- 12 to 17. They stay as they are.
+pub saves_stay : {p : Program} {m : Map} {text : Text} {first : List Region} {old new : ℕ → ℕ} {goes : ℕ → Bool}
+    {before after : Cpu Real}
+    → 55488 < m.block
+    → ((a : ℕ) → before.bytes a < 256)
+    → Moved p m text first old new before after
+    → Spares p m first old goes before.bytes after.bytes
+    → (a : ℕ)
+    → ((m.block - 55488 ≤ a) × (a < m.block - 55480)) ⊎ ((cell m.block 12 ≤ a) × (a < cell m.block 18))
+    → after.bytes a ≡ before.bytes a
+saves_stay above before_in moved spares a (inl it) = spares.front a it.0 it.1
+saves_stay {m} above before_in moved spares a (inr it) =
+    cells_kept {m = m} above before_in moved.small moved.words_kept a (omega (above, it.0)) (omega (above, it.1))
+
+-- The address of the return to Rust stays too, because the handler keeps the stack of its callers.
+pub way_stays : {m : Map} {before after : Cpu Real}
+    → Returns m before after
+    → gpr before 4 < m.top
+    → (a : ℕ) → m.top ≤ a → a < m.top + 8 → after.bytes a ≡ before.bytes a
+way_stays returns inside a low high = returns.stack_kept a (omega (inside, low)) high

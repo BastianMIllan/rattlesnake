@@ -1,0 +1,255 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Behind `hand_back` the state block holds the state of the interpreter, and the code goes on at an entry for its next
+-- instruction.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.checker.specs.Door as door
+from Rattle.checker.specs.Door use Accepted, enter_of, tables_of
+from Rattle.checker.specs.Engine use Loaded, Of
+from Rattle.checker.specs.Lemmas.Staying use Listed, same_way, stays_on
+from Rattle.checker.specs.Lemmas.WholeAnswers use word_small
+from Rattle.checker.specs.Run use Called, Holds, Setting, code_stack, goes_on_at, rust_stack
+from Rattle.checker.specs.Theorem use Is, Leave, Stays, World, cell, half, word
+from Rattle.handlers.specs.Handler use For, Gives, Quiet
+from Rattle.handlers.specs.Lemmas.Taking use map_there
+from Rattle.handlers.specs.Rows use SameRows, row_of
+from Rattle.steps.specs.Answer use state
+from Rattle.steps.specs.Block use address, given, less
+from Rattle.steps.specs.State use Rest
+from Rattle.steps.types use Program, Row, Run, Shared
+from Rattle.vm.specs.Spec use reg
+from Rattle.vm.types use State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none-ne-some, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Entries
+
+in_front : (xs ys : List Leave) (d : Leave) (i : ℕ)
+    → i < length xs
+    → (i < length (xs ++ ys)) × (get_or (xs ++ ys) i d ≡ get_or xs i d)
+in_front [] ys d i i_in = absurd omega
+in_front (x ∷ xs) ys d zero i_in = (omega, refl)
+in_front (x ∷ xs) ys d (suc i) i_in = let rest = in_front xs ys d i omega in (omega (rest.0), rest.1)
+
+behind_it : (xs ys : List Leave) (d : Leave) (i : ℕ)
+    → i < length ys
+    → (length xs + i < length (xs ++ ys)) × (get_or (xs ++ ys) (length xs + i) d ≡ get_or ys i d)
+behind_it [] ys d i i_in =
+    let same : length {A = Leave} [] + i ≡ i = omega in
+    (omega i_in, ap (λ k. get_or ys k d) same)
+behind_it (x ∷ xs) ys d i i_in =
+    let rest = behind_it xs ys d i i_in in
+    let next : length (x ∷ xs) + i ≡ suc (length xs + i) = omega in
+    (omega (rest.0), ap (λ k. get_or (x ∷ (xs ++ ys)) k d) next ∙ rest.1)
+
+mapped : (f : door.Enter → Leave) (l : List door.Enter) (k : ℕ) (a : door.Enter) (d : Leave)
+    → get_elem? l k ≡ some a
+    → (k < length (map f l)) × (get_or (map f l) k d ≡ f a)
+mapped f [] k a d is = absurd (none-ne-some a is)
+mapped f (x ∷ l) zero a d is = (omega, ap f (some_inj.0 is))
+mapped f (x ∷ l) (suc k) a d is = let rest = mapped f l k a d is in (omega (rest.0), rest.1)
+
+mod _ {s : door.Shared} {p : door.Program} {e : Setting} (of : Of s p e) {program : Program} {shared : Shared}
+    (rows : SameRows s p shared program) where
+
+  -- the row of an entry, as the checker has read it
+  pub free_row : (k : ℕ) (y : Row)
+      → get_elem? program.enters.now k ≡ some y
+      → Is (record { name = p.at + y.place; pc = y.pc; owed = 0 }) e.tables.enters
+  free_row k y at =
+      let found = map_there row_of p.enters.now k y (subst (λ l. get_elem? l k ≡ some y) rows.enters at) in
+      let x : Leave = enter_of p.at 0 found.0 in
+      let here = mapped (enter_of p.at 0) p.enters.now k found.0 x found.1 in
+      let whole = in_front (map (enter_of p.at 0) p.enters.now) (map (enter_of p.at 1) p.leaves.now) x k here.0 in
+      let known : Is x (tables_of s p).enters = (k, whole.0, whole.1 ∙ here.1) in
+      subst (λ t. Is (record { name = p.at + y.place; pc = y.pc; owed = 0 }) t.enters) (sym of.tables_are)
+        (subst (λ r. Is (record { name = p.at + r.place; pc = r.pc; owed = 0 }) (tables_of s p).enters) found.2 known)
+
+  pub paid_row : (k : ℕ) (y : Row)
+      → get_elem? program.leaves.now k ≡ some y
+      → Is (record { name = p.at + y.place; pc = y.pc; owed = 1 }) e.tables.enters
+  paid_row k y at =
+      let found = map_there row_of p.leaves.now k y (subst (λ l. get_elem? l k ≡ some y) rows.leaves at) in
+      let x : Leave = enter_of p.at 1 found.0 in
+      let first = map (enter_of p.at 0) p.enters.now in
+      let here = mapped (enter_of p.at 1) p.leaves.now k found.0 x found.1 in
+      let whole = behind_it first (map (enter_of p.at 1) p.leaves.now) x k here.0 in
+      let known : Is x (tables_of s p).enters = (length first + k, whole.0, whole.1 ∙ here.1) in
+      subst (λ t. Is (record { name = p.at + y.place; pc = y.pc; owed = 1 }) t.enters) (sym of.tables_are)
+        (subst (λ r. Is (record { name = p.at + r.place; pc = r.pc; owed = 1 }) (tables_of s p).enters) found.2 known)
+
+-- ## The words that `hand_back` writes
+
+chain : List ℕ → (ℕ → ℕ) → ℕ → List ℕ
+chain l g zero = l
+chain l g (suc n) = set (chain l g n) n (g n)
+
+chain_length : (l : List ℕ) (g : ℕ → ℕ) (n : ℕ) → length (chain l g n) ≡ length l
+unfolding chain
+chain_length l g zero = refl
+chain_length l g (suc n) = length-set (chain l g n) n (g n) ∙ chain_length l g n
+
+chain_same : (l : List ℕ) (g : ℕ → ℕ) (n i : ℕ) → n ≤ length l → i < n → get_or (chain l g n) i 0 ≡ g i
+unfolding chain
+chain_same l g zero i fits i_in = absurd omega
+chain_same l g (suc n) i fits i_in = elim (ℕ_discrete n i) [
+  | yes same ↦
+      subst (λ k. get_or (set (chain l g n) n (g n)) k 0 ≡ g k) same
+        (get_or-set_same (chain l g n) n (g n) 0 (omega (chain_length l g n, fits)))
+  | no other ↦
+      get_or-set-ne (chain l g n) n i (g n) 0 other ∙ chain_same l g n i (omega fits) (omega (i_in, other)) ]
+
+chain_other : (l : List ℕ) (g : ℕ → ℕ) (n i : ℕ) → n ≤ i → get_or (chain l g n) i 0 ≡ get_or l i 0
+unfolding chain
+chain_other l g zero i past = refl
+chain_other l g (suc n) i past =
+    get_or-set-ne (chain l g n) n i (g n) 0 (λ same. absurd (omega (same, past))) ∙ chain_other l g n i (omega past)
+
+mod _ (r : Run) (owed : ℕ) (words : List ℕ) (all : length (given r owed words) ≡ 63) where
+  abbrev g : ℕ → ℕ
+  g i = get_or r.machine.regs i 0
+
+  abbrev units : ℕ
+  units = less (less r.budget r.machine.used) owed % 2 ^ 32
+
+  given_is : given r owed words ≡ set (chain words g 10) 11 units
+  unfolding chain
+  given_is = refl
+
+  sixty_three : length words ≡ 63
+  sixty_three =
+      sym (chain_length words g 10) ∙ sym (length-set (chain words g 10) 11 units) ∙ sym (ap (λ l. length l) given_is)
+        ∙ all
+
+  pub given_register : (i : ℕ) → i < 10 → get_or (given r owed words) i 0 ≡ get_or r.machine.regs i 0
+  given_register i i_in =
+      ap (λ l. get_or l i 0) given_is
+      ∙ get_or-set-ne (chain words g 10) 11 i units 0 (λ same. absurd (omega (same, i_in)))
+      ∙ chain_same words g 10 i (omega sixty_three) i_in
+
+  pub given_other : (i : ℕ) → 10 ≤ i → (11 ≡ i → ⊥) → get_or (given r owed words) i 0 ≡ get_or words i 0
+  given_other i past other =
+      ap (λ l. get_or l i 0) given_is
+      ∙ get_or-set-ne (chain words g 10) 11 i units 0 other
+      ∙ chain_other words g 10 i past
+
+  pub given_units : get_or (given r owed words) 11 0 ≡ units
+  given_units =
+      ap (λ l. get_or l 11 0) given_is
+      ∙ get_or-set_same (chain words g 10) 11 units 0 (omega (chain_length words g 10, sixty_three))
+
+-- ## The state block behind the handler
+
+mod _ {s : door.Shared} {p : door.Program} {e : Setting} (of : Of s p e) (accepted : Accepted s p) (loaded : Loaded e)
+    {place new : ℕ → ℕ} {u : State} {before after : Cpu Real} {owed handler : ℕ}
+    (called : Called e.map handler (word before.bytes (code_stack e.map)) before)
+      (holds : Holds e place owed u before.bytes)
+    {rest : Rest} {last : Run} (right : For s p e last) (gives : Gives e before.bytes after.bytes last)
+    (eleven : length last.machine.regs ≡ 11) (within : last.machine.used < e.budget)
+    (frames : (state rest last).frames ≡ u.frames) (quiet : Quiet e before after)
+    (world : World e.program e.map e.text new (state rest last).mem after.bytes)
+    (notes : e.notes.Fit new (state rest last) after.bytes)
+    (frames_open : (j : ℕ) → j < 4096 * suc (length u.frames) → world.is_open world.stack j ≡ true)
+    (heap_open : (j : ℕ) → j < e.tables.heap_end → j < 32768 → world.is_open world.heap j ≡ true)
+    (few : gives.owed < 2) where
+
+  abbrev sp : ℕ
+  sp = word before.bytes (code_stack e.map)
+
+  same_words : (a : ℕ) → sp ≤ a → a + 8 ≤ e.map.top → word after.bytes a ≡ word before.bytes a
+  same_words a low high = load_bytes_alike after.bytes before.bytes 8 a a λ o o_in.
+      quiet.stack (a + o) (omega (called.room, low)) (omega (high, o_in))
+
+  same_table : (i : ℕ)
+      → i < length e.program.bytes / 8
+      → half after.bytes (e.map.table + 4 * i) ≡ half before.bytes (e.map.table + 4 * i)
+  same_table i i_in = load_bytes_alike after.bytes before.bytes 4 (e.map.table + 4 * i) (e.map.table + 4 * i) λ o o_in.
+      quiet.table (e.map.table + 4 * i + o) omega (omega (i_in, o_in))
+
+  -- the words of the block behind it
+  word_is : (i : ℕ) → i < 63 → word after.bytes (cell e.map.block i) ≡ get_or (given last gives.owed gives.words) i 0
+  word_is i i_in = gives.block.others i i_in
+
+  front_is : (i : ℕ)
+      → i < 5
+      → word after.bytes (rust_stack e.map + 8 * i) ≡ get_or
+        (set gives.front 4 (address last.program.now.at gives.place)) i 0
+  front_is i i_in = gives.block.first_five i i_in
+
+  pub stack_same : word after.bytes (code_stack e.map) ≡ word before.bytes (code_stack e.map)
+  stack_same =
+      let at : code_stack e.map ≡ rust_stack e.map + 8 * 1 = omega holds.stays.world.above in
+      ap (λ a. word after.bytes a) at
+      ∙ front_is 1 omega
+      ∙ get_or-set-ne gives.front 4 1 (address last.program.now.at gives.place) 0 (λ same. absurd (omega same))
+      ∙ gives.stack
+
+  pub goes_on_there : word after.bytes (goes_on_at e.map) ≡ address last.program.now.at gives.place
+  goes_on_there =
+      let at : goes_on_at e.map ≡ rust_stack e.map + 8 * 4 = omega holds.stays.world.above in
+      let five : length gives.front ≡ 5 =
+          sym (length-set gives.front 4 (address last.program.now.at gives.place)) ∙ gives.block.five in
+      ap (λ a. word after.bytes a) at
+      ∙ front_is 4 omega
+      ∙ get_or-set_same gives.front 4 (address last.program.now.at gives.place) 0 (omega five)
+
+  -- r10 has not changed
+  tenth_same : reg (state rest last) 10 ≡ reg u 10
+  tenth_same =
+      let small = word_small before.bytes called.small (cell e.map.block 33) in
+      omega (gives.same, gives.tenth, gives.moves, gives.fits, holds.frame, small, holds.stays.deep, holds.stays.depth)
+
+  -- the state u with the regions of the interpreter
+  abbrev between : State
+  between = record u { mem = (state rest last).mem }
+
+  between_stays : Stays e.program e.tables e.map e.text new sp between after.bytes
+  between_stays =
+      let was = holds.stays in
+      record {
+        world = world;
+        depth = was.depth;
+        deep = was.deep;
+        stack = was.stack;
+        last = same_words (sp + 40 * length u.frames + 32) omega (omega was.stack) ∙ was.last;
+        frames = λ i i_in. (
+          same_way (sp + 40 * i) (λ a low high. same_words a (omega low) (omega (high, i_in,
+            was.stack))) (was.frames i i_in).0,
+          (was.frames i i_in).1);
+        functions = λ i i_in. subst (λ n. Listed e.tables e.text n i) (sym (same_table i i_in)) (was.functions i i_in);
+        frames_open = frames_open;
+        heap_open = heap_open }
+
+  -- **The state block holds the state of the interpreter.**
+  pub holds_there : Holds e new gives.owed (state rest last) after.bytes
+  holds_there =
+      let all = gives.block.all in
+      let ten : (11 ≡ 10 → ⊥) = λ same. absurd (omega same) in
+      let moves : (11 ≡ 33 → ⊥) = λ same. absurd (omega same) in
+      record {
+        eleven = eleven;
+        registers = λ i i_in. word_is i (omega i_in) ∙ given_register last gives.owed gives.words all i i_in;
+        frame =
+          word_is 10 omega
+          ∙ given_other last gives.owed gives.words all 10 omega ten
+          ∙ gives.same
+          ∙ ap (λ w. (get_or last.machine.regs 10 0 + w) % 2 ^ 64)
+              (sym (given_other last gives.owed gives.words all 33 omega moves) ∙ sym (word_is 33 omega));
+        meter =
+          let units : word after.bytes (cell e.map.block 11)
+              ≡ less (less last.budget last.machine.used) gives.owed % 2 ^ 32 =
+              word_is 11 omega ∙ given_units last gives.owed gives.words all in
+          omega (units, right.budget, within, loaded.budget_small, few);
+        stays =
+          subst (λ n. Stays e.program e.tables e.map e.text new n (state rest last) after.bytes) (sym stack_same)
+            (stays_on between (state rest last) refl frames tenth_same between_stays);
+        notes = notes }

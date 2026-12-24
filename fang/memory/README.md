@@ -77,16 +77,20 @@ in the code for these blocks have the proved bytes.
 
 ## What is not proved
 
-- The code that fills and changes the tables. Most of it is Rust code. But machine code writes new guesses behind
-  `miss`, and when a program goes one call deeper than before, machine code lets stores into one more stack frame.
-- That the regions in the tables are the ones that the runtime means, and that the stack and the heap are cleared
-  between programs.
+- The code that fills and changes the tables. No theorem of this folder speaks of it. In the engine of
+  [`library/`](../library) the functions of [`tables/`](../tables) do this work, and they have proofs. The machine
+  code itself writes new guesses behind `miss`, and when a program goes one call deeper than before, it lets stores
+  into one more stack frame. That is in the theorem of the [checker](../checker). In the older engines Rust code
+  fills the tables.
+- That the regions in the tables are the ones that the runtime means. Rust names them, in every engine.
+- That the stack and the heap are cleared between programs. The function that does it has a
+  [proof](../entry/README.md#the-functions), but Rust has to call it with the right memory.
 - The code behind `miss`. It looks for the right region, and then it can go back to the load or store.
 - The loads and stores without a theorem in the table, and the routines that copy, fill or compare memory. These
   routines have checks of their own, with other instructions.
 - That Fang writes these bytes. A program compares them: [`bytes/`](bytes) has it, with the commands.
 - Everything else in Fang: arithmetic, jumps, calls, compute units, errors and system calls. The page [above](..)
-  says for which of these there is a proof now.
+  says for which of these there is a proof.
 - That the theorems speak of real threads, to the letter. Rattle's model of the processor has only threads without a
   thread segment (`fs.base` is 0), and each thread of a Rust program has one. The check does not use it. The model also
   has no byte of memory with two addresses. But wherever memory has only been read, as in parts of the tables, Linux
@@ -112,5 +116,6 @@ fang/memory/mistakes.sh             # plants ten mistakes in copies; ends with "
 fang/memory/recheck.sh              # Rattle's second, small checker; each theorem has "axioms: none", then "passed"
 ```
 
-When the first command runs for the first time, it also checks Rattle's logic and library.
-[Check it yourself](../README.md#check-it-yourself) on the page above says how long this and the two scripts take.
+With four jobs at a time these take five seconds, half a minute and seven seconds, if Rattle's logic and library are
+built already. When the first command runs for the first time, it also checks those.
+[Check it yourself](../README.md#check-it-yourself) on the page above says how long that takes.

@@ -2,7 +2,7 @@
 # Copyright 2026 The rattlesnake Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# mistakes.sh [NAME ...]: does the proof notice a mistake? This script plants twenty, one at a time, in a copy of this
+# mistakes.sh [NAME ...]: does the proof notice a mistake? This script plants 28, one at a time, in a copy of this
 # folder and builds the copy. The build has to refuse every one of them. The unchanged copy comes first and has to pass.
 # A refused copy shows that this proof does not pass with the mistake. It does not show that the changed claim is false.
 #
@@ -133,6 +133,34 @@ plant copies_65 'A copy of 65 bytes moves the first 32 and the last 32: wrong in
     0x41, 0x77, 0x1f' \
     specs/Native.antt '(3, real (AluImm Cmp false (InReg 1) 64))' '(3, real (AluImm Cmp false (InReg 1) 65))' \
     lemmas/CopiesMove.antt 'if_above 1 64 q 157 188' 'if_above 1 65 q 157 188'
+# What a run leaves behind in the stack and the heap
+plant first_byte 'Of a store to the heap without a check only the first byte has to lie in the open part: wrong in the code and in
+         its definition.' \
+    src/memory.rt '(!stores || end <= heap_end as u128)' '(!stores || (c as u128) < heap_end as u128)' \
+    specs/Memory.antt '(not stores || leb (c + n) heap_end)' '(not stores || leb (c + 1) heap_end)'
+plant frame_not_noted 'The machine code opens a deeper frame and does not note it: wrong in the code and in its definition.' \
+    src/fronts.rt '        Inst::Store { size: Size::Eight, dst: cell(DEEPEST), src: 15 },
+' '' \
+    specs/Fronts.antt 'Store Eight (cell_at (2 ^ 32 - 128)) 15,
+' ''
+plant two_frames 'One of the limits for stores goes up by two frames: wrong in the code and in its definition.' \
+    src/fronts.rt 'dst: in_block(STORES), value: FRAME' 'dst: in_block(STORES), value: 2 * FRAME' \
+    specs/Fronts.antt 'AluImm Add true (in_block (2 ^ 32 - 39832)) 4096' 'AluImm Add true (in_block (2 ^ 32 - 39832)) 8192'
+plant limit_above 'The limits for stores to the stack may lie one byte higher.' \
+    specs/Theorem.antt '+ span i ≤ suc (word bytes (cell m.block 32))' '+ span i ≤ suc (suc (word bytes (cell m.block 32)))'
+plant heap_open 'Every byte of the heap may be written, whatever the state block names.' \
+    specs/Theorem.antt '→ (j < heap_low m bytes) ⊎ (heap_high m bytes ≤ j)' '→ (j < heap_low m bytes) ⊎ (heap_low m bytes ≤ j)'
+plant not_told 'A handler that ends the run need not name what it has written.' \
+    specs/Used.antt '    → Loaded e
+    → Noting e
+' '    → Loaded e
+    → Loaded e
+'
+plant byte_less 'The part of the stack that is named ends one byte lower.' \
+    specs/Used.antt 'StackPart m bytes j = stack_at m bytes + j < word' 'StackPart m bytes j = stack_at m bytes + j + 1 < word'
+plant others_change 'While Rust clears the named part, all other bytes of the stack and the heap may change.' \
+    specs/Used.antt 'KeptOrZero before after a = (after a ≡ before a) ⊎ (after a ≡ 0)' \
+    'KeptOrZero before after a = (after a ≡ before a) ⊎ (after a ≡ after a)'
 # The whole program, and what the theorems say about it
 plant last_return 'The code behind the last call of the program is not checked.' \
     src/check.rt 'while j < job.returns.len()' 'while j + 1 < job.returns.len()'

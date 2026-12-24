@@ -181,31 +181,33 @@ fn in_frame(c: u64, n: u64) -> Option<Value>
     if c >= u64::MAX - 4095 && c as u128 + n as u128 <= 1 << 64 { Some(Value { node: 1, plus: c }) } else { None }
 }
 
-/// The first 32 KB of the heap.
+/// The first 32 KB of the heap, and for a store only what lies in front of `heap_end`: up to there the state block
+/// names the heap as written, so it is cleared for the next program.
 #[inline]
-fn in_heap(c: u64, n: u64) -> Option<Value>
-    ensures { result ≡ twin.in_heap c n }
+fn in_heap(heap_end: u32, c: u64, n: u64, stores: bool) -> Option<Value>
+    ensures { result ≡ twin.in_heap heap_end c n stores }
 {
-    if c as u128 + n as u128 <= 32768 { Some(constant((3 << 32) + c)) } else { None }
+    let end = c as u128 + n as u128;
+    if end <= 32768 && (!stores || end <= heap_end as u128) { Some(constant((3 << 32) + c)) } else { None }
 }
 
 /// An operand without an index, which b stands for.
-fn direct(t: &Table, h: &HostSide, b: Value, n: u64, stores: bool) -> Option<Value>
-    ensures { result ≡ twin.direct t.now h.now b n stores }
+fn direct(heap_end: u32, t: &Table, h: &HostSide, b: Value, n: u64, stores: bool) -> Option<Value>
+    ensures { result ≡ twin.direct heap_end t.now h.now b n stores }
 {
     if b.node == 3 {
         return in_frame(b.plus, n);
     }
     if b.node == 4 {
-        return in_heap(b.plus, n);
+        return in_heap(heap_end, b.plus, n, stores);
     }
     let x = t.node(b.node);
     if x.op.is(Op::At) { guarded(t, h, x.a.node, x.b.plus(b.plus).plus(x.a.plus), n, stores) } else { None }
 }
 
 /// The address of the program that the operand stands for, if its n bytes are known to lie in one region.
-fn aim(t: &Table, h: &HostSide, m: Mem, n: u64, stores: bool) -> Option<Value>
-    ensures { result ≡ twin.aim t.now h.now m n stores }
+fn aim(heap_end: u32, t: &Table, h: &HostSide, m: Mem, n: u64, stores: bool) -> Option<Value>
+    ensures { result ≡ twin.aim heap_end t.now h.now m n stores }
 {
     if !is_known(m.base) {
         return None;
@@ -213,7 +215,7 @@ fn aim(t: &Table, h: &HostSide, m: Mem, n: u64, stores: bool) -> Option<Value>
     let base = h.reg(m.base);
     let b = base.plus(signed(m.disp));
     if m.index == 16 {
-        return direct(t, h, b, n, stores);
+        return direct(heap_end, t, h, b, n, stores);
     }
     if is_known(m.index) && m.scale == 0 {
         guarded(t, h, base.node, h.reg(m.index).plus(b.plus), n, stores)
@@ -363,7 +365,7 @@ fn load(job: &Job, l: Load, w: &mut Walk) -> bool
     ensures { result ≡ true → twin.load job.now l w.old ≡ some w.new }
 {
     let n = count(l.size);
-    let Some(a) = aim(&w.table, &w.h, l.from, n, false) else { return false };
+    let Some(a) = aim(job.heap_end, &w.table, &w.h, l.from, n, false) else { return false };
     let prog: &[u8] = &job.program.bytes;
     if !(is_known(l.to) && loads_next(job.program.v3, prog, &w.g, a, n)) {
         return false;
@@ -375,23 +377,13 @@ fn load(job: &Job, l: Load, w: &mut Walk) -> bool
     true
 }
 
-/// Whether a store of n bytes at a stays below `heap_end`, if its address is a constant in the first 32 KB of the heap.
-/// The engine clears the heap up to there before the next program gets it. The contracts do not need this test.
-fn in_time(heap_end: u32, a: Value, n: u64) -> bool {
-    let start: u64 = 3 << 32;
-    !a.is_const() || a.plus < start || a.plus >= start + 32768 || a.plus as u128 + n as u128 <= (start + heap_end as u64) as u128
-}
-
 /// A store of the program. The machine code writes the low bytes of v.
 fn store(job: &Job, size: Size, to: Mem, v: Value, w: &mut Walk) -> bool
     ensures { result ≡ true → twin.store job.now size to v w.old ≡ some w.new }
 {
-    let Some(a) = aim(&w.table, &w.h, to, count(size), true) else { return false };
+    let Some(a) = aim(job.heap_end, &w.table, &w.h, to, count(size), true) else { return false };
     let prog: &[u8] = &job.program.bytes;
     if !(w.h.pushes <= 4 && stores_next(job.program.v3, prog, &w.g, a, size, v)) {
-        return false;
-    }
-    if !in_time(job.heap_end, a, count(size)) {
         return false;
     }
     w.g.pc += 1;
@@ -476,7 +468,7 @@ fn load_access(job: &Job, p: usize, i: Inst, l: Load, q: usize, w: &mut Walk) ->
     ensures { result ≡ true → (tree : Tree) → Leads job.now tree p w.old q w.new }
 {
     let n = count(l.size);
-    let Some(a) = aim(&w.table, &w.h, l.from, n, false) else { return false };
+    let Some(a) = aim(job.heap_end, &w.table, &w.h, l.from, n, false) else { return false };
     approach(job, a, n, w);
     load(job, l, w)
 }

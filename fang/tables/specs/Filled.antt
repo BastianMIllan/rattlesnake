@@ -1,0 +1,256 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means that the tables in the state block are right, on lists: the rows of the region table, the two indices
+-- that name rows, and the words that say where stack and heap lie. The machine code finds memory through nothing else.
+-- `rdi` is the address that the machine code has for the block: that of word 48. Definitions only, there is no proof
+-- here.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.tables.types use Area, Counts, Row
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## The regions, as the host hands them over
+
+abbrev pub bytes_of : Area → ℕ
+bytes_of a = a.size / 2
+
+-- whether the bytes may be written where they lie
+abbrev pub is_open : Area → Bool
+is_open a = eqb (a.size % 2) 1
+
+abbrev pub nowhere : Area
+nowhere = record { start = 0; host = 0; size = 0 }
+
+-- Region k. The first three are the read-only bytes of the program, the stack and the heap, the others are the input.
+abbrev pub area : List Area → ℕ → Area
+area given k = get_or given k nowhere
+
+-- ## The tables
+
+-- The parts of the state block that they consist of. A number of an index has 32 bits, a word 64
+pub record Block : Type 0 where
+  pub kept : List Area    -- 620, from rdi - 54984 on: what a row from 6 on was made from
+  pub rows : List Row     -- 620, from rdi - 40064 on
+  pub words : List ℕ      -- 63, from rdi - 384 on
+  pub guess : List ℕ      -- 2 ^ 22, from rdi + 124 on: the row to try first, by page of 8 KB. The machine code changes it
+  pub first : List ℕ      -- 5 * 2 ^ 19, from rdi + 16777344 on: the first row of a page
+  pub counts : Counts     -- at rdi - 55032
+
+abbrev pub block : List Area → List Row → List ℕ → List ℕ → List ℕ → Counts → Block
+block kept rows words guess first counts =
+    record { kept = kept; rows = rows; words = words; guess = guess; first = first; counts = counts }
+
+abbrev pub blank : Row
+blank = record { start = 0; delta = 0; loads = [ 0, 0, 0 ]; stores = [ 0, 0, 0 ] }
+
+abbrev pub row_at : List Row → ℕ → Row
+row_at rows k = get_or rows k blank
+
+abbrev pub row : Block → ℕ → Row
+row b k = row_at b.rows k
+
+abbrev pub word : Block → ℕ → ℕ
+word b i = get_or b.words i 0
+
+-- the numbers of bytes that a row has a limit for
+abbrev pub span : ℕ → ℕ
+span i = get_or [ 1, 4, 8 ] i 0
+
+-- row k in an index: its distance from rdi, in 32 bits
+abbrev pub name : ℕ → ℕ
+name k = 2 ^ 32 - 40064 + 64 * k
+
+-- an entry of an index is empty, or it names a row
+abbrev pub Names : (last entry : ℕ) → Type 0
+Names last entry = (entry ≡ 0) ⊎ ((k : ℕ) × (k ≤ last) × (entry ≡ name k))
+
+abbrev pub Index : (last : ℕ) → List ℕ → Type 0
+Index last entries = (g : ℕ) → Names last (get_or entries g 0)
+
+-- ## What is right
+
+-- A row is right if it belongs to a region: it begins in it, `skip` bytes behind the start, and no limit is too large.
+-- A row that is not in use is one of the stack with six limits of 0, so it is right as well, and it fits no address.
+pub record RowRight (given : List Area) (k : ℕ) (r : Row) : Type 0 where
+  pub which : ℕ
+  pub is_there : which < length given
+  pub some : 0 < bytes_of (area given which)
+  pub skip : ℕ
+  pub inside : skip ≤ bytes_of (area given which)
+  pub stack_row : k ≡ 3
+      → ((area given which).start ≡ 2 ^ 33) × (bytes_of (area given which) ≡ 64 * 4096) × (skip ≡ 0)
+  pub start : r.start ≡ (area given which).start + skip
+  pub moves : (r.delta + (area given which).start) % 2 ^ 64 ≡ (area given which).host
+  pub loads : (i : ℕ) → i < 3 → get_or r.loads i 0 ≤ suc (bytes_of (area given which)) - span i - skip
+  pub stores : (i : ℕ)
+      → i < 3
+      → get_or r.stores i 0 ≤ cond (is_open (area given which)) (suc (bytes_of (area given which)) - span i - skip) 0
+
+-- ### To the letter
+-- The machine code needs no more than `RowRight` of a row. The functions that fill the tables know what is in it.
+
+abbrev pub limits : ℕ → List ℕ
+limits n = [ n, n - 3, n - 7 ]
+
+-- from the program's address to the host's
+abbrev pub distance : (start host : ℕ) → ℕ
+distance start host = (host + 2 ^ 64 - start) % 2 ^ 64
+
+-- a row for the `loads` bytes from `start` on, of which the first `stores` may be written
+abbrev pub made : (start delta loads stores : ℕ) → Row
+made start delta loads stores = record { start = start; delta = delta; loads = limits loads; stores = limits stores }
+
+-- the row of a region of the input
+abbrev pub row_of : Area → Row
+row_of a = made a.start (distance a.start a.host) (bytes_of a) (cond (is_open a) (bytes_of a) 0)
+
+abbrev pub unused : (delta : ℕ) → Row
+unused delta = record { start = 2 ^ 33; delta = delta; loads = [ 0, 0, 0 ]; stores = [ 0, 0, 0 ] }
+
+-- the row of the read-only bytes. A program may have none, then it is not in use
+abbrev pub own_row : Area → (delta : ℕ) → Row
+own_row a delta = cond (eqb (bytes_of a) 0) (unused delta) (made a.start (distance a.start a.host) (bytes_of a) 0)
+
+-- Rows 6 up to n are those of the regions that were kept for them. 0 and 1 and all from n on are not in use
+pub record Rows (kept : List Area) (rows : List Row) (n delta : ℕ) : Type 0 where
+  pub kept_length : length kept ≡ 620
+  pub rows_length : length rows ≡ 620
+  pub used : (k : ℕ) → 6 ≤ k → k < n → (0 < bytes_of (area kept k)) × (row_at rows k ≡ row_of (area kept k))
+  pub empty : (k : ℕ) → n ≤ k → bytes_of (area kept k) ≡ 0
+  pub free : (k : ℕ) → k < 620 → (k < 2) ⊎ (n ≤ k) → row_at rows k ≡ unused delta
+
+-- where region k of the input may begin: at 4 * 2 ^ 32 the first, behind the end of the one before the others
+abbrev pub least : List Area → ℕ → ℕ
+least kept k = cond (eqb k 6) (4 * 2 ^ 32) ((area kept (k - 1)).start + bytes_of (area kept (k - 1)))
+
+-- the regions of rows 6 up to n lie one behind the other, all below 5 * 2 ^ 32
+abbrev pub Ordered : List Area → (n : ℕ) → Type 0
+Ordered kept n = (k : ℕ)
+    → 6 ≤ k
+    → k < n
+    → (least kept k ≤ (area kept k).start) × ((area kept k).start + bytes_of (area kept k) ≤ 5 * 2 ^ 32)
+
+-- What holds between two programs, whatever the last one was. `fill` needs no more
+pub record Ready (b : Block) : Type 0 where
+  pub rows : Rows b.kept b.rows b.counts.rows (word b 33)
+  pub some : 6 ≤ b.counts.rows
+  pub most : b.counts.rows ≤ 618
+  pub ordered : Ordered b.kept b.counts.rows
+  pub guess_length : length b.guess ≡ 2 ^ 22
+  pub first_length : length b.first ≡ 5 * 2 ^ 19
+  pub guesses : Index 619 b.guess
+  pub firsts : Index 618 b.first
+  pub pages : b.counts.pages ≤ 2 ^ 19
+  pub constants : b.counts.constants ≤ 2 ^ 19
+  pub words_length : length b.words ≡ 63
+  pub never : (i : ℕ) → i < 6 → word b (50 + i) ≡ 0
+  pub paged : word b 21 ≤ 5 * 2 ^ 32
+
+-- Rows 4 and 5 are those of a heap of so many bytes. It may be written below `low` and from `high` on
+abbrev pub low : List Row → ℕ
+low rows = get_or (row_at rows 4).stores 0 0
+
+abbrev pub high : List Row → ℕ
+high rows = (row_at rows 5).start - 3 * 2 ^ 32
+
+pub record Heap (rows : List Row) (delta bytes : ℕ) : Type 0 where
+  pub front : row_at rows 4 ≡ made (3 * 2 ^ 32) delta bytes (low rows)
+  pub back : row_at rows 5 ≡ made (3 * 2 ^ 32 + high rows) delta (bytes - high rows) (bytes - high rows)
+  pub order : (low rows ≤ high rows) × (high rows ≤ bytes)
+
+-- byte j of the heap may be written
+abbrev pub HeapOpen : List Row → (j : ℕ) → Type 0
+HeapOpen rows j = (j < low rows) ⊎ (high rows ≤ j)
+
+-- the regions that have bytes: one row each
+abbrev pub with_bytes : List Area → List Area
+with_bytes [] = []
+with_bytes (a ∷ rest) = cond (eqb (bytes_of a) 0) (with_bytes rest) (a ∷ with_bytes rest)
+
+pub record Exact (given : List Area) (b : Block) : Type 0 where
+  pub fits : (k : ℕ) → ((area given k).start < 2 ^ 64) × ((area given k).host < 2 ^ 64)
+  pub ready : Ready b
+  -- the stack doesn't wrap
+  pub room : (area given 1).host + 64 * 4096 < 2 ^ 64
+  pub stack_distance : word b 33 ≡ distance (2 ^ 33) (area given 1).host
+  pub constants : row b 2 ≡ own_row (area given 0) (distance (2 ^ 33) (area given 1).host)
+  pub stack : row b 3 ≡ record { start = 2 ^ 33; delta = word b 33; loads = limits (64 * 4096); stores = (row b 3).stores }
+  pub heap : Heap b.rows (distance (3 * 2 ^ 32) (area given 2).host) (bytes_of (area given 2))
+  pub input : drop 6 (take b.counts.rows b.kept) ≡ with_bytes (drop 3 given)
+
+-- ### All of it
+
+-- The tables are right for these regions: what the machine code needs, and at the end what the next function needs.
+pub record Filled (given : List Area) (b : Block) : Type 0 where
+  pub rights : (k : ℕ) → k < 620 → RowRight given k (row b k)
+  pub guesses : (g : ℕ) → g < 2 ^ 22 → Names 619 (get_or b.guess g 0)
+  pub firsts : (g : ℕ) → g < 5 * 2 ^ 19 → Names 618 (get_or b.first g 0)
+  -- the row at rdi itself, which an empty entry names, fits no address
+  pub never : (i : ℕ) → i < 6 → word b (50 + i) ≡ 0
+  -- end of the addresses that have pages
+  pub paged : word b 21 ≤ 5 * 2 ^ 32
+  -- the read-only bytes (there may be none), the stack of 64 frames, and at least 32 KB of heap. Only the last two may
+  -- be written
+  pub three : 3 ≤ length given
+  pub constants_are : ((area given 0).start < 2 ^ 33)
+      × ((area given 0).start % 2 ^ 32 + bytes_of (area given 0) ≤ 2 ^ 32)
+      × (is_open (area given 0) ≡ false)
+  pub stack_is : ((area given 1).start ≡ 2 ^ 33) × (bytes_of (area given 1) ≡ 64 * 4096) × (is_open (area given 1) ≡ true)
+  pub heap_is : ((area given 2).start ≡ 3 * 2 ^ 32)
+      × (32768 ≤ bytes_of (area given 2))
+      × (is_open (area given 2) ≡ true)
+      × (bytes_of (area given 2) ≤ 2 ^ 32)
+  pub stack_moves : (word b 33 + 2 ^ 33) % 2 ^ 64 ≡ (area given 1).host
+  pub heap_there : word b 34 ≡ (area given 2).host
+  -- r10 of the last frame that is allowed and of the deepest one so far, as host addresses
+  pub limit : word b 22 ≤ (area given 1).host + 64 * 4096
+  pub deepest : word b 32 ≤ word b 22
+  pub steps : word b 32 % 4096 ≡ (area given 1).host % 4096
+  -- the row of the stack allows stores up to the deepest frame and not further
+  pub grows : (i : ℕ) → i < 3 → (area given 1).host + get_or (row b 3).stores i 0 + span i ≤ suc (word b 32)
+  pub exact : Exact given b
+
+-- ## The first write to a region that is closed
+
+-- the words in which the machine code keeps distances
+abbrev pub is_slot : ℕ → Bool
+is_slot i = (leb 40 i && ltb i 48) || (leb 56 i && ltb i 63)
+
+-- Row r belongs to the region `which` of the input. Its bytes may not be written where they lie, and no other region
+-- that has bytes has the same distance.
+pub record Closed (given : List Area) (b : Block) (r : ℕ) : Type 0 where
+  pub least : 6 ≤ r
+  pub most : r < b.counts.rows
+  pub which : ℕ
+  pub input : 3 ≤ which
+  pub is_there : which < length given
+  pub same : area given which ≡ area b.kept r
+  pub shut : is_open (area given which) ≡ false
+  pub alone : (k : ℕ)
+      → k < length given
+      → k ≢ which
+      → 0 < bytes_of (area given k)
+      → distance (area given k).start (area given k).host ≢ (row b r).delta
+
+-- all of these bytes lie in the region
+abbrev pub Within : Area → (address bytes : ℕ) → Type 0
+Within a address bytes = (a.start ≤ address) × (address + bytes ≤ a.start + bytes_of a)
+
+-- the same bytes at another place of the host, where they may be written
+abbrev pub opened : Area → (host : ℕ) → Area
+opened a host = record { start = a.start; host = host; size = 2 * bytes_of a + 1 }
+
+-- ## A region whose bytes lie at another place
+
+-- Region `which` of the input and `a` are the same to the program: the same addresses, but the bytes may lie at another
+-- place of the host, and may be written there or not.
+pub record Replaces (given : List Area) (which : ℕ) (a : Area) : Type 0 where
+  pub is_there : which < length given
+  pub start : a.start ≡ (area given which).start
+  pub bytes : bytes_of a ≡ bytes_of (area given which)

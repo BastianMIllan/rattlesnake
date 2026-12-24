@@ -109,6 +109,9 @@ path to a crate that had only compiled together with the tests (`svm/src/flat/wa
 
 You need Linux on x86-64 with AVX2 and BMI2, about 16 GB of free memory, 40 GB of disk, and what Agave and Rattle need to be built.
 
+All results on this page were made with the checker of commit `5407868`. Whoever wants the same programs has to build them from commit `94b49cf`, the first one with this folder, which still has that checker. Here `setup.sh` takes the checker in
+[`fang/checker`](../../fang/checker), a later version. Its theorem asks for one thing that this engine does not do ([what is not proved](../../fang/engine/README.md#what-is-not-proved)).
+
     ./setup.sh                                  # builds Agave, Agave with Fang and the load, and fetches the programs for the genesis
     ./run.sh first 600                          # 10 minutes: 3 unchanged nodes and one with Fang; every table compares itself with Agave's way
     VARS=BROKEN ./run.sh broken 150             # the control: here a hash has to be different

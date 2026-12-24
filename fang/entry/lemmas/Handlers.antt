@@ -1,0 +1,133 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For the handlers of the engine: a system call has written to the stack and the heap by itself, and `written` has named
+-- these bytes. Then the state block is as the contracts of the checker ask for it, whether the program goes on
+-- (`goes_on`) or has ended (`has_ended`).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use Clean, InMemory, InOrder, TablesRight
+from Rattle.checker.specs.Lemmas.Opening use Rest, begins_ready, called, tables_name, with_notes
+from Rattle.checker.specs.Lemmas.Served use registers_change, right_still
+from Rattle.checker.specs.Run use Setting
+from Rattle.checker.specs.Theorem use Alike, World, size
+from Rattle.checker.specs.Used use Within
+from Rattle.entry.specs.Entry use Deeper, Wider
+from Rattle.entry.specs.Lemmas.Clean use still_clean
+from Rattle.tables.specs.Filled use Block, Filled, area, high, low, word as entry
+from Rattle.tables.specs.Lemmas.Front use same_rows
+from Rattle.tables.types use Area, Row
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use State
+from native.List use get_or, length, take
+from std.List use List
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+mod _ (e : Setting) (rest : Rest e.map) (u : State) (place : ℕ → ℕ) (before after : ℕ → ℕ)
+    (fit : (with_notes e rest).notes.Fit place u before) (world : World e.program e.map e.text place u.mem before)
+    (are_bytes : (a : ℕ) → before a < 256) where
+
+  -- the tables when the handler is called
+  abbrev pub at_call : TablesRight e.program e.map e.text place u.mem fit.0.areas before
+  at_call = called e rest u place before fit world are_bytes
+
+  mod _ {stack front back : ℕ} {rows : List Row} {found left last : List ℕ}
+      -- `written` finds some words and leaves others, and with the last ones the handler goes back. Words 0 to 17 hold
+      -- registers and units: the handler may write them before `written` and behind it, but no others
+      (found_long : length found ≡ 63) (before_it : (i : ℕ) → 18 ≤ i → i < 63 → get_or found i 0 ≡ entry at_call.0 i)
+      (last_long : length last ≡ 63) (behind_it : (i : ℕ) → 18 ≤ i → i < 63 → get_or last i 0 ≡ get_or left i 0)
+      -- the three promises of `written`
+      (filled : Filled fit.0.areas (record at_call.0 { rows = rows; words = left }))
+      (deeper : Deeper stack found left) (wider : Wider front back at_call.0.rows rows)
+      -- the lists lie in the state block
+      (now : InMemory e.map.block after (record at_call.0 { rows = rows; words = last }))
+      -- the system call has written in the first `stack` bytes of the stack, within the frames that the program may have,
+      -- and in the heap in the first `front` bytes and from byte `back` on, but nowhere else in the two
+      (within : (area fit.0.areas 1).host + stack ≤ entry at_call.0 22)
+      (stack_same : (j : ℕ)
+        → stack ≤ j
+        → j < 64 * 4096
+        → after ((area fit.0.areas 1).host + j) ≡ before ((area fit.0.areas 1).host + j))
+      (heap_same : (j : ℕ)
+        → front ≤ j
+        → j < back
+        → after ((area fit.0.areas 2).host + j) ≡ before ((area fit.0.areas 2).host + j)) where
+
+    pub at_end : Filled fit.0.areas (record at_call.0 { rows = rows; words = last })
+    at_end = registers_change last filled last_long behind_it
+
+    pub clean : Clean e.map.found fit.0.areas (record at_call.0 { rows = rows; words = last }) after
+    clean =
+        let it : Clean e.map.found fit.0.areas (record at_call.0 { rows = rows; words = left }) after =
+            still_clean {b = record at_call.0 { words = found }} {before = before}
+              (registers_change found at_call.1 found_long before_it) filled deeper wider
+              (omega (within, before_it 22 omega omega)) stack_same heap_same
+              (record {
+                stack = λ j j_in deep. at_call.4.stack j j_in (omega (deep, before_it 32 omega omega));
+                heap = at_call.4.heap }) in
+        record {
+          stack = λ j j_in deep. it.stack j j_in (omega (deep, behind_it 32 omega omega));
+          heap = it.heap }
+
+    -- **The tables are right for the state behind the call**: the regions are the same ones at the same places, and
+    -- memory holds their bytes.
+    pub right_again : {next : State}
+        → Alike u.mem next.mem
+        → ((k j : ℕ)
+          → k < length next.mem
+          → j < size next.mem k
+          → after (place k + j) ≡ get_or (region next.mem k).bytes j 0)
+        → (region next.mem 0).bytes ≡ e.program.constants
+        → TablesRight e.program e.map e.text place next.mem fit.0.areas after
+    right_again alike holds own =
+        right_still at_call.3 at_call.1 at_call.2 alike holds own at_end now
+          (λ i from to.
+            behind_it i from (omega to) ∙ deeper.others i (λ is. omega (is, to)) ∙ before_it i from (omega to))
+          clean
+
+    -- **The program goes on**: the parts of `Answers` and `GoesOn` about memory and notes, for the state behind the call.
+    pub goes_on : {next : State}
+        → Alike u.mem next.mem
+        → ((k j : ℕ)
+          → k < length next.mem
+          → j < size next.mem k
+          → after (place k + j) ≡ get_or (region next.mem k).bytes j 0)
+        → (region next.mem 0).bytes ≡ e.program.constants
+        → rest.Knows place next.mem next.log after
+        → World e.program e.map e.text place next.mem after × (with_notes e rest).notes.Fit place next after
+    goes_on {next} alike holds own knows = begins_ready e rest {s = next} (right_again {next = next} alike holds own) knows
+
+    -- **The program has ended**: the state block names every byte of the stack and the heap that is not as the run has
+    -- found it, and its lists are in order for the next run. The notes of a told outcome need that (`Told` in
+    -- `notes_of`).
+    pub has_ended : Within e.map after × InOrder e.map.block after
+    has_ended = tables_name at_call.3.above at_call.3.heap_long at_end now clean
+
+-- **If a system call has also changed the list of regions,** `fill` makes the tables for the new one behind `written`.
+-- It leaves the words and the rows of the stack and the heap alone, so they name the same bytes as before.
+-- `begins_ready` of the checker needs that for the program to go on.
+pub refilled : {old given : List Area} {b new : Block} {start bytes : ℕ → ℕ}
+    → Filled old b
+    → Filled given new
+    → new.words ≡ b.words
+    → take 6 new.rows ≡ take 6 b.rows
+    → Clean start old b bytes
+    → Clean start given new bytes
+refilled {old} {given} {b} {new} {start} {bytes} was is words rows clean = record {
+  stack = λ j j_in deep.
+    ap (λ a. bytes (a + j)) stack
+    ∙ clean.stack j j_in (omega (deep, stack, ap (λ w. get_or w 32 0) words))
+    ∙ ap (λ a. start (a + j)) (sym stack);
+  heap = λ j from to.
+    ap (λ a. bytes (a + j)) heap
+    ∙ clean.heap j (omega (from, front)) (omega (to, back))
+    ∙ ap (λ a. start (a + j)) (sym heap) }
+  where
+    stack : (area given 1).host ≡ (area old 1).host
+    stack = sym is.stack_moves ∙ ap (λ w. (get_or w 33 0 + 2 ^ 33) % 2 ^ 64) words ∙ was.stack_moves
+    heap : (area given 2).host ≡ (area old 2).host
+    heap = sym is.heap_there ∙ ap (λ w. get_or w 34 0) words ∙ was.heap_there
+    front : low new.rows ≡ low b.rows
+    front = ap (λ r. get_or r.stores 0 0) (same_rows b.rows new.rows rows 4 omega)
+    back : high new.rows ≡ high b.rows
+    back = ap (λ r. r.start - 3 * 2 ^ 32) (same_rows b.rows new.rows rows 5 omega)

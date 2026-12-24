@@ -1,0 +1,93 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The first write to a region of the input that is closed. The host gives its bytes a place where they may be written.
+
+ghost { from Rattle.tables.specs.Filled use Filled };
+ghost { from native.List use get_or, set };
+ghost { from std.Option use some };
+
+use crate::rows::made;
+use crate::{Area, Counts, Row};
+
+/// The row of a closed region that has all of these bytes and whose distance no other region has.
+pub fn first_find(
+    address: u64,
+    bytes: u64,
+    rows: &[Row; 620],
+    first: &[u32; 2621440],
+    counts: &Counts,
+) -> Option<usize>
+    ghost given: { List types.Area }
+    ghost b: { specs.Block }
+    requires same { b.rows ≡ rows.now × b.first ≡ first.now × b.counts ≡ counts.now }
+    requires filled { Filled given b }
+    ensures { (r : ℕ) → result ≡ some r → specs.Closed given b r × specs.Within (specs.area b.kept r) address bytes }
+{
+    if address >> 32 != 4 {
+        return None;
+    }
+    let mut r = (first[(address >> 13) as usize].wrapping_sub(0xffff_6380) / 64) as usize;
+    if r < 6 || 618 < r {
+        return None;
+    }
+    if rows[r].loads[0] <= address.wrapping_sub(rows[r].start) {
+        r += 1;
+    }
+    let row = rows[r];
+    let at = address.wrapping_sub(row.start);
+    if row.stores[0] != 0 || row.loads[0] <= at || row.loads[0] - at < bytes {
+        return None;
+    }
+    let mut k: usize = 2;
+    'rows: while k < counts.rows {
+        if k != r && rows[k].delta == row.delta && rows[k].loads[0] != 0 {
+            return None;
+        }
+        k += 1;
+    }
+    Some(r)
+}
+
+/// The bytes of the region that `first_find` has found lie at `host` from now on, and they may be written there. The
+/// slots of the machine code that hold the old distance get the new one, which is the answer.
+pub fn first_done(
+    r: usize,
+    host: u64,
+    kept: &mut [Area; 620],
+    rows: &mut [Row; 620],
+    words: &mut [u64; 63],
+) -> u64
+    ghost given: { List types.Area }
+    ghost b: { specs.Block }
+    requires same { b.kept ≡ kept.old × b.rows ≡ rows.old × b.words ≡ words.old }
+    requires filled { Filled given b }
+    requires found { specs.Closed given b r }
+    ensures filled {
+        (closed : specs.Closed given b r)
+        → Filled (set given closed.which (specs.opened (specs.area b.kept r) host))
+            (record b { kept = kept.new; rows = rows.new; words = words.new })
+    }
+    ensures answer { result ≡ specs.distance (specs.area b.kept r).start host }
+    ensures ends { (specs.low rows.new ≡ specs.low b.rows) × (specs.high rows.new ≡ specs.high b.rows) }
+    ensures slots {
+        (i : ℕ)
+        → get_or words.new i 0
+            ≡ cond (specs.is_slot i && eqb (specs.word b i) (specs.row b r).delta) result (specs.word b i)
+    }
+{
+    let a = kept[r];
+    let old = rows[r].delta;
+    let new = host.wrapping_sub(a.start);
+    let bytes = a.size / 2;
+    kept[r] = Area { start: a.start, host, size: a.size + 1 };
+    rows[r] = made(a.start, new, bytes, bytes);
+    let mut i: usize = 40;
+    'slots: while i < 63 {
+        if (i < 48 || 56 <= i) && words[i] == old {
+            words[i] = new;
+        }
+        i += 1;
+    }
+    new
+}

@@ -1,0 +1,182 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The proved parts of the engine as one library: the checker of the machine code, the interpreter behind it, and the
+//! state block in front of a run and behind it. Functions with C's calling convention, and nothing else.
+//!
+//! What they promise stands at the functions that they call, in the crates `checker`, `steps`, `tables` and `entry`.
+//! This crate has no proof, because the caller is no Rattle code: nobody shows that it hands over valid structures.
+//! `LINK.md` of the crates `steps` and `entry` says what the engine has to keep.
+
+use checker::door::{Answer, accepts_program, accepts_shared};
+use entry::clear::clear;
+use entry::outcome::outcome;
+use entry::prepare::prepare;
+use entry::written::written;
+use entry::{Call, End};
+use std::alloc::{Heap, release_kept};
+use tables::fill::fill;
+use tables::first::{first_done, first_find};
+use tables::heap::heap_grow;
+use tables::moved::moved;
+use tables::start::start;
+use tables::{Area, Counts, Row};
+
+#[global_allocator]
+static HEAP: Heap = Heap;
+
+// ---- When code is loaded
+
+/// 0: the routines that all programs share are right.
+#[unsafe(no_mangle)]
+pub extern "C" fn check_shared(shared: &checker::door::Shared, answer: &mut Answer) -> u32 {
+    let reason = accepts_shared(shared, answer);
+    release_kept();
+    reason
+}
+
+/// 0: the code of the program is right, given that `check_shared` has returned 0 for the same shared part.
+#[unsafe(no_mangle)]
+pub extern "C" fn check_program(
+    shared: &checker::door::Shared,
+    program: &checker::door::Program,
+    answer: &mut Answer,
+) -> u32 {
+    let reason = accepts_program(shared, program, answer);
+    release_kept();
+    reason
+}
+
+// ---- The state block
+
+/// The parts of a state block that hold the tables.
+#[repr(C)]
+pub struct Block<'a> {
+    pub kept: &'a mut [Area; 620],
+    pub rows: &'a mut [Row; 620],
+    pub words: &'a mut [u64; 63],
+    pub guess: &'a mut [u32; 4194304],
+    pub first: &'a mut [u32; 2621440],
+    pub counts: &'a mut Counts,
+}
+
+/// The regions of a program.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Areas<'a> {
+    pub areas: &'a [Area],
+}
+
+/// Makes the tables of a new block, whose memory is all 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn block_start(block: &mut Block) {
+    start(block.kept, block.rows, block.words, block.guess, block.first, block.counts);
+}
+
+/// 1: the block is ready for a run of this program. 0: the machine code must not run.
+#[unsafe(no_mangle)]
+pub extern "C" fn block_prepare(program: &checker::door::Program, call: &Call, block: &mut Block) -> u32 {
+    if prepare(program, call, block.kept, block.rows, block.words, block.guess, block.first, block.counts) { 1 } else { 0 }
+}
+
+/// Behind the run: how it has ended, if no handler has ended it, and which bytes of the stack and the heap may be
+/// another number than 0. `call` is the one of `block_prepare`, `meter` what was left when the units were counted last.
+#[unsafe(no_mangle)]
+pub extern "C" fn block_outcome(call: &Call, meter: u64, block: &Block, end: &mut End) {
+    *end = outcome(call, meter, block.words, block.rows);
+}
+
+/// The stack and the heap of a run: regions 1 and 2 of its `Call`, all of their bytes.
+#[repr(C)]
+pub struct Memory<'a> {
+    pub stack: &'a mut [u8],
+    pub heap: &'a mut [u8],
+}
+
+/// Writes 0 over all that `end` names.
+#[unsafe(no_mangle)]
+pub extern "C" fn block_clear(end: &End, memory: &mut Memory) {
+    clear(end, memory.stack, memory.heap);
+}
+
+/// `block_outcome` and `block_clear` in one call.
+#[unsafe(no_mangle)]
+pub extern "C" fn block_finish(call: &Call, meter: u64, block: &Block, end: &mut End, memory: &mut Memory) {
+    *end = outcome(call, meter, block.words, block.rows);
+    clear(end, memory.stack, memory.heap);
+}
+
+/// Behind a system call that has given the bytes of one region another place in the host, or the right to be written
+/// there. The three numbers are the new `Area`. 1: the tables are right for the regions with this one in its place.
+/// 0: nothing has changed, and `block_refill` is needed.
+#[unsafe(no_mangle)]
+pub extern "C" fn block_moved(start: u64, host: u64, size: u64, block: &mut Block) -> u32 {
+    if moved(Area { start, host, size }, block.kept, block.rows, block.first, block.counts) { 1 } else { 0 }
+}
+
+/// Behind a system call that has changed the regions. 1: the tables are right for these, and the code may go on.
+#[unsafe(no_mangle)]
+pub extern "C" fn block_refill(given: &Areas, block: &mut Block) -> u32 {
+    let done = fill(given.areas, false, block.kept, block.rows, block.words, block.guess, block.first, block.counts);
+    if done { 1 } else { 0 }
+}
+
+/// Somebody else than the machine code has written to the stack or the heap: in the first `stack` bytes of the stack, in
+/// the first `low` bytes of the heap, or in the heap from byte `high` on. The tables allow stores there now.
+#[unsafe(no_mangle)]
+pub extern "C" fn block_written(stack: u64, low: u64, high: u64, block: &mut Block) {
+    written(stack, low, high, block.rows, block.words);
+}
+
+/// A store found no row. The distance of the heap if it lies there: it may be written now. Otherwise 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn block_grow(address: u64, bytes: u64, block: &mut Block) -> u64 {
+    heap_grow(address, bytes, block.rows)
+}
+
+/// The row of the closed region in which these bytes lie, or 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn block_closed(address: u64, bytes: u64, block: &Block) -> u64 {
+    match first_find(address, bytes, block.rows, block.first, block.counts) {
+        Some(row) => row as u64,
+        None => 0,
+    }
+}
+
+/// The region of this row lies at `host` now and may be written there. Its new distance.
+#[unsafe(no_mangle)]
+pub extern "C" fn block_opened(row: u64, host: u64, block: &mut Block) -> u64 {
+    first_done(row as usize, host, block.kept, block.rows, block.words)
+}
+
+// ---- The interpreter
+
+#[unsafe(no_mangle)]
+pub extern "C" fn run_on(run: &mut steps::Run) {
+    steps::door::run_on(run)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn open_calls(run: &mut steps::Run) -> u32 {
+    steps::block::open_calls(run)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn take_over(front: &[u64; 5], words: &[u64; 63], run: &mut steps::Run) -> u32 {
+    steps::block::take_over(front, words, run)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hand_back(run: &steps::Run, front: &mut [u64; 5], words: &mut [u64; 63]) -> u32 {
+    steps::block::hand_back(run, front, words)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rows_ascend(shared: &steps::Shared, program: &steps::Program) -> u32 {
+    steps::door::rows_ascend(shared, program)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn areas_ascend(run: &steps::Run) -> u32 {
+    steps::door::areas_ascend(run)
+}

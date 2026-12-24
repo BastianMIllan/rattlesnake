@@ -1,0 +1,282 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An example for the theorem in lemmas/Whole.antt, for every program: its regions, and the lists that `prepare` leaves
+-- for them. There are five regions: the read-only bytes, the stack, the heap, the input, which the program may write,
+-- and behind it the data of an account that is shared with others at first. It is closed then and lies at 2^45. After
+-- its first write it is open and lies at 2^45 + 2^20. `host` and `flag` say which of the two it is.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.Sample use same_all
+from Rattle.tables.specs.Filled use
+    Block, Filled, Ready, Rows, area, block, bytes_of, distance, made, nowhere, own_row, row, row_of, span, unused,
+    with_bytes, word
+from Rattle.tables.specs.Lemmas.Right use filled
+from Rattle.tables.types use Area, Row
+from Rattle.vm.types use Region
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use get_or, get_or-replicate, length, length-replicate, replicate
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## What the example is made of
+
+-- The bytes of three regions, and where the first one begins: at 0 or at 2^32, by the version of the program. The stack
+-- and the heap hold 0.
+pub record Bytes : Type 0 where
+  pub constants : List ℕ
+  pub constants_at : ℕ
+  pub input : List ℕ
+  pub shared : List ℕ
+
+-- up to 1 MB each, and none is empty
+pub record Sizes (x : Bytes) : Type 0 where
+  pub constants_there : (x.constants_at ≡ 0) ⊎ (x.constants_at ≡ 2 ^ 32)
+  pub constants_long : (0 < length x.constants) × (length x.constants ≤ 2 ^ 20)
+  pub input_long : (0 < length x.input) × (length x.input ≤ 2 ^ 20)
+  pub shared_long : (0 < length x.shared) × (length x.shared ≤ 2 ^ 20)
+  pub constants_small : (i : ℕ) → get_or x.constants i 0 < 256
+  pub input_small : (i : ℕ) → get_or x.input i 0 < 256
+  pub shared_small : (i : ℕ) → get_or x.shared i 0 < 256
+
+-- where the shared region gets its copy
+abbrev pub copy_at : ℕ
+copy_at = 2 ^ 45 + 2 ^ 20
+
+-- before and after its first write
+abbrev pub Either : (host flag : ℕ) → Type 0
+Either host flag = ((host ≡ 2 ^ 45) × (flag ≡ 0)) ⊎ ((host ≡ copy_at) × (flag ≡ 1))
+
+abbrev pub stack : List ℕ
+stack = replicate (64 * 4096) 0
+
+abbrev pub heap : List ℕ
+heap = replicate 32768 0
+
+abbrev pub no_names : ℕ → List ℕ
+no_names n = replicate n 0
+
+abbrev pub stack_delta : ℕ
+stack_delta = distance (2 ^ 33) (2 ^ 44 + 2 ^ 20)
+
+abbrev pub heap_delta : ℕ
+heap_delta = distance (3 * 2 ^ 32) (2 ^ 44 + 2 ^ 21)
+
+mod _ (x : Bytes) where
+
+  abbrev pub shared_at : ℕ
+  shared_at = 4 * 2 ^ 32 + length x.input
+
+  abbrev pub regions : List Region
+  regions = [
+    record { start = x.constants_at; bytes = x.constants; writable = false },
+    record { start = 2 ^ 33; bytes = stack; writable = true },
+    record { start = 3 * 2 ^ 32; bytes = heap; writable = true },
+    record { start = 4 * 2 ^ 32; bytes = x.input; writable = true },
+    record { start = shared_at; bytes = x.shared; writable = true } ]
+
+  abbrev pub input_area : Area
+  input_area = record { start = 4 * 2 ^ 32; host = 2 ^ 44 + 2 ^ 22; size = 2 * length x.input + 1 }
+
+  abbrev pub shared_area : (host flag : ℕ) → Area
+  shared_area host flag = record { start = shared_at; host = host; size = 2 * length x.shared + flag }
+
+  abbrev pub areas : (host flag : ℕ) → List Area
+  areas host flag = [
+    record { start = x.constants_at; host = 2 ^ 44; size = 2 * length x.constants },
+    record { start = 2 ^ 33; host = 2 ^ 44 + 2 ^ 20; size = 2 * (64 * 4096) + 1 },
+    record { start = 3 * 2 ^ 32; host = 2 ^ 44 + 2 ^ 21; size = 2 * 32768 + 1 },
+    input_area,
+    shared_area host flag ]
+
+  -- ## The lists
+
+  abbrev kept : (host flag : ℕ) → List Area
+  kept host flag =
+      [ nowhere, nowhere, nowhere, nowhere, nowhere, nowhere, input_area, shared_area host flag ]
+      ++ replicate 612 nowhere
+
+  abbrev rows : (host flag : ℕ) → List Row
+  rows host flag = [
+    unused stack_delta,
+    unused stack_delta,
+    made x.constants_at (distance x.constants_at (2 ^ 44)) (length x.constants) 0,
+    made (2 ^ 33) stack_delta (64 * 4096) 4096,
+    made (3 * 2 ^ 32) heap_delta 32768 32768,
+    made (3 * 2 ^ 32 + 32768) heap_delta 0 0,
+    row_of input_area,
+    row_of (shared_area host flag) ] ++ replicate 612 (unused stack_delta)
+
+  -- The first argument is the address of the input, and the other registers are 0. All 64 frames are allowed, and the
+  -- program is in the first one. `code`, `text`, `count` and `begins` are what the code reads about itself. Word 41 is
+  -- a slot in which it has the distance of the shared region.
+  abbrev pub words : (code text count begins units host : ℕ) → List ℕ
+  words code text count begins units host = [
+    0, 4 * 2 ^ 32, 0, 0, 0, 0, 0, 0, 0, 0, 2 ^ 44 + 2 ^ 20 + 4096, units, 0, 0, 0, 0, 0, 0,
+    2 ^ 46 + 2 ^ 20, code, text, 5 * 2 ^ 32, 2 ^ 44 + 2 ^ 20 + 64 * 4096, 0, 0, 0, 0, 0,
+    count, begins, 0, 0, 2 ^ 44 + 2 ^ 20 + 4096, stack_delta, 2 ^ 44 + 2 ^ 21, 0, 0, 0, 0, 0,
+    0, distance shared_at host, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+  abbrev pub tables : (code text count begins units host flag : ℕ) → Block
+  tables code text count begins units host flag =
+      block (kept host flag) (rows host flag) (words code text count begins units host) (no_names (2 ^ 22))
+        (no_names (5 * 2 ^ 19)) (record { rows = 8; pages = 0; constants = 0 })
+
+  mod _ (sizes : Sizes x) (code text count begins units host flag : ℕ) (either : Either host flag) where
+
+    abbrev b : Block
+    b = tables code text count begins units host flag
+
+    shared_bytes : bytes_of (shared_area host flag) ≡ length x.shared
+    shared_bytes = omega either
+
+    input_bytes : bytes_of input_area ≡ length x.input
+    input_bytes = omega
+
+    rows_right : Rows (kept host flag) (rows host flag) 8 stack_delta
+    rows_right = record {
+      kept_length = omega (length-replicate 612 nowhere);
+      rows_length = omega (length-replicate 612 (unused stack_delta));
+      used = used;
+      empty = empty;
+      free = free }
+      where
+        used : (k : ℕ)
+            → 6 ≤ k
+            → k < 8
+            → (0 < bytes_of (area (kept host flag) k)) × (row b k ≡ row_of (area (kept host flag) k))
+        used (suc (suc (suc (suc (suc (suc zero)))))) _ _ = (omega (input_bytes, sizes.input_long), refl)
+        used (suc (suc (suc (suc (suc (suc (suc zero))))))) _ _ = (omega (shared_bytes, sizes.shared_long), refl)
+        used zero never _ = absurd (omega never)
+        used (suc zero) never _ = absurd (omega never)
+        used (suc (suc zero)) never _ = absurd (omega never)
+        used (suc (suc (suc zero))) never _ = absurd (omega never)
+        used (suc (suc (suc (suc zero)))) never _ = absurd (omega never)
+        used (suc (suc (suc (suc (suc zero))))) never _ = absurd (omega never)
+        used (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) _ never = absurd (omega never)
+        empty : (k : ℕ) → 8 ≤ k → bytes_of (area (kept host flag) k) ≡ 0
+        empty (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) _ = ap (λ a. bytes_of a) (same_all 612 k nowhere)
+        empty zero never = absurd (omega never)
+        empty (suc zero) never = absurd (omega never)
+        empty (suc (suc zero)) never = absurd (omega never)
+        empty (suc (suc (suc zero))) never = absurd (omega never)
+        empty (suc (suc (suc (suc zero)))) never = absurd (omega never)
+        empty (suc (suc (suc (suc (suc zero))))) never = absurd (omega never)
+        empty (suc (suc (suc (suc (suc (suc zero)))))) never = absurd (omega never)
+        empty (suc (suc (suc (suc (suc (suc (suc zero))))))) never = absurd (omega never)
+        free : (k : ℕ) → k < 620 → (k < 2) ⊎ (8 ≤ k) → row b k ≡ unused stack_delta
+        free zero _ _ = refl
+        free (suc zero) _ _ = refl
+        free (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) k_in _ =
+            get_or-replicate (unused stack_delta) _ 612 (omega k_in)
+        free (suc (suc zero)) _ never = absurd (omega never)
+        free (suc (suc (suc zero))) _ never = absurd (omega never)
+        free (suc (suc (suc (suc zero)))) _ never = absurd (omega never)
+        free (suc (suc (suc (suc (suc zero))))) _ never = absurd (omega never)
+        free (suc (suc (suc (suc (suc (suc zero)))))) _ never = absurd (omega never)
+        free (suc (suc (suc (suc (suc (suc (suc zero))))))) _ never = absurd (omega never)
+
+    ready : Ready b
+    ready = record {
+      rows = rows_right;
+      some = omega;
+      most = omega;
+      ordered = ordered;
+      guess_length = length-replicate (2 ^ 22) 0;
+      first_length = length-replicate (5 * 2 ^ 19) 0;
+      guesses = λ g. inl (same_all (2 ^ 22) g 0);
+      firsts = λ g. inl (same_all (5 * 2 ^ 19) g 0);
+      pages = omega;
+      constants = omega;
+      words_length = refl;
+      never = never;
+      paged = omega }
+      where
+        ordered : (k : ℕ)
+            → 6 ≤ k
+            → k < 8
+            → (cond (eqb k 6) (4 * 2 ^ 32)
+                  ((area (kept host flag) (k - 1)).start + bytes_of (area (kept host flag) (k - 1)))
+                ≤ (area (kept host flag) k).start)
+              × ((area (kept host flag) k).start + bytes_of (area (kept host flag) k) ≤ 5 * 2 ^ 32)
+        ordered (suc (suc (suc (suc (suc (suc zero)))))) _ _ = (omega, omega (input_bytes, sizes.input_long))
+        ordered (suc (suc (suc (suc (suc (suc (suc zero))))))) _ _ =
+            (omega input_bytes, omega (shared_bytes, sizes.shared_long, sizes.input_long))
+        ordered zero few _ = absurd (omega few)
+        ordered (suc zero) few _ = absurd (omega few)
+        ordered (suc (suc zero)) few _ = absurd (omega few)
+        ordered (suc (suc (suc zero))) few _ = absurd (omega few)
+        ordered (suc (suc (suc (suc zero)))) few _ = absurd (omega few)
+        ordered (suc (suc (suc (suc (suc zero))))) few _ = absurd (omega few)
+        ordered (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) _ many = absurd (omega many)
+        never : (i : ℕ) → i < 6 → word b (50 + i) ≡ 0
+        never zero _ = refl
+        never (suc zero) _ = refl
+        never (suc (suc zero)) _ = refl
+        never (suc (suc (suc zero))) _ = refl
+        never (suc (suc (suc (suc zero)))) _ = refl
+        never (suc (suc (suc (suc (suc zero))))) _ = refl
+        never (suc (suc (suc (suc (suc (suc _)))))) out = absurd (omega out)
+
+    fits : (k : ℕ) → ((area (areas host flag) k).start < 2 ^ 64) × ((area (areas host flag) k).host < 2 ^ 64)
+    fits zero = (omega sizes.constants_there, omega)
+    fits (suc zero) = (omega, omega)
+    fits (suc (suc zero)) = (omega, omega)
+    fits (suc (suc (suc zero))) = (omega, omega)
+    fits (suc (suc (suc (suc zero)))) = (omega sizes.input_long, omega either)
+    fits (suc (suc (suc (suc (suc _))))) = (omega, omega)
+
+    grows : (i : ℕ)
+        → i < 3
+        → 2 ^ 44 + 2 ^ 20 + get_or (row b 3).stores i 0 + span i ≤ suc (word b 32)
+    grows zero _ = omega
+    grows (suc zero) _ = omega
+    grows (suc (suc zero)) _ = omega
+    grows (suc (suc (suc _))) out = absurd (omega out)
+
+    -- **The lists are right for the five regions.**
+    pub tables_filled : Filled (areas host flag) b
+    tables_filled = filled (areas host flag) b (record {
+      regions = record {
+        fits = fits;
+        room = omega;
+        three = omega;
+        constants_are =
+          (omega sizes.constants_there, omega (sizes.constants_there, sizes.constants_long), even);
+        stack_is = (refl, refl, refl);
+        heap_is = (refl, omega, refl, omega) };
+      front = record {
+        constants = own;
+        stack = refl;
+        heap = record { front = refl; back = refl; order = (omega, omega) };
+        stack_distance = refl;
+        heap_there = refl;
+        limit = omega;
+        deepest = omega;
+        steps = refl;
+        grows = grows };
+      ready = ready;
+      input = both })
+      where
+        even : eqb ((2 * length x.constants) % 2) 1 ≡ false
+        even = (eqb-eq-false_iff ((2 * length x.constants) % 2) 1).1 omega
+        own_bytes : bytes_of (area (areas host flag) 0) ≡ length x.constants
+        own_bytes = omega
+        own : row b 2 ≡ own_row (area (areas host flag) 0) stack_delta
+        own =
+            sym (ap (λ c. cond c (unused stack_delta)
+                (made x.constants_at (distance x.constants_at (2 ^ 44)) (bytes_of (area (areas host flag) 0)) 0))
+              ((eqb-eq-false_iff _ 0).1 (λ none. omega (none, own_bytes, sizes.constants_long)))
+            ∙ ap (λ n. made x.constants_at (distance x.constants_at (2 ^ 44)) n 0) own_bytes)
+        both : [ input_area, shared_area host flag ] ≡ with_bytes [ input_area, shared_area host flag ]
+        both =
+            ap (λ none. input_area ∷ cond none [] [ shared_area host flag ])
+              (sym ((eqb-eq-false_iff (bytes_of (shared_area host flag)) 0).1
+                (λ none. omega (none, shared_bytes, sizes.shared_long))))
+            ∙ ap (λ none. cond none (with_bytes [ shared_area host flag ])
+                (input_area ∷ with_bytes [ shared_area host flag ]))
+              (sym ((eqb-eq-false_iff (bytes_of input_area) 0).1
+                (λ none. omega (none, input_bytes, sizes.input_long))))

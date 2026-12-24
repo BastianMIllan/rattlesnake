@@ -1,0 +1,169 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When the machine code is left, the lists in the state block are in order, whatever the code has noted in them. So the
+-- block can be used for the next program.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use AreaLies, InMemory, InOrder, Noted, OfRust, RowLies, Sized
+from Rattle.checker.specs.Laid use Lies, taken
+from Rattle.checker.specs.Lemmas.Found use found, guesses_right, in_memory_again, stack_now
+from Rattle.checker.specs.Lemmas.Laid use get_or-taken, length-taken
+from Rattle.checker.specs.Lemmas.Still use same_cell
+from Rattle.checker.specs.Lemmas.Worlds use cell_lies
+from Rattle.checker.specs.Theorem use Map, Program, Text, World, word
+from Rattle.tables.specs.Filled use
+    Block, Index, Names, Ready, Rows, blank, block, is_slot, nowhere, row, word as entry
+from Rattle.tables.specs.Lemmas.Ready use middle_rows, with_words
+from Rattle.tables.types use Area, Row
+from Rattle.vm.types use Region
+from native.Bool use eqb
+from native.List use ext_get_or, get_or, get_or-eq_default, get_or-set-ne, length, length-set, set
+from std.Bool use false, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Behind a run
+
+-- `n` is what Rust has noted, and the code has found the memory `now` when it was left. It may have done more than the
+-- outcome of the run says.
+mod _ {p : Program} {m : Map} {text : Text} {place there : ℕ → ℕ} {mem now : List Region} {bytes : ℕ → ℕ}
+    (n : Noted p m text place mem bytes) (w : World p m text there now bytes)
+    (are_bytes : (a : ℕ) → bytes a < 256) where
+
+  above : 55488 < m.block
+  above = n.given.above
+
+  still : (a : ℕ) → OfRust m.block a → bytes a ≡ n.left_bytes a
+  still a it = n.closed a (n.given.closed a it)
+
+  was : Ready n.b
+  was = n.filled.exact.ready
+
+  -- a word that the code does not write
+  word_same : (i : ℕ)
+      → 18 ≤ i
+      → i < 63
+      → eqb i 32 || is_slot i ≡ false
+      → entry (found m.block bytes n.b) i ≡ entry n.b i
+  word_same i from i_in other =
+      get_or-taken bytes 8 (m.block - 384) 63 i i_in ∙ ap (λ a. word bytes a) (omega above)
+      ∙ same_cell above still i from i_in other
+      ∙ cell_lies above n.in_memory was.words_length i i_in
+
+  -- the words that `Ready` speaks of, besides word 33
+  quiet : (i : ℕ) → (i ≡ 21) ⊎ ((50 ≤ i) × (i < 56)) → eqb i 32 || is_slot i ≡ false
+  quiet i which = grind_qf which
+
+  guesses : Index 619 (taken bytes 4 (m.block + 124) (2 ^ 22))
+  guesses g =
+      let cases : (g < 2 ^ 22) ⊎ (2 ^ 22 ≤ g) = omega in
+      elim cases [
+        | inl inside ↦ guesses_right above are_bytes w g inside
+        | inr behind ↦
+          inl (get_or-eq_default (taken bytes 4 (m.block + 124) (2 ^ 22)) 0
+            (omega (behind, length-taken bytes 4 (m.block + 124) (2 ^ 22)))) ]
+
+  rows : Rows n.b.kept (found m.block bytes n.b).rows n.b.counts.rows (entry n.b 33)
+  rows = middle_rows n.b.kept n.b.rows (found m.block bytes n.b).rows n.b.counts.rows (entry n.b 33) was.rows was.some
+      (length-set n.b.rows 3 (stack_now m.block bytes n.b) ∙ was.rows.rows_length)
+      λ k out. get_or-set-ne n.b.rows 3 k (stack_now m.block bytes n.b) blank (λ is. omega (is, out))
+
+  pub in_order : InOrder m.block bytes
+  in_order =
+      let now_there = found m.block bytes n.b in
+      (now_there,
+       with_words n.b now_there.rows now_there.words now_there.guess n.b.first n.b.counts.constants was
+         (subst (Rows n.b.kept now_there.rows n.b.counts.rows) (sym (word_same 33 omega omega refl)) rows)
+         (length-taken bytes 8 (m.block - 384) 63) (λ i which. word_same i (omega which) (omega which) (quiet i which))
+         (length-taken bytes 4 (m.block + 124) (2 ^ 22), was.first_length) guesses was.firsts was.constants,
+       in_memory_again above still n.in_memory was.rows.kept_length was.rows.rows_length was.words_length
+         was.first_length)
+
+-- ## Before the next one
+
+-- What lies in memory is one list only, if the lengths are known.
+area_same : {bytes : ℕ → ℕ} {at : ℕ} {a b : Area} → AreaLies bytes at a → AreaLies bytes at b → a ≡ b
+area_same x y = λ i. record {
+  start = (sym x.start ∙ y.start) i;
+  host = (sym x.host ∙ y.host) i;
+  size = (sym x.size ∙ y.size) i }
+
+row_same : {bytes : ℕ → ℕ} {at : ℕ} {a b : Row}
+    → (length a.loads ≡ 3) × (length a.stores ≡ 3)
+    → (length b.loads ≡ 3) × (length b.stores ≡ 3)
+    → RowLies bytes at a
+    → RowLies bytes at b
+    → a ≡ b
+row_same {a = a} {b} long wide x y = λ i. record {
+  start = (sym x.start ∙ y.start) i;
+  delta = (sym x.delta ∙ y.delta) i;
+  loads = ext_get_or 0 a.loads b.loads (long.0 ∙ sym wide.0)
+      (λ j j_in. sym (x.loads j (omega (j_in, long.0))) ∙ y.loads j (omega (j_in, long.0))) i;
+  stores = ext_get_or 0 a.stores b.stores (long.1 ∙ sym wide.1)
+      (λ j j_in. sym (x.stores j (omega (j_in, long.1))) ∙ y.stores j (omega (j_in, long.1))) i }
+
+numbers_same : {bytes : ℕ → ℕ} {n at : ℕ} {xs ys : List ℕ}
+    → length xs ≡ length ys
+    → Lies bytes n at xs
+    → Lies bytes n at ys
+    → xs ≡ ys
+numbers_same {xs = xs} {ys} long x y =
+    ext_get_or 0 xs ys long λ i i_in. sym (x i i_in) ∙ y i (omega (i_in, long))
+
+-- **Whoever reads the lists from the state block gets lists that are in order**: `prepare` may be called with them.
+pub read_in_order : {block : ℕ} {bytes : ℕ → ℕ} {x : Block}
+    → InOrder block bytes
+    → Sized x
+    → InMemory block bytes x
+    → Ready x
+read_in_order {x = x} (y, ready, lies) long there = subst Ready same
+    (with_words y x.rows y.words y.guess y.first y.counts.constants ready
+      (middle_rows y.kept y.rows x.rows y.counts.rows (entry y 33) ready.rows ready.some long.rows rows)
+      ready.words_length (λ _ _. refl) (ready.guess_length, ready.first_length) ready.guesses ready.firsts
+      ready.constants)
+  where
+    wide : (k : ℕ)
+        → k < 620
+        → (k < 2) ⊎ (6 ≤ k)
+        → (length (row y k).loads ≡ 3) × (length (row y k).stores ≡ 3)
+    wide k k_in out =
+        let cases : ((k < 2) ⊎ (y.counts.rows ≤ k)) ⊎ ((6 ≤ k) × (k < y.counts.rows)) = omega out in
+        elim cases [
+          | inl free ↦
+            let is = ready.rows.free k k_in free in
+            (ap (λ r. length r.loads) is, ap (λ r. length r.stores) is)
+          | inr used ↦
+            let is = (ready.rows.used k used.0 used.1).1 in
+            (ap (λ r. length r.loads) is, ap (λ r. length r.stores) is) ]
+    rows : (k : ℕ) → (k < 2) ⊎ (6 ≤ k) → row x k ≡ row y k
+    rows k out =
+        let cases : (k < 620) ⊎ (620 ≤ k) = omega in
+        elim cases [
+          | inl k_in ↦
+            row_same (long.limits k k_in) (wide k k_in out) (there.rows_lie k (omega (k_in, long.rows)))
+              (lies.rows_lie k (omega (k_in, ready.rows.rows_length)))
+          | inr behind ↦
+            get_or-eq_default x.rows blank (omega (behind, long.rows))
+            ∙ sym (get_or-eq_default y.rows blank (omega (behind, ready.rows.rows_length))) ]
+    kept : y.kept ≡ x.kept
+    kept = sym (ext_get_or nowhere x.kept y.kept (long.kept ∙ sym ready.rows.kept_length) λ k k_in.
+          area_same (there.kept_lie k k_in) (lies.kept_lie k (omega (k_in, long.kept, ready.rows.kept_length))))
+    words : y.words ≡ x.words
+    words = sym (numbers_same (long.words ∙ sym ready.words_length) there.words_lie lies.words_lie)
+    guess : y.guess ≡ x.guess
+    guess = sym (numbers_same (long.guess ∙ sym ready.guess_length) there.guess_lie lies.guess_lie)
+    first : y.first ≡ x.first
+    first = sym (numbers_same (long.first ∙ sym ready.first_length) there.first_lie lies.first_lie)
+    same : block y.kept x.rows y.words y.guess y.first y.counts ≡ x
+    same = λ i. record {
+      kept = kept i;
+      rows = x.rows;
+      words = words i;
+      guess = guess i;
+      first = first i;
+      counts = record {
+        rows = (sym lies.counts_lie.0 ∙ there.counts_lie.0) i;
+        pages = (sym lies.counts_lie.1 ∙ there.counts_lie.1) i;
+        constants = (sym lies.counts_lie.2 ∙ there.counts_lie.2) i } }

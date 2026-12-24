@@ -1,0 +1,137 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the machine code may change in the tables keeps them right.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use Changed
+from Rattle.tables.specs.Filled use
+    Block, Filled, Heap, Index, Names, Ready, Rows, area, blank, bytes_of, is_slot, least, limits, made, row, row_at, row_of,
+    unused,
+    with_bytes, word
+from Rattle.tables.specs.Lemmas.Right use basis, filled
+from Rattle.tables.types use Area, Row
+from native.Bool use eqb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, length, length-set, take
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List
+from std.Logic use inl, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The rows of the heap say all that is known of it
+heap_same : {old new : List Row} {delta bytes : ℕ}
+    → row_at new 4 ≡ row_at old 4
+    → row_at new 5 ≡ row_at old 5
+    → Heap old delta bytes
+    → Heap new delta bytes
+heap_same {old} {new} {delta} {bytes} front back h = record {
+  front = front ∙ h.front ∙ ap (λ r. made (3 * 2 ^ 32) delta bytes (get_or r.stores 0 0)) (sym front);
+  back = back ∙ h.back ∙ ap (λ r. behind (r.start - 3 * 2 ^ 32)) (sym back);
+  order = (subst (λ r. get_or (row_at new 4).stores 0 0 ≤ r.start - 3 * 2 ^ 32) (sym back)
+      (subst (λ r. get_or r.stores 0 0 ≤ (row_at old 5).start - 3 * 2 ^ 32) (sym front) h.order.0),
+    subst (λ r. r.start - 3 * 2 ^ 32 ≤ bytes) (sym back) h.order.1) }
+  where
+    behind : ℕ → Row
+    behind n = made (3 * 2 ^ 32 + n) delta (bytes - n) (bytes - n)
+
+-- the words that are always 0 are not the machine code's
+zero_word : (i : ℕ) → i < 6 → eqb (50 + i) 32 || is_slot (50 + i) ≡ false
+zero_word i i_in = grind_qf i_in
+
+mod _ {given : List Area} {old new : Block} (f : Filled given old) (r : Changed given old new) where
+
+  abbrev stores : List ℕ
+  stores = r.limits_only.0
+
+  stack_row : row new 3 ≡ record (row old 3) { stores = stores }
+  stack_row =
+      ap (λ rows. row_at rows 3) r.limits_only.1
+      ∙ get_or-set_same old.rows 3 (record (row old 3) { stores = stores }) blank (omega f.exact.ready.rows.rows_length)
+
+  other_row : (k : ℕ) → k ≢ 3 → row new k ≡ row old k
+  other_row k other =
+      ap (λ rows. row_at rows k) r.limits_only.1
+      ∙ get_or-set-ne old.rows 3 k (record (row old 3) { stores = stores }) blank (λ is. other (sym is))
+
+  distance_same : word new 33 ≡ word old 33
+  distance_same = r.others 33 omega omega refl
+
+  -- the row of the stack still is that of 64 frames
+  stack_same : row new 3
+      ≡ record { start = 2 ^ 33; delta = word new 33; loads = limits (64 * 4096); stores = (row new 3).stores }
+  stack_same =
+      stack_row
+      ∙ ap (λ s. record s { stores = stores }) f.exact.stack
+      ∙ ap (λ d. record { start = 2 ^ 33; delta = d; loads = limits (64 * 4096); stores = stores }) (sym distance_same)
+      ∙ ap (λ s. record { start = 2 ^ 33; delta = word new 33; loads = limits (64 * 4096); stores = s.stores })
+        (sym stack_row)
+
+  rows_same : Rows new.kept new.rows new.counts.rows (word new 33)
+  rows_same =
+      let was = f.exact.ready.rows in
+      let some = f.exact.ready.some in
+      let kept : (k : ℕ) → area new.kept k ≡ area old.kept k = λ k. ap (λ l. area l k) r.kept in
+      let n : new.counts.rows ≡ old.counts.rows = ap (λ c. c.rows) r.counts in
+      record {
+        kept_length = ap (λ l. length l) r.kept ∙ was.kept_length;
+        rows_length = ap (λ l. length l) r.limits_only.1
+          ∙ length-set old.rows 3 (record (row old 3) { stores = stores }) ∙ was.rows_length;
+        used = λ k from to.
+          let it = was.used k from (omega (to, n)) in
+          (subst (λ a. 0 < bytes_of a) (sym (kept k)) it.0,
+           other_row k (λ is. omega (is, from)) ∙ it.1 ∙ ap (λ a. row_of a) (sym (kept k)));
+        empty = λ k behind. ap (λ a. bytes_of a) (kept k) ∙ was.empty k (omega (behind, n));
+        free = λ k k_in out.
+          other_row k (λ is. grind_qf (is, out, n, some))
+          ∙ was.free k k_in (subst (λ c. (k < 2) ⊎ (c ≤ k)) n out)
+          ∙ ap (λ d. unused d) (sym distance_same) }
+
+  every_guess : Index 619 new.guess
+  every_guess n = by (ltb n (2 ^ 22)) refl
+    where
+      by : (test : Bool) → ltb n (2 ^ 22) ≡ test → Names 619 (get_or new.guess n 0)
+      by true e = r.guesses n ((ltb-eq-true_iff n (2 ^ 22)).0 e)
+      by false e =
+          inl (get_or-eq_default new.guess 0 (omega (r.guess_length, (ltb-eq-false_iff n (2 ^ 22)).0 e)))
+
+  ready_now : Ready new
+  ready_now =
+      let was = f.exact.ready in
+      let n : new.counts.rows ≡ old.counts.rows = ap (λ c. c.rows) r.counts in
+      record {
+        rows = rows_same;
+        some = omega (n, was.some);
+        most = omega (n, was.most);
+        ordered = λ k from to.
+          subst (λ l. (least l k ≤ (area l k).start) × ((area l k).start + bytes_of (area l k) ≤ 5 * 2 ^ 32))
+            (sym r.kept) (was.ordered k from (omega (to, n)));
+        guess_length = r.guess_length;
+        first_length = ap (λ l. length l) r.first ∙ was.first_length;
+        guesses = every_guess;
+        firsts = subst (λ l. Index 618 l) (sym r.first) was.firsts;
+        pages = subst (λ c. c.pages ≤ 2 ^ 19) (sym r.counts) was.pages;
+        constants = subst (λ c. c.constants ≤ 2 ^ 19) (sym r.counts) was.constants;
+        words_length = r.words_length;
+        never = λ i i_in. r.others (50 + i) omega (omega i_in) (zero_word i i_in) ∙ was.never i i_in;
+        paged = omega (r.others 21 omega omega refl, was.paged) }
+
+  -- **When the machine code has run, the tables are right for the next function.**
+  pub still_right : Filled given new
+  still_right =
+      let was = basis given old f in
+      let n : new.counts.rows ≡ old.counts.rows = ap (λ c. c.rows) r.counts in
+      filled given new (record {
+        regions = was.regions;
+        front = record {
+          constants = other_row 2 (λ is. omega is) ∙ was.front.constants;
+          stack = stack_same;
+          heap = heap_same (other_row 4 (λ is. omega is)) (other_row 5 (λ is. omega is)) was.front.heap;
+          stack_distance = distance_same ∙ was.front.stack_distance;
+          heap_there = r.others 34 omega omega refl ∙ was.front.heap_there;
+          limit = omega (r.others 22 omega omega refl, was.front.limit);
+          deepest = r.deepest;
+          steps = r.steps;
+          grows = r.grows };
+        ready = ready_now;
+        input = subst (λ l. drop 6 (take new.counts.rows l) ≡ with_bytes (drop 3 given)) (sym r.kept)
+          (subst (λ c. drop 6 (take c old.kept) ≡ with_bytes (drop 3 given)) (sym n) was.input) })

@@ -1,0 +1,115 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- **What lies between the marks is as it was when the handler was called**, whatever it does, as `Gets` allows it. So
+-- the marks of the stack and the heap name every byte of the two that is written since.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+use Rattle.checker.specs.Door as door
+from Rattle.checker.specs.Run use Setting, longer
+from Rattle.handlers.specs.Handler use Far, Gets, Spared, begins, calls, grows, ran, reads, same
+from Rattle.handlers.specs.Lemmas.Behind use still_gap
+from Rattle.steps.specs.Answer use state
+from Rattle.steps.specs.Lemmas.Lists use read_map, region_at, there
+from Rattle.steps.specs.State use AllKept, Rest, area, mem_of, region_of
+from Rattle.steps.types use Area, Run
+from Rattle.vm.specs.Spec use nowhere, region
+from Rattle.vm.types use Region, State
+from native.List use get_or, get_or-set-ne, length
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What the stack and the heap still have of the memory `old`
+pub record Untouched (old : List Region) (areas : List Area) : Type 0 where
+  pub far : Far areas
+  pub spared : Spared old areas
+
+-- behind the end of a list
+outside : {B : Type 0} (f : Area → B) (l : List Area) (k : ℕ) (d : B) → length l ≤ k → get_or (map f l) k d ≡ d
+outside f [] k d past = refl
+outside f (a ∷ l) zero d past = absurd (omega past)
+outside f (a ∷ l) (suc k) d past = outside f l k d (omega past)
+
+-- ## One call of `run_on`
+
+mod _ {old : List Region} {xs ys : List Area} (kept : AllKept xs ys) (was : Untouched old xs) where
+
+  far_on : Far ys
+  far_on =
+      let cases : (1 < length xs) ⊎ (length ys ≤ 1) = omega (kept.0) in
+      elim cases [
+        | inl one ↦
+          let a = there xs 1 one in
+          let b = there ys 1 (omega (kept.0, one)) in
+          let k = kept.1 1 a.0 b.0 a.1 b.1 in
+          let mark = read_map (λ x. x.high) xs 1 a.0 0 a.1 in
+          let own : length a.0.own.old ≤ length (area xs 1).bytes = grind (region_at xs 1 a.0 a.1) in
+          let long : length (area ys 1).bytes ≡ length (area xs 1).bytes =
+              grind (region_at xs 1 a.0 a.1, region_at ys 1 b.0 b.1, k.size, k.fixed) in
+          let high : b.0.high ≡ a.0.high = k.far (omega (own, was.far, mark)) in
+          omega (long, high, mark, read_map (λ x. x.high) ys 1 b.0 0 b.1, was.far)
+        | inr none ↦ omega (ap (λ r. length r.bytes) (outside region_of ys 1 nowhere none)) ]
+
+  spared_on : Spared old ys
+  spared_on k j one three from to =
+      let cases : (k < length ys) ⊎ (length ys ≤ k) = omega in
+      elim cases [
+        | inl k_in ↦
+          let a = there xs k (omega (kept.0, k_in)) in
+          let b = there ys k k_in in
+          let same = kept.1 k a.0 b.0 a.1 b.1 in
+          let low : b.0.low ≤ j = omega (read_map (λ x. x.low) ys k b.0 0 b.1, from) in
+          let high : j < b.0.high = omega (read_map (λ x. x.high) ys k b.0 0 b.1, to) in
+          still_gap xs ys kept k j b.0 b.1 low high
+          ∙ was.spared k j one three (omega (read_map (λ x. x.low) xs k a.0 0 a.1, same.low, low))
+              (omega (read_map (λ x. x.high) xs k a.0 0 a.1, same.high, high))
+        | inr past ↦ absurd (omega (outside (λ x. x.high) ys k 0 past, to)) ]
+
+  pub untouched_on : Untouched old ys
+  untouched_on = record { far = far_on; spared = spared_on }
+
+-- ## All that a handler does
+
+mod _ {s : door.Shared} {p : door.Program} {e : Setting} {u : State} {first : Run} {sp : ℕ} {bytes : ℕ → ℕ}
+    (begins_far : Far first.areas.old) (first_is : mem_of first.areas.old ≡ u.mem) where
+
+  pub untouched : {rest : Rest} {run : Run}
+      → Gets s p e u first sp bytes rest run
+      → Untouched u.mem run.areas.old
+  untouched begins = record {
+    far = begins_far;
+    spared = λ k j _ _ _ _. ap (λ mem. get_or (region mem k).bytes j 0) first_is }
+  untouched (ran gets answers _) = untouched_on answers.areas (untouched gets)
+  untouched (same {run = run} {next} gets _ is _ _ marks) =
+      let was = untouched gets in
+      record {
+        far = marks.far;
+        spared = λ k j one three from to.
+          let near = marks.nearer k one three in
+          ap (λ x. get_or (region x.mem k).bytes j 0) is
+          ∙ was.spared k j one three (omega (near.0, from)) (omega (near.1, to)) }
+  untouched (reads {run = run} {asked} {after} depth gets _ asked_is _ _ opened) =
+      let was = untouched gets in
+      let areas : after.areas ≡ run.areas = ap (λ r. r.areas) opened.same ∙ ap (λ r. r.areas) asked_is in
+      record {
+        far = subst (λ l. Far l.old) (sym areas) was.far;
+        spared = subst (λ l. Spared u.mem l.old) (sym areas) was.spared }
+  untouched (calls {after = after} {next} gets answers _ _ _ _ _ _ marks spared) =
+      let was = untouched_on answers.areas (untouched gets) in
+      record {
+        far = marks.far;
+        spared = λ k j one three from to.
+          let near = marks.nearer k one three in
+          spared k j one three from to ∙ was.spared k j one three (omega (near.0, from)) (omega (near.1, to)) }
+  untouched (grows {rest} {after = after} {next} l more gets answers _ _ account _ _ _ _ _ is _ _ marks) =
+      let was = untouched_on answers.areas (untouched gets) in
+      record {
+        far = marks.far;
+        spared = λ k j one three from to.
+          let near = marks.nearer k one three in
+          let other : region (longer (state rest after) l more).mem k ≡ region (mem_of after.areas.old) k =
+              get_or-set-ne (mem_of after.areas.old) l k _ nowhere (λ e. omega (e, account, three)) in
+          ap (λ x. get_or (region x.mem k).bytes j 0) is
+          ∙ ap (λ r. get_or r.bytes j 0) other
+          ∙ was.spared k j one three (omega (near.0, from)) (omega (near.1, to)) }

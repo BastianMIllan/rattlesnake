@@ -1,0 +1,90 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The heap has two rows: what is written lies at its two ends. Only there may the machine code store, so that later the
+//! host knows which bytes it has to clear.
+
+ghost { from Rattle.tables.specs.Filled use Filled };
+
+use crate::Row;
+use crate::rows::{limits, made};
+
+const START: u64 = 3 << 32;
+
+/// The distance of the heap, its length, and what may be written of it: below `low` and from `high` on.
+#[inline]
+fn heap(rows: &[Row; 620]) -> (u64, u64, u64, u64)
+    ghost given: { List types.Area }
+    ghost b: { specs.Block }
+    requires same { b.rows ≡ rows.now }
+    requires filled { Filled given b }
+    ensures {
+        (result.0 ≡ specs.distance (3 * 2 ^ 32) (specs.area given 2).host)
+        × (result.1 ≡ specs.bytes_of (specs.area given 2))
+        × (result.2 ≡ specs.low rows.now)
+        × (result.3 ≡ specs.high rows.now)
+        × (result.2 ≤ result.3)
+        × (result.3 ≤ result.1)
+        × (result.1 ≤ 2 ^ 32)
+    }
+{
+    (rows[4].delta, rows[4].loads[0], rows[4].stores[0], rows[5].start - START)
+}
+
+/// The heap may be written below `low` and from `high` on.
+pub fn heap_rows(low: u64, high: u64, rows: &mut [Row; 620])
+    ghost given: { List types.Area }
+    ghost b: { specs.Block }
+    requires same { b.rows ≡ rows.old }
+    requires filled { Filled given b }
+    requires order { low ≤ high × high ≤ specs.bytes_of (specs.area given 2) }
+    ensures {
+        Filled given (record b { rows = rows.new }) × (specs.low rows.new ≡ low) × (specs.high rows.new ≡ high)
+    }
+{
+    let (delta, len, _, _) = heap(rows);
+    rows[4].stores = limits(low);
+    rows[5] = made(START + high, delta, len - high, len - high);
+}
+
+/// A store of these bytes found no row. If they lie in the heap, it may be written there from now on, and the answer is
+/// the distance of the heap. Otherwise it is 0 and nothing has changed.
+pub fn heap_grow(address: u64, bytes: u64, rows: &mut [Row; 620]) -> u64
+    ghost given: { List types.Area }
+    ghost b: { specs.Block }
+    requires same { b.rows ≡ rows.old }
+    requires filled { Filled given b }
+    ensures filled { Filled given (record b { rows = rows.new }) }
+    ensures refused { result ≡ 0 → rows.new ≡ rows.old }
+    ensures grows {
+        (j : ℕ) → j < specs.bytes_of (specs.area given 2) → specs.HeapOpen b.rows j → specs.HeapOpen rows.new j
+    }
+    ensures inside {
+        0 < result
+        → (result ≡ specs.distance (3 * 2 ^ 32) (specs.area given 2).host)
+            × specs.Within (specs.area given 2) address bytes
+            × (address + bytes ≤ 3 * 2 ^ 32 + specs.low rows.new ⊎ 3 * 2 ^ 32 + specs.high rows.new ≤ address)
+    }
+{
+    let (delta, len, low, high) = heap(rows);
+    let at = address.wrapping_sub(START);
+    if delta == 0 || low == 0 || len <= at || len - at < bytes {
+        return 0;
+    }
+    let end = at + bytes;
+    if low < end && at < high {
+        // the end that is nearer moves over the bytes, and as far again as it has come, up to 4 KB
+        let (mut front, mut back) = (low, high);
+        if end - low <= high - at {
+            front = ((end + low.min(4096) + 511) / 512 * 512).min(len);
+        } else {
+            back = at.saturating_sub((len - high).min(4096)) / 512 * 512;
+        }
+        if back <= front {
+            front = len;
+            back = len;
+        }
+        heap_rows(front, back, rows);
+    }
+    delta
+}

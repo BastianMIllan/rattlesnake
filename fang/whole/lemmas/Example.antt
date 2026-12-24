@@ -1,0 +1,508 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- **All premises of the theorem in lemmas/Whole.antt can hold at once**, and for every program that the checker has
+-- accepted, if its numbers are of a real size (`Fits`): there are a processor, a memory with the program's code, an
+-- engine and a call for which all that is asked holds. The program gets an input of any bytes and an account that is
+-- shared with others, which it may write. The system calls are those of the specification.
+--
+-- The handlers of the example do anything that keeps the promises, and each of the four can return: `first_returns`,
+-- `log_returns`, `slow_returns` and `finish_returns`. The first write to the shared account, which gets its copy then,
+-- is in lemmas/ExampleCopy.antt, and the way of `slow` back into the code in lemmas/ExampleBack.antt.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Door use Accepted, Program, Shared, program_of, tables_of, text_of
+from Rattle.checker.specs.Engine use AroundRight, Loaded, function_of, handlers_of
+from Rattle.checker.specs.Lemmas.Access use alike_join, alike_self
+from Rattle.checker.specs.Lemmas.Alive use is_version_3, plain_machine
+from Rattle.checker.specs.Lemmas.Opening use Rest, with_notes
+from Rattle.checker.specs.Lemmas.SpecSame use own, own_fair
+from Rattle.checker.specs.Lemmas.WholeAnswers use answer_is, returning
+from Rattle.checker.specs.Lemmas.WholeExample use image_of
+use Rattle.checker.specs.Lemmas.WholeExample as checked
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Run use AsksFinish, AsksSlow, Called, Returned, Setting, counted, left_how
+from Rattle.checker.specs.Theorem use Alike, Asked, Map, World, cell, gpr, half, rip, size, word
+from Rattle.whole.specs.Handlers use Answered, GoesBack, Opens, Stops
+from Rattle.whole.specs.Lemmas.Answering use behind, left_alone, returned_with, served
+from Rattle.whole.specs.Lemmas.ExampleMemory use
+    Fits, apart_right, bytes_for, bytes_small, entries_lie, lists, lists_lie, lists_right, m, mem, memory, note_at,
+    note_closed, note_hidden, note_is, place, regions_right, rights_right, routines_write, way_back, way_is,
+    zero_there
+from Rattle.whole.specs.Lemmas.ExampleRights use block_at, map, table_at, top_at
+from Rattle.whole.specs.Lemmas.ExampleTables use Either, Sizes, areas, copy_at
+from Rattle.whole.specs.Lemmas.Notes use noted
+from Rattle.whole.specs.Lemmas.Spent use spent, spent_early
+from Rattle.whole.specs.Lemmas.Whole use whole_engine
+from Rattle.whole.specs.Statement use Meant, Promises, Thread
+from Rattle.entry.specs.Entry use Prepared
+from Rattle.entry.specs.Statement use Empty, Finished, start_of
+from Rattle.entry.types use Call
+from Rattle.tables.specs.Filled use Block
+from Rattle.vm.specs.Spec use k_log64, reg, syscall
+from Rattle.vm.types use Exited, Faulted, LogWords, Outcome, Region, Running, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from X86.Base.Bits use ofNat
+use X86.Base.Table
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr
+from native.Bool use eqb, eqb-eq-false_iff, leb, leb-eq-true_iff
+from native.List use get_or, get_or-set_same, length, set
+from std.Bool use cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- how the engine of the example notes an outcome: a number for each kind
+abbrev pub told_as : Outcome → ℕ
+told_as (Exited _ _) = 1
+told_as (Faulted _ _) = 2
+told_as (Running _) = 3
+
+pub is_told : (o : Outcome) → (0 < told_as o) × (told_as o < 8)
+is_told (Exited _ _) = (omega, omega)
+is_told (Faulted _ _) = (omega, omega)
+is_told (Running _) = (omega, omega)
+
+-- one processor is not at two places
+elsewhere : {x before : Cpu Real} {one two : ℕ} → rip before ≡ one → x ≡ before → rip x ≡ two → one ≡ two
+elsewhere at is there = sym at ∙ ap (λ (cpu : Cpu Real). rip cpu) (sym is) ∙ there
+
+-- behind `sol_log_64_`: r0 is 0, 100 units are paid, and the log has registers 1 to 5
+abbrev pub logged_64 : State → State
+logged_64 u = record u {
+  regs = set u.regs 0 0;
+  used = suc u.used + 100;
+  log = u.log ++ [ LogWords (reg u 1) (reg u 2) (reg u 3) (reg u 4) (reg u 5) ] }
+
+pub log_64 : (budget : ℕ) (u : State)
+    → u.used + 101 ≤ budget
+    → own budget k_log64 (counted u) (Running (logged_64 u))
+unfolding syscall
+log_64 budget u enough =
+    let paid : leb (suc u.used + 100) budget ≡ true = (leb-eq-true_iff _ _).1 (omega enough) in
+    rw paid refl
+
+mod _ (s : Shared) (p : Program) (rows : Fits s p) (accepted : Accepted s p) (input shared : List ℕ)
+    (sizes : Sizes (bytes_for p input shared)) (units : ℕ) (few : units < 2 ^ 31) (host flag : ℕ)
+    (either : Either host flag) where
+
+  pub first_low : p.at + p.first < 2 ^ 47
+  first_low = accepted.near _ (inl accepted.begins)
+
+  -- ## The memory
+
+  abbrev pub regions : List Region
+  regions = mem s p rows accepted.entries first_low input shared sizes units few host flag either
+
+  abbrev pub places : ℕ → ℕ
+  places = place s p rows accepted.entries first_low input shared sizes units few host flag either
+
+  abbrev pub rights : Map
+  rights = m s p rows accepted.entries first_low input shared sizes units few host flag either
+
+  abbrev pub block : Block
+  block = lists p (bytes_for p input shared) units host flag
+
+  abbrev pub bytes : ℕ → ℕ
+  bytes = memory s p (bytes_for p input shared) host block
+
+  -- ## The call
+
+  abbrev pub call : Call
+  call = record {
+    areas = record { now = areas (bytes_for p input shared) host flag };
+    table = table_at;
+    units = units;
+    depth = 64;
+    heap = 32768;
+    registers = [ 0, 4 * 2 ^ 32, 0, 0, 0, 0, 0, 0, 0, 0, 2 ^ 33 + 4096 ] }
+
+  registers_are : (i : ℕ) → i < 10 → get_or block.words i 0 ≡ get_or call.registers i 0
+  registers_are zero _ = refl
+  registers_are (suc zero) _ = refl
+  registers_are (suc (suc zero)) _ = refl
+  registers_are (suc (suc (suc zero))) _ = refl
+  registers_are (suc (suc (suc (suc zero)))) _ = refl
+  registers_are (suc (suc (suc (suc (suc zero))))) _ = refl
+  registers_are (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+  registers_are (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+  registers_are (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = refl
+  registers_are (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = refl
+  registers_are (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc i)))))))))) never = absurd (omega never)
+
+  -- **What `prepare` promises holds for this program and this call,**
+  pub prepared : Prepared p call block
+  prepared = record {
+    filled = lists_right s p rows accepted.entries first_low input shared sizes units few host flag either;
+    words = record {
+      long = refl;
+      registers = registers_are;
+      frame = refl;
+      units = refl;
+      table = refl;
+      code = refl;
+      text = refl;
+      count = refl;
+      first = refl;
+      deepest = refl;
+      limit = refl };
+    covered = record {
+      budget = few;
+      eleven = refl;
+      tenth = refl;
+      some = omega;
+      most = omega;
+      near = omega first_low };
+    stack = refl;
+    heap = rows.heap_end }
+
+  -- **and it finds its stack and its heap all 0.**
+  pub empty : Empty call bytes
+  empty =
+      let zero = zero_there s p rows accepted.entries first_low input shared sizes units few host flag either in
+      record { stack = zero.0; heap = zero.1 }
+
+  -- ## The engine
+
+  -- The regions stay the same, and only the shared one may get another place.
+  abbrev pub lies : (note : ℕ) → ℕ → ℕ
+  lies note k = cond (eqb note 8 && eqb k 4) copy_at (places k)
+
+  -- What the engine knows is in one byte: it is 0 as long as the shared region lies where the program has found it, 8
+  -- when it has got its copy, and at the end the kind of the outcome. This engine keeps no log.
+  abbrev pub rest : Rest rights
+  rest = record {
+    Knows = λ there mem _ b.
+      ((b note_at ≡ 0) ⊎ (b note_at ≡ 8)) × Alike regions mem × ((k : ℕ) → k < 5 → there k ≡ lies (b note_at) k);
+    Told = λ o b. b note_at ≡ told_as o;
+    distinct = λ {o = o} knows told. omega (knows.0, told, is_told o);
+    lasts = λ {mem = was} {next = later} {before = before} {after} knows alike same.
+      let shut = note_closed s p rows accepted.entries first_low input shared sizes units few host flag either in
+      let still : after note_at ≡ before note_at = same note_at shut in
+      (omega (knows.0, still), alike_join {first = regions} {second = was} {third = later} knows.1 alike,
+          λ k k_in. knows.2 k k_in ∙ ap (λ n. lies n k) (sym still)) }
+
+  abbrev pub setting : Setting
+  setting = record {
+    host = plain_machine;
+    image = image_of s p;
+    program = program_of s p;
+    text = text_of s p;
+    tables = tables_of s p;
+    map = rights;
+    budget = units;
+    entry = s.far + s.places.entry;
+    sysr = s.far + s.places.sysr;
+    handlers = handlers_of s;
+    Does = own units;
+    fair = own_fair units;
+    Grows = λ _ _ _. ⊥;
+    notes = record {
+      Fit = λ _ _ _. Unit;
+      Told = λ _ _. ⊥;
+      distinct = λ _ never. never;
+      lasts = λ _ _ _ _. tt } }
+
+  -- the bytes with a note of this number
+  abbrev pub tell : (number : ℕ) → (ℕ → ℕ) → ℕ → ℕ
+  tell number old a = cond (eqb a note_at) number (old a)
+
+  elsewhere_same : (number : ℕ) (old : ℕ → ℕ) (a : ℕ) → (a ≡ note_at → ⊥) → tell number old a ≡ old a
+  elsewhere_same number old a other = rw ((eqb-eq-false_iff a note_at).1 other) refl
+
+  tell_small : (number : ℕ) → number < 256 → (old : ℕ → ℕ) → ((a : ℕ) → old a < 256) → (a : ℕ) → tell number old a < 256
+  tell_small number is_small old small a =
+      by-bool (eqb a note_at) (λ is. rw is is_small) (λ no. rw no (small a))
+
+  -- ## The processor
+
+  -- rsp is the top of the stack of the thread, rdi the state block, and the others are 0
+  abbrev at_call : Gpr → ℕ
+  at_call Gpr.rsp = top_at
+  at_call Gpr.rdi = block_at
+  at_call _ = 0
+
+  abbrev pub processor : Cpu Real
+  processor = record {
+    registers = record {
+      rip = ofNat 64 (s.far + s.places.entry);
+      gpr = Table.ofFn λ r. ofNat 64 (at_call r);
+      flags = record { cf = false; pf = false; af = false; zf = false; sf = false; of = false; df = false };
+      vec = Table.const (ofNat 512 0);
+      mask = Table.const (ofNat 64 0);
+      resumes = false };
+    bytes = bytes }
+
+  stack_register : gpr processor 4 ≡ top_at
+  unfolding Unfold.all
+  stack_register = refl
+
+  block_register : gpr processor 7 ≡ block_at
+  unfolding Unfold.all
+  block_register = refl
+
+  at_entry : rip processor ≡ s.far + s.places.entry
+  at_entry = toNat-ofNat_of_lt 64 (s.far + s.places.entry) (omega (rows.shared_there, rows.entry_in))
+
+  pub meant : Meant s p setting rest call processor
+  meant = record {
+    rows = record {
+      program_is = refl;
+      text_is = refl;
+      tables_are = refl;
+      entry_is = refl;
+      sysr_is = refl;
+      handlers_are = refl;
+      from_zero = refl };
+    units = refl;
+    heap = refl;
+    found = record { stack = λ j j_in. sym (empty.stack j j_in); heap = λ j j_in. sym (empty.heap j j_in) } }
+
+  pub is_loaded : Loaded (noted setting rest 64)
+  is_loaded =
+      let old = checked.loaded s p units (record {
+          code_bytes = rows.code_bytes;
+          shared_bytes = rows.shared_bytes;
+          constant_bytes = rows.constant_bytes;
+          entries_small = rows.entries_small;
+          code_there = (omega rows.code_there, rows.code_there.1);
+          shared_there = (omega rows.shared_there, rows.shared_there.1);
+          apart = rows.apart;
+          entry_in = rows.entry_in;
+          few = omega rows.few;
+          text_low = rows.text_low;
+          few_constants = omega rows.constants_long;
+          constants_low = omega (rows.constants_long, rows.constants_there) }) few in
+      record {
+        version = is_version_3;
+        code = old.code;
+        shared = old.shared;
+        budget_small = few;
+        deep = omega;
+        front_open = λ a low high.
+          routines_write s p rows accepted.entries first_low input shared sizes units few host flag either a
+            (inl (low, high));
+        words_open = λ a low high.
+          routines_write s p rows accepted.entries first_low input shared sizes units few host flag either a
+            (inr (low, high));
+        way_back = way_back s p rows accepted.entries first_low input shared sizes units few host flag either;
+        memory_calls = λ _ _ _ _ is. is }
+
+  -- ## The handlers
+
+  abbrev Kept : (Cpu Real → Cpu Real → Type 0) → Type 0
+  Kept Handler = Promises s p setting rest call block places regions [] Handler processor
+
+  -- Promises 1 to 8, for an engine whose handlers never return
+  start : Kept (λ _ _. ⊥)
+  start = record {
+    loaded = λ _. is_loaded;
+    fair = own_fair units;
+    called = record {
+      at = at_entry;
+      block_is = block_register;
+      stack_is = stack_register;
+      way_low = omega (way_is s p rows accepted.entries first_low input shared sizes units few host flag either);
+      small = bytes_small s p rows accepted.entries first_low input shared sizes units few host flag either };
+    still_there = record {
+      block_lies = lists_lie s p rows accepted.entries first_low input shared sizes units few host flag either;
+      table_is = refl;
+      entries_lie = entries_lie s p rows accepted.entries first_low input shared sizes units few host flag either };
+    regions = regions_right s p rows accepted.entries first_low input shared sizes units few host flag either;
+    apart = apart_right s p rows accepted.entries first_low input shared sizes units few host flag either;
+    rights = rights_right s p rows accepted.entries first_low input shared sizes units few host flag either;
+    knows =
+      let note = note_is s p rows accepted.entries first_low input shared sizes units few host flag either in
+      (inl note, alike_self regions, λ k _. ap (λ n. lies n k) (sym note));
+    first = λ _ _ _ _ never. absurd never;
+    system = λ _ never. absurd never;
+    slow = λ _ never. absurd never;
+    finish = λ _ never. absurd never }
+
+  -- The handlers of the example are all that keep their promises: `Handler before after` says that a handler which goes
+  -- from the state `before` to `after`, and does nothing else, keeps them.
+  abbrev pub Handler : Cpu Real → Cpu Real → Type 0
+  Handler before after = Kept (λ x y. (x ≡ before) × (y ≡ after))
+
+  -- **All promises hold.**
+  pub promises : Kept Handler
+  promises = record {
+    loaded = start.loaded;
+    fair = start.fair;
+    called = start.called;
+    still_there = start.still_there;
+    regions = start.regions;
+    apart = start.apart;
+    rights = start.rights;
+    knows = start.knows;
+    first = λ at asked fit small did. did.first at asked fit small (refl, refl);
+    system = λ asks did. did.system asks (refl, refl);
+    slow = λ asks did. did.slow asks (refl, refl);
+    finish = λ asks did. did.finish asks (refl, refl) }
+
+  -- ## Handlers that return
+
+  -- what is asked of the handler for a store that no row allows
+  abbrev pub Allows : (before after : Cpu Real) → Type 0
+  Allows before after =
+      (there : ℕ → ℕ) (u : State)
+      → Asked setting.program rights setting.text u.mem there before
+      → (fit : (noted setting rest 64).notes.Fit there u before.bytes)
+      → ((a : ℕ) → before.bytes a < 256)
+      → Opens s p setting rest 64 fit.0.areas there u before after
+
+  -- it keeps the other promises, since it is no other handler
+  pub for_stores : {before after : Cpu Real} → rip before ≡ s.first_write → Allows before after → Handler before after
+  for_stores {before} {after} at allows = record {
+    loaded = start.loaded;
+    fair = start.fair;
+    called = start.called;
+    still_there = start.still_there;
+    regions = start.regions;
+    apart = start.apart;
+    rights = start.rights;
+    knows = start.knows;
+    first = λ {there} {u} _ asked fit small did.
+      subst (λ x. Allows x _) (sym did.0) (subst (λ y. Allows before y) (sym did.1) allows) there u asked fit small;
+    system = λ asks did. absurd (rows.own_places.0 (elsewhere at did.0 asks.called.at));
+    slow = λ asks did. absurd (rows.own_places.1 (elsewhere at did.0 asks.called.at));
+    finish = λ asks did. absurd (rows.own_places.2 (elsewhere at did.0 asks.called.at)) }
+
+  -- what is asked of the handler for an instruction that the code leaves to the interpreter
+  abbrev pub Interprets : (before after : Cpu Real) → Type 0
+  Interprets before after =
+      (there : ℕ → ℕ) (u : State)
+      → (asks : AsksSlow (noted setting rest 64) there u before)
+      → ((new : ℕ → ℕ) × GoesBack s p setting rest 64 asks.holds.notes.0.areas there u before after new)
+        ⊎ ((gpr after 0 % 2 ^ 32 ≢ 0) × Stops s p setting rest 64 asks.holds.notes.0.areas there u before after)
+
+  pub for_slow : {before after : Cpu Real} → rip before ≡ s.slow → Interprets before after → Handler before after
+  for_slow {before} {after} at answers = record {
+    loaded = start.loaded;
+    fair = start.fair;
+    called = start.called;
+    still_there = start.still_there;
+    regions = start.regions;
+    apart = start.apart;
+    rights = start.rights;
+    knows = start.knows;
+    first = λ at_first _ _ _ did. absurd (rows.own_places.1 (sym (elsewhere at did.0 at_first)));
+    system = λ asks did. absurd (rows.own_places.3 (sym (elsewhere at did.0 asks.called.at)));
+    slow = λ {there} {u} asks did.
+      subst (λ x. Interprets x _) (sym did.0) (subst (λ y. Interprets before y) (sym did.1) answers) there u asks;
+    finish = λ asks did. absurd (rows.own_places.5 (elsewhere at did.0 asks.called.at)) }
+
+  -- A store that no row allows can always be left to the interpreter: the handler returns and has changed nothing.
+  pub first_returns : (before : Cpu Real)
+      → rip before ≡ s.first_write
+      → Handler before (returning before 0 before.bytes)
+  first_returns before at = for_stores at λ there u asked fit small.
+    left_alone s p setting rest 64 fit.0.areas there u before fit.1.0 small (omega asked.room)
+
+  -- `sol_log_64_` can always be done, if its 100 units are there: r0 is 0 then, and the units are paid.
+  pub log_returns : (before : Cpu Real)
+      → rip before ≡ s.sys
+      → gpr before 6 ≡ function_of s.system.now k_log64
+      -- no other system call has the same function
+      → ((key : ℕ) → function_of s.system.now key ≡ function_of s.system.now k_log64 → key ≡ k_log64)
+      → 100 ≤ word before.bytes (cell block_at 11)
+      → word before.bytes (cell block_at 11) < 2 ^ 31
+      → Handler before (behind block_at before 0 (word before.bytes (cell block_at 11) - 100))
+  log_returns before at function_is alone paid small = record {
+    loaded = start.loaded;
+    fair = start.fair;
+    called = start.called;
+    still_there = start.still_there;
+    regions = start.regions;
+    apart = start.apart;
+    rights = start.rights;
+    knows = start.knows;
+    first = λ at_first _ _ _ did. absurd (rows.own_places.0 (sym (elsewhere at did.0 at_first)));
+    system = λ {there} {key} {sp} {u} {before = x} asks did.
+      let same : (i : ℕ) → word x.bytes i ≡ word before.bytes i =
+          λ i. ap (λ (cpu : Cpu Real). word cpu.bytes i) did.0 in
+      let key_is : key ≡ k_log64 =
+          alone key (sym asks.function_is ∙ ap (λ (cpu : Cpu Real). gpr cpu 6) did.0 ∙ function_is) in
+      let left : ℕ = word before.bytes (cell block_at 11) in
+      let used : left + 1 + u.used ≡ units =
+          omega (asks.meter, asks.near, same (cell block_at 11), small, few) in
+      let does : own units key (counted u) (Running (logged_64 u)) =
+          subst (λ k. own units k (counted u) (Running (logged_64 u))) (sym key_is)
+              (log_64 units u (omega (used, paid))) in
+      inl (there,
+        subst (λ after. Answered s p setting rest 64 asks.notes.0.areas there u x after key there)
+          (ap (λ (cpu : Cpu Real). behind block_at cpu 0 (left - 100)) did.0 ∙ sym did.1)
+          (served omega is_loaded asks does (omega (used, paid))
+              (sym (get_or-set_same u.regs 0 0 0 (omega asks.eleven)))
+            (omega used) refl omega (λ _ is. is)));
+    slow = λ asks did. absurd (rows.own_places.3 (elsewhere at did.0 asks.called.at));
+    finish = λ asks did. absurd (rows.own_places.4 (elsewhere at did.0 asks.called.at)) }
+
+  -- A handler that has only noted that the units are used up has changed nothing of the program and of the state block,
+  -- has told the outcome, and returns as a function in C does.
+  only_noted : {there : ℕ → ℕ} {now : List Region} {before : Cpu Real} {handler sp : ℕ} (answer : ℕ)
+      → World setting.program rights setting.text there now before.bytes
+      → Called rights handler sp before
+      → gpr before 4 < top_at
+      → let after = tell 2 before.bytes in
+        ((k j : ℕ) → k < length now → j < size now k → after (there k + j) ≡ before.bytes (there k + j))
+        × ((a : ℕ) → block_at - 55488 ≤ a → a < block_at + 27263104 → after a ≡ before.bytes a)
+        × Returned rights before (returning before answer after)
+  only_noted {there} {before = before} answer world called low =
+      let hidden = note_hidden s p rows accepted.entries first_low input shared sizes units few host flag either in
+      (λ k j k_in j_in. elsewhere_same 2 before.bytes (there k + j) (λ is.
+          false≢true (sym hidden ∙ ap (λ a. rights.readable a) (sym is) ∙ (world.reads k j k_in j_in).0)),
+       λ a from to. elsewhere_same 2 before.bytes a (λ is. omega (is, from, to)),
+       returned_with answer (tell 2 before.bytes) called (omega low)
+         (λ a _ high. elsewhere_same 2 before.bytes a (λ is. omega (is, high)))
+         (λ a saved. elsewhere_same 2 before.bytes a (λ is. omega (is, saved)))
+         (tell_small 2 omega before.bytes called.small))
+
+  -- When the units are used up, `finish` can tell it,
+  pub finish_returns : (before : Cpu Real)
+      → rip before ≡ s.finish
+      → ((there : ℕ → ℕ) (u : State) → AsksFinish (noted setting rest 64) there u before → units ≤ u.used)
+      → Handler before (returning before 0 (tell 2 before.bytes))
+  finish_returns before at none = record {
+    loaded = start.loaded;
+    fair = start.fair;
+    called = start.called;
+    still_there = start.still_there;
+    regions = start.regions;
+    apart = start.apart;
+    rights = start.rights;
+    knows = start.knows;
+    first = λ at_first _ _ _ did. absurd (rows.own_places.2 (sym (elsewhere at did.0 at_first)));
+    system = λ asks did. absurd (rows.own_places.4 (sym (elsewhere at did.0 asks.called.at)));
+    slow = λ asks did. absurd (rows.own_places.5 (sym (elsewhere at did.0 asks.called.at)));
+    finish = λ {there} {u} {before = x} asks did.
+      let done = only_noted 0 asks.holds.stays.world asks.called (omega (asks.called.room, asks.holds.stays)) in
+      subst (λ after. Stops s p setting rest 64 asks.holds.notes.0.areas there u x after)
+        (ap (λ (cpu : Cpu Real). returning cpu 0 (tell 2 cpu.bytes)) did.0 ∙ sym did.1)
+        (spent meant.rows accepted is_loaded omega asks
+          (none there u (subst (λ cpu. AsksFinish (noted setting rest 64) there u cpu) did.0 asks))
+          done.0 done.1 (λ _. refl) done.2) }
+
+  -- and so can `slow`, with another answer than 0, if the code was not left behind a region check.
+  pub slow_returns : (before : Cpu Real)
+      → rip before ≡ s.slow
+      → half before.bytes (left_how rights) ≢ 1
+      → ((there : ℕ → ℕ) (u : State) → AsksSlow (noted setting rest 64) there u before → units ≤ u.used)
+      → Handler before (returning before 1 (tell 2 before.bytes))
+  slow_returns before at how none = for_slow at λ there u asks.
+    let done = only_noted 1 asks.holds.stays.world asks.called (omega (asks.called.room, asks.holds.stays)) in
+    let one = answer_is before 1 (tell 2 before.bytes) omega in
+    inr (λ zero. omega (one, zero),
+      spent_early meant.rows accepted is_loaded omega asks how (none there u asks) done.0 done.1 (λ _. refl) done.2)
+
+  -- **So the theorem says something for each of these programs:** the thread gets from the call back into Rust, and
+  -- what the engine learns there is right.
+  pub example : AroundRight s
+      → Thread setting Handler
+          (λ last. (last_place : ℕ → ℕ)
+            × Finished (with_notes setting rest) (start_of p call regions []) call processor last_place last)
+          processor
+  example around = whole_engine around accepted prepared meant promises

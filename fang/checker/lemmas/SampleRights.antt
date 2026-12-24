@@ -1,0 +1,129 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rights in the example of lemmas/Sample: the program may write its open regions, the shared one only at its new
+-- place, and of the state block only what the machine code writes for itself.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use OfRust
+from Rattle.checker.specs.Lemmas.Put use within
+from Rattle.checker.specs.Theorem use Map, Text, cell, own_place, own_size
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ◌≡◌
+
+abbrev pub block_at : ℕ
+block_at = 2 ^ 46 + 2 ^ 26
+
+-- the words at the front of the state block, the registers that a first write saves, the stores' limits of the stack's
+-- row, words 0 to 17, 32, 40 to 47 and 56 to 62, and the rows to try first
+abbrev pub own_writes : ℕ → Bool
+own_writes a =
+    within (block_at - 55488) 40 a
+    || (within (block_at - 55440) 104 a
+      || (within (block_at - 39832) 24 a
+        || (within (block_at - 384) 144 a
+          || (within (block_at - 128) 8 a
+            || (within (block_at - 64) 64 a
+              || (within (block_at + 64) 56 a || within (block_at + 124) (2 ^ 24) a))))))
+
+-- stack, heap, the first region of the input, the second one at its new place, and the host stack
+abbrev pub may_write : ℕ → Bool
+may_write a =
+    own_writes a
+    || (within (2 ^ 44 + 2 ^ 20) (64 * 4096) a
+      || (within (2 ^ 44 + 2 ^ 21) 32768 a
+        || (within (2 ^ 44 + 2 ^ 22) 8 a
+          || (within (2 ^ 45 + 2 ^ 20) 4 a || within (2 ^ 46 + 2 ^ 30 - 8192) 8192 a))))
+
+-- the read-only bytes, the second region of the input at its old place, all of the state block, the table of functions,
+-- and the address of the return
+abbrev more : ℕ → Bool
+more a =
+    within (2 ^ 44) 16 a
+    || (within (2 ^ 45) 4 a
+      || (within (block_at - 55488) 27318592 a || (within (2 ^ 46 + 2 ^ 20) 8 a || within (2 ^ 46 + 2 ^ 30) 8 a)))
+
+abbrev pub may_read : ℕ → Bool
+may_read a = may_write a || more a
+
+abbrev pub map : Map
+map = record {
+  start = 0;
+  block = block_at;
+  top = 2 ^ 46 + 2 ^ 30;
+  table = 2 ^ 46 + 2 ^ 20;
+  heap_size = 32768;
+  found = λ _. 0;
+  readable = may_read;
+  writable = may_write }
+
+-- only the places matter here, so a single byte stands for each of the two parts of the code
+abbrev pub text : Text
+text = record { code = [ 195 ]; at = 2 ^ 46 + 2 ^ 12; shared = [ 195 ]; far = 2 ^ 46 }
+
+pub writes_stack : (a : ℕ) → 2 ^ 44 + 2 ^ 20 ≤ a → a < 2 ^ 44 + 2 ^ 20 + 64 * 4096 → may_write a ≡ true
+writes_stack a low high = grind_qf (low, high)
+
+pub writes_heap : (a : ℕ) → 2 ^ 44 + 2 ^ 21 ≤ a → a < 2 ^ 44 + 2 ^ 21 + 32768 → may_write a ≡ true
+writes_heap a low high = grind_qf (low, high)
+
+pub writes_input : (a : ℕ) → 2 ^ 44 + 2 ^ 22 ≤ a → a < 2 ^ 44 + 2 ^ 22 + 8 → may_write a ≡ true
+writes_input a low high = grind_qf (low, high)
+
+pub writes_shared : (a : ℕ) → 2 ^ 45 + 2 ^ 20 ≤ a → a < 2 ^ 45 + 2 ^ 20 + 4 → may_write a ≡ true
+writes_shared a low high = grind_qf (low, high)
+
+pub writes_calls : (a : ℕ) → 2 ^ 46 + 2 ^ 30 - 8192 ≤ a → a < 2 ^ 46 + 2 ^ 30 → may_write a ≡ true
+writes_calls a low high = grind_qf (low, high)
+
+pub writes_own : (i j : ℕ) → i < 7 → j < own_size i → may_write (own_place block_at i + j) ≡ true
+writes_own zero j _ j_in = grind_qf j_in
+writes_own (suc zero) j _ j_in = grind_qf j_in
+writes_own (suc (suc zero)) j _ j_in = grind_qf j_in
+writes_own (suc (suc (suc zero))) j _ j_in = grind_qf j_in
+writes_own (suc (suc (suc (suc zero)))) j _ j_in = grind_qf j_in
+writes_own (suc (suc (suc (suc (suc zero))))) j _ j_in = grind_qf j_in
+writes_own (suc (suc (suc (suc (suc (suc zero)))))) j _ j_in = grind_qf j_in
+writes_own (suc (suc (suc (suc (suc (suc (suc _))))))) j never _ = absurd (omega never)
+
+-- A whole run asks for more than `Given`, and the two go together: the fixed routines may write the five words at the
+-- front and words 0 to 17, and the machine code may read the address of the return and not write it.
+pub writes_routines : (a : ℕ)
+    → ((block_at - 55488 ≤ a) × (a < block_at - 55488 + 40)) ⊎ ((cell block_at 0 ≤ a) × (a < cell block_at 18))
+    → may_write a ≡ true
+writes_routines a (inl it) = grind_qf it
+writes_routines a (inr it) = grind_qf it
+
+pub way_back : (i : ℕ)
+    → i < 8
+    → (may_read (map.top + i) ≡ true) × (may_write (map.top + i) ≡ false) × (map.top + i < 2 ^ 47)
+way_back i i_in = (grind_qf i_in, grind_qf i_in, omega i_in)
+
+pub never_low : (a : ℕ) → 2 ^ 46 ≤ a → a < 2 ^ 46 + 2 ^ 21 → may_write a ≡ false
+never_low a low high = grind_qf (low, high)
+
+-- what only Rust writes is closed
+pub never_rust : (a : ℕ) → OfRust block_at a → may_write a ≡ false
+never_rust a (inl it) = grind_qf it
+never_rust a (inr (inl it)) = grind_qf it
+never_rust a (inr (inr (inl it))) = grind_qf it
+never_rust a (inr (inr (inr (inl it)))) = grind_qf it
+never_rust a (inr (inr (inr (inr (inl it))))) = grind_qf it
+never_rust a (inr (inr (inr (inr (inr it))))) = grind_qf it
+
+pub reads_written : (a : ℕ) → may_write a ≡ true → may_read a ≡ true
+reads_written a it = ap (λ c. c || more a) it
+
+pub reads_block : (a : ℕ) → block_at - 55488 ≤ a → a < block_at + 27263104 → may_read a ≡ true
+reads_block a low high = grind_qf (low, high)
+
+pub reads_other : (a : ℕ)
+    → ((2 ^ 44 ≤ a) × (a < 2 ^ 44 + 16))
+      ⊎ ((2 ^ 45 ≤ a) × (a < 2 ^ 45 + 4))
+      ⊎ ((2 ^ 46 + 2 ^ 20 ≤ a) × (a < 2 ^ 46 + 2 ^ 20 + 8))
+    → may_read a ≡ true
+reads_other a (inl it) = grind_qf it
+reads_other a (inr (inl it)) = grind_qf it
+reads_other a (inr (inr it)) = grind_qf it

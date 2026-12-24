@@ -35,7 +35,7 @@ from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- `size` bytes from the guest address a on lie in one region, and `there` is where the processor finds them.
-pub record Aimed (place : ℕ → ℕ) (is_open : ℕ → Bool) (mem : List Region) (stores : Bool) (size a there : ℕ) : Type 0
+pub record Aimed (place : ℕ → ℕ) (is_open : ℕ → ℕ → Bool) (mem : List Region) (stores : Bool) (size a there : ℕ) : Type 0
   where
   pub first : ℕ
   pub n : ℕ
@@ -57,7 +57,7 @@ else_is true x y z never _ = absurd (false≢true (sym never))
 else_is false x y z _ is = is
 
 -- where stores may go, loads may too
-either_way : {place : ℕ → ℕ} {is_open : ℕ → Bool} {mem : List Region} {a n dist : ℕ} (allows stores : Bool)
+either_way : {place : ℕ → ℕ} {is_open : ℕ → ℕ → Bool} {mem : List Region} {a n dist : ℕ} (allows stores : Bool)
     → (not stores || allows) ≡ true
     → Checked place is_open mem allows a n dist
     → Checked place is_open mem stores a n dist
@@ -152,18 +152,21 @@ mod _ {job : Job} {r : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide}
         a_is = omega (held.frame, low, small, ends);
         there_is = omega (held.good.frame_is, held.frame, held.offset, low, small, ends) })
 
-  heaped : (c : ℕ) (a : Value) → in_heap c size ≡ some a → Leads_to a ((worth 4 + c) % 2 ^ 64)
+  heaped : (c : ℕ) (a : Value) → in_heap job.heap_end c size stores ≡ some a → Leads_to a ((worth 4 + c) % 2 ^ 64)
   heaped c a is =
-      let it = chosen (leb (c + size) 32768) (k (3 * 2 ^ 32 + c)) a is in
-      let high : c + size ≤ 32768 = (leb-eq-true_iff (c + size) 32768).0 it.0 in
+      let front = not stores || leb (c + size) job.heap_end in
+      let it = chosen (leb (c + size) 32768 && front) (k (3 * 2 ^ 32 + c)) a is in
+      let tests = both (leb (c + size) 32768) front it.0 in
+      let high : c + size ≤ 32768 = (leb-eq-true_iff (c + size) 32768).0 tests.0 in
+      let below : stores ≡ true → c + size ≤ job.heap_end = λ so. grind_qf (so, tests.1) in
       let at = heap_at held.stays.world c (omega (high, any)) in
       subst (λ v. Leads_to v ((worth 4 + c) % 2 ^ 64)) it.1 (record {
-        first = 3 * 2 ^ 32;
-        n = 32768;
+        first = 3 * 2 ^ 32 + c;
+        n = size;
         dist = heap_moves r.map bytes;
-        o = c;
-        checked = either_way true stores (stores_or_not stores) (heap_there held.stays.world);
-        inside = high;
+        o = 0;
+        checked = heap_there held.stays stores c size high below;
+        inside = omega;
         a_is = omega (held.good.zero_is, high);
         there_is = omega (held.heap, at) })
 
@@ -192,12 +195,16 @@ mod _ {job : Job} {r : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide}
           omega (sum) in
       subst (Leads_to a) moved (ranged x.a.node a (plus (plus x.b b.plus) x.a.plus) is)
 
-  directed : (b a : Value) → b.plus < 2 ^ 64 → In b t → direct t h b size stores ≡ some a → Leads_to a (number worth b)
+  directed : (b a : Value)
+      → b.plus < 2 ^ 64
+      → In b t
+      → direct job.heap_end t h b size stores ≡ some a
+      → Leads_to a (number worth b)
   directed b a small b_in is =
       let x = node t b.node in
       let last = guarded t h x.a.node (plus (plus x.b b.plus) x.a.plus) size stores in
       let third = cond (is_op x.op At) last none in
-      let second = cond (eqb b.node 4) (in_heap b.plus size) third in
+      let second = cond (eqb b.node 4) (in_heap job.heap_end b.plus size stores) third in
       by-bool (eqb b.node 3)
         (λ taken. subst (λ n. Leads_to a ((worth n + b.plus) % 2 ^ 64)) (sym ((eqb-eq-true_iff b.node 3).0 taken))
           (framed b.plus a small (then_is (eqb b.node 3) (in_frame b.plus size) second (some a) taken is)))
@@ -205,9 +212,11 @@ mod _ {job : Job} {r : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide}
           let rest = else_is (eqb b.node 3) (in_frame b.plus size) second (some a) other is in
           by-bool (eqb b.node 4)
             (λ taken. subst (λ n. Leads_to a ((worth n + b.plus) % 2 ^ 64)) (sym ((eqb-eq-true_iff b.node 4).0 taken))
-              (heaped b.plus a (then_is (eqb b.node 4) (in_heap b.plus size) third (some a) taken rest)))
+              (heaped b.plus a
+                (then_is (eqb b.node 4) (in_heap job.heap_end b.plus size stores) third (some a) taken rest)))
             λ more.
-              let behind = else_is (eqb b.node 4) (in_heap b.plus size) third (some a) more rest in
+              let behind =
+                  else_is (eqb b.node 4) (in_heap job.heap_end b.plus size stores) third (some a) more rest in
               let it = passed (is_op x.op At) last a behind in
               joined b a b_in (is_op_is x.op At it.0) it.1
 
@@ -218,12 +227,12 @@ mod _ {job : Job} {r : Run job} {place : ℕ → ℕ} {t : Table} {h : HostSide}
       → (m : Mem)
       → m.disp < 2 ^ 32
       → (a : Value)
-      → aim t h m size stores ≡ some a
+      → aim job.heap_end t h m size stores ≡ some a
       → Leads_to a (address gpr (mem m))
   aimed {gpr} holds ins m small a is =
       let b = plus (host_reg h m.base) (sext 32 m.disp) in
       let far = guarded t h (host_reg h m.base).node (plus (host_reg h m.index) b.plus) size stores in
-      let straight = direct t h b size stores in
+      let straight = direct job.heap_end t h b size stores in
       let indexed = is_known m.index && eqb m.scale 0 in
       let one = passed (is_known m.base) (cond (eqb m.index 16) straight (cond indexed far none)) a is in
       let base_is = reg_is holds m.base one.0 in

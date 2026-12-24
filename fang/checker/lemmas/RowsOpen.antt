@@ -1,0 +1,198 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the rows of the table allow is open: the row of the stack allows stores below the deepest frame, the two rows of
+-- the heap at its two ends, and a row of the input only if the region is open.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use Given
+from Rattle.checker.specs.Theorem use Map, Program, Text
+from Rattle.tables.specs.Filled use
+    Block, Filled, HeapOpen, Ordered, RowRight, area, bytes_of, distance, high, is_open, limits, low, made, row, span,
+    unused, word
+from Rattle.tables.specs.Lemmas.Order use next_least
+from Rattle.tables.types use Area
+from Rattle.vm.types use Region
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Byte j of region k may be written where it lies: of the stack all below the deepest frame, of the heap its two ends,
+-- and of the other regions what `knew` says
+abbrev pub open_byte : (areas : List Area) (b : Block) (knew : ℕ → ℕ → Bool) → (k j : ℕ) → Bool
+open_byte areas b knew k j =
+    cond (eqb k 1) (ltb ((area areas 1).host + j) (word b 32))
+      (cond (eqb k 2) (ltb j (low b.rows) || leb (high b.rows) j) (knew k j))
+
+pub other_byte : {areas : List Area} {b : Block} (knew : ℕ → ℕ → Bool) (k j : ℕ)
+    → eqb k 1 ≡ false
+    → eqb k 2 ≡ false
+    → open_byte areas b knew k j ≡ knew k j
+other_byte {areas} {b} knew k j one two =
+    ap (λ c. cond c (ltb ((area areas 1).host + j) (word b 32))
+        (cond (eqb k 2) (ltb j (low b.rows) || leb (high b.rows) j) (knew k j))) one
+    ∙ ap (λ c. cond c (ltb j (low b.rows) || leb (high b.rows) j) (knew k j)) two
+
+pub heap_byte : (rows : _) (j : ℕ) → HeapOpen rows j → ltb j (low rows) || leb (high rows) j ≡ true
+heap_byte rows j is = grind_qf is
+
+-- ## Limits
+
+within_limit : (n i x o : ℕ) → i < 3 → x < get_or (limits n) i 0 → o < span i → x + o < n
+within_limit n zero x o _ x_in o_in = omega (x_in, o_in)
+within_limit n (suc zero) x o _ x_in o_in = omega (x_in, o_in)
+within_limit n (suc (suc zero)) x o _ x_in o_in = omega (x_in, o_in)
+within_limit n (suc (suc (suc _))) x o never _ _ = absurd (omega never)
+
+no_limit : (i : ℕ) → i < 3 → ◌≡◌ {A = ℕ} (get_or [ 0, 0, 0 ] i 0) 0
+no_limit zero _ = refl
+no_limit (suc zero) _ = refl
+no_limit (suc (suc zero)) _ = refl
+no_limit (suc (suc (suc _))) never = absurd (omega never)
+
+no_stores : (none : Bool) (a : Area) (delta i : ℕ)
+    → i < 3
+    → get_or (cond none (unused delta) (made a.start (distance a.start a.host) (bytes_of a) 0)).stores i 0 ≡ 0
+no_stores true a delta i i_in = no_limit i i_in
+no_stores false a delta i i_in = no_limit i i_in
+
+-- ## Where the input begins
+
+input_start : (kept : List Area) (n k : ℕ) → Ordered kept n → 6 ≤ k → k < n → 4 * 2 ^ 32 ≤ (area kept k).start
+input_start kept n zero _ never _ = absurd (omega never)
+input_start kept n (suc k) ordered from to = by (eqb k 5) refl λ later. input_start kept n k ordered later (omega to)
+  where
+    by : (first : Bool) → eqb k 5 ≡ first
+        → (6 ≤ k → 4 * 2 ^ 32 ≤ (area kept k).start)
+        → 4 * 2 ^ 32 ≤ (area kept (suc k)).start
+    by true e _ =
+        let five : k ≡ 5 = (eqb-eq-true_iff k 5).0 e in
+        omega (ordered 6 omega (omega (to, five)), ap (λ k. (area kept (suc k)).start) five)
+    by false e before =
+        let later : 6 ≤ k = omega ((eqb-eq-false_iff k 5).0 e, from) in
+        omega ((ordered (suc k) from to).0, next_least kept k later, before later)
+
+-- ## The rows
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {areas : List Area} {b : Block}
+    {bytes : ℕ → ℕ} (g : Given p m text place mem areas bytes) (f : Filled areas b) where
+
+  -- no address lies in two regions
+  same_region : (k l a : ℕ)
+      → k < length areas
+      → l < length areas
+      → (area areas k).start ≤ a
+      → a < (area areas k).start + bytes_of (area areas k)
+      → (area areas l).start ≤ a
+      → a < (area areas l).start + bytes_of (area areas l)
+      → k ≡ l
+  same_region k l a k_in l_in k_low k_high l_low l_high =
+      let k_there : k < length mem = omega (k_in, g.count) in
+      let l_there : l < length mem = omega (l_in, g.count) in
+      g.single k l a k_there l_there (omega (g.starts k k_there, k_low))
+        (omega (g.starts k k_there, g.lengths k k_there, k_high)) (omega (g.starts l l_there, l_low))
+        (omega (g.starts l l_there, g.lengths l l_there, l_high))
+
+  mod _ (knew : ℕ → ℕ → Bool) (knows : (k j : ℕ) → is_open (area areas k) ≡ true → knew k j ≡ true) where
+
+    -- what row k allows is open
+    abbrev Allows : ℕ → Type 0
+    Allows k = (r : RowRight areas k (row b k)) (i x o : ℕ)
+        → i < 3
+        → x < get_or (row b k).stores i 0
+        → o < span i
+        → open_byte areas b knew r.which (r.skip + x + o) ≡ true
+
+    nothing : (k : ℕ) → ((i : ℕ) → i < 3 → get_or (row b k).stores i 0 ≡ 0) → Allows k
+    nothing k none r i x o i_in x_in _ = absurd (omega (none i i_in, x_in))
+
+    stack : Allows 3
+    stack r i x o i_in x_in o_in =
+        let it = r.stack_row refl in
+        let one : r.which ≡ 1 =
+            same_region r.which 1 (2 ^ 33) r.is_there (omega f.three) (omega it.0) (omega (it.0, it.1)) (omega f.stack_is.0)
+              (omega (f.stack_is.0, f.stack_is.1)) in
+        subst (λ w. open_byte areas b knew w (r.skip + x + o) ≡ true) (sym one)
+          ((ltb-eq-true_iff _ _).1 (omega (it.2, f.grows i i_in, x_in, o_in)))
+
+    front : Allows 4
+    front r i x o i_in x_in o_in =
+        let is = f.exact.heap.front in
+        let start : (row b 4).start ≡ 3 * 2 ^ 32 = ap (λ w. w.start) is in
+        let long : get_or (row b 4).loads 0 0 ≡ bytes_of (area areas 2) = ap (λ w. get_or w.loads 0 0) is in
+        let two : r.which ≡ 2 =
+            same_region r.which 2 (3 * 2 ^ 32) r.is_there (omega f.three) (omega (r.start, start))
+              (omega (r.start, start, r.loads 0 omega, long, f.heap_is.1)) (omega f.heap_is.0)
+              (omega (f.heap_is.0, f.heap_is.1)) in
+        let skip : r.skip ≡ 0 = omega (r.start, start, ap (λ w. (area areas w).start) two, f.heap_is.0) in
+        let less : x + o < low b.rows =
+            within_limit (low b.rows) i x o i_in (omega (x_in, ap (λ w. get_or w.stores i 0) is)) o_in in
+        subst (λ w. open_byte areas b knew w (r.skip + x + o) ≡ true) (sym two)
+          (heap_byte b.rows (r.skip + x + o) (inl (omega (skip, less))))
+
+    back : Allows 5
+    back r i x o i_in x_in o_in =
+        let is = f.exact.heap.back in
+        let start : (row b 5).start ≡ 3 * 2 ^ 32 + high b.rows = ap (λ w. w.start) is in
+        let long : get_or (row b 5).loads 0 0 ≡ bytes_of (area areas 2) - high b.rows = ap (λ w. get_or w.loads 0 0) is in
+        let less : x + o < bytes_of (area areas 2) - high b.rows =
+            within_limit (bytes_of (area areas 2) - high b.rows) i x o i_in
+              (omega (x_in, ap (λ w. get_or w.stores i 0) is)) o_in in
+        let two : r.which ≡ 2 =
+            same_region r.which 2 (3 * 2 ^ 32 + high b.rows) r.is_there (omega f.three) (omega (r.start, start))
+              (omega (r.start, start, r.loads 0 omega, long, less)) (omega f.heap_is.0) (omega (f.heap_is.0, less)) in
+        let skip : r.skip ≡ high b.rows = omega (r.start, start, ap (λ w. (area areas w).start) two, f.heap_is.0) in
+        subst (λ w. open_byte areas b knew w (r.skip + x + o) ≡ true) (sym two)
+          (heap_byte b.rows (r.skip + x + o) (inr (omega skip)))
+
+    input : (k : ℕ) → 6 ≤ k → k < b.counts.rows → Allows k
+    input k from to r i x o i_in x_in o_in =
+        let used = f.exact.ready.rows.used k from to in
+        let start : 4 * 2 ^ 32 ≤ (row b k).start =
+            omega (ap (λ w. w.start) used.1, input_start b.kept b.counts.rows k f.exact.ready.ordered from to) in
+        let limit = r.stores i i_in in
+        let shows : is_open (area areas r.which) ≡ true =
+            by-open (is_open (area areas r.which)) (suc (bytes_of (area areas r.which)) - span i - r.skip)
+              (omega (limit, x_in)) in
+        let far : r.skip < bytes_of (area areas r.which) =
+            omega (limit, x_in, ap (λ c. cond c (suc (bytes_of (area areas r.which)) - span i - r.skip) 0) shows, o_in) in
+        let one : eqb r.which 1 ≡ false =
+            (eqb-eq-false_iff r.which 1).1 λ is.
+              omega (start, r.start, far, ap (λ w. (area areas w).start) is, ap (λ w. bytes_of (area areas w)) is,
+                f.stack_is.0, f.stack_is.1) in
+        let two : eqb r.which 2 ≡ false =
+            (eqb-eq-false_iff r.which 2).1 λ is.
+              omega (start, r.start, far, ap (λ w. (area areas w).start) is, ap (λ w. bytes_of (area areas w)) is,
+                f.heap_is.0, f.heap_is.3) in
+        other_byte {areas = areas} {b = b} knew r.which (r.skip + x + o) one two ∙ knows r.which (r.skip + x + o) shows
+      where
+        by-open : (is : Bool) (n : ℕ) → 0 < cond is n 0 → is ≡ true
+        by-open true n _ = refl
+        by-open false n never = absurd (omega never)
+
+    free : (k : ℕ) → k < 620 → (k < 2) ⊎ (b.counts.rows ≤ k) → Allows k
+    free k k_in out =
+        nothing k λ i i_in. ap (λ w. get_or w.stores i 0) (f.exact.ready.rows.free k k_in out) ∙ no_limit i i_in
+
+    -- **What the rows allow is open.**
+    pub allows_open : (k : ℕ) → k < 620 → Allows k
+    allows_open zero k_in = free 0 k_in (inl omega)
+    allows_open (suc zero) k_in = free 1 k_in (inl omega)
+    allows_open (suc (suc zero)) _ =
+        nothing 2 λ i i_in.
+          ap (λ w. get_or w.stores i 0) f.exact.constants
+          ∙ no_stores (eqb (bytes_of (area areas 0)) 0) (area areas 0) (distance (2 ^ 33) (area areas 1).host) i i_in
+    allows_open (suc (suc (suc zero))) _ = stack
+    allows_open (suc (suc (suc (suc zero)))) _ = front
+    allows_open (suc (suc (suc (suc (suc zero))))) _ = back
+    allows_open (suc (suc (suc (suc (suc (suc k)))))) k_in =
+        by (ltb (suc (suc (suc (suc (suc (suc k)))))) b.counts.rows) refl
+      where
+        by : (used : Bool)
+            → ltb (suc (suc (suc (suc (suc (suc k)))))) b.counts.rows ≡ used
+            → Allows (suc (suc (suc (suc (suc (suc k))))))
+        by true e = input _ omega ((ltb-eq-true_iff _ _).0 e)
+        by false e = free _ k_in (inr ((ltb-eq-false_iff _ _).0 e))

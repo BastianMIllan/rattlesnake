@@ -1,0 +1,278 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the answers of the interpreter to the runs in the contracts of the handlers (`Leads` and `Runs`).
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Lemmas.SpecGrows use Stores, goes_on_there, stored, what_once
+from Rattle.checker.specs.Lemmas.SpecRuns use leads_on
+from Rattle.checker.specs.Lemmas.SpecStep use exceeds, grows_by_one, overruns, stepped
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Run use
+    Fair, Final, Growth, Leads, Once, Runs, SystemCalls, behind, calls_system, counted, grows, longer, no_step,
+    one_step, other, system
+from Rattle.checker.specs.Theorem use Program
+from Rattle.handlers.specs.Rows use code_in
+from Rattle.steps.specs.Promise use Path, Went, none_yet, one_more, resumed
+from Rattle.vm.specs.Spec use after, fits, nowhere, region, then
+from Rattle.vm.types use
+    AccessViolation, ExceededMaxInstructions, ExecutionOverrun, Exited, Fault, Faulted, Outcome, Region, Running, State
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use get_or-set_same, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What the arguments of the interpreter stand for in a run from u on. `done` says that the system call at this state is
+-- done.
+pub data Stands (p : Program) (budget : ℕ) (Does : SystemCalls) (Grows : Growth) (u : State) : (done : Bool) → State
+    → Type 0
+  where
+  reached : {x : State} → Leads p budget Does Grows u x → Stands p budget Does Grows u false x
+  called : {last y : State} (key : ℕ)
+      → Leads p budget Does Grows u last
+      → last.used < budget
+      → calls_system p last.pc key
+      → Does key (counted last) (Running y)
+      → Stands p budget Does Grows u true (record y { pc = last.pc })
+  -- Region k is longer than at s, and so the store there will be done.
+  grown : {s t : State} (k : ℕ) (more : List ℕ) (a n : ℕ)
+      → Leads p budget Does Grows u s
+      → (s.used < budget → (key : ℕ) → calls_system p s.pc key → ⊥)
+      → stepped p budget s ≡ Faulted (AccessViolation true a n) (counted s)
+      → Grows s k more
+      → stepped p budget (longer s k more) ≡ Running t
+      → Stands p budget Does Grows u false (longer s k more)
+
+running : {x y : State} → Running x ≡ Running y → x ≡ y
+running is = cc
+
+-- A store is done if region k is longer, may be written, and holds the bytes then, which no region held.
+pub store_goes : (p : Program) (budget : ℕ) (s : State) (k : ℕ) (more : List ℕ) (a n : ℕ)
+    → s.used < budget
+    → stepped p budget s ≡ Faulted (AccessViolation true a n) (counted s)
+    → Stores p s a n
+    → k < length s.mem
+    → (region s.mem k).writable ≡ true
+    → fits (region (longer s k more).mem k) a n ≡ true
+    → ((j : ℕ) → j < length s.mem → fits (region s.mem j) a n ≡ false)
+    → stepped p budget (longer s k more) ≡ Running (stored p s k more a n)
+store_goes p budget s k more a n units stops is k_in may fit nowhere_in =
+    goes_on_there p budget s k more a n units inside is k_in may (ap (λ r. fits r a n) (sym there) ∙ fit) nowhere_in
+  where
+    long : Region
+    long = record (region s.mem k) { bytes = (region s.mem k).bytes ++ more }
+    there : region (longer s k more).mem k ≡ long
+    there = get_or-set_same s.mem k long nowhere k_in
+    never : Faulted ExecutionOverrun (counted s) ≡ Faulted (AccessViolation true a n) (counted s) → ⊥
+    never e = cc
+    inside : 8 * s.pc < length p.bytes
+    inside = by-bool (leb (length p.bytes) (8 * s.pc))
+        (λ out.
+          absurd
+            (never
+              (sym
+                  (overruns p.v3 p.bytes p.text p.funcs p.sys budget s
+                    ((leb-eq-false_iff budget s.used).1 (omega units)) out)
+                ∙ stops)))
+        (λ no. omega ((leb-eq-false_iff (length p.bytes) (8 * s.pc)).0 no))
+
+mod _ {p : Program} {budget : ℕ} {Does : SystemCalls} {Grows : Growth} where
+  -- ## Instructions
+
+  went_leads : {s t : State} → Went (code_in p) budget s t → Leads p budget Does Grows s t
+  went_leads none_yet = no_step
+  went_leads (one_more went plain is) = leads_on (went_leads went) (one_step (other plain is) no_step)
+
+  -- Nothing was done, or there is a first instruction.
+  first_of : {s t : State}
+      → Went (code_in p) budget s t
+      → (t ≡ s) ⊎ ((m : State) × (stepped p budget s ≡ Running m) × Went (code_in p) budget m t)
+  first_of none_yet = inl refl
+  first_of {s} (one_more {t} {u} went plain is) = elim (first_of went) [
+    | inl same ↦ inr (u, subst (λ x. stepped p budget x ≡ Running u) same is, none_yet)
+    | inr later ↦ inr (later.0, later.1, one_more later.2 plain is) ]
+
+  onward : {u x y : State} {done : Bool}
+      → Stands p budget Does Grows u done x
+      → Path (code_in p) budget done x y
+      → Leads p budget Does Grows u y ⊎ ((done ≡ false) × (y ≡ x))
+  onward {y} (reached leads) path =
+      inl (leads_on leads (went_leads (subst (λ s. Went (code_in p) budget s y) (sym (running path.begins)) path.went)))
+  onward (called {last} {y = z} key leads room calls does) path =
+      let goes : then (Running z) (behind p key last.pc) ≡ Running path.first =
+          ap (λ k. cond p.v3 (Running (record z { pc = suc last.pc })) (after p.bytes p.funcs k (record z { pc =
+            last.pc })))
+            (sym calls.1)
+          ∙ path.begins in
+      inl (leads_on leads
+        (one_step (subst (λ o. Once p budget Does Grows last o) goes (system key room calls does))
+          (went_leads path.went)))
+  onward {y} (grown {s} {t} k more a n leads plain stops grew goes) path =
+      let went = subst (λ s. Went (code_in p) budget s y) (sym (running path.begins)) path.went in
+      elim (first_of went) [
+        | inl same ↦ inr (refl, same)
+        | inr later ↦
+            let rest = subst (λ x. Went (code_in p) budget x y) (running (sym later.1 ∙ goes)) later.2 in
+            inl (leads_on leads (one_step (grows k more a n stops grew goes) (went_leads rest))) ]
+
+  -- **The interpreter has gone on from x to y.**
+  pub stands_on : {u x y : State} {done : Bool}
+      → Stands p budget Does Grows u done x
+      → Path (code_in p) budget done x y
+      → Stands p budget Does Grows u false y
+  stands_on {u} {x} {y} {done} stands path = elim (onward stands path) [
+    | inl leads ↦ reached leads
+    | inr still ↦
+        subst (λ z. Stands p budget Does Grows u false z) (sym still.1)
+          (subst (λ d. Stands p budget Does Grows u d x) still.0 stands) ]
+
+  -- ## The ends
+
+  -- by an instruction,
+  pub ends_with : {u last : State} {o : Outcome}
+      → Stands p budget Does Grows u false last
+      → (last.used < budget → (key : ℕ) → calls_system p last.pc key → ⊥)
+      → stepped p budget last ≡ o
+      → Final o
+      → Runs p budget Does Grows u o
+  ends_with (reached {x} leads) plain is final =
+    record { last = x; leads = leads; ends = other plain is; final = final }
+  ends_with (grown k more a n leads _ stops grew goes) plain is final = absurd (subst Final (sym is ∙ goes) final)
+
+  -- or by a system call
+  pub call_ends : {u last : State} {key : ℕ} {o : Outcome}
+      → Stands p budget Does Grows u false last
+      → last.used < budget
+      → calls_system p last.pc key
+      → Does key (counted last) o
+      → Final o
+      → Runs p budget Does Grows u o
+  call_ends {key} {o} (reached {x} leads) room calls does final = record {
+      last = x;
+      leads = leads;
+      ends = subst (λ e. Once p budget Does Grows x e) (stays o final) (system key room calls does);
+      final = final }
+    where
+      stays : (o : Outcome) → Final o → then o (behind p key x.pc) ≡ o
+      stays (Running s) final = absurd final
+      stays (Exited r s) final = refl
+      stays (Faulted f s) final = refl
+  call_ends {key} (grown k more a n leads plain stops grew goes) room calls does final = absurd (plain room key calls)
+
+  -- What follows a system call can be an error.
+  pub wrong_behind : {u x t : State} {f : Fault}
+      → Stands p budget Does Grows u true x
+      → resumed (code_in p) x ≡ Faulted f t
+      → Runs p budget Does Grows u (Faulted f t)
+  wrong_behind {t = t} {f = f} (called {last} {y} key leads room calls does) is =
+      let goes : then (Running y) (behind p key last.pc) ≡ Faulted f t =
+          ap (λ k. cond p.v3 (Running (record y { pc = suc last.pc })) (after p.bytes p.funcs k (record y { pc =
+            last.pc })))
+            (sym calls.1)
+          ∙ is in
+      record {
+        last = last;
+        leads = leads;
+        ends = subst (λ o. Once p budget Does Grows last o) goes (system key room calls does);
+        final = tt }
+
+  -- ## What the handler does
+
+  pub call_goes : {u last y : State} {key : ℕ}
+      → Stands p budget Does Grows u false last
+      → last.used < budget
+      → calls_system p last.pc key
+      → Does key (counted last) (Running y)
+      → Stands p budget Does Grows u true (record y { pc = last.pc })
+  call_goes {key} (reached leads) room calls does = called key leads room calls does
+  call_goes {key} (grown k more a n leads plain stops grew goes) room calls does = absurd (plain room key calls)
+
+  pub grows_there : {u s t : State} {k a n : ℕ} {more : List ℕ}
+      → Stands p budget Does Grows u false s
+      → (s.used < budget → (key : ℕ) → calls_system p s.pc key → ⊥)
+      → stepped p budget s ≡ Faulted (AccessViolation true a n) (counted s)
+      → Grows s k more
+      → stepped p budget (longer s k more) ≡ Running t
+      → Stands p budget Does Grows u false (longer s k more)
+  grows_there {k} {a} {n} {more} (reached leads) plain stops grew goes = grown k more a n leads plain stops grew goes
+  grows_there (grown _ _ _ _ leads _ _ _ went) plain stops grew goes = absurd (never (sym went ∙ stops))
+    where
+      never : {x y : State} {a n : ℕ} → Running x ≡ Faulted (AccessViolation true a n) y → ⊥
+      never is = cc
+
+  -- ## Units
+
+  behind_units : {key pc : ℕ} {y t : State} → behind p key pc y ≡ Running t → t.used ≡ y.used
+  behind_units is = grind
+
+  mod _ (fair : Fair Does) where
+    once_costs : {s t : State} → Once p budget Does Grows s (Running t) → s.used < t.used
+    once_costs {s} {t} once = elim (what_once once) [
+      | inl is ↦ omega ((grows_by_one p budget s t is).0)
+      | inr (inl call) ↦ by call.1 call.3 call.4
+      | inr (inr store) ↦ grind (store.6.behind, store.7) ]
+      where
+        by : {key : ℕ} (did : Outcome)
+            → Does key (counted s) did
+            → Running t ≡ then did (behind p key s.pc)
+            → s.used < t.used
+        by {key} (Running y) does is =
+            let same : t.used ≡ y.used = behind_units {key = key} {pc = s.pc} {y = y} {t = t} (sym is) in
+            omega ((fair key (counted s) y does).2, same)
+        by (Exited r y) does is = absurd cc
+        by (Faulted f y) does is = absurd cc
+
+    leads_cost : {s t : State} → Leads p budget Does Grows s t → s.used ≤ t.used
+    leads_cost no_step = omega
+    leads_cost (one_step once more) = omega (once_costs once, leads_cost more)
+
+    stands_cost : {u x : State} {done : Bool} → Stands p budget Does Grows u done x → u.used + cond done 1 0 ≤ x.used
+    stands_cost (reached leads) = omega (leads_cost leads)
+    stands_cost (called {last} {y} key leads room calls does) =
+      omega (leads_cost leads, (fair key (counted last) y does).2)
+    stands_cost (grown k more a n leads _ _ _ _) = omega (leads_cost leads)
+
+    -- **An entry is reached**, with something done
+    pub arrives : {u x y : State} {done : Bool}
+        → Stands p budget Does Grows u done x
+        → Path (code_in p) budget done x y
+        → x.used + cond done 0 1 ≤ y.used
+        → Leads p budget Does Grows u y × (u.used < y.used)
+    arrives {u} {x} {y} {done} stands path more = elim (onward stands path) [
+      | inl leads ↦ (leads, by done (stands_cost stands) more)
+      | inr still ↦ absurd (omega (more, ap (λ s. s.used) still.1, ap {B = ℕ} (λ d. cond d 0 1) still.0)) ]
+      where
+        by : (d : Bool) → u.used + cond d 1 0 ≤ x.used → x.used + cond d 0 1 ≤ y.used → u.used < y.used
+        by true before after = omega (before, after)
+        by false before after = omega (before, after)
+
+  -- ## No unit is left
+
+  -- If the units did not last up to u, there is one outcome.
+  pub used_up_at : {u : State} {o : Outcome}
+      → budget ≤ u.used
+      → Runs p budget Does Grows u o
+      → o ≡ Faulted ExceededMaxInstructions u
+  used_up_at {u} {o} over runs = first runs.leads runs.ends runs.final
+    where
+      stops : stepped p budget u ≡ Faulted ExceededMaxInstructions u
+      stops = exceeds p.v3 p.bytes p.text p.funcs p.sys budget u ((leb-eq-true_iff budget u.used).1 over)
+      once : {o : Outcome} → Once p budget Does Grows u o → o ≡ Faulted ExceededMaxInstructions u
+      once (other _ is) = sym is ∙ stops
+      once (system key room _ _) = absurd (omega (room, over))
+      once (grows k more a n is _ _) = absurd (never (sym is ∙ stops))
+        where
+          never : {x : State} → Faulted (AccessViolation true a n) x ≡ Faulted ExceededMaxInstructions u → ⊥
+          never e = cc
+      first : {last : State}
+          → Leads p budget Does Grows u last
+          → Once p budget Does Grows last o
+          → Final o
+          → o ≡ Faulted ExceededMaxInstructions u
+      first no_step ends final = once ends
+      first (one_step before _) ends final = absurd (never (once before))
+        where
+          never : {x : State} → Running x ≡ Faulted ExceededMaxInstructions u → ⊥
+          never e = cc

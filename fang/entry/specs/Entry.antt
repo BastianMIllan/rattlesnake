@@ -1,0 +1,124 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `prepare` writes into the state block, and what `outcome` reads there. Definitions only, there is no proof here.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Door use Program
+from Rattle.entry.types use Call, End
+from Rattle.tables.specs.Filled use Block, Filled, area, bytes_of, high, limits, low, row, row_at
+from Rattle.tables.types use Row
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## Before the run
+
+-- a call that the theorem covers
+pub record Covered (p : Program) (c : Call) : Type 0 where
+  pub budget : c.units < 2 ^ 31
+  -- the stack pointer is that of the first frame
+  pub eleven : length c.registers ≡ 11
+  pub tenth : get_or c.registers 10 0 ≡ 2 ^ 33 + 4096
+  pub some : 1 ≤ c.depth
+  pub most : c.depth ≤ 64
+  pub near : p.at + p.first < 2 ^ 64
+
+-- where the stack lies in the host
+abbrev pub stack_of : (words : List ℕ) → ℕ
+stack_of words = (get_or words 33 0 + 2 ^ 33) % 2 ^ 64
+
+-- The words that `prepare` writes itself. By their numbers in the state block
+pub record Words (p : Program) (c : Call) (words : List ℕ) : Type 0 where
+  pub long : length words ≡ 63
+  -- r0 to r9, r10 as an address of the host, and the units that are left
+  pub registers : (i : ℕ) → i < 10 → get_or words i 0 ≡ get_or c.registers i 0
+  pub frame : get_or words 10 0 ≡ (get_or c.registers 10 0 + get_or words 33 0) % 2 ^ 64
+  pub units : get_or words 11 0 ≡ c.units
+  -- what the code reads about itself: the table of functions, its own first byte, the address of the program's text,
+  -- the number of instructions, and where it begins
+  pub table : get_or words 18 0 ≡ c.table
+  pub code : get_or words 19 0 ≡ p.at
+  pub text : get_or words 20 0 ≡ p.text_at
+  pub count : get_or words 28 0 ≡ length p.text.now / 8
+  pub first : get_or words 29 0 ≡ p.at + p.first
+  -- the deepest frame so far is the first one, and the last one that is allowed
+  pub deepest : get_or words 32 0 ≡ get_or words 10 0
+  pub limit : get_or words 22 0 ≡ get_or words 10 0 + 4096 * (c.depth - 1)
+
+-- the others from 21 on are those of the tables
+abbrev pub Others : (old new : List ℕ) → Type 0
+Others old new = (i : ℕ) → 21 ≤ i → i ≢ 22 → i ≢ 28 → i ≢ 29 → i ≢ 32 → get_or new i 0 ≡ get_or old i 0
+
+-- What `prepare` has written when it answers true. b are the lists in the state block.
+pub record Prepared (p : Program) (c : Call) (b : Block) : Type 0 where
+  -- the tables are right for the regions of the program
+  pub filled : Filled c.areas.now b
+  pub words : Words p c b.words
+  pub covered : Covered p c
+  -- Nothing is written yet. The stack may be written in its first frame, the heap at both ends, and the first part has
+  -- at least the bytes that the code writes without a check
+  pub stack : (row b 3).stores ≡ limits 4096
+  pub heap : p.heap_end ≤ low b.rows
+
+-- ## Behind a system call
+
+-- how many bytes of its stack the program may write, as the words say it
+abbrev pub deep_of : (words : List ℕ) → ℕ
+deep_of words = get_or words 32 0 - stack_of words
+
+-- The program may have k frames: two words say it that `prepare` has written, and nobody else writes them
+abbrev pub Framed : (words : List ℕ) → Type 0
+Framed words = (k : ℕ) × (1 ≤ k) × (get_or words 22 0 ≡ stack_of words + 4096 * k)
+
+-- The first `stack` bytes may be written, as far as the frames go that the program may have, and no byte less than
+-- before
+pub record Deeper (stack : ℕ) (old new : List ℕ) : Type 0 where
+  pub enough : (j : ℕ) → j < stack → stack_of old + j < get_or old 22 0 → j < deep_of new
+  pub no_less : get_or old 32 0 ≤ get_or new 32 0
+  pub others : (i : ℕ) → i ≢ 32 → get_or new i 0 ≡ get_or old i 0
+
+-- The heap may be written in its first `front` bytes and from `back` on, and wherever it could be written before.
+pub record Wider (front back : ℕ) (old new : List Row) : Type 0 where
+  pub enough : (j : ℕ)
+      → j < get_or (row_at new 4).loads 0 0
+      → (j < front) ⊎ (back ≤ j)
+      → (j < low new) ⊎ (high new ≤ j)
+  pub no_less : (j : ℕ)
+      → j < get_or (row_at new 4).loads 0 0
+      → (j < low old) ⊎ (high old ≤ j)
+      → (j < low new) ⊎ (high new ≤ j)
+
+-- ## Behind the run
+
+-- the units that are left, a number of 32 bits with a sign
+abbrev pub left_of : (words : List ℕ) → ℕ
+left_of words = get_or words 11 0 % 2 ^ 32
+
+-- whether the words name the places where the stack and the heap of this call lie
+abbrev pub same_places : Call → (words : List ℕ) → Bool
+same_places c words =
+    eqb (stack_of words) (area c.areas.now 1).host && eqb (get_or words 34 0) (area c.areas.now 2).host
+
+-- `stack`, `low` and `high` never leave the two regions. If the places are other ones, they name all bytes of both.
+-- `meter` is what was left when the meter of the runtime has counted last.
+abbrev pub end_of : Call → (meter : ℕ) → (words : List ℕ) → (rows : List Row) → End
+end_of c meter words rows =
+    let len = bytes_of (area c.areas.now 2) in
+    record {
+      value = get_or words 0 0;
+      used = c.units - left_of words;
+      due = cond (ltb (left_of words) (2 ^ 31)) (meter - left_of words) meter;
+      stack = cond (same_places c words) (min (deep_of words) (64 * 4096)) (64 * 4096);
+      low = cond (same_places c words) (min (low rows) (min (high rows) len)) len;
+      high = cond (same_places c words) (min (high rows) len) len;
+      ended = cond (ltb (left_of words) (2 ^ 31)) 1 0 }
+
+-- What `clear` leaves of a region: 0 in its first `low` bytes and from byte `high` on, and every other byte as it was
+pub record Zeroed (low high : ℕ) (old new : List ℕ) : Type 0 where
+  pub long : length new ≡ length old
+  pub named : (j : ℕ) → (j < low) ⊎ (high ≤ j) → get_or new j 0 ≡ 0
+  pub others : (j : ℕ) → low ≤ j → j < high → get_or new j 0 ≡ get_or old j 0

@@ -1,0 +1,88 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a run leaves behind in the stack and the heap. Every program has to find both all 0. Most programs write little
+-- of them, so Rust clears behind a run only the part that the state block names: the stack below r10 of the deepest
+-- frame (word 32), and of the heap what lies in front of one limit and what lies behind another. That every byte outside
+-- of this part is as the run has found it is a theorem, `Keeps`; its proof is `keeps` in lemmas/Used.antt. It holds for
+-- any bytes, also for a program that has not found zeros. Definitions only, there is no proof here.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Door use Program, Shared
+from Rattle.checker.specs.Engine use Loaded, Of, Ready
+from Rattle.checker.specs.Run use Done, Run, Setting
+from Rattle.checker.specs.Theorem use Map, cell, heap_high, heap_low, word
+from Rattle.vm.types use Outcome, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## The part that the state block names
+
+-- Where the first byte of the stack lies, and that of the heap. The code never changes these two words: at the return
+-- they still name the places of the two regions (`stack_moves` and `heap_there` in `World`, which `Shows` has).
+abbrev pub stack_at : Map → (bytes : ℕ → ℕ) → ℕ
+stack_at m bytes = (word bytes (cell m.block 33) + 2 ^ 33) % 2 ^ 64
+
+abbrev pub heap_at : Map → (bytes : ℕ → ℕ) → ℕ
+heap_at m bytes = word bytes (cell m.block 34)
+
+-- byte j of the stack belongs to this part, and byte j of the heap
+abbrev pub StackPart : Map → (bytes : ℕ → ℕ) → (j : ℕ) → Type 0
+StackPart m bytes j = stack_at m bytes + j < word bytes (cell m.block 32)
+
+abbrev pub HeapPart : Map → (bytes : ℕ → ℕ) → (j : ℕ) → Type 0
+HeapPart m bytes j = (j < heap_low m bytes) ⊎ (heap_high m bytes ≤ j)
+
+-- Every byte of the 256 KB of stack and of the heap that is not as the run has found it lies there.
+pub record Within (m : Map) (bytes : ℕ → ℕ) : Type 0 where
+  pub stack : (j : ℕ)
+      → j < 64 * 4096
+      → bytes (stack_at m bytes + j) ≢ m.found (stack_at m bytes + j)
+      → StackPart m bytes j
+  pub heap : (j : ℕ)
+      → j < m.heap_size
+      → bytes (heap_at m bytes + j) ≢ m.found (heap_at m bytes + j)
+      → HeapPart m bytes j
+
+-- ## The theorem
+
+-- The handlers write to stack and heap too: a system call does, and the interpreter. When one of them has ended the run
+-- and tells the outcome, it has written down in the state block what it has written itself. Rust has to promise that.
+-- When a handler lets the code go on, its contract asks for the same: `clean` in `World`.
+abbrev pub Noting : Setting → Type 0
+Noting e = (o : Outcome) (bytes : ℕ → ℕ) → e.notes.Told o bytes → Within e.map bytes
+
+-- Called as `Ready` says, the thread comes back to Rust with an outcome of the specification, and stack and heap are as
+-- the run has found them outside of the part that is named then.
+abbrev pub Keeps : Shared → Program → Type 1
+Keeps s p = (e : Setting)
+    → Of s p e
+    → Loaded e
+    → Noting e
+    → (place : ℕ → ℕ) (u : State) (cpu : Cpu Real)
+    → Ready p e place u cpu
+    → Run e (λ new after. Done e u cpu new after × Within e.map after.bytes) place cpu
+
+-- ## From one program to the next
+
+-- n bytes from a on are 0
+abbrev pub Zero : (bytes : ℕ → ℕ) → (a n : ℕ) → Type 0
+Zero bytes a n = (j : ℕ) → j < n → bytes (a + j) ≡ 0
+
+abbrev pub KeptOrZero : (before after : ℕ → ℕ) → (a : ℕ) → Type 0
+KeptOrZero before after a = (after a ≡ before a) ⊎ (after a ≡ 0)
+
+-- All that the run has found in the stack and the heap was 0.
+pub record FoundZero (m : Map) (bytes : ℕ → ℕ) : Type 0 where
+  pub stack : Zero m.found (stack_at m bytes) (64 * 4096)
+  pub heap : Zero m.found (heap_at m bytes) m.heap_size
+
+-- What Rust does between the return and the next call: it writes 0 to the named part, and nobody writes anything but 0
+-- to the rest of the two. Of all other memory nothing is asked.
+pub record Cleared (m : Map) (before after : ℕ → ℕ) : Type 0 where
+  pub stack : (j : ℕ) → j < 64 * 4096 → StackPart m before j → after (stack_at m before + j) ≡ 0
+  pub heap : (j : ℕ) → j < m.heap_size → HeapPart m before j → after (heap_at m before + j) ≡ 0
+  pub stack_rest : (j : ℕ) → j < 64 * 4096 → KeptOrZero before after (stack_at m before + j)
+  pub heap_rest : (j : ℕ) → j < m.heap_size → KeptOrZero before after (heap_at m before + j)

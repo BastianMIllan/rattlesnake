@@ -1,0 +1,393 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- **`finish` and `slow` have an answer when the units are used up.** All that `Stops` asks can hold at once: there are
+-- arguments for `take_over`, `run_on` says that no unit is left, and the outcome is told.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.checker.specs.Door as door
+from Rattle.checker.specs.Door use Accepted
+from Rattle.checker.specs.Engine use Loaded, Of
+from Rattle.checker.specs.Lemmas.Opening use Rest
+from Rattle.checker.specs.Run use AsksFinish, AsksSlow, Holds, Returned, Setting, left_how
+from Rattle.checker.specs.Theorem use Is, Leave, cell, half, nowhere, size, word
+from Rattle.whole.specs.Handlers use Stops
+from Rattle.whole.specs.Lemmas.Answering use lists_stay
+from Rattle.whole.specs.Lemmas.Behind use at_call
+from Rattle.whole.specs.Lemmas.Follows use heap_row
+from Rattle.whole.specs.Lemmas.Notes use noted
+from Rattle.whole.specs.Lists use known, untouched
+from Rattle.handlers.specs.Handler use Block, For, Lent, Takes, begins, high_of, low_of, wrong
+from Rattle.handlers.specs.Lemmas.Connection use finish_said, slow_said, starts
+from Rattle.handlers.specs.Lemmas.Taking use Said, how_is, mark_is, stop_there
+from Rattle.handlers.specs.Rows use SameRows, function_of, return_of, row_of, site_of, stop_of, system_of
+from Rattle.steps.specs.Answer use Answers, halt, state
+from Rattle.steps.specs.Block use LeftAt, taken
+from Rattle.steps.specs.Lemmas.Areas use all_same
+from Rattle.steps.specs.Lemmas.Lists use read_map, there
+from Rattle.steps.specs.Lemmas.Run use path
+from Rattle.steps.specs.Lemmas.Step use over
+from Rattle.steps.specs.Promise use none_yet
+from Rattle.steps.specs.State use code_of, mem_of, region_of
+from Rattle.steps.types use Area, Program, Run, Shared, Wrong
+from Rattle.vm.specs.Spec use noframe, region
+from Rattle.vm.types use ExceededMaxInstructions, Faulted, Region, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use eqb
+from native.List use get_elem?, get_or, get_or_irrel, length, length-map, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use none-ne-some, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The arguments of the interpreter
+
+-- the rows as the interpreter gets them; what it does not read is empty
+abbrev pub rows_shared : door.Shared → Shared
+rows_shared s = record {
+  code = s.code;
+  far = s.far;
+  sys = s.sys;
+  slow = s.slow;
+  finish = s.finish;
+  first_write = s.first_write;
+  places = record {
+    fail = 0;
+    sysr = 0;
+    slow_ix = 0;
+    slow_ra = 0;
+    fin_ix = 0;
+    finret = 0;
+    deepr = 0;
+    callxr = 0;
+    firstr = 0;
+    entry = 0;
+    ended = 0;
+    memcpy = 0;
+    memcmp = 0;
+    memset = 0;
+    memmove = 0 };
+  zero = 0;
+  checks = record { now = [] };
+  system = record { now = map system_of s.system.now } }
+
+abbrev pub rows_program : door.Program → Program
+rows_program p = record {
+  text = p.text;
+  constants = p.constants;
+  text_at = p.text_at;
+  constants_at = p.constants_at;
+  version = p.version;
+  entry = p.entry;
+  functions = record { now = map function_of p.functions.now };
+  code = p.code;
+  at = p.at;
+  stops = record { now = map stop_of p.stops.now };
+  sites = record { now = map site_of p.sites.now };
+  returns = record { now = map return_of p.returns.now };
+  enters = record { now = map row_of p.enters.now };
+  leaves = record { now = map row_of p.leaves.now };
+  entries = p.entries;
+  first = p.first;
+  heap_end = p.heap_end;
+  blocks = record { now = [] } }
+
+rows_right : (s : door.Shared) (p : door.Program) → SameRows s p (rows_shared s) (rows_program p)
+rows_right s p = record {
+  system = refl;
+  version = refl;
+  text = refl;
+  text_at = refl;
+  functions = refl;
+  at = refl;
+  stops = refl;
+  sites = refl;
+  returns = refl;
+  enters = refl;
+  leaves = refl }
+
+-- a region as an area in which nothing was written yet
+abbrev pub area_of : Region → Area
+area_of r = record {
+  start = r.start;
+  fixed = record { now = r.bytes };
+  own = record { old = r.bytes; new = r.bytes };
+  low = 0;
+  high = 2 * length r.bytes;
+  writable = cond r.writable 1 0 }
+
+either_way : (b : Bool) (l : List ℕ) → cond b l l ≡ l
+either_way true l = refl
+either_way false l = refl
+
+area_right : (r : Region) → region_of (area_of r) ≡ r
+area_right record { start = start; bytes = bytes; writable = true } =
+    ap {B = Region} (λ l. record { start = start; bytes = l; writable = true })
+        (either_way (eqb (length bytes) 0) bytes)
+area_right record { start = start; bytes = bytes; writable = false } =
+    ap {B = Region} (λ l. record { start = start; bytes = l; writable = false })
+        (either_way (eqb (length bytes) 0) bytes)
+
+pub areas_right : (mem : List Region) → mem_of (map area_of mem) ≡ mem
+areas_right [] = refl
+areas_right (r ∷ mem) = ap (λ x. x ∷ mem_of (map area_of mem)) (area_right r) ∙ ap (λ l. r ∷ l) (areas_right mem)
+
+pub high_is : (mem : List Region) (k : ℕ) → high_of (map area_of mem) k ≡ 2 * length (region mem k).bytes
+high_is [] k = refl
+high_is (r ∷ mem) zero = refl
+high_is (r ∷ mem) (suc k) = high_is mem k
+
+pub low_is : (mem : List Region) (k : ℕ) → low_of (map area_of mem) k ≡ 0
+low_is [] k = refl
+low_is (r ∷ mem) zero = refl
+low_is (r ∷ mem) (suc k) = low_is mem k
+
+abbrev blank : door.Shared → door.Program → (budget : ℕ) → List Region → Run
+blank s p budget mem = record {
+  shared = record { now = rows_shared s };
+  program = record { now = rows_program p };
+  areas = record { old = map area_of mem; new = map area_of mem };
+  stack = record { now = [] };
+  budget = budget;
+  rows_ascend = 0;
+  areas_ascend = 0;
+  to_the_end = 0;
+  behind = 0;
+  halt = halt 0 0 0 0;
+  machine = record { regs = []; pc = 0; used = 0; depth = 0; frames = replicate 64 noframe } }
+
+-- n words from f on, as a list
+pub collect : (f : ℕ → ℕ) → ℕ → List ℕ
+collect f zero = []
+collect f (suc n) = f 0 ∷ collect (λ i. f (suc i)) n
+
+collect_is : (f : ℕ → ℕ) (n i : ℕ) → i < n → get_or (collect f n) i 0 ≡ f i
+unfolding collect
+collect_is f zero i i_in = absurd (omega i_in)
+collect_is f (suc n) zero _ = refl
+collect_is f (suc n) (suc i) i_in = collect_is (λ j. f (suc j)) n i (omega i_in)
+
+collect_all : (f : ℕ → ℕ) (n : ℕ) → length (collect f n) ≡ n
+unfolding collect
+collect_all f zero = refl
+collect_all f (suc n) = ap suc (collect_all (λ i. f (suc i)) n)
+
+abbrev pub front_of : (block : ℕ) → (ℕ → ℕ) → List ℕ
+front_of block bytes = collect (λ i. word bytes (block - 55488 + 8 * i)) 5
+
+abbrev pub words_of : (block : ℕ) → (ℕ → ℕ) → List ℕ
+words_of block bytes = collect (λ i. word bytes (cell block i)) 63
+
+-- ## The row of a place
+
+-- entry k of a list goes over to entry k of the other
+pub mapped : {A B : Type 0} (f : A → B) (l : List A) (k : ℕ) (a : A)
+    → get_elem? l k ≡ some a
+    → get_elem? (map f l) k ≡ some (f a)
+mapped f [] k a is = absurd (none-ne-some a is)
+mapped f (x ∷ l) zero a is = ap (λ y. some (f y)) (some_inj.0 is)
+mapped f (x ∷ l) (suc k) a is = mapped f l k a is
+
+-- a place of the table is one of the rows
+row_there : {A : Type 0} (f : A → Leave) (l : List A) (x : Leave)
+    → Is x (map f l)
+    → (k : ℕ) × (a : A) × (get_elem? l k ≡ some a) × (f a ≡ x)
+row_there f l x listed =
+    let k = listed.0 in
+    let found = there l k (omega (listed.1, length-map l f)) in
+    (k, found.0, found.1,
+      sym (read_map f l k found.0 nowhere found.1) ∙ get_or_irrel (map f l) nowhere x listed.1 ∙ listed.2)
+
+mod _ {s : door.Shared} {p : door.Program} {e : Setting} {rest : Rest e.map} {depth : ℕ}
+    (of : Of s p (noted e rest depth)) (accepted : Accepted s p) (loaded : Loaded (noted e rest depth)) where
+
+  abbrev it : Setting
+  it = noted e rest depth
+
+  mod _ {place : ℕ → ℕ} {u : State} {bytes : ℕ → ℕ} {owed : ℕ} (small : (a : ℕ) → bytes a < 256)
+      (holds : Holds it place owed u bytes) (near : u.used + owed ≤ e.budget + 2 ^ 31) where
+
+    abbrev start : Run
+    start = blank s p e.budget u.mem
+
+    right : For s p it start
+    right = record { rows = rows_right s p; budget = refl }
+
+    lent : Lent place bytes u.mem start.areas.old
+    lent = record {
+      all = length-map u.mem area_of;
+      start = λ k _. ap (λ m. (region m k).start) (areas_right u.mem);
+      writable = λ k _. ap (λ m. (region m k).writable) (areas_right u.mem);
+      size = λ k _. ap (λ m. length (region m k).bytes) (areas_right u.mem);
+      holds = λ k j k_in j_in.
+        ap (λ m. get_or (region m k).bytes j 0) (areas_right u.mem) ∙ sym (holds.stays.world.holds k j k_in j_in);
+      far = omega (high_is u.mem 1, ap (λ m. length (region m 1).bytes) (areas_right u.mem)) }
+
+    pub block_right : Block e.map bytes (front_of e.map.block bytes) (words_of e.map.block bytes)
+    block_right = record {
+      five = collect_all (λ i. word bytes (e.map.block - 55488 + 8 * i)) 5;
+      all = collect_all (λ i. word bytes (cell e.map.block i)) 63;
+      first_five = λ i i_in. sym (collect_is (λ i. word bytes (e.map.block - 55488 + 8 * i)) 5 i i_in);
+      others = λ i i_in. sym (collect_is (λ i. word bytes (cell e.map.block i)) 63 i i_in) }
+
+    abbrev front : List ℕ
+    front = front_of e.map.block bytes
+
+    abbrev words : List ℕ
+    words = words_of e.map.block bytes
+
+    -- the code was not left behind a region check
+    mod _ {x : Leave} (said : Said it u bytes x owed) (how : half bytes (left_how e.map) ≢ 1) where
+
+      -- `take_over` finds the row of the place where the code was left.
+      pub place_there : (pc paid : ℕ) × LeftAt start.program.now (get_or front 3 0 % 2 ^ 32) (get_or front 2 0) pc paid
+      place_there =
+          let how_there = how_is of accepted loaded small holds near block_right in
+          let mark = mark_is of accepted loaded small holds near block_right in
+          elim said [
+            | inl stop ↦
+              let listed = subst (λ t. Is x t.stops) of.tables_are stop.1 in
+              let row = stop_there p.stops.now 0 x listed.0 listed.1 listed.2 in
+              let number : get_or front 2 0 ≡ listed.0 = omega (mark, stop.2, ap (λ l. l.name) row.2) in
+              (row.0.pc, row.0.units,
+                inl (elim stop.0 [ inl is ↦ inl (how_there ∙ is) | inr is ↦ inr (how_there ∙ is) ], stop_of row.0,
+                  subst (λ m. get_elem? (map stop_of p.stops.now) m ≡ some (stop_of row.0)) (sym number)
+                    (mapped stop_of p.stops.now listed.0 row.0 row.1), refl, refl))
+            | inr (inl site) ↦ absurd (how site.0)
+            | inr (inr call) ↦
+              let listed = subst (λ t. Is x t.returns) of.tables_are call.1 in
+              let row = row_there (door.return_of p.at) p.returns.now x listed in
+              let low : x.name < 2 ^ 47 = accepted.near x (inr listed) in
+              (row.1.pc - 1, 1,
+                inr (inr (how_there ∙ call.0, row.0, return_of row.1, mapped return_of p.returns.now row.0 row.1 row.2,
+                  omega (mark, call.2, ap (λ l. l.name) row.3, low, of.from_zero), refl, refl))) ]
+
+      unfoldable pub first : Run
+      first = taken start words place_there.0 place_there.1
+
+      pub takes : Takes s p it place u.mem bytes first
+      unfolding first
+      takes = record {
+        blank = start;
+        right = right;
+        lent = lent;
+        front = front;
+        words = words;
+        block = block_right;
+        pc = place_there.0;
+        owed = place_there.1;
+        left = place_there.2;
+        first_is = refl }
+
+      -- ## No unit is left
+
+      mod _ (none : e.budget ≤ u.used) where
+        none_left : first.budget ≤ first.machine.used
+        unfolding first
+        none_left = omega (ap (λ (v : State). v.used) (starts of accepted loaded small holds near said takes).is, none)
+
+        stops_at_once : Answers first (record first { halt = halt 3 1 0 0 })
+        unfolding first
+        stops_at_once = record {
+          why = Wrong ExceededMaxInstructions;
+          halt = refl;
+          exact = refl;
+          ran = λ rest.
+            let spent = over (code_of first.shared.now first.program.now) first.budget (state rest first) none_left in
+            inl (state rest first, path none_yet, spent.0, spent.1);
+          behind = λ yes. absurd (omega yes);
+          eleven = refl;
+          depth = λ _. refl;
+          areas = all_same first.areas.old;
+          others = (refl, refl, refl, refl, refl, refl, refl, refl) }
+
+  -- ## The answer
+
+  -- What the handler has done then: it has written no byte of the regions or of the state block, has told that the
+  -- units are used up, and returns as a function in C does.
+  used_up : {place : ℕ → ℕ} {u : State} {before after : Cpu Real} {x : Leave} {owed : ℕ}
+      → 1 ≤ depth
+      → ((a : ℕ) → before.bytes a < 256)
+      → (holds : Holds it place owed u before.bytes)
+      → u.used + owed ≤ e.budget + 2 ^ 31
+      → Said it u before.bytes x owed
+      → half before.bytes (left_how e.map) ≢ 1
+      → e.budget ≤ u.used
+      → ((k j : ℕ) → k < length u.mem → j < size u.mem k → after.bytes (place k + j) ≡ before.bytes (place k + j))
+      → ((a : ℕ) → e.map.block - 55488 ≤ a → a < e.map.block + 27263104 → after.bytes a ≡ before.bytes a)
+      → ((v : State) → rest.Told (Faulted ExceededMaxInstructions v) after.bytes)
+      → Returned e.map before after
+      → Stops s p e rest depth holds.notes.0.areas place u before after
+  unfolding first
+  used_up {place} {u} {before} {after} framed small holds near said how none same lists told returned =
+      let tables = at_call e rest depth framed holds.notes holds.stays small in
+      let given = tables.3 in
+      let three : 2 < length u.mem = omega (given.count, tables.1.three) in
+      let stack_long : size u.mem 1 ≡ 64 * 4096 = given.lengths 1 (omega three) ∙ tables.1.stack_is.1 in
+      let heap_long : size u.mem 2 ≡ e.map.heap_size = given.lengths 2 three ∙ given.heap_long in
+      let regions = areas_right u.mem in
+      let byte : (k j : ℕ) → k < length u.mem → j < size u.mem k
+            → after.bytes (place k + j) ≡ get_or (region (mem_of (map area_of u.mem)) k).bytes j 0 =
+          λ k j k_in j_in.
+            same k j k_in j_in ∙ holds.stays.world.holds k j k_in j_in
+            ∙ sym (ap (λ m. get_or (region m k).bytes j 0) regions) in
+      record {
+        first = first small holds near said how;
+        takes = takes small holds near said how;
+        outcome = Faulted ExceededMaxInstructions
+          (state (record { frames = u.frames; log = u.log }) (first small holds near said how));
+        ends = wrong begins (stops_at_once small holds near said how none) refl;
+        marks = record { stack = 0; front = 0; back = e.map.heap_size };
+        covers = record {
+          stack = omega (low_is u.mem 1);
+          front = omega (low_is u.mem 2);
+          back = omega (high_is u.mem 2, heap_long);
+          all = ap (λ m. length (region m 1).bytes) regions ∙ stack_long };
+        elsewhere = record {
+          stack = λ j _ j_in. byte 1 j (omega three) (omega (stack_long, j_in));
+          heap = λ j _ _ j_in. byte 2 j three (omega (heap_long, j_in)) };
+        next = holds.notes.0.areas;
+        lists = λ x filled lie. record {
+          between = holds.notes.0.areas;
+          y = x;
+          z = x;
+          before = untouched;
+          names = known (λ j never. absurd (omega never))
+            (λ j j_in is. absurd (omega (is, j_in, heap_row filled, given.heap_long)));
+          last = x;
+          behind = untouched;
+          within = omega;
+          lie = lists_stay given.above filled lie lists };
+        told = told (state (record { frames = u.frames; log = u.log }) (first small holds near said how));
+        only_log = λ v _ _ _. told v;
+        returned = returned }
+
+  -- **`finish`**
+  pub spent : {place : ℕ → ℕ} {u : State} {before after : Cpu Real}
+      → 1 ≤ depth
+      → (asks : AsksFinish it place u before)
+      → e.budget ≤ u.used
+      → ((k j : ℕ) → k < length u.mem → j < size u.mem k → after.bytes (place k + j) ≡ before.bytes (place k + j))
+      → ((a : ℕ) → e.map.block - 55488 ≤ a → a < e.map.block + 27263104 → after.bytes a ≡ before.bytes a)
+      → ((v : State) → rest.Told (Faulted ExceededMaxInstructions v) after.bytes)
+      → Returned e.map before after
+      → Stops s p e rest depth asks.holds.notes.0.areas place u before after
+  spent framed asks =
+      used_up framed asks.called.small asks.holds asks.near (finish_said of accepted loaded asks)
+        (λ one. elim asks.how [ inl is ↦ omega (one, is.0) | inr is ↦ omega (one, is.0) ])
+
+  -- **`slow`**, if the code was not left behind a region check
+  pub spent_early : {place : ℕ → ℕ} {u : State} {before after : Cpu Real}
+      → 1 ≤ depth
+      → (asks : AsksSlow it place u before)
+      → half before.bytes (left_how e.map) ≢ 1
+      → e.budget ≤ u.used
+      → ((k j : ℕ) → k < length u.mem → j < size u.mem k → after.bytes (place k + j) ≡ before.bytes (place k + j))
+      → ((a : ℕ) → e.map.block - 55488 ≤ a → a < e.map.block + 27263104 → after.bytes a ≡ before.bytes a)
+      → ((v : State) → rest.Told (Faulted ExceededMaxInstructions v) after.bytes)
+      → Returned e.map before after
+      → Stops s p e rest depth asks.holds.notes.0.areas place u before after
+  spent_early framed asks =
+      used_up framed asks.called.small asks.holds asks.near (slow_said of accepted loaded asks)

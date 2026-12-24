@@ -1,0 +1,278 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first three regions, with rows 2 to 5 and the words: for a program that begins, and after a system call.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.tables.specs.Filled use
+    Heap, area, blank, bytes_of, distance, high, limits, low, made, nowhere, own_row, row_at, span, unused
+from Rattle.tables.specs.Lemmas.Right use each, there
+from Rattle.tables.specs.Parts use Front, Regions, Unmoved, known
+from Rattle.tables.types use Area, Row
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-true_iff
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, get_or-take, length,
+    lengths, set, take
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌
+from std.List use List
+from std.Logic use ◌⊎◌, ◌≢◌, inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The regions
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true true _ = (refl, refl)
+both true false e = absurd (true≢false (sym e))
+both false _ e = absurd (true≢false (sym e))
+
+-- what `known` tests, one after the other
+pub tested : (constants stack heap : Area) → known constants stack heap ≡ true
+    → ((constants.start < 2 ^ 33) × (constants.size % 2 ≡ 0) × (constants.start % 2 ^ 32 + bytes_of constants ≤ 2 ^ 32))
+      × ((stack.start ≡ 2 ^ 33) × (stack.size ≡ 2 * (64 * 4096) + 1) × (stack.host ≤ 2 ^ 64 - 1 - 64 * 4096))
+      × ((heap.start ≡ 3 * 2 ^ 32) × (heap.size % 2 ≡ 1) × (32768 ≤ bytes_of heap) × (bytes_of heap ≤ 2 ^ 32))
+tested constants stack heap e =
+    let all = both _ _ e in
+    let c = both _ _ all.0 in
+    let c2 = both _ _ c.1 in
+    let rest = both _ _ all.1 in
+    let s = both _ _ rest.0 in
+    let s2 = both _ _ s.1 in
+    let h = both _ _ rest.1 in
+    let h2 = both _ _ h.1 in
+    let h3 = both _ _ h2.1 in
+    (((ltb-eq-true_iff _ _).0 c.0, (eqb-eq-true_iff _ _).0 c2.0, (leb-eq-true_iff _ _).0 c2.1),
+      ((eqb-eq-true_iff _ _).0 s.0, (eqb-eq-true_iff _ _).0 s2.0, (leb-eq-true_iff _ _).0 s2.1),
+      ((eqb-eq-true_iff _ _).0 h.0, (eqb-eq-true_iff _ _).0 h2.0, (leb-eq-true_iff _ _).0 h3.0,
+        (leb-eq-true_iff _ _).0 h3.1))
+
+-- a number below 2 ^ 64 in every region is one in the region that there isn't
+pub all_fit : (f : Area → ℕ) (given : List Area)
+    → f nowhere ≡ 0
+    → ((k : ℕ) (a : Area) → get_elem? given k ≡ some a → f a < 2 ^ 64)
+    → (k : ℕ)
+    → f (area given k) < 2 ^ 64
+all_fit f given none each_fits k = by (leb (length given) k) refl
+  where
+    by : (b : Bool) → leb (length given) k ≡ b → f (area given k) < 2 ^ 64
+    by true e = omega (ap f (get_or-eq_default given nowhere ((leb-eq-true_iff _ _).0 e)), none)
+    by false e = each_fits k (area given k) (get_elem?-eq-get_or given nowhere ((leb-eq-false_iff _ _).0 e))
+
+pub regions : (given : List Area)
+    → known (area given 0) (area given 1) (area given 2) ≡ true
+    → 3 ≤ length given
+    → ((k : ℕ) → ((area given k).start < 2 ^ 64) × ((area given k).host < 2 ^ 64))
+    → Regions given
+regions given e three fits =
+    let is = tested (area given 0) (area given 1) (area given 2) e in
+    record {
+      fits = fits;
+      room = omega is.1.2;
+      three = three;
+      constants_are = (is.0.0, is.0.2, grind_qf is.0.1);
+      stack_is = (is.1.0, omega is.1.1, grind_qf is.1.1);
+      heap_is = (is.2.0, is.2.2, grind_qf is.2.1, is.2.3) }
+
+-- ## Rows 2 to 5 and the words
+
+-- row 2 is the row of its start, distance and length, also if it is not in use
+own_made : (a : Area) (delta : ℕ)
+    → own_row a delta ≡ made (own_row a delta).start (own_row a delta).delta (get_or (own_row a delta).loads 0 0) 0
+own_made a delta = by (eqb (bytes_of a) 0)
+  where
+    either : Bool → Row
+    either none = cond none (unused delta) (made a.start (distance a.start a.host) (bytes_of a) 0)
+
+    by : (none : Bool) → either none ≡ made (either none).start (either none).delta (get_or (either none).loads 0 0) 0
+    by true = refl
+    by false = refl
+
+own_same : (a c : Area) (delta : ℕ)
+    → (own_row a delta).start ≡ (own_row c delta).start
+    → (own_row a delta).delta ≡ (own_row c delta).delta
+    → get_or (own_row a delta).loads 0 0 ≡ get_or (own_row c delta).loads 0 0
+    → own_row a delta ≡ own_row c delta
+own_same a c delta starts deltas bytes =
+    own_made a delta ∙ (λ i. made (starts i) (deltas i) (bytes i) 0) ∙ sym (own_made c delta)
+
+pub heap_made : (rows : List Row) (delta bytes a b : ℕ)
+    → row_at rows 4 ≡ made (3 * 2 ^ 32) delta bytes a
+    → row_at rows 5 ≡ made (3 * 2 ^ 32 + b) delta (bytes - b) (bytes - b)
+    → a ≤ b
+    → b ≤ bytes
+    → Heap rows delta bytes × (low rows ≡ a) × (high rows ≡ b)
+heap_made rows delta bytes a b four five a_to b_to =
+    let low_is : low rows ≡ a = ap (λ r. get_or r.stores 0 0) four in
+    let high_is : high rows ≡ b = omega (ap (λ r. r.start) five) in
+    (record {
+      front = four ∙ ap (made (3 * 2 ^ 32) delta bytes) (sym low_is);
+      back = five ∙ ap (λ h. made (3 * 2 ^ 32 + h) delta (bytes - h) (bytes - h)) (sym high_is);
+      order = (omega (low_is, high_is, a_to), omega (high_is, b_to)) }, low_is, high_is)
+
+-- a program begins: one frame, and all of the heap may be written
+pub begun : (given : List Area) (rows : List Row) (words : List ℕ)
+    → row_at rows 2 ≡ own_row (area given 0) (distance (2 ^ 33) (area given 1).host)
+    → row_at rows 3 ≡ made (2 ^ 33) (distance (2 ^ 33) (area given 1).host) (64 * 4096) 4096
+    → row_at rows 4
+      ≡ made (3 * 2 ^ 32) (distance (3 * 2 ^ 32) (area given 2).host) (bytes_of (area given 2)) (bytes_of (area given 2))
+    → row_at rows 5
+      ≡ made (3 * 2 ^ 32 + bytes_of (area given 2)) (distance (3 * 2 ^ 32) (area given 2).host) 0 0
+    → get_or words 33 0 ≡ distance (2 ^ 33) (area given 1).host
+    → get_or words 34 0 ≡ (area given 2).host
+    → get_or words 32 0 ≡ (area given 1).host + 4096
+    → get_or words 22 0 ≡ (area given 1).host + 4096
+    → Front given rows words
+begun given rows words two three four five w33 w34 w32 w22 = record {
+  constants = two;
+  stack = λ i. record {
+    start = (three i).start;
+    delta = (ap (λ r. r.delta) three ∙ sym w33) i;
+    loads = (three i).loads;
+    stores = (row_at rows 3).stores };
+  heap = (heap_made rows (distance (3 * 2 ^ 32) (area given 2).host) bytes bytes bytes four
+    (five ∙ ap (λ z. made (3 * 2 ^ 32 + bytes) (distance (3 * 2 ^ 32) (area given 2).host) z z) nothing) omega omega).0;
+  stack_distance = w33;
+  heap_there = w34;
+  limit = omega w22;
+  deepest = omega (w22, w32);
+  steps = omega w32;
+  grows = each (λ i. (area given 1).host + get_or (row_at rows 3).stores i 0 + span i ≤ suc (get_or words 32 0))
+    (omega (ap (λ r. get_or r.stores 0 0) three, w32)) (omega (ap (λ r. get_or r.stores 1 0) three, w32))
+    (omega (ap (λ r. get_or r.stores 2 0) three, w32)) }
+  where
+    bytes : ℕ
+    bytes = bytes_of (area given 2)
+
+    nothing : 0 ≡ bytes - bytes
+    nothing = omega
+
+-- after a system call: other regions, but the first three lie where they lay
+pub again : (before given : List Area) (rows : List Row) (words : List ℕ)
+    → Regions before
+    → Regions given
+    → Unmoved (area given 0) (area given 1) (area given 2) rows words
+    → Front before rows words
+    → Front given rows words
+again before given rows words was is same front = record {
+  constants = own
+      ∙ own_same (area before 0) (area given 0) (get_or words 33 0) (sym (same.0 ∙ ap (λ r. r.start) own))
+        (sym (same.1 ∙ ap (λ r. r.delta) own)) (sym (same.2 ∙ ap (λ r. get_or r.loads 0 0) own))
+      ∙ ap (own_row (area given 0)) distance1;
+  stack = front.stack;
+  heap = subst (λ h. Heap rows (distance (3 * 2 ^ 32) h) (bytes_of (area given 2))) host2
+    (subst (Heap rows (distance (3 * 2 ^ 32) (area before 2).host)) bytes2 front.heap);
+  stack_distance = distance1;
+  heap_there = sym same.4;
+  limit = omega (front.limit, host1);
+  deepest = front.deepest;
+  steps = front.steps ∙ ap (λ h. h % 4096) host1;
+  grows = λ i i_in. omega (front.grows i i_in, host1) }
+  where
+    own : row_at rows 2 ≡ own_row (area before 0) (get_or words 33 0)
+    own = front.constants ∙ ap (own_row (area before 0)) (sym front.stack_distance)
+
+    host2 : (area before 2).host ≡ (area given 2).host
+    host2 = sym (same.4 ∙ front.heap_there)
+
+    bytes2 : bytes_of (area before 2) ≡ bytes_of (area given 2)
+    bytes2 = sym (same.5 ∙ ap (λ r. get_or r.loads 0 0) front.heap.front)
+
+    distance1 : get_or words 33 0 ≡ distance (2 ^ 33) (area given 1).host
+    distance1 = sym same.3 ∙ ap (λ s. distance s (area given 1).host) is.stack_is.0
+
+    host1 : (area before 1).host ≡ (area given 1).host
+    host1 =
+        sym (there (2 ^ 33) (area before 1).host omega (was.fits 1).1)
+        ∙ ap (λ d. (d + 2 ^ 33) % 2 ^ 64) (sym front.stack_distance ∙ distance1)
+        ∙ there (2 ^ 33) (area given 1).host omega (is.fits 1).1
+
+-- nothing of it has changed
+pub same_front : (given new_given : List Area) (rows new_rows : List Row) (words new_words : List ℕ)
+    → ((k : ℕ) → k < 3 → area new_given k ≡ area given k)
+    → ((k : ℕ) → k < 6 → row_at new_rows k ≡ row_at rows k)
+    → ((i : ℕ) → (i ≡ 22) ⊎ ((32 ≤ i) × (i < 35)) → get_or new_words i 0 ≡ get_or words i 0)
+    → Front given rows words
+    → Front new_given new_rows new_words
+same_front given new_given rows new_rows words new_words areas rows_are words_are is = record {
+  constants = rows_are 2 omega ∙ is.constants
+      ∙ λ i. own_row (sym (areas 0 omega) i) (distance (2 ^ 33) (sym (areas 1 omega) i).host);
+  stack = λ i. record {
+    start = (three i).start;
+    delta = (ap (λ r. r.delta) three ∙ sym w33) i;
+    loads = (three i).loads;
+    stores = (row_at new_rows 3).stores };
+  heap = subst (λ a. Heap new_rows (distance (3 * 2 ^ 32) a.host) (bytes_of a)) (sym (areas 2 omega))
+    (heap_made new_rows (distance (3 * 2 ^ 32) (area given 2).host) (bytes_of (area given 2)) (low rows) (high rows)
+      (rows_are 4 omega ∙ is.heap.front) (rows_are 5 omega ∙ is.heap.back) is.heap.order.0 is.heap.order.1).0;
+  stack_distance = w33 ∙ is.stack_distance ∙ ap (λ a. distance (2 ^ 33) a.host) (sym (areas 1 omega));
+  heap_there = words_are 34 (inr (omega, omega)) ∙ is.heap_there ∙ ap (λ a. a.host) (sym (areas 2 omega));
+  limit = omega (w22, is.limit, ap (λ a. a.host) (areas 1 omega));
+  deepest = omega (w22, w32, is.deepest);
+  steps = ap (λ w. w % 4096) w32 ∙ is.steps ∙ ap (λ a. a.host % 4096) (sym (areas 1 omega));
+  grows = λ i i_in.
+    omega (ap (λ r. get_or r.stores i 0) (rows_are 3 omega), w32, ap (λ a. a.host) (areas 1 omega), is.grows i i_in) }
+  where
+    w22 : get_or new_words 22 0 ≡ get_or words 22 0
+    w22 = words_are 22 (inl refl)
+
+    w32 : get_or new_words 32 0 ≡ get_or words 32 0
+    w32 = words_are 32 (inr (omega, omega))
+
+    w33 : get_or new_words 33 0 ≡ get_or words 33 0
+    w33 = words_are 33 (inr (omega, omega))
+
+    three : row_at new_rows 3 ≡ record {
+      start = 2 ^ 33;
+      delta = get_or words 33 0;
+      loads = limits (64 * 4096);
+      stores = (row_at rows 3).stores }
+    three = rows_are 3 omega ∙ is.stack
+
+pub same_rows : (rows new : List Row) → take 6 new ≡ take 6 rows → (k : ℕ) → k < 6 → row_at new k ≡ row_at rows k
+same_rows rows new same k k_in =
+    sym (get_or-take 6 new k blank k_in) ∙ ap (λ l. row_at l k) same ∙ get_or-take 6 rows k blank k_in
+
+-- ## Rows and words that are written one after the other
+
+pub record FourRows (rows new : List Row) (a b c d : Row) : Type 0 where
+  pub long : length new ≡ 620
+  pub others : (k : ℕ) → (k < 2) ⊎ (6 ≤ k) → row_at new k ≡ row_at rows k
+  pub two : row_at new 2 ≡ a
+  pub three : row_at new 3 ≡ b
+  pub four : row_at new 4 ≡ c
+  pub five : row_at new 5 ≡ d
+
+pub four_rows : (rows : List Row) (a b c d : Row)
+    → length rows ≡ 620
+    → FourRows rows (set (set (set (set rows 2 a) 3 b) 4 c) 5 d) a b c d
+four_rows rows a b c d long = record {
+  long = omega (long, lengths);
+  others = λ k out.
+      get_or-set-ne (set (set (set rows 2 a) 3 b) 4 c) 5 k d blank (λ e. omega (e, out))
+      ∙ get_or-set-ne (set (set rows 2 a) 3 b) 4 k c blank (λ e. omega (e, out))
+      ∙ get_or-set-ne (set rows 2 a) 3 k b blank (λ e. omega (e, out))
+      ∙ get_or-set-ne rows 2 k a blank (λ e. omega (e, out));
+  two = grind (long, elements, lengths);
+  three = grind (long, elements, lengths);
+  four = grind (long, elements, lengths);
+  five = get_or-set_same (set (set (set rows 2 a) 3 b) 4 c) 5 d blank (omega (long, lengths)) }
+
+pub record ThreeWords (words new : List ℕ) (heap deepest : ℕ) : Type 0 where
+  pub long : length new ≡ 63
+  pub others : (i : ℕ) → i ≢ 34 → i ≢ 32 → i ≢ 22 → get_or new i 0 ≡ get_or words i 0
+  pub heap_there : get_or new 34 0 ≡ heap
+  pub deepest_is : get_or new 32 0 ≡ deepest
+  pub limit : get_or new 22 0 ≡ deepest
+
+pub three_words : (words : List ℕ) (heap deepest : ℕ)
+    → length words ≡ 63
+    → ThreeWords words (set (set (set words 34 heap) 32 deepest) 22 deepest) heap deepest
+three_words words heap deepest long = record {
+  long = omega (long, lengths);
+  others = λ i a b c.
+      get_or-set-ne (set (set words 34 heap) 32 deepest) 22 i deepest 0 (λ e. c (sym e))
+      ∙ get_or-set-ne (set words 34 heap) 32 i deepest 0 (λ e. b (sym e))
+      ∙ get_or-set-ne words 34 i heap 0 (λ e. a (sym e));
+  heap_there = grind (long, elements, lengths);
+  deepest_is = grind (long, elements, lengths);
+  limit = get_or-set_same (set (set words 34 heap) 32 deepest) 22 deepest 0 (omega (long, lengths)) }

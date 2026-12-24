@@ -1,0 +1,308 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! One instruction. The functions below `one` work on the state in which it is counted already.
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from native.List use get_or, length, set };
+ghost { from std.Bool use false, true };
+ghost { from std.List use List, map };
+ghost { from std.Option use none, some };
+ghost { use Rattle.vm.specs.Spec as sbpf };
+
+use crate::memory;
+use crate::rows;
+use crate::{Area, Function, Machine, System, Why};
+use vm::{
+    alu32_op, alu64_op, be_op, decode, fetch, le_op, low32, rel, rel_ok, sext16, sext32, taken, target, width, Fault, Frame,
+    Insn, Kind,
+    Res,
+};
+
+/// Register r, or 0 if there is none.
+#[inline(always)]
+fn reg(m: &Machine, r: u64) -> u64
+    ensures { result ≡ get_or m.now.regs r 0 }
+{
+    if r < 11 { m.regs[r as usize] } else { 0 }
+}
+
+/// Register r gets v, if there is one, and the instruction at `next` follows.
+#[inline(always)]
+fn put(m: &mut Machine, r: u64, v: u64, next: u64)
+    ensures { m.new ≡ record m.old { regs = set m.old.regs r v; pc = next } }
+{
+    if r < 11 {
+        m.regs[r as usize] = v;
+    }
+    m.pc = next;
+}
+
+/// The end of an arithmetic instruction.
+#[inline(always)]
+fn apply(m: &mut Machine, r: u64, res: Res) -> Option<Why>
+    requires { m.old.pc < 2 ^ 63 }
+    ensures {
+        (whole : Bool) (rest : specs.Rest) (areas : List types.Area) →
+          specs.Does (sbpf.apply (specs.state_of whole rest m.old areas) r res)
+            (specs.state_of whole rest m.new areas) result
+    }
+    ensures depth { m.new.depth ≡ m.old.depth }
+    ensures used { m.new.used ≡ m.old.used }
+    ensures exact { (why : types.Why) → result ≡ some why → specs.Exact why }
+{
+    match res {
+        Res::Val(v) => {
+            let next = m.pc + 1;
+            put(m, r, v, next);
+            None
+        }
+        Res::DivZero => Some(Why::Wrong(Fault::DivideByZero)),
+        Res::Invalid => Some(Why::Wrong(Fault::InvalidInstruction)),
+    }
+}
+
+#[inline(always)]
+fn load(i: Insn, m: &mut Machine, areas: &[Area<'_>], apart: bool, near: &mut usize) -> Option<Why>
+    requires off { i.off < 2 ^ 16 }
+    requires pc { m.old.pc < 2 ^ 63 }
+    requires apart { apart ≡ true → specs.Apart (specs.mem_of areas.now) }
+    ensures {
+        (whole : Bool) (rest : specs.Rest) →
+          specs.Does (sbpf.load i (specs.state_of whole rest m.old areas.now))
+            (specs.state_of whole rest m.new areas.now) result
+    }
+    ensures depth { m.new.depth ≡ m.old.depth }
+    ensures used { m.new.used ≡ m.old.used }
+    ensures exact { (why : types.Why) → result ≡ some why → specs.Exact why }
+{
+    let a = reg(m, i.src).wrapping_add(sext16(i.off));
+    let n = width(i.opc);
+    let k = memory::find(areas, apart, *near, a, n);
+    if k >= areas.len() {
+        return Some(Why::Wrong(Fault::AccessViolation(false, a, n)));
+    }
+    *near = k;
+    let v = memory::load(areas, k, a, i.opc);
+    let next = m.pc + 1;
+    put(m, i.dst, v, next);
+    None
+}
+
+/// A store that cannot be done here is not counted.
+#[inline(always)]
+fn store(i: Insn, v: u64, m: &mut Machine, areas: &mut [Area<'_>], apart: bool, near: &mut usize) -> Option<Why>
+    requires off { i.off < 2 ^ 16 }
+    requires pc { m.old.pc < 2 ^ 63 }
+    requires counted { 0 < m.old.used }
+    requires apart { apart ≡ true → specs.Apart (specs.mem_of areas.old) }
+    ensures {
+        (whole : Bool) (rest : specs.Rest) →
+          specs.Stores areas.old i (sbpf.store i v (specs.state_of whole rest m.old areas.old))
+            (specs.state_of whole rest m.old areas.old)
+            (specs.state_of whole rest m.new areas.new) result
+    }
+    ensures kept { specs.AllKept areas.old areas.new }
+    ensures depth { m.new.depth ≡ m.old.depth }
+    ensures used { result ≡ none → m.new.used ≡ m.old.used }
+    ensures exact { (why : types.Why) → result ≡ some why → specs.Exact why }
+{
+    let a = reg(m, i.dst).wrapping_add(sext16(i.off));
+    let n = width(i.opc);
+    let k = memory::find(areas, apart, *near, a, n);
+    if k >= areas.len() || areas[k].writable != 1 {
+        m.used -= 1;
+        return Some(Why::Missed(a, n));
+    }
+    if areas[k].own.len() == 0 {
+        m.used -= 1;
+        return Some(Why::Closed(k, a, n));
+    }
+    *near = k;
+    memory::store(areas, k, a, i.opc, v);
+    m.pc += 1;
+    None
+}
+
+/// A call to the instruction t. A new frame keeps r6 to r10 and the way back.
+#[inline(always)]
+pub fn call(prog: &[u8], t: u64, m: &mut Machine) -> Option<Why>
+    requires pc { m.old.pc < 2 ^ 63 }
+    requires room { m.old.depth < 64 }
+    ensures {
+        (rest : specs.Rest) (areas : List types.Area) →
+          specs.Does (sbpf.call_to prog.now t (specs.state_of true rest m.old areas))
+            (specs.state_of true rest m.new areas) result
+    }
+    ensures room { result ≡ none → m.new.depth < 64 }
+    ensures used { m.new.used ≡ m.old.used }
+    ensures exact { (why : types.Why) → result ≡ some why → specs.Exact why }
+{
+    let fp = m.regs[10];
+    m.frames[m.depth as usize] =
+        Frame { r6: m.regs[6], r7: m.regs[7], r8: m.regs[8], r9: m.regs[9], fp: fp, ret: m.pc + 1 };
+    m.depth += 1;
+    if m.depth == 64 {
+        return Some(Why::Wrong(Fault::CallDepthExceeded));
+    }
+    m.regs[10] = fp.wrapping_add(4096);
+    if t >= (prog.len() / 8) as u64 {
+        return Some(Why::Wrong(Fault::CallOutsideTextSegment));
+    }
+    m.pc = t;
+    None
+}
+
+/// `exit`: the innermost call returns, or the program ends.
+#[inline(always)]
+fn ret(m: &mut Machine) -> Option<Why>
+    requires room { m.old.depth < 64 }
+    ensures {
+        (rest : specs.Rest) (areas : List types.Area) →
+          specs.Does (sbpf.ret (specs.state_of true rest m.old areas)) (specs.state_of true rest m.new areas) result
+    }
+    ensures room { m.new.depth < 64 }
+    ensures used { m.new.used ≡ m.old.used }
+    ensures exact { (why : types.Why) → result ≡ some why → specs.Exact why }
+{
+    if m.depth == 0 {
+        return Some(Why::Ended(m.regs[0]));
+    }
+    m.depth -= 1;
+    let f = m.frames[m.depth as usize];
+    m.regs[6] = f.r6;
+    m.regs[7] = f.r7;
+    m.regs[8] = f.r8;
+    m.regs[9] = f.r9;
+    m.regs[10] = f.fp;
+    m.pc = f.ret;
+    None
+}
+
+/// Does the next instruction, or says why not. A system call is only counted, and a store that cannot be done here is
+/// not even that. With `whole` the open calls are those in `m`.
+#[inline(always)]
+pub fn one(
+    v3: bool,
+    prog: &[u8],
+    text: u64,
+    funcs: &[Function],
+    sys: &[System],
+    ascend: bool,
+    budget: u64,
+    whole: bool,
+    m: &mut Machine,
+    areas: &mut [Area<'_>],
+    apart: bool,
+    near: &mut usize,
+) -> Option<Why>
+    requires functions { ascend ≡ true → specs.Ascend (map specs.func_key funcs.now) }
+    requires system { ascend ≡ true → specs.Ascend (map specs.key_of sys.now) }
+    requires apart { apart ≡ true → specs.Apart (specs.mem_of areas.old) }
+    requires room { whole ≡ true → m.old.depth < 64 }
+    ensures {
+        (rest : specs.Rest) →
+          specs.Did (specs.code v3 prog.now text funcs.now sys.now) budget whole areas.old
+            (specs.state_of whole rest m.old areas.old) (specs.state_of whole rest m.new areas.new) result
+    }
+    ensures kept { specs.AllKept areas.old areas.new }
+    ensures room { whole ≡ true → result ≡ none → m.new.depth < 64 }
+    ensures depth { whole ≡ false → m.new.depth ≡ m.old.depth }
+    ensures count { result ≡ none → (m.old.used < budget) × (m.new.used ≡ suc m.old.used) }
+    ensures exact { (why : types.Why) → result ≡ some why → specs.Exact why }
+{
+    if budget <= m.used {
+        return Some(Why::Wrong(Fault::ExceededMaxInstructions));
+    }
+    m.used += 1;
+    if prog.len() as u128 <= 8 * (m.pc as u128) {
+        return Some(Why::Wrong(Fault::ExecutionOverrun));
+    }
+    let i = fetch(prog, m.pc);
+    match decode(v3, i.opc) {
+        Kind::Alu64(op, x) => {
+            let b = if x { reg(m, i.src) } else { sext32(i.imm) };
+            let res = alu64_op(op, reg(m, i.dst), b);
+            return apply(m, i.dst, res);
+        }
+        Kind::Alu32(op, x) => {
+            let b = if x { reg(m, i.src) } else { i.imm };
+            let res = alu32_op(op, reg(m, i.dst), b);
+            return apply(m, i.dst, res);
+        }
+        Kind::ToLe => {
+            let res = le_op(i.imm, reg(m, i.dst));
+            return apply(m, i.dst, res);
+        }
+        Kind::ToBe => {
+            let res = be_op(i.imm, reg(m, i.dst));
+            return apply(m, i.dst, res);
+        }
+        Kind::Lddw => {
+            let high = fetch(prog, m.pc + 1).imm;
+            let next = m.pc + 2;
+            put(m, i.dst, i.imm + high * 0x1_0000_0000, next);
+            return None;
+        }
+        Kind::Load => return load(i, m, areas, apart, near),
+        Kind::StoreImm => return store(i, sext32(i.imm), m, areas, apart, near),
+        Kind::StoreReg => {
+            let v = reg(m, i.src);
+            return store(i, v, m, areas, apart, near);
+        }
+        Kind::Jump(c, x) => {
+            let b = if x { reg(m, i.src) } else { sext32(i.imm) };
+            let go = taken(c, reg(m, i.dst), b);
+            m.pc = if go { target(m.pc, i.off) } else { m.pc + 1 };
+            return None;
+        }
+        Kind::Jump32(c, x) => {
+            let b = if x { reg(m, i.src) } else { i.imm };
+            let go = taken(c, low32(c, reg(m, i.dst)), low32(c, b));
+            m.pc = if go { target(m.pc, i.off) } else { m.pc + 1 };
+            return None;
+        }
+        Kind::CallImm => {
+            if !v3 || i.src == 0 {
+                let k = rows::system(sys, ascend, i.imm);
+                if k < sys.len() {
+                    return Some(Why::Call(k, i.imm));
+                }
+            }
+            if !whole {
+                m.used -= 1;
+                return Some(Why::Frames);
+            }
+            if v3 {
+                if i.src == 1 && rel_ok(prog, m.pc, i.imm) {
+                    let t = rel(m.pc, i.imm);
+                    return call(prog, t, m);
+                }
+                return Some(Why::Wrong(Fault::UnsupportedInstruction));
+            }
+            let k = rows::function(funcs, ascend, i.imm);
+            if k < funcs.len() {
+                let t = funcs[k].pc as u64;
+                return call(prog, t, m);
+            }
+            return Some(Why::Wrong(Fault::UnsupportedInstruction));
+        }
+        Kind::CallReg => {
+            if !whole {
+                m.used -= 1;
+                return Some(Why::Frames);
+            }
+            let r = if v3 { i.dst } else { i.imm };
+            let t = reg(m, r).wrapping_sub(text) / 8;
+            return call(prog, t, m);
+        }
+        Kind::Exit => {
+            if !whole {
+                m.used -= 1;
+                return Some(Why::Frames);
+            }
+            return ret(m);
+        }
+        Kind::Unknown => return Some(Why::Wrong(Fault::UnsupportedInstruction)),
+    }
+}

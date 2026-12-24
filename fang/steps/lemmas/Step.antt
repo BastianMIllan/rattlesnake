@@ -1,0 +1,156 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From what a counted instruction gives to one step of the specification.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.steps.specs.Promise use Aims, Did, Does, Plain, Stores, Writes, counted, uncounted
+from Rattle.steps.specs.State use Code, step_of
+from Rattle.steps.types use Area, Call, Closed, Ended, Enter, Frames, Leave, Missed, Refused, Why, Wrong
+use Rattle.vm.specs.Spec as sbpf
+from Rattle.vm.specs.Spec use step
+from Rattle.vm.types use
+    CallImm, ExceededMaxInstructions, ExecutionOverrun, Faulted, Insn, Kind, Outcome, State, StoreImm, StoreReg,
+    UnsupportedInstruction
+from native.Bool use eqb, ltb
+from native.List use get_or-eq_default, length
+from native.Nat use suc-ne-zero
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- what the instruction at s does once it is counted
+abbrev pub act : Code → (budget : ℕ) → State → Outcome
+act c budget s = sbpf.execute c.v3 c.bytes c.text c.funcs c.sys budget (sbpf.fetch c.bytes s.pc) (counted s)
+
+pub step_is : (c : Code) (budget : ℕ) (s : State) → s.used < budget → 8 * s.pc < length c.bytes
+    → step_of c budget s ≡ act c budget s
+unfolding step
+step_is c budget s left inside = grind
+
+call_is : (v3 : Bool) → sbpf.decode v3 133 ≡ CallImm
+call_is false = refl
+call_is true = refl
+
+-- only one kind of instruction is a system call
+pub plain : (c : Code) (budget : ℕ) (s : State) (kind : Kind)
+    → sbpf.decode c.v3 (sbpf.fetch c.bytes s.pc).opc ≡ kind
+    → kind ≢ CallImm
+    → Plain c budget s
+plain c budget s kind is other left key call =
+    other (sym is ∙ ap (sbpf.decode c.v3) call.0 ∙ call_is c.v3)
+
+-- u is another name for the state behind the step
+pub did : (c : Code) (budget : ℕ) (whole : Bool) (areas : List Area) (s t : State) (out : Option Why) (o : Outcome)
+    (u : State)
+    → s.used < budget
+    → Plain c budget s
+    → step_of c budget s ≡ o
+    → t ≡ u
+    → Does o u out
+    → Did c budget whole areas s t out
+did c budget whole areas s t out o u left quiet is same does = go out (subst (λ x. Does o x out) (sym same) does)
+  where
+    go : (out : Option Why) → Does o t out → Did c budget whole areas s t out
+    go none does = (left, quiet, is ∙ does)
+    go (some (Ended r)) does = (quiet, is ∙ does)
+    go (some (Wrong f)) does = (quiet, is ∙ does)
+    go (some (Enter k)) does = absurd does
+    go (some (Leave k)) does = absurd does
+    go (some (Call k key)) does = absurd does
+    go (some (Closed k a n)) does = absurd does
+    go (some (Missed a n)) does = absurd does
+    go (some Frames) does = absurd does
+    go (some Refused) does = absurd does
+
+uncount : (s : State) → uncounted (counted s) ≡ s
+uncount s = grind
+
+pub did_store : (c : Code) (budget : ℕ) (whole : Bool) (areas : List Area) (s t : State) (out : Option Why)
+    (i : Insn) (o : Outcome) (u v : State)
+    → s.used < budget
+    → Plain c budget s
+    → i ≡ sbpf.fetch c.bytes s.pc
+    → (sbpf.decode c.v3 i.opc ≡ StoreImm) ⊎ (sbpf.decode c.v3 i.opc ≡ StoreReg)
+    → step_of c budget s ≡ o
+    → t ≡ u
+    → v ≡ counted s
+    → Stores areas i o v u out
+    → Did c budget whole areas s t out
+did_store c budget whole areas s t out i o u v left quiet this kind is same before does =
+    go out
+      (subst (λ x. Stores areas i o (counted s) x out) (sym same) (subst (λ x. Stores areas i o x u out) before does))
+  where
+    writes : (a n : ℕ) → Aims i (counted s) a n → Writes c s a n
+    writes a n aims =
+        subst
+          (λ j.
+            ((sbpf.decode c.v3 j.opc ≡ StoreImm) ⊎ (sbpf.decode c.v3 j.opc ≡ StoreReg))
+            × (sbpf.addr (sbpf.reg s j.dst) j.off ≡ a)
+            × (sbpf.width j.opc ≡ n))
+          this (kind, aims.0, aims.1)
+    go : (out : Option Why) → Stores areas i o (counted s) t out → Did c budget whole areas s t out
+    go none does = (left, quiet, is ∙ does)
+    go (some (Closed k a n)) does = (quiet, does.0 ∙ uncount s, does.1, does.2, does.3, does.4, writes a n does.5)
+    go (some (Missed a n)) does = (quiet, does.0 ∙ uncount s, left, is ∙ does.1, writes a n does.2)
+    go (some (Ended r)) does = absurd does
+    go (some (Wrong f)) does = absurd does
+    go (some (Enter k)) does = absurd does
+    go (some (Leave k)) does = absurd does
+    go (some (Call k key)) does = absurd does
+    go (some Frames) does = absurd does
+    go (some Refused) does = absurd does
+
+-- no unit is left
+pub over : (c : Code) (budget : ℕ) (s : State)
+    → budget ≤ s.used
+    → Plain c budget s × (step_of c budget s ≡ Faulted ExceededMaxInstructions s)
+unfolding step
+over c budget s none_left = (λ left. absurd (omega (left, none_left)), grind)
+
+-- behind the end of the program there is no instruction, and so no system call
+pub past : (c : Code) (budget : ℕ) (s : State)
+    → s.used < budget
+    → length c.bytes ≤ 8 * s.pc
+    → Plain c budget s × (step_of c budget s ≡ Faulted ExecutionOverrun (counted s))
+unfolding step
+past c budget s left outside =
+    let empty : (sbpf.fetch c.bytes s.pc).opc ≡ 0 = get_or-eq_default c.bytes 0 outside in
+    (λ _ key call. suc-ne-zero 132 (sym call.0 ∙ empty), grind)
+
+-- the instruction is no call of a system function, by the test of `execute`
+abbrev pub NoSystem : Code → State → Type 0
+NoSystem c s = ((c.v3 ≡ true) × ((sbpf.fetch c.bytes s.pc).src ≢ 0)) ⊎
+    (length c.sys ≤ sbpf.index c.sys (sbpf.fetch c.bytes s.pc).imm)
+
+pub quiet_call : (c : Code) (budget : ℕ) (s : State) → NoSystem c s → Plain c budget s
+quiet_call c budget s way left key call = grind
+
+-- what is left of a `call` in version 3
+pub calls_near : (c : Code) (budget : ℕ) (s : State)
+    → s.used < budget
+    → 8 * s.pc < length c.bytes
+    → sbpf.decode c.v3 (sbpf.fetch c.bytes s.pc).opc ≡ CallImm
+    → c.v3 ≡ true
+    → NoSystem c s
+    → let i = sbpf.fetch c.bytes s.pc in
+      step_of c budget s
+        ≡ cond (eqb i.src 1 && sbpf.rel_ok c.bytes s.pc i.imm) (sbpf.call_to c.bytes (sbpf.rel s.pc i.imm) (counted s))
+            (Faulted UnsupportedInstruction (counted s))
+calls_near c budget s left inside kind three other = step_is c budget s left inside ∙ grind
+
+-- and in version 0
+pub calls_known : (c : Code) (budget : ℕ) (s : State)
+    → s.used < budget
+    → 8 * s.pc < length c.bytes
+    → sbpf.decode c.v3 (sbpf.fetch c.bytes s.pc).opc ≡ CallImm
+    → c.v3 ≡ false
+    → NoSystem c s
+    → let i = sbpf.fetch c.bytes s.pc in
+      let k = sbpf.lookup c.funcs i.imm in
+      step_of c budget s
+        ≡ cond (ltb k (length c.funcs)) (sbpf.call_to c.bytes (sbpf.func c.funcs k).pc (counted s))
+            (Faulted UnsupportedInstruction (counted s))
+calls_known c budget s left inside kind legacy other = step_is c budget s left inside ∙ grind

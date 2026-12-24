@@ -17,9 +17,9 @@ from RattleLemmas.Memory use load_bytes
 from X86.Base.Bits use toNat
 use X86.Base.Table
 from X86.State.Regs use Gpr-ofNumber
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from native.List use get_or, length
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use ◌⊎◌, ◌≢◌
 from std.Path use ◌≡◌
@@ -85,6 +85,7 @@ pub record Tables : Type 0 where
   pub undone : ℕ            -- with that of a call that the code does not make itself: too deep, or to no function,
   pub ended : ℕ             -- and the place behind the first call
   pub first : ℕ             -- address of the handler for the first write to a shared region, a constant in the code
+  pub heap_end : ℕ          -- the code stores to the heap in front of this byte without a look at the table of regions
 
 abbrev pub Is : Leave → List Leave → Type 0
 Is x xs = (i : ℕ) × (i < length xs) × (get_or xs i x ≡ x)
@@ -136,13 +137,15 @@ span i = get_or [ 1, 4, 8 ] i 0
 
 -- ## The entry contract, first part: memory
 
--- the origin of all places in the code, where the state block, the host stack and a table lie, and what may be read and
--- written
+-- the origin of all places in the code, where the state block, the host stack and a table lie, how many bytes of heap
+-- the program has, what memory was like when the run began, and what may be read and written
 pub record Map : Type 0 where
   pub start : ℕ
   pub block : ℕ
   pub top : ℕ
   pub table : ℕ  -- of the functions that can be called through a register
+  pub heap_size : ℕ
+  pub found : ℕ → ℕ  -- the bytes that the run has found. Only those of the stack and the heap of the program matter
   pub readable : ℕ → Bool
   pub writable : ℕ → Bool
 
@@ -160,8 +163,10 @@ Alike old new =
           × ((region new k).writable ≡ (region old k).writable))
 
 -- a row of the region table: start, distance, limits for loads and for stores of 1, 4 and 8 bytes. A row may begin
--- inside of its region, `skip` bytes behind the start: the heap has two rows. A limit may be too small, never too large
-pub record Row (m : Map) (place : ℕ → ℕ) (is_open : ℕ → Bool) (mem : List Region) (bytes : ℕ → ℕ) (row : ℕ) : Type 0
+-- inside of its region, `skip` bytes behind the start: the heap has two rows. A limit may be too small, never too
+-- large: an address that lies less than a limit behind the start of the row has all its bytes in the region, and for a
+-- store they are open
+pub record Row (m : Map) (place : ℕ → ℕ) (is_open : ℕ → ℕ → Bool) (mem : List Region) (bytes : ℕ → ℕ) (row : ℕ) : Type 0
   where
   -- it lies in front of the words of the state block, where no store of the program reaches it and none of the code
   pub low : m.block - 40064 ≤ row
@@ -179,8 +184,12 @@ pub record Row (m : Map) (place : ℕ → ℕ) (is_open : ℕ → Bool) (mem : L
   pub loads : (i : ℕ) → i < 3 → word bytes (row + 16 + 8 * i) ≤ suc (size mem which) - span i - skip
   pub stores : (i : ℕ)
       → i < 3
-      → word bytes (row + 40 + 8 * i)
-        ≤ cond (is_open which && (region mem which).writable) (suc (size mem which) - span i - skip) 0
+      → word bytes (row + 40 + 8 * i) ≤ cond (region mem which).writable (suc (size mem which) - span i - skip) 0
+  pub opens : (i x o : ℕ)
+      → i < 3
+      → x < word bytes (row + 40 + 8 * i)
+      → o < span i
+      → is_open which (skip + x + o) ≡ true
 
 -- a row that fits no address
 pub record Idle (m : Map) (bytes : ℕ → ℕ) (row : ℕ) : Type 0 where
@@ -194,9 +203,17 @@ abbrev pub named : Map → (ℕ → ℕ) → ℕ → ℕ
 named m bytes at = m.block + half bytes at - 2 ^ 32
 
 -- When the guess was wrong, the first row of the page is tried, and then the one behind it.
-abbrev pub First : (m : Map) (place : ℕ → ℕ) (is_open : ℕ → Bool) (mem : List Region) (bytes : ℕ → ℕ) (row : ℕ) → Type 0
+abbrev pub First : (m : Map) (place : ℕ → ℕ) (is_open : ℕ → ℕ → Bool) (mem : List Region) (bytes : ℕ → ℕ) (row : ℕ) → Type 0
 First m place is_open mem bytes row =
     Row m place is_open mem bytes row × (Row m place is_open mem bytes (row + 64) ⊎ Idle m bytes (row + 64))
+
+-- How far the heap is open: up to the limit for stores of one byte in its first row, and from the start of its second
+-- row on
+abbrev pub heap_low : Map → (ℕ → ℕ) → ℕ
+heap_low m bytes = word bytes (m.block - 39768)
+
+abbrev pub heap_high : Map → (ℕ → ℕ) → ℕ
+heap_high m bytes = word bytes (m.block - 39744) - 3 * 2 ^ 32
 
 -- The regions lie where `place` says, apart from each other and from everything else, and the table of regions knows
 -- them.
@@ -222,11 +239,11 @@ pub record World (p : Program) (m : Map) (text : Text) (place : ℕ → ℕ) (me
       → j < size mem k
       → (place k + j < m.top - 8192) ⊎ (m.top ≤ place k + j)
   pub reads : (k j : ℕ) → k < length mem → j < size mem k → (m.readable (place k + j) ≡ true) × (place k + j < 2 ^ 47)
-  -- Which regions may be written where they lie now. One that is shared with others is closed until the handler for the
-  -- first write has given it a place of its own: `writable` need not hold for the shared place, so the code never
-  -- writes there
-  pub is_open : ℕ → Bool
-  pub writes : (k j : ℕ) → k < length mem → j < size mem k → is_open k ≡ true → m.writable (place k + j) ≡ true
+  -- Whether byte j of region k may be written where it lies now. A region that is shared with others is closed until
+  -- the handler for the first write has given it a place of its own: `writable` need not hold for the shared place, so
+  -- the code never writes there. Of the stack and the heap only that is open which the state block names
+  pub is_open : ℕ → ℕ → Bool
+  pub writes : (k j : ℕ) → k < length mem → j < size mem k → is_open k j ≡ true → m.writable (place k + j) ≡ true
   pub above : 55488 < m.block
   pub aside : (m.top ≤ m.block - 55488) ⊎ (m.block + 27263104 ≤ m.top - 8192)
   pub block_open : (a : ℕ) → m.block - 55488 ≤ a → a < m.block + 27263104 → (m.readable a ≡ true) × (a < 2 ^ 47)
@@ -252,12 +269,26 @@ pub record World (p : Program) (m : Map) (text : Text) (place : ℕ → ℕ) (me
   -- change
   pub stack : ℕ
   pub stack_is : (stack < length mem) × ((region mem stack).start ≡ 2 ^ 33) × (size mem stack ≡ 64 * 4096)
-  pub stack_writes : ((region mem stack).writable ≡ true) × (is_open stack ≡ true)
+  pub stack_writes : ((region mem stack).writable ≡ true) × ((j : ℕ) → j < 64 * 4096 → m.writable (place stack + j) ≡ true)
+  -- word 32 is r10 of the deepest frame so far, as a host address: all below it is open
+  pub stack_opens : (j : ℕ) → j < 64 * 4096 → is_open stack j ≡ ltb (place stack + j) (word bytes (cell m.block 32))
   pub stack_moves : (word bytes (cell m.block 33) + 2 ^ 33) % 2 ^ 64 ≡ place stack
   pub heap : ℕ
   pub heap_is : (heap < length mem) × ((region mem heap).start ≡ 3 * 2 ^ 32) × (32768 ≤ size mem heap)
-  pub heap_writes : ((region mem heap).writable ≡ true) × (is_open heap ≡ true)
+  pub heap_long : size mem heap ≡ m.heap_size
+  pub heap_writes : (region mem heap).writable ≡ true
+  pub heap_opens : (j : ℕ)
+      → j < size mem heap
+      → is_open heap j ≡ true
+      → (j < heap_low m bytes) ⊎ (heap_high m bytes ≤ j)
   pub heap_there : word bytes (cell m.block 34) ≡ place heap
+  -- What is closed of stack and heap was never written, so it is as the run has found it, whatever that was. If it was
+  -- all 0, then it is enough to clear what is open, and the next program finds the same
+  pub clean : (k j : ℕ)
+      → (k ≡ stack) ⊎ (k ≡ heap)
+      → j < size mem k
+      → is_open k j ≡ false
+      → bytes (place k + j) ≡ m.found (place k + j)
   pub own : ℕ
   pub own_is : (own < length mem) × ((region mem own).start ≡ p.ro) × ((region mem own).bytes ≡ p.constants)
   pub own_closed : (region mem own).writable ≡ false
@@ -273,14 +304,13 @@ pub record World (p : Program) (m : Map) (text : Text) (place : ℕ → ℕ) (me
       → (half bytes (m.block + 16777344 + 4 * g) ≡ 0)
         ⊎ First m place is_open mem bytes (named m bytes (m.block + 16777344 + 4 * g))
   -- r10 of the deepest frame so far and of the last one that is allowed, as host addresses. The row of the stack allows
-  -- stores up to the deepest frame; the routine for a new deepest frame moves its three limits
+  -- stores up to the deepest frame and not further; the routine for a new deepest frame moves its three limits
   pub limit : word bytes (cell m.block 22) ≤ place stack + 64 * 4096
   pub deepest : word bytes (cell m.block 32) ≤ word bytes (cell m.block 22)
   pub steps : word bytes (cell m.block 32) % 4096 ≡ place stack % 4096
   pub grows : (i : ℕ)
       → i < 3
-      → word bytes (m.block - 39832 + 8 * i) + (word bytes (cell m.block 22) - word bytes (cell m.block 32))
-        ≤ suc (64 * 4096) - span i
+      → place stack + word bytes (m.block - 39832 + 8 * i) + span i ≤ suc (word bytes (cell m.block 32))
   -- for calls through a register: where the code of the program lies, the address and the number of its instructions,
   -- and the table, which nobody may write
   pub code_at : word bytes (cell m.block 19) ≡ m.start + text.at
@@ -325,6 +355,10 @@ pub record Stays (p : Program) (t : Tables) (m : Map) (text : Text) (place : ℕ
       → i < length p.bytes / 8
       → (half bytes (m.table + 4 * i) ≡ 0)
         ⊎ ((x : Leave) × Is x t.functions × (text.at + half bytes (m.table + 4 * i) ≡ x.name) × (x.pc ≡ i))
+  -- Where the code writes without a look at the table of regions: in the frames of the open calls, and in front of
+  -- `heap_end` in the heap, whose first 32 KB every program has
+  pub frames_open : (j : ℕ) → j < 4096 * suc (length s.frames) → world.is_open world.stack j ≡ true
+  pub heap_open : (j : ℕ) → j < t.heap_end → j < 32768 → world.is_open world.heap j ≡ true
 
 -- Everything that the code knows between two trees of blocks: the registers of the program lie in those of the
 -- processor. `owed` are the units that the meter has paid for instructions from s.pc on.
@@ -351,9 +385,10 @@ pub record Asked (p : Program) (m : Map) (text : Text) (first : List Region) (pl
   pub alike : Alike first now
   pub world : World p m text place now cpu.bytes
 
--- The region may get a new place with the same bytes: the regions lay where `old` says, and lie where `new` says. Rows
--- and spilled distances that were right for the old places are right for the new ones, a region that may be written
--- stays so, and nothing else that the code knows has changed. The answer in rax is the distance for this store, or 0.
+-- The region may get a new place with the same bytes: the regions lay where `old` says, and lie where `new` says. Or
+-- more of the heap is opened. Rows and spilled distances that were right for the old places are right for the new ones,
+-- a byte that may be written stays so, and nothing else that the code knows has changed. The answer in rax is the
+-- distance for this store, whose bytes are open then, or 0.
 pub record Moved (p : Program) (m : Map) (text : Text) (first : List Region) (old new : ℕ → ℕ) (before after : Cpu Real)
     : Type 0 where
   pub back : (rip after ≡ word before.bytes (gpr before 4)) × (gpr after 4 ≡ gpr before 4 + 8)
@@ -381,11 +416,11 @@ pub record Moved (p : Program) (m : Map) (text : Text) (first : List Region) (ol
             ⊎ ((k : ℕ)
                 × (k < length mem)
                 × ((region mem k).writable ≡ true)
-                × (w.is_open k ≡ true)
                 × ((region mem k).start ≤ gpr before 6)
                 × (gpr before 6 + gpr before 2 ≤ (region mem k).start + size mem k)
+                × ((o : ℕ) → o < gpr before 2 → w.is_open k (gpr before 6 + o - (region mem k).start) ≡ true)
                 × ((gpr after 0 + (region mem k).start) % 2 ^ 64 ≡ new k)))
-        × ((k : ℕ) → k < length mem → was.is_open k ≡ true → w.is_open k ≡ true)
+        × ((k j : ℕ) → k < length mem → j < size mem k → was.is_open k j ≡ true → w.is_open k j ≡ true)
 
 -- A thread on the x86 model that gets to a goal, whatever the model leaves open. `MayRun` says that the next
 -- instruction exists, may run and does nothing that it has no right to, through any number of page faults, and `Step`
@@ -507,9 +542,10 @@ pub record Low (t : Tables) (m : Map) (text : Text) : Type 0 where
 
 -- From every place where the code may be entered, with everything as the contract says, it comes to one of these ends.
 -- The way behind a system call is such a place again, so whole runs follow from this and the contracts of the handlers.
--- `writable` may be chosen as exactly these places: the regions that are open now, and those that the handler for a
--- first write opens before the code is left; the seven parts of the state block that the code writes; the last 8 KB of
--- the host stack. The processor model stops at a store to any other address, so the code never makes one.
+-- `writable` may be chosen as exactly these places: what is open of the regions now, and what the handler for a first
+-- write opens before the code is left; the stack of the program; the seven parts of the state block that the code
+-- writes; the last 8 KB of the host stack. The processor model stops at a store to any other address, so the code never
+-- makes one.
 abbrev pub Sound : (p : Program) (text : Text) (t : Tables) → Type 0
 Sound p text t =
     (host : Host) (image : Image) (m : Map) (place : ℕ → ℕ) (budget : ℕ) (s : State) (cpu : Cpu Real) (x : Leave)

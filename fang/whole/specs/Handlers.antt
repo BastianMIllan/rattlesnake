@@ -1,0 +1,201 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- **What the four handlers of the engine do.** The machine code calls them, and they are written in Rust. Each record
+-- says what one of them has done when it returns: which functions of the library it has called and with what, what it
+-- has copied, and what Agave has done in between. That the lists of regions in the state block are right again is not
+-- said here, it follows (lemmas/Behind.antt). Definitions only, there is no proof here.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.checker.specs.Door as door
+from Rattle.checker.specs.Given use InMemory
+from Rattle.checker.specs.Handler use Copied, Returns, Spares, places
+from Rattle.checker.specs.Lemmas.Opening use Rest
+from Rattle.checker.specs.Run use Final, Returned, Setting, code_stack, counted
+from Rattle.checker.specs.Theorem use cell, gpr, word
+from Rattle.whole.specs.Lemmas.Notes use noted
+from Rattle.whole.specs.Lists use DoneBy, Elsewhere, FoundRow, GrownBy, Leaves, Marks
+from Rattle.entry.specs.Statement use Apart, Regions, Rights
+from Rattle.handlers.specs.Handler use Ends, Gets, Gives, Quiet, Takes, ended, high_of, low_of, missed, stopped, wrong
+from Rattle.steps.specs.Answer use Answers, state
+from Rattle.steps.specs.State use mem_of
+use Rattle.steps.specs.State as interpreter
+use Rattle.steps.types as steps
+from Rattle.steps.types use Run
+from Rattle.tables.specs.Filled use Block, Filled, Within, area
+from Rattle.tables.types use Area, Row
+from Rattle.vm.specs.Spec use reg
+from Rattle.vm.types use ExceededMaxInstructions, Faulted, Outcome, Region, Running, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use eqb
+from native.List use length
+from std.Bool use false
+from std.List use List
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## Agave's memory
+
+-- The regions that Agave's mapping has then are the memory `mem` of the program: they lie at `place`, hold its bytes,
+-- share no byte with each other or with the engine, and the process has the rights to them.
+pub record Described (e : Setting) (place : ℕ → ℕ) (mem : List Region) (regions : List Area) (bytes : ℕ → ℕ)
+    : Type 0 where
+  pub same : Regions e.program place mem regions bytes
+  pub apart : Apart e.map place mem
+  pub rights : Rights e.program e.map e.text place mem regions
+
+-- ## The marks
+
+-- The marks have all that the interpreter has written, as the marks of its areas say it.
+pub record Covers (m : Marks) (areas : List steps.Area) : Type 0 where
+  pub stack : low_of areas 1 ≤ m.stack
+  pub front : low_of areas 2 ≤ m.front
+  pub back : m.back ≤ high_of areas 2
+  -- the stack has its 64 frames, as always
+  pub all : length (interpreter.area areas 1).bytes ≡ 64 * 4096
+
+-- the areas behind the last call of `run_on`, if the run has ended
+abbrev pub areas_of : {s : door.Shared} {p : door.Program} {e : Setting} {u : State} {first : Run} {sp : ℕ}
+    {bytes : ℕ → ℕ} {o : Outcome}
+    → Ends s p e u first sp bytes o
+    → List steps.Area
+areas_of (ended {after = after} _ _ _) = after.areas.old
+areas_of (wrong {after = after} _ _ _) = after.areas.old
+areas_of (stopped {after = after} _ _ _ _ _) = after.areas.old
+areas_of (missed {after = after} _ _ _) = after.areas.old
+
+-- ## The handlers
+
+-- The handler was called in the state u of the program, whose regions lie at `place`. Until then the lists in the state
+-- block were those for `regions`, and the program may have `depth` frames.
+mod _ (s : door.Shared) (p : door.Program) (e : Setting) (rest : Rest e.map) (depth : ℕ) (regions : List Area)
+    (place : ℕ → ℕ) (u : State) (before after : Cpu Real) where
+
+  -- What it has done with the lists that it has found
+  abbrev pub Lists_left : Marks → (next : List Area) → Type 0
+  Lists_left m next =
+      (x : Block)
+      → Filled regions x
+      → InMemory e.map.block before.bytes x
+      → Leaves depth m regions next x e.map.block after.bytes
+
+  -- **`slow` answers 0.** The regions lie at `new` then.
+  pub record GoesBack (new : ℕ → ℕ) : Type 0 where
+    pub answer : gpr after 0 % 2 ^ 32 ≡ 0
+    -- It calls `take_over` with the rows of the program and the regions of Agave,
+    pub first : Run
+    pub takes : Takes s p (noted e rest depth) place u.mem before.bytes first
+    -- then `run_on`, again and again, and in between it makes the system calls and gets places for stores,
+    pub outside : interpreter.Rest
+    pub run : Run
+    pub last : Run
+    pub gets : Gets s p (noted e rest depth) u first (word before.bytes (code_stack e.map)) before.bytes outside run
+    pub answers : Answers run last
+    -- and `hand_back` at an entry of the code.
+    pub gives : Gives (noted e rest depth) before.bytes after.bytes last
+    -- It has told the lists what was written, and of other regions.
+    pub marks : Marks
+    pub covers : Covers marks last.areas.old
+    pub next : List Area
+    pub described : Described e new (state outside last).mem next after.bytes
+    pub lists : Lists_left marks next
+    pub knows : rest.Knows new (state outside last).mem outside.log after.bytes
+    pub quiet : Quiet (noted e rest depth) before after
+
+  -- **`finish` returns, or `slow` with another answer.** The run is over, and its outcome is told.
+  pub record Stops : Type 0 where
+    pub first : Run
+    pub takes : Takes s p (noted e rest depth) place u.mem before.bytes first
+    pub outcome : Outcome
+    pub ends : Ends s p (noted e rest depth) u first (word before.bytes (code_stack e.map)) before.bytes outcome
+    pub marks : Marks
+    pub covers : Covers marks (areas_of ends)
+    pub elsewhere : Elsewhere marks e.map.heap_size place (mem_of (areas_of ends)) after.bytes
+    pub next : List Area
+    pub lists : Lists_left marks next
+    pub told : rest.Told outcome after.bytes
+    -- If the units are used up, only the log is told with it.
+    pub only_log : (v w : State)
+        → v.log ≡ w.log
+        → rest.Told (Faulted ExceededMaxInstructions w) after.bytes
+        → rest.Told (Faulted ExceededMaxInstructions v) after.bytes
+    pub returned : Returned e.map before after
+
+  -- **The handler for system calls answers 0**: the function for this key was called, and it has returned.
+  pub record Answered (key : ℕ) (new : ℕ → ℕ) : Type 0 where
+    pub answer : gpr after 0 % 2 ^ 32 ≡ 0
+    pub result : State
+    pub does : e.Does key (counted u) (Running result)
+    pub within : result.used ≤ e.budget
+    -- r0 is its answer, and the units that it has left are the new ones. Nobody writes r1 to r5.
+    pub first : word after.bytes (cell e.map.block 0) ≡ reg result 0
+    pub others : (i : ℕ)
+        → 0 < i
+        → i < 6
+        → word after.bytes (cell e.map.block i) ≡ word before.bytes (cell e.map.block i)
+    pub left : word after.bytes (cell e.map.block 11) ≡ e.budget - result.used
+    -- What the function has written to the stack or the heap is in the marks.
+    pub marks : Marks
+    pub elsewhere : Elsewhere marks e.map.heap_size place u.mem after.bytes
+    pub next : List Area
+    pub described : Described e new result.mem next after.bytes
+    pub lists : Lists_left marks next
+    pub knows : rest.Knows new result.mem result.log after.bytes
+    pub quiet : Quiet (noted e rest depth) before after
+
+  -- **Another answer of this handler**: the run is over. The units have run out, or the function has ended it.
+  pub record Refused (key : ℕ) : Type 0 where
+    pub answer : gpr after 0 % 2 ^ 32 ≢ 0
+    pub why :
+        ((2 ^ 31 ≤ word before.bytes (cell e.map.block 11) % 2 ^ 32)
+          × ((v : State) → v.log ≡ u.log → rest.Told (Faulted ExceededMaxInstructions v) after.bytes))
+        ⊎ ((word before.bytes (cell e.map.block 11) % 2 ^ 32 < 2 ^ 31)
+            × (o : Outcome) × e.Does key (counted u) o × Final o × rest.Told o after.bytes)
+    pub marks : Marks
+    pub elsewhere : Elsewhere marks e.map.heap_size place u.mem after.bytes
+    pub next : List Area
+    pub lists : Lists_left marks next
+    pub returned : Returned e.map before after
+
+  -- What the handler for a store does that no row of the lists allows. The address is in rsi, the number of bytes in
+  -- rdx, and `new` says where the regions lie then.
+  pub data Makes_room : (new : ℕ → ℕ) → Type 0 where
+    -- It answers 0 and changes nothing: the units have run out in front of the store, or it is for the interpreter.
+    nothing : gpr after 0 ≡ 0
+        → ((x : Block)
+          → Filled regions x
+          → InMemory e.map.block before.bytes x
+          → InMemory e.map.block after.bytes x)
+        → Spares e.program e.map u.mem place (λ _. false) before.bytes after.bytes
+        → Makes_room place
+    -- `heap_grow` was called, and its answer is that of the handler.
+    heap : ((x : Block)
+          → Filled regions x
+          → InMemory e.map.block before.bytes x
+          → (rows : List Row)
+            × GrownBy (gpr before 6) (gpr before 2) (gpr after 0) x rows
+            × InMemory e.map.block after.bytes (record x { rows = rows }))
+        → Spares e.program e.map u.mem place (λ _. false) before.bytes after.bytes
+        → Makes_room place
+    -- `first_find` has found a row, Agave has copied the region of this address to `host`, and `first_done` was called.
+    copied : (which host : ℕ)
+        → Within (area regions which) (gpr before 6) (gpr before 2)
+        → Copied e.map u.mem place which host before.bytes after.bytes
+        → ((x : Block)
+          → Filled regions x
+          → InMemory e.map.block before.bytes x
+          → (r : ℕ)
+            × FoundRow (gpr before 6) (gpr before 2) x r
+            × (y : Block)
+            × DoneBy r host (gpr after 0) x y
+            × InMemory e.map.block after.bytes y)
+        → Spares e.program e.map u.mem place (λ k. eqb k which) before.bytes after.bytes
+        → Makes_room (places regions place which host)
+
+  -- **The handler for such a store returns.**
+  pub record Opens : Type 0 where
+    pub new : ℕ → ℕ
+    pub room : Makes_room new
+    pub knows : rest.Knows new u.mem u.log after.bytes
+    pub returns : Returns e.map before after

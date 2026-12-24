@@ -1,0 +1,237 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Tables that are filled to the letter are right: every one of the 620 rows belongs to a region.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.tables.specs.Filled use
+    Block, Filled, Ready, RowRight, area, bytes_of, distance, high, is_open, limits, low, made, own_row, row, row_of, span,
+    unused, with_bytes, word
+from Rattle.tables.specs.Lemmas.Input use origin
+from Rattle.tables.specs.Parts use Front, Regions
+from Rattle.tables.types use Area, Row
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, ◌≢◌, inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the three numbers of bytes
+pub each : (P : ℕ → Type 0) → P 0 → P 1 → P 2 → (i : ℕ) → i < 3 → P i
+each P a b c zero _ = a
+each P a b c (suc zero) _ = b
+each P a b c (suc (suc zero)) _ = c
+each P a b c (suc (suc (suc i))) never = absurd (omega never)
+
+-- the distance leads from the start to the host's address
+pub there : (start host : ℕ) → start < 2 ^ 64 → host < 2 ^ 64 → (distance start host + start) % 2 ^ 64 ≡ host
+there start host start_in host_in = omega (start_in, host_in)
+
+-- ## What the tables rest on
+
+-- `Filled` follows from these four
+pub record Basis (given : List Area) (b : Block) : Type 0 where
+  pub regions : Regions given
+  pub front : Front given b.rows b.words
+  pub ready : Ready b
+  pub input : drop 6 (take b.counts.rows b.kept) ≡ with_bytes (drop 3 given)
+
+pub basis : (given : List Area) (b : Block) → Filled given b → Basis given b
+basis given b is = record {
+  regions = record {
+    fits = is.exact.fits;
+    room = is.exact.room;
+    three = is.three;
+    constants_are = is.constants_are;
+    stack_is = is.stack_is;
+    heap_is = is.heap_is };
+  front = record {
+    constants = is.exact.constants;
+    stack = is.exact.stack;
+    heap = is.exact.heap;
+    stack_distance = is.exact.stack_distance;
+    heap_there = is.heap_there;
+    limit = is.limit;
+    deepest = is.deepest;
+    steps = is.steps;
+    grows = is.grows };
+  ready = is.exact.ready;
+  input = is.exact.input }
+
+-- ## The rows
+
+-- The row of a region, `skip` bytes behind its start. The first `stores` of its bytes may be written
+belongs : (given : List Area) (k which skip start delta loads stores : ℕ) (r : Row)
+    → r ≡ made start delta loads stores
+    → start ≡ (area given which).start + skip
+    → delta ≡ distance (area given which).start (area given which).host
+    → loads + skip ≡ bytes_of (area given which)
+    → stores ≤ cond (is_open (area given which)) loads 0
+    → which < length given
+    → 0 < bytes_of (area given which)
+    → ((area given which).start < 2 ^ 64) × ((area given which).host < 2 ^ 64)
+    → k ≢ 3
+    → RowRight given k r
+belongs given k which skip start delta loads stores r r_is start_is delta_is loads_are may is_there some fits other =
+    subst (RowRight given k) (sym r_is) (record {
+      which = which;
+      is_there = is_there;
+      some = some;
+      skip = skip;
+      inside = omega loads_are;
+      stack_row = λ e. absurd (other e);
+      start = start_is;
+      moves = ap (λ d. (d + (area given which).start) % 2 ^ 64) delta_is
+          ∙ there (area given which).start (area given which).host fits.0 fits.1;
+      loads = each (λ i. get_or (limits loads) i 0 ≤ suc (bytes_of (area given which)) - span i - skip)
+        (omega loads_are) (omega loads_are) (omega loads_are);
+      stores = each (λ i. get_or (limits stores) i 0
+          ≤ cond (is_open (area given which)) (suc (bytes_of (area given which)) - span i - skip) 0)
+        (grind_qf (may, loads_are)) (grind_qf (may, loads_are)) (grind_qf (may, loads_are)) })
+
+-- A row that is not in use belongs to the stack, and no address fits it
+idle : (given : List Area) (k delta : ℕ)
+    → 3 ≤ length given
+    → (area given 1).start ≡ 2 ^ 33
+    → bytes_of (area given 1) ≡ 64 * 4096
+    → (delta + 2 ^ 33) % 2 ^ 64 ≡ (area given 1).host
+    → RowRight given k (unused delta)
+idle given k delta some start_is bytes_are moves = record {
+  which = 1;
+  is_there = omega some;
+  some = omega bytes_are;
+  skip = 0;
+  inside = omega;
+  stack_row = λ _. (start_is, bytes_are, refl);
+  start = omega start_is;
+  moves = omega (start_is, moves);
+  loads = each (λ i. get_or [ 0, 0, 0 ] i 0 ≤ suc (bytes_of (area given 1)) - span i - 0) omega omega omega;
+  stores = each (λ i. get_or [ 0, 0, 0 ] i 0
+      ≤ cond (is_open (area given 1)) (suc (bytes_of (area given 1)) - span i - 0) 0) omega omega omega }
+
+-- the row of the read-only bytes, whether there are any or not
+pub own_some : (a : Area) (delta : ℕ)
+    → 0 < bytes_of a
+    → own_row a delta ≡ made a.start (distance a.start a.host) (bytes_of a) 0
+own_some a delta some =
+    ap (λ none. cond none (unused delta) (made a.start (distance a.start a.host) (bytes_of a) 0))
+      ((eqb-eq-false_iff (bytes_of a) 0).1 (λ e. omega (e, some)))
+
+own_none : (a : Area) (delta : ℕ) → bytes_of a ≡ 0 → own_row a delta ≡ unused delta
+own_none a delta none =
+    ap (λ none. cond none (unused delta) (made a.start (distance a.start a.host) (bytes_of a) 0))
+      ((eqb-eq-true_iff (bytes_of a) 0).1 none)
+
+mod _ (given : List Area) (b : Block) (is : Basis given b) where
+  pub moves : (word b 33 + 2 ^ 33) % 2 ^ 64 ≡ (area given 1).host
+  moves = ap (λ d. (d + 2 ^ 33) % 2 ^ 64) is.front.stack_distance
+      ∙ there (2 ^ 33) (area given 1).host omega (is.regions.fits 1).1
+
+  constants : RowRight given 2 (row b 2)
+  constants = by (eqb (bytes_of (area given 0)) 0) refl
+    where
+      delta : ℕ
+      delta = distance (2 ^ 33) (area given 1).host
+
+      by : (none : Bool) → eqb (bytes_of (area given 0)) 0 ≡ none → RowRight given 2 (row b 2)
+      by true e =
+          subst (RowRight given 2)
+            (sym (is.front.constants ∙ own_none (area given 0) delta ((eqb-eq-true_iff (bytes_of (area given 0)) 0).0 e)))
+            (idle given 2 delta is.regions.three is.regions.stack_is.0 is.regions.stack_is.1
+              (there (2 ^ 33) (area given 1).host omega (is.regions.fits 1).1))
+      by false e =
+          let some : 0 < bytes_of (area given 0) = omega ((eqb-eq-false_iff (bytes_of (area given 0)) 0).0 e) in
+          belongs given 2 0 0 (area given 0).start (distance (area given 0).start (area given 0).host)
+            (bytes_of (area given 0)) 0 (row b 2) (is.front.constants ∙ own_some (area given 0) delta some) omega refl omega
+            omega (omega is.regions.three) some (is.regions.fits 0) (λ e. omega e)
+
+  stack : RowRight given 3 (row b 3)
+  stack = subst (RowRight given 3) (sym is.front.stack) (record {
+    which = 1;
+    is_there = omega is.regions.three;
+    some = omega is.regions.stack_is.1;
+    skip = 0;
+    inside = omega;
+    stack_row = λ _. (is.regions.stack_is.0, is.regions.stack_is.1, refl);
+    start = omega is.regions.stack_is.0;
+    moves = omega (is.regions.stack_is.0, moves);
+    loads = each (λ i. get_or (limits (64 * 4096)) i 0 ≤ suc (bytes_of (area given 1)) - span i - 0)
+      (omega is.regions.stack_is.1) (omega is.regions.stack_is.1) (omega is.regions.stack_is.1);
+    stores = λ i i_in. grind_qf (is.front.grows i i_in, is.front.deepest, is.front.limit, is.regions.stack_is) })
+
+  heap : RowRight given 4 (row b 4)
+  heap =
+      belongs given 4 2 0 (3 * 2 ^ 32) (distance (3 * 2 ^ 32) (area given 2).host) (bytes_of (area given 2)) (low b.rows)
+        (row b 4) is.front.heap.front (omega is.regions.heap_is.0)
+        (ap (λ s. distance s (area given 2).host) (sym is.regions.heap_is.0)) omega
+        (grind_qf (is.front.heap.order, is.regions.heap_is.2)) (omega is.regions.three) (omega is.regions.heap_is.1)
+        (is.regions.fits 2) (λ e. omega e)
+
+  heap_end : RowRight given 5 (row b 5)
+  heap_end =
+      belongs given 5 2 (high b.rows) (3 * 2 ^ 32 + high b.rows) (distance (3 * 2 ^ 32) (area given 2).host)
+        (bytes_of (area given 2) - high b.rows) (bytes_of (area given 2) - high b.rows)
+        (row b 5) is.front.heap.back (omega is.regions.heap_is.0)
+        (ap (λ s. distance s (area given 2).host) (sym is.regions.heap_is.0)) (omega is.front.heap.order.1)
+        (grind_qf is.regions.heap_is.2) (omega is.regions.three) (omega is.regions.heap_is.1) (is.regions.fits 2)
+        (λ e. omega e)
+
+  input : (k : ℕ) → 6 ≤ k → k < b.counts.rows → RowRight given k (row b k)
+  input k k_from k_to =
+      let o = origin given b.kept b.counts.rows ready.rows.kept_length ready.most is.input k k_from k_to in
+      let a = area given o.which in
+      let made_from : row b k ≡ row_of a =
+          (ready.rows.used k k_from k_to).1 ∙ ap row_of (sym o.same) in
+      belongs given k o.which 0 a.start (distance a.start a.host) (bytes_of a) (cond (is_open a) (bytes_of a) 0)
+        (row b k) made_from omega refl omega omega o.is_there o.some (is.regions.fits o.which) (λ e. omega (e, k_from))
+    where
+      ready : Ready b
+      ready = is.ready
+
+  free : (k : ℕ) → k < 620 → (k < 2) ⊎ (b.counts.rows ≤ k) → RowRight given k (row b k)
+  free k k_in out = subst (RowRight given k) (sym (is.ready.rows.free k k_in out))
+      (idle given k (word b 33) is.regions.three is.regions.stack_is.0 is.regions.stack_is.1 moves)
+
+  pub rights : (k : ℕ) → k < 620 → RowRight given k (row b k)
+  rights zero k_in = free 0 k_in (inl omega)
+  rights (suc zero) k_in = free 1 k_in (inl omega)
+  rights (suc (suc zero)) _ = constants
+  rights (suc (suc (suc zero))) _ = stack
+  rights (suc (suc (suc (suc zero)))) _ = heap
+  rights (suc (suc (suc (suc (suc zero))))) _ = heap_end
+  rights (suc (suc (suc (suc (suc (suc k)))))) k_in = by (ltb (suc (suc (suc (suc (suc (suc k)))))) b.counts.rows) refl
+    where
+      by : (c : Bool) → ltb (suc (suc (suc (suc (suc (suc k)))))) b.counts.rows ≡ c
+          → RowRight given (suc (suc (suc (suc (suc (suc k)))))) (row b (suc (suc (suc (suc (suc (suc k)))))))
+      by true e = input _ omega ((ltb-eq-true_iff _ _).0 e)
+      by false e = free _ k_in (inr ((ltb-eq-false_iff _ _).0 e))
+
+-- ## All of it
+
+pub filled : (given : List Area) (b : Block) → Basis given b → Filled given b
+filled given b is = record {
+  rights = rights given b is;
+  guesses = λ g _. is.ready.guesses g;
+  firsts = λ g _. is.ready.firsts g;
+  never = is.ready.never;
+  paged = is.ready.paged;
+  three = is.regions.three;
+  constants_are = is.regions.constants_are;
+  stack_is = is.regions.stack_is;
+  heap_is = is.regions.heap_is;
+  stack_moves = moves given b is;
+  heap_there = is.front.heap_there;
+  limit = is.front.limit;
+  deepest = is.front.deepest;
+  steps = is.front.steps;
+  grows = is.front.grows;
+  exact = record {
+    fits = is.regions.fits;
+    ready = is.ready;
+    room = is.regions.room;
+    stack_distance = is.front.stack_distance;
+    constants = is.front.constants;
+    stack = is.front.stack;
+    heap = is.front.heap;
+    input = is.input } }

@@ -1,0 +1,113 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The other handlers: a system call, or the interpreter for some instructions. They change bytes of the regions, and
+-- the registers in words 0 to 17. If the regions afterwards are the same ones at the same places, the tables are still
+-- right, and nothing has to be filled again.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.checker.specs.Given use Clean, Given, InMemory, TablesRight
+from Rattle.checker.specs.Lemmas.Keeping use still_right
+from Rattle.checker.specs.Lemmas.Worlds use cell_lies
+from Rattle.checker.specs.Theorem use Alike, Map, Program, Text, cell, size, word
+from Rattle.tables.specs.Filled use Block, Filled, blank, row, word as entry
+from Rattle.tables.types use Area
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Region
+from native.List use get_or, length, set-get_or
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- words 0 to 17 may hold anything
+pub registers_change : {areas : List Area} {b : Block} (words : List ℕ)
+    → Filled areas b
+    → length words ≡ 63
+    → ((i : ℕ) → 18 ≤ i → i < 63 → get_or words i 0 ≡ entry b i)
+    → Filled areas (record b { words = words })
+registers_change {b} words f long same =
+    let end : get_or words 22 0 ≡ entry b 22 = same 22 omega omega in
+    let deepest : get_or words 32 0 ≡ entry b 32 = same 32 omega omega in
+    still_right f (record {
+      kept = refl;
+      first = refl;
+      counts = refl;
+      limits_only = ((row b 3).stores, sym (set-get_or b.rows 3 blank));
+      guess_length = f.exact.ready.guess_length;
+      guesses = f.guesses;
+      words_length = long;
+      others = λ i from i_in _. same i from i_in;
+      deepest = omega (deepest, end, f.deepest);
+      steps = ap (λ v. v % 4096) deepest ∙ f.steps;
+      grows = λ i i_in. omega (deepest, f.grows i i_in) })
+
+-- **The regions have other bytes, and the tables are right for them too.** `new` may differ from `b`: the written part
+-- of the heap may have grown (`Grown` in specs/Handler).
+pub right_still : {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {old mem : List Region} {areas : List Area}
+    {b new : Block} {before after : ℕ → ℕ}
+    → Given p m text place old areas before
+    → Filled areas b
+    → InMemory m.block before b
+    → Alike old mem
+    -- the memory of the process says the same as Agave's memory, and the bytes of the program are as before
+    → ((k j : ℕ) → k < length mem → j < size mem k → after (place k + j) ≡ get_or (region mem k).bytes j 0)
+    → (region mem 0).bytes ≡ p.constants
+    -- the words that `run` has written are still there
+    → Filled areas new
+    → InMemory m.block after new
+    → ((i : ℕ) → 18 ≤ i → i < 32 → entry new i ≡ entry b i)
+    -- and what the handler itself has written to stack and heap lies where the tables say that they are open
+    → Clean m.found areas new after
+    → TablesRight p m text place mem areas after
+right_still {p} {m} {text} {place} {old} {mem} {areas} {b} {new} {before} {after} g f l alike holds own filled now same clean =
+    (new, filled, now, given, clean)
+  where
+    there : {k : ℕ} → k < length mem → k < length old
+    there k_in = omega (k_in, alike.0)
+    start : {k : ℕ} → k < length mem → (region mem k).start ≡ (region old k).start
+    start {k} k_in = (alike.1 k (there k_in)).0
+    long : {k : ℕ} → k < length mem → size mem k ≡ size old k
+    long {k} k_in = (alike.1 k (there k_in)).1
+    inside : {k j : ℕ} → k < length mem → j < size mem k → j < size old k
+    inside k_in j_in = omega (long k_in, j_in)
+    first : 0 < length mem
+    first = omega (alike.0, g.count, f.three)
+
+    stays : (i : ℕ) → 18 ≤ i → i < 32 → word after (cell m.block i) ≡ word before (cell m.block i)
+    stays i from i_in =
+        cell_lies g.above now filled.exact.ready.words_length i (omega i_in)
+        ∙ same i from i_in
+        ∙ sym (cell_lies g.above l f.exact.ready.words_length i (omega i_in))
+
+    given : Given p m text place mem areas after
+    given = record {
+      count = alike.0 ∙ g.count;
+      starts = λ k k_in. start k_in ∙ g.starts k (there k_in);
+      lengths = λ k k_in. long k_in ∙ g.lengths k (there k_in);
+      placed = λ k k_in some. g.placed k (there k_in) (omega (some, long k_in));
+      allowed = λ k k_in is_open. (alike.1 k (there k_in)).2 ∙ g.allowed k (there k_in) is_open;
+      holds = holds;
+      single = λ k l a k_in l_in k_low k_high l_low l_high.
+        g.single k l a (there k_in) (there l_in) (omega (start k_in, k_low)) (omega (start k_in, long k_in, k_high))
+          (omega (start l_in, l_low)) (omega (start l_in, long l_in, l_high));
+      own_is = (start first ∙ g.own_is.0, own);
+      own_closed = (alike.1 0 (there first)).2 ∙ g.own_closed;
+      heap_long = g.heap_long;
+      code_at = stays 19 omega omega ∙ g.code_at;
+      text_at = stays 20 omega omega ∙ g.text_at;
+      count_at = stays 28 omega omega ∙ g.count_at;
+      table_at = stays 18 omega omega ∙ g.table_at;
+      apart = λ k l j i k_in l_in j_in i_in.
+        g.apart k l j i (there k_in) (there l_in) (inside k_in j_in) (inside l_in i_in);
+      off_block = λ k j k_in j_in. g.off_block k j (there k_in) (inside k_in j_in);
+      off_stack = λ k j k_in j_in. g.off_stack k j (there k_in) (inside k_in j_in);
+      above = g.above;
+      aside = g.aside;
+      reads = λ k j k_in j_in. g.reads k j (there k_in) (inside k_in j_in);
+      writes = λ k j k_in j_in is_open. g.writes k j (there k_in) (inside k_in j_in) is_open;
+      block_open = g.block_open;
+      own_open = g.own_open;
+      stack_open = g.stack_open;
+      code_stays = g.code_stays;
+      shared_stays = g.shared_stays;
+      table_stays = g.table_stays;
+      closed = g.closed }

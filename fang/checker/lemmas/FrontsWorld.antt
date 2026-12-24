@@ -3,23 +3,27 @@
 
 -- The shared routine for a new deepest frame writes to four words that `World` speaks about: the deepest frame so far,
 -- and in the row of the stack the three limits for stores, which go up by the bytes of one frame. Then `World` holds
--- again.
+-- again, and the stack is open up to the new frame.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.checker.specs.Lemmas.Homes use back_home, elsewhere
+from Rattle.checker.specs.Lemmas.Access use alike_self
+from Rattle.checker.specs.Lemmas.Opened use still_frames, still_start
+from Rattle.checker.specs.Lemmas.Rows use known_there, still_heap
 from Rattle.checker.specs.Lemmas.Spaces use row_of_stack
 from Rattle.checker.specs.Lemmas.Staying use Listed, apart_from, same_way
-from Rattle.checker.specs.Sides use home
+from Rattle.checker.specs.Lemmas.Writes use by-bool
 from Rattle.checker.specs.Theorem use
-    Contract, First, Idle, Map, Program, Row, Tables, Text, World, cell, gpr, half, named, own_place, size, span, word
-from Rattle.vm.specs.Spec use reg, region
+    Contract, First, Idle, Map, Program, Row, Stays, Tables, Text, World, cell, gpr, half, named, own_place, size, span, word
+from Rattle.vm.specs.Spec use region
 from Rattle.vm.types use Region, State
 from Rattle.x86_processor.specs.Instruction use Registers as Real
 from RattleFunction.Processor use Cpu
 from RattleLemmas.Memory use load_bytes, store_bytes
 from RattleLemmas.Proofs.Memory use load_bytes-store_bytes, load_bytes_alike, store_bytes-lt, store_bytes_outside
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-true_iff
 from native.List use length
-from std.Bool use cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, false≢true, true
 from std.List use List
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -50,15 +54,16 @@ mod _ {bytes after : ℕ → ℕ} (h v : ℕ) (is : (a : ℕ) → after a ≡ st
 abbrev pub Raised : Map → ℕ → Type 0
 Raised m a = ((m.block - 39832 ≤ a) × (a < m.block - 39808)) ⊎ ((m.block - 128 ≤ a) × (a < m.block - 120))
 
--- What the routine does to memory, from `bytes` to `after`.
-pub record Grows (m : Map) (stack : ℕ) (bytes after : ℕ → ℕ) : Type 0 where
+-- What the routine does to memory, from `bytes` to `after`; v is r10 of the new frame, as a host address.
+pub record Grows (m : Map) (stack v : ℕ) (bytes after : ℕ → ℕ) : Type 0 where
   pub there : (a : ℕ) → (Raised m a → ⊥) → after a ≡ bytes a
-  pub deeper : word bytes (cell m.block 32) < word after (cell m.block 32)
-  pub allowed : word after (cell m.block 32) ≤ word bytes (cell m.block 22)
-  pub steps : word after (cell m.block 32) % 4096 ≡ stack % 4096
+  pub deepest : word after (cell m.block 32) ≡ v
+  pub deeper : word bytes (cell m.block 32) < v
+  pub allowed : v ≤ word bytes (cell m.block 22)
+  pub steps : v % 4096 ≡ stack % 4096
   pub raised : (i : ℕ) → i < 3 → word after (m.block - 39832 + 8 * i) ≡ word bytes (m.block - 39832 + 8 * i) + 4096
 
-beside : (a low high : ℕ) → ((low ≤ a) × (a < high) → ⊥) → (a < low) ⊎ (high ≤ a)
+pub beside : (a low high : ℕ) → ((low ≤ a) × (a < high) → ⊥) → (a < low) ⊎ (high ≤ a)
 beside a low high away =
     let cases : (a < low) ⊎ ((low ≤ a) × (a < high)) ⊎ (high ≤ a) = omega in
     elim cases [ | inl under ↦ inl under | inr (inl on) ↦ absurd (away on) | inr (inr over) ↦ inr over ]
@@ -75,12 +80,13 @@ pub noted : (m : Map) (stack v : ℕ) (b0 b1 b2 b3 b4 : ℕ → ℕ)
     → word b0 (cell m.block 32) < v
     → v ≤ word b0 (cell m.block 22)
     → v % 4096 ≡ stack % 4096
-    → Grows m stack b0 b4
+    → Grows m stack v b0 b4
 noted m stack v b0 b1 b2 b3 b4 above small s1 s2 s3 s4 few deeper allowed steps = record {
   there = there;
-  deeper = omega (last, deeper);
-  allowed = omega (last, allowed);
-  steps = ap (λ x. x % 4096) last ∙ steps;
+  deepest = last;
+  deeper = deeper;
+  allowed = allowed;
+  steps = steps;
   raised = raised }
   where
     h : ℕ
@@ -130,14 +136,14 @@ noted m stack v b0 b1 b2 b3 b4 above small s1 s2 s3 s4 few deeper allowed steps 
     raised (suc (suc (suc i))) never = absurd (omega never)
 
 mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} (after : ℕ → ℕ)
-    (w : World p m text place mem bytes) (more : Grows m (place w.stack) bytes after) where
+    (w : World p m text place mem bytes) {v : ℕ} (more : Grows m (place w.stack) v bytes after) where
 
   same : (n a : ℕ) → ((o : ℕ) → o < n → Raised m (a + o) → ⊥) → load_bytes after n a ≡ load_bytes bytes n a
   same n a away = load_bytes_alike after bytes n a a λ o o_in. more.there (a + o) (away o o_in)
 
   -- The deepest frame changes by whole frames, so by one at least.
   by_one : word bytes (cell m.block 32) + 4096 ≤ word after (cell m.block 32)
-  by_one = omega (more.deeper, more.steps, w.steps)
+  by_one = omega (more.deepest, more.deeper, more.steps, w.steps)
 
   -- the words beside the four
   aside : (a : ℕ)
@@ -172,6 +178,49 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
       off o _ (inl on) = omega (on, low)
       off o _ (inr on) = omega (on, low)
 
+  -- ### What is open
+
+  -- the stack up to the new frame, and of the other regions the same
+  abbrev now_open : ℕ → ℕ → Bool
+  now_open k j =
+      cond (eqb k w.stack) (ltb (place w.stack + j) (word after (cell m.block 32))) (w.is_open k j)
+
+  of_stack : (k j : ℕ) → k ≡ w.stack → now_open k j ≡ ltb (place w.stack + j) (word after (cell m.block 32))
+  of_stack k j is = rw ((eqb-eq-true_iff k w.stack).1 is) refl
+
+  of_others : (k j : ℕ) → k ≢ w.stack → now_open k j ≡ w.is_open k j
+  of_others k j other = rw ((eqb-eq-false_iff k w.stack).1 other) refl
+
+  -- the regions but for the stack
+  cases_of : (k : ℕ) → (k ≡ w.stack) ⊎ (k ≢ w.stack)
+  cases_of k = omega
+
+  -- a byte of the stack below the new frame
+  below_new : (k j : ℕ) → k ≡ w.stack → place w.stack + j < word after (cell m.block 32) → now_open k j ≡ true
+  below_new k j is less = of_stack k j is ∙ (ltb-eq-true_iff _ _).1 less
+
+  -- No byte is closed.
+  more_open : (k j : ℕ) → j < size mem k → w.is_open k j ≡ true → now_open k j ≡ true
+  more_open k j j_in so = elim (cases_of k) [
+    | inl is ↦
+      let inside : j < 64 * 4096 = omega (w.stack_is.2, subst (λ k. j < size mem k) is j_in) in
+      let before : place w.stack + j < word bytes (cell m.block 32) =
+          (ltb-eq-true_iff _ _).0
+            (sym (w.stack_opens j inside) ∙ subst (λ k. w.is_open k j ≡ true) is so) in
+      below_new k j is (omega (before, by_one))
+    | inr other ↦ of_others k j other ∙ so ]
+
+  -- What is closed was closed before.
+  still_closed : (k j : ℕ) → j < size mem k → now_open k j ≡ false → w.is_open k j ≡ false
+  still_closed k j j_in closed = by-bool (w.is_open k j)
+      (λ so. absurd (false≢true (sym closed ∙ more_open k j j_in so)))
+      (λ not_so. not_so)
+
+  -- the heap is not the stack
+  not_stack : w.heap ≢ w.stack
+  not_stack same =
+      omega (w.stack_is.1, w.heap_is.1, ap (λ k. (region mem k).start) same)
+
   -- ### The rows
 
   -- Rows lie 64 bytes apart, so another row has none of the four words.
@@ -190,14 +239,34 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
       cases : (at + 64 ≤ m.block - 39872) ⊎ (m.block - 39808 ≤ at)
       cases = omega (low, high, even, not_it, w.above)
 
+  -- The three limits stay in front of the deepest frame.
+  limits : (i : ℕ)
+      → i < 3
+      → place w.stack + word after (m.block - 39832 + 8 * i) + span i ≤ suc (word after (cell m.block 32))
+  limits i i_in = omega (w.grows i i_in, more.raised i i_in, by_one)
+
   -- in the row of the stack only the limits for stores differ
   its_own : (o : ℕ) → o + 8 ≤ 40 → word after (m.block - 39872 + o) ≡ word bytes (m.block - 39872 + o)
   its_own o o_in = aside (m.block - 39872 + o) (inl (omega (o_in, w.above)))
 
+  -- what a limit for stores lets through lies in the region
+  passes_in : {at : ℕ} (r : Row m place w.is_open mem bytes at) (i x o : ℕ)
+      → i < 3
+      → x < word bytes (at + 40 + 8 * i)
+      → o < span i
+      → r.skip + x + o < size mem r.which
+  passes_in r i x o i_in x_in o_in = by-bool (region mem r.which).writable
+      (λ so.
+        let limit = ap (λ b. cond b (suc (size mem r.which) - span i - r.skip) 0) so in
+        omega (r.stores i i_in, limit, x_in, o_in))
+      (λ not_so.
+        let limit = ap (λ b. cond b (suc (size mem r.which) - span i - r.skip) 0) not_so in
+        absurd (omega (r.stores i i_in, limit, x_in)))
+
   row_apart : (at : ℕ)
       → at ≢ m.block - 39872
       → Row m place w.is_open mem bytes at
-      → Row m place w.is_open mem after at
+      → Row m place now_open mem after at
   row_apart at not_it r = record {
     low = r.low;
     high = r.high;
@@ -212,7 +281,10 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
       ∙ r.start;
     moves = ap (λ v. (v + (region mem r.which).start) % 2 ^ 64) (words 8 omega) ∙ r.moves;
     loads = λ i i_in. omega (r.loads i i_in, limit 16 i i_in omega);
-    stores = λ i i_in. omega (r.stores i i_in, limit 40 i i_in omega) }
+    stores = λ i i_in. omega (r.stores i i_in, limit 40 i i_in omega);
+    opens = λ i x o i_in x_in o_in.
+      let before : x < word bytes (at + 40 + 8 * i) = omega (x_in, limit 40 i i_in omega) in
+      more_open r.which (r.skip + x + o) (passes_in r i x o i_in before o_in) (r.opens i x o i_in before o_in) }
     where
       words : (o : ℕ) → o + 8 ≤ 64 → word after (at + o) ≡ word bytes (at + o)
       words o o_in = other at o r.low r.high r.even not_it o_in
@@ -221,7 +293,7 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
           let here : at + from + 8 * i ≡ at + (from + 8 * i) = omega in
           ap (λ a. word after a) here ∙ words (from + 8 * i) (omega (i_in, from_in)) ∙ sym (ap (λ a. word bytes a) here)
 
-  row_of_it : Row m place w.is_open mem bytes (m.block - 39872) → Row m place w.is_open mem after (m.block - 39872)
+  row_of_it : Row m place w.is_open mem bytes (m.block - 39872) → Row m place now_open mem after (m.block - 39872)
   row_of_it r = record {
     low = r.low;
     high = r.high;
@@ -238,38 +310,35 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
     loads = λ i i_in.
       let here : m.block - 39872 + 16 + 8 * i ≡ m.block - 39872 + (16 + 8 * i) = omega in
       omega (r.loads i i_in, its_own (16 + 8 * i) (omega i_in), ap (λ a. word after a) here, ap (λ a. word bytes a) here);
-    stores = stores }
+    stores = λ i i_in.
+      let writes : (region mem r.which).writable ≡ true = ap (λ k. (region mem k).writable) it ∙ w.stack_writes.0 in
+      let most : cond (region mem r.which).writable (suc (size mem r.which) - span i - r.skip) 0
+          ≡ suc (size mem r.which) - span i - r.skip =
+        ap (λ b. cond b (suc (size mem r.which) - span i - r.skip) 0) writes in
+      omega (most, ap (λ a. word after a) (here i), limits i i_in, more.deepest, more.allowed, w.limit,
+        (r.stack_row refl).1, (r.stack_row refl).2);
+    opens = λ i x o i_in x_in o_in.
+      below_new r.which (r.skip + x + o) it
+        (omega (ap (λ a. word after a) (here i), limits i i_in, x_in, o_in, (r.stack_row refl).2)) }
     where
       it : r.which ≡ w.stack
       it = row_of_stack w r
-      stores : (i : ℕ)
-          → i < 3
-          → word after (m.block - 39872 + 40 + 8 * i)
-            ≤ cond (w.is_open r.which && (region mem r.which).writable) (suc (size mem r.which) - span i - r.skip) 0
-      stores i i_in =
-          let here : m.block - 39872 + 40 + 8 * i ≡ m.block - 39832 + 8 * i = omega w.above in
-          let writes : (w.is_open r.which && (region mem r.which).writable) ≡ true =
-              ap (λ k. w.is_open k && (region mem k).writable) it
-              ∙ ap (λ b. b && (region mem w.stack).writable) w.stack_writes.1 ∙ w.stack_writes.0 in
-          let most : cond (w.is_open r.which && (region mem r.which).writable) (suc (size mem r.which) - span i - r.skip) 0
-              ≡ suc (size mem r.which) - span i - r.skip =
-            ap (λ b. cond b (suc (size mem r.which) - span i - r.skip) 0) writes in
-          omega (most, ap (λ a. word after a) here, more.raised i i_in, w.grows i i_in, by_one, more.allowed,
-            (r.stack_row refl).1, (r.stack_row refl).2)
+      here : (i : ℕ) → m.block - 39872 + 40 + 8 * i ≡ m.block - 39832 + 8 * i
+      here i = omega w.above
 
-  row_on : (at : ℕ) → Row m place w.is_open mem bytes at → Row m place w.is_open mem after at
+  row_on : (at : ℕ) → Row m place w.is_open mem bytes at → Row m place now_open mem after at
   row_on at r =
       let cases : (at ≡ m.block - 39872) ⊎ (at ≢ m.block - 39872) = omega in
       elim cases [
         | inl is ↦
-          subst (λ a. Row m place w.is_open mem after a) (sym is)
+          subst (λ a. Row m place now_open mem after a) (sym is)
             (row_of_it (subst (λ a. Row m place w.is_open mem bytes a) is r))
         | inr not_it ↦ row_apart at not_it r ]
 
   next_on : (at : ℕ)
       → Row m place w.is_open mem bytes at
       → Row m place w.is_open mem bytes (at + 64) ⊎ Idle m bytes (at + 64)
-      → Row m place w.is_open mem after (at + 64) ⊎ Idle m after (at + 64)
+      → Row m place now_open mem after (at + 64) ⊎ Idle m after (at + 64)
   next_on at before (inl r) = inl (row_on (at + 64) r)
   next_on at before (inr it) = inr (record {
     low = it.low;
@@ -284,19 +353,19 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
   guess_on : (at : ℕ)
       → m.block + 124 ≤ at
       → (half bytes at ≡ 0) ⊎ Row m place w.is_open mem bytes (named m bytes at)
-      → (half after at ≡ 0) ⊎ Row m place w.is_open mem after (named m after at)
+      → (half after at ≡ 0) ⊎ Row m place now_open mem after (named m after at)
   guess_on at low (inl none) = inl (halves at low ∙ none)
   guess_on at low (inr r) =
-      inr (subst (λ h. Row m place w.is_open mem after (m.block + h - 2 ^ 32)) (sym (halves at low))
+      inr (subst (λ h. Row m place now_open mem after (m.block + h - 2 ^ 32)) (sym (halves at low))
         (row_on (named m bytes at) r))
 
   first_on : (at : ℕ)
       → m.block + 124 ≤ at
       → (half bytes at ≡ 0) ⊎ First m place w.is_open mem bytes (named m bytes at)
-      → (half after at ≡ 0) ⊎ First m place w.is_open mem after (named m after at)
+      → (half after at ≡ 0) ⊎ First m place now_open mem after (named m after at)
   first_on at low (inl none) = inl (halves at low ∙ none)
   first_on at low (inr both) =
-      inr (subst (λ h. First m place w.is_open mem after (m.block + h - 2 ^ 32)) (sym (halves at low))
+      inr (subst (λ h. First m place now_open mem after (m.block + h - 2 ^ 32)) (sym (halves at low))
         (row_on (named m bytes at) both.0, next_on (named m bytes at) both.0 both.1))
 
   -- ### All of it
@@ -338,8 +407,8 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
     off_stack = w.off_stack;
     aside = w.aside;
     reads = w.reads;
-    is_open = w.is_open;
-    writes = w.writes;
+    is_open = now_open;
+    writes = writes;
     above = w.above;
     block_open = w.block_open;
     own_open = w.own_open;
@@ -351,11 +420,20 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
     stack = w.stack;
     stack_is = w.stack_is;
     stack_writes = w.stack_writes;
+    stack_opens = λ j _. of_stack w.stack j refl;
     stack_moves = ap (λ v. (v + 2 ^ 33) % 2 ^ 64) (fixed 33 (inr omega) omega) ∙ w.stack_moves;
     heap = w.heap;
     heap_is = w.heap_is;
+    heap_long = w.heap_long;
     heap_writes = w.heap_writes;
+    heap_opens = λ j j_in so.
+      still_heap m (aside (m.block - 39768) (inr (inl (omega, omega w.above))))
+        (aside (m.block - 39744) (inr (inl (omega, omega w.above))))
+        (w.heap_opens j j_in (sym (of_others w.heap j not_stack) ∙ so));
     heap_there = fixed 34 (inr omega) omega ∙ w.heap_there;
+    clean = λ k j which j_in closed.
+      more.there (place k + j) (off_block (place k + j) (w.off_block k j (known_there w k which) j_in))
+      ∙ w.clean k j which j_in (still_closed k j j_in closed);
     own = w.own;
     own_is = w.own_is;
     own_closed = w.own_closed;
@@ -364,14 +442,25 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
     paged = omega (w.paged, fixed 21 (inl omega) omega);
     firsts = λ g g_in. first_on (m.block + 16777344 + 4 * g) omega (w.firsts g g_in);
     limit = omega (w.limit, fixed 22 (inl omega) omega);
-    deepest = omega (more.allowed, fixed 22 (inl omega) omega);
-    steps = more.steps;
-    grows = λ i i_in. omega (w.grows i i_in, more.raised i i_in, fixed 22 (inl omega) omega, more.allowed, by_one);
+    deepest = omega (more.deepest, more.allowed, fixed 22 (inl omega) omega);
+    steps = ap (λ x. x % 4096) more.deepest ∙ more.steps;
+    grows = limits;
     code_at = fixed 19 (inl omega) omega ∙ w.code_at;
     text_at = fixed 20 (inl omega) omega ∙ w.text_at;
     count_at = fixed 28 (inl omega) omega ∙ w.count_at;
     table_at = fixed 18 (inl omega) omega ∙ w.table_at;
     table_stays = w.table_stays }
+    where
+      writes : (k j : ℕ) → k < length mem → j < size mem k → now_open k j ≡ true → m.writable (place k + j) ≡ true
+      writes k j k_in j_in so = elim (cases_of k) [
+        | inl is ↦
+          ap (λ k. m.writable (place k + j)) is
+          ∙ w.stack_writes.1 j (omega (w.stack_is.2, subst (λ k. j < size mem k) is j_in))
+        | inr other ↦ w.writes k j k_in j_in (sym (of_others k j other) ∙ so) ]
+
+  pub grown_open : (k j : ℕ) → j < size mem k → w.is_open k j ≡ true → grown.is_open k j ≡ true
+  unfolding grown
+  grown_open = more_open
 
   pub same_distance : word after (cell m.block 33) ≡ word bytes (cell m.block 33)
   same_distance = fixed 33 (inr omega) omega
@@ -388,50 +477,41 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
 
 -- ## The contract
 
-mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {budget owed sp : ℕ} {s : State}
-    {cpu : Cpu Real} (was : Contract p t m text place budget owed sp s cpu) where
+-- r15 is r10 of the program as a host address: a whole number of frames behind the start of the stack
+pub at_frame : {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {budget owed sp : ℕ} {s : State}
+    {cpu : Cpu Real} (was : Contract p t m text place budget owed sp s cpu)
+    → gpr cpu 15 ≡ place was.stays.world.stack + 4096 * suc (length s.frames)
+at_frame {place} was =
+    let w = was.stays.world in
+    let low : place w.stack + 0 < 2 ^ 47 = (w.reads w.stack 0 w.stack_is.0 (omega w.stack_is.2)).1 in
+    omega (was.frame, was.stays.deep, was.stays.depth, w.stack_moves, low)
 
-  -- r15 is r10 of the program as a host address: a whole number of frames behind the start of the stack
-  pub at_frame : gpr cpu 15 ≡ place was.stays.world.stack + 4096 * suc (length s.frames)
-  at_frame =
-      let w = was.stays.world in
-      let low : place w.stack + 0 < 2 ^ 47 = (w.reads w.stack 0 w.stack_is.0 (omega w.stack_is.2)).1 in
-      omega (was.frame, was.stays.deep, was.stays.depth, w.stack_moves, low)
-
-  pub contract_grown : (now : Cpu Real)
-      → ((n : ℕ) → n < 16 → n ≢ 4 → n ≢ 10 → n ≢ 11 → gpr now n ≡ gpr cpu n)
-      → Grows m (place was.stays.world.stack) cpu.bytes now.bytes
-      → Contract p t m text place budget owed sp s now
-  contract_grown now same more = record {
-    stays = record {
-      world = grown now.bytes w more;
-      depth = was.stays.depth;
-      deep = was.stays.deep;
-      stack = was.stays.stack;
-      last =
-        same_frames now.bytes w more (sp + 40 * length s.frames + 32) (omega (was.stays.stack, was.stays.depth))
-          (omega was.stays.stack)
-        ∙ was.stays.last;
-      frames = λ i i_in. (
-        same_way (sp + 40 * i)
-          (λ a low high.
-            same_frames now.bytes w more a (omega (low, was.stays.stack, was.stays.depth))
-              (omega (high, i_in, was.stays.stack)))
-          (was.stays.frames i i_in).0,
-        (was.stays.frames i i_in).1);
-      functions = λ i i_in.
-        subst (λ n. Listed t text n i) (sym (same_table now.bytes w more i i_in)) (was.stays.functions i i_in) };
-    eleven = was.eleven;
-    registers = λ i i_in.
-      same (home i) (back_home i i_in).1 (λ e. elsewhere i 4 i_in refl (sym e)) (λ e. elsewhere i 10 i_in refl (sym e))
-        (λ e. elsewhere i 11 i_in refl (sym e))
-      ∙ was.registers i i_in;
-    frame =
-      same 15 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ was.frame
-      ∙ ap (λ v. (reg s 10 + v) % 2 ^ 64) (sym (same_distance now.bytes w more));
-    block_at = same 7 omega (λ e. omega e) (λ e. omega e) (λ e. omega e) ∙ was.block_at;
-    meter =
-      ap (λ v. (v + owed + s.used) % 2 ^ 32) (same 5 omega (λ e. omega e) (λ e. omega e) (λ e. omega e)) ∙ was.meter }
-    where
-      w : World p m text place s.mem cpu.bytes
-      w = was.stays.world
+pub stays_grown : {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp v : ℕ} {s : State}
+    {bytes : ℕ → ℕ} (after : ℕ → ℕ) (was : Stays p t m text place sp s bytes)
+    → Grows m (place was.world.stack) v bytes after
+    → Stays p t m text place sp s after
+stays_grown {p} {t} {m} {text} {place} {sp} {s} after was more = record {
+  world = now;
+  depth = was.depth;
+  deep = was.deep;
+  stack = was.stack;
+  last =
+    same_frames after was.world more (sp + 40 * length s.frames + 32) (omega (was.stack, was.depth)) (omega was.stack)
+    ∙ was.last;
+  frames = λ i i_in. (
+    same_way (sp + 40 * i)
+      (λ a low high.
+        same_frames after was.world more a (omega (low, was.stack, was.depth)) (omega (high, i_in, was.stack)))
+      (was.frames i i_in).0,
+    (was.frames i i_in).1);
+  functions = λ i i_in.
+    subst (λ n. Listed t text n i) (sym (same_table after was.world more i i_in)) (was.functions i i_in);
+  frames_open =
+    still_frames was.world now (alike_self s.mem) (λ k j _. grown_open after was.world more k j)
+      (4096 * suc (length s.frames)) (omega was.depth) was.frames_open;
+  heap_open =
+    still_start was.world now (alike_self s.mem) (λ k j _. grown_open after was.world more k j) t.heap_end
+      was.heap_open }
+  where
+    now : World p m text place s.mem after
+    now = grown after was.world more

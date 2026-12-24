@@ -10,6 +10,7 @@ use Rattle.assembly_theory.specs.Names as X
 from Rattle.checker.specs.Lemmas.Access use Checked, loads_bytes, may_read, may_write, reaches, same_load, same_store
 from Rattle.checker.specs.Lemmas.Accesses use count_of, loading, loads_at, stores_at, storing
 from Rattle.checker.specs.Lemmas.Homes use apart, back_home, elsewhere
+from Rattle.checker.specs.Lemmas.Opened use same_bytes_open, still_frames, still_start
 from Rattle.checker.specs.Lemmas.Runs use counted
 from Rattle.checker.specs.Lemmas.Spaces use own_there, own_which
 from Rattle.checker.specs.Lemmas.Staying use Listed, on_open, same_way, stays_on
@@ -162,21 +163,34 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
   h_is : h ≡ place c.which + (a + o - (region mem c.which).start)
   h_is = reaches w c o s inside some
 
-  pub region_only : (y : ℕ)
-      → ((j : ℕ) → j < size mem c.which → y ≢ place c.which + j)
-      → store_bytes bytes s ((dist + (a + o)) % 2 ^ 64) v y ≡ bytes y
-  region_only y away =
+  aside : (y : ℕ) → (h ≤ y → y < h + s → ⊥) → store_bytes bytes s h v y ≡ bytes y
+  aside y away =
       by-bool (ltb y h)
         (λ so. let less : y < h = grind_qf (so) in store_bytes_outside bytes s h v y (inl less))
         (λ not_so.
           let low : h ≤ y = grind_qf (not_so) in
           by-bool (ltb y (h + s))
-            (λ so.
-              let high : y < h + s = grind_qf (so) in
-              absurd (away (y - place c.which) (omega (h_is, c.low, c.high, inside, low, high)) (omega (h_is, low))))
+            (λ so. let high : y < h + s = grind_qf (so) in absurd (away low high))
             (λ more.
               let high : h + s ≤ y = grind_qf (more) in
               store_bytes_outside bytes s h v y (inr high)))
+
+  pub region_only : (y : ℕ)
+      → ((j : ℕ) → j < size mem c.which → y ≢ place c.which + j)
+      → store_bytes bytes s ((dist + (a + o)) % 2 ^ 64) v y ≡ bytes y
+  region_only y away = aside y λ low high.
+      away (y - place c.which) (omega (h_is, c.low, c.high, inside, low, high)) (omega (h_is, low))
+
+  -- and every closed byte of the region
+  pub open_only : stores ≡ true
+      → (y : ℕ)
+      → ((j : ℕ) → j < size mem c.which → w.is_open c.which j ≡ true → y ≢ place c.which + j)
+      → store_bytes bytes s ((dist + (a + o)) % 2 ^ 64) v y ≡ bytes y
+  open_only so y away = aside y λ low high.
+      let at : y - place c.which ≡ a + (o + (y - h)) - (region mem c.which).start = omega (h_is, c.low, low) in
+      away (y - place c.which) (omega (h_is, c.low, c.high, inside, low, high))
+        (ap (λ j. w.is_open c.which j) at ∙ (c.opened so).1 (o + (y - h)) (omega (inside, low, high)))
+        (omega (h_is, low))
 
   pub block_kept : (y : ℕ)
       → m.block - 55488 ≤ y
@@ -215,11 +229,13 @@ put_there s mem = record s { mem = mem; pc = suc s.pc; used = suc s.used }
 
 mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {s : State} {bytes : ℕ → ℕ} (k : ℕ)
     (mem : List Region) (after : ℕ → ℕ) (was : Stays p t m text place sp s bytes) (k_in : k < length s.mem)
-    (opened : was.world.is_open k ≡ true) (world : World p m text place mem after)
-    (kept : (y : ℕ) → ((j : ℕ) → j < size s.mem k → y ≢ place k + j) → after y ≡ bytes y) where
+    (world : World p m text place mem after) (same_open : world.is_open ≡ was.world.is_open) (alike : Alike s.mem mem)
+    (kept : (y : ℕ)
+      → ((j : ℕ) → j < size s.mem k → was.world.is_open k j ≡ true → y ≢ place k + j)
+      → after y ≡ bytes y) where
 
   on_stack : (y : ℕ) → m.top - 8192 ≤ y → y + 8 ≤ m.top → word after y ≡ word bytes y
-  on_stack y low high = load_bytes_alike after bytes 8 y y λ o o_in. kept (y + o) λ j j_in e.
+  on_stack y low high = load_bytes_alike after bytes 8 y y λ o o_in. kept (y + o) λ j j_in _ e.
       elim (was.world.off_stack k j k_in j_in) [
         | inl under ↦ omega (e, under, low)
         | inr over ↦ omega (e, over, high, o_in) ]
@@ -227,7 +243,7 @@ mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {
   -- the words of the state block
   pub cells_kept : (i : ℕ) → i < 63 → word after (cell m.block i) ≡ word bytes (cell m.block i)
   cells_kept i i_in = load_bytes_alike after bytes 8 (cell m.block i) (cell m.block i) λ o o_in.
-      kept (cell m.block i + o) λ j j_in e.
+      kept (cell m.block i + o) λ j j_in _ e.
         let far : 55488 < m.block = was.world.above in
         elim (was.world.off_block k j k_in j_in) [
           | inl under ↦ omega (e, under, far)
@@ -235,7 +251,7 @@ mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {
 
   table : (i : ℕ) → i < length p.bytes / 8 → half after (m.table + 4 * i) ≡ half bytes (m.table + 4 * i)
   table i i_in = load_bytes_alike after bytes 4 (m.table + 4 * i) (m.table + 4 * i) λ o o_in.
-      kept (m.table + 4 * i + o) λ j j_in e.
+      kept (m.table + 4 * i + o) λ j j_in opened e.
         let at_j : m.table + (4 * i + o) ≡ place k + j = omega e in
         let not_so : m.writable (m.table + (4 * i + o)) ≡ false =
             (was.world.table_stays (4 * i + o) (omega (i_in, o_in))).1 in
@@ -256,7 +272,12 @@ mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {
         (λ y low high. on_stack y (omega (low, was.stack, was.depth)) (omega (high, was.stack, i_in)))
         (was.frames i i_in).0,
       (was.frames i i_in).1);
-    functions = λ i i_in. subst (λ x. Listed t text x i) (sym (table i i_in)) (was.functions i i_in) }
+    functions = λ i i_in. subst (λ x. Listed t text x i) (sym (table i i_in)) (was.functions i i_in);
+    frames_open =
+      still_frames was.world world alike (λ k j _ _. same_bytes_open same_open k j) (4096 * suc (length s.frames))
+        (omega was.depth) was.frames_open;
+    heap_open =
+      still_start was.world world alike (λ k j _ _. same_bytes_open same_open k j) t.heap_end was.heap_open }
 
   pub writes_open : writes_memory.world ≡ world
   unfolding writes_memory
@@ -265,7 +286,7 @@ mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {
 -- One step of the specification, the same for every budget that is not used up, and `Stays` for the bytes that the
 -- processor has then: of these only `size` bytes at the address of the store are others than before.
 pub store_step :
-    {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {bytes : ℕ → ℕ} {is_open : ℕ → Bool}
+    {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {sp : ℕ} {bytes : ℕ → ℕ} {is_open : ℕ → ℕ → Bool}
     {a n dist : ℕ} (s : State) (v o size : ℕ) (was : Stays p t m text place sp s bytes)
     → was.world.is_open ≡ is_open
     → Checked place is_open s.mem true a n dist
@@ -286,8 +307,8 @@ store_step {p} {t} {m} {text} {place} {sp} {bytes} {is_open} {a} {n} {dist} s v 
   wide at_is there = (
   done.0,
   λ budget room. steps_store p budget s v is room there ∙ done.1,
-  writes_memory c.which done.0 after was c.is_there (c.opened refl).1 done.2 only,
-  ap (λ w. w.is_open) (writes_open c.which done.0 after was c.is_there (c.opened refl).1 done.2 only) ∙ done.3 ∙ open_is,
+  writes_memory c.which done.0 after was c.is_there done.2 done.3 done.4 only,
+  ap (λ w. w.is_open) (writes_open c.which done.0 after was c.is_there done.2 done.3 done.4 only) ∙ done.3 ∙ open_is,
   done.4)
   where
     c : Checked place was.world.is_open s.mem true a n dist
@@ -300,8 +321,13 @@ store_step {p} {t} {m} {text} {place} {sp} {bytes} {is_open} {a} {n} {dist} s v 
         × (now.is_open ≡ was.world.is_open)
         × Alike s.mem new
     done = same_store (fetch p.bytes s.pc) v (record s { used = suc s.used }) was.world c o size inside some wide at_is
-    only : (y : ℕ) → ((j : ℕ) → j < length (region s.mem c.which).bytes → y ≢ place c.which + j) → after y ≡ bytes y
-    only y away = region_only was.world c o size v inside some y away
+    only : (y : ℕ)
+        → ((j : ℕ)
+          → j < length (region s.mem c.which).bytes
+          → was.world.is_open c.which j ≡ true
+          → y ≢ place c.which + j)
+        → after y ≡ bytes y
+    only y away = open_only was.world c o size v inside some refl y away
 
 -- ## Both sides, with the whole contract
 

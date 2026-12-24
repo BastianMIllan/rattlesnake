@@ -1,0 +1,398 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The arguments behind `take_over` stand for the state in which the code was left, and `open_calls` finds the frames of
+-- this state.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.checker.specs.Door as door
+from Rattle.checker.specs.Door use Accepted, stops_from, tables_of
+from Rattle.checker.specs.Engine use Loaded, Of
+from Rattle.checker.specs.Lemmas.WholeAnswers use word_small
+from Rattle.checker.specs.Run use Holds, Setting, code_stack, left_at, left_how, rust_stack
+from Rattle.checker.specs.Theorem use Is, Leave, One, Way, cell, half, nowhere, word
+from Rattle.handlers.specs.Handler use Block, For, Lent
+from Rattle.handlers.specs.Rows use SameRows, return_of, site_of, stop_of
+from Rattle.steps.specs.Answer use state
+from Rattle.steps.specs.Block use LeftAt, OpenCall, Opened, address, depth_of, less, taken
+from Rattle.steps.specs.Lemmas.Lists use get_take, read_in, read_map
+from Rattle.steps.specs.State use mem_of, region_of
+from Rattle.steps.types use Area, Program, Return, Run, Shared, Site, Stop
+use Rattle.vm.specs.Spec as sbpf
+from Rattle.vm.specs.Spec use noframe, reg, region, sext
+from Rattle.vm.types use Frame, Region, State
+from RattleLemmas.Memory use load_bytes
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use ext_get_or, get_elem?, get_or, get_or_irrel, length, length-map, length-take_of_le, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Rows
+
+-- entry k of a list that `map` has made
+pub map_there : {A B : Type 0} (f : A → B) (l : List A) (k : ℕ) (b : B)
+    → get_elem? (map f l) k ≡ some b
+    → (a : A) × (get_elem? l k ≡ some a) × (f a ≡ b)
+map_there f [] k b is = absurd (none-ne-some b is)
+map_there f (x ∷ l) zero b is = (x, refl, some_inj.0 is)
+map_there f (x ∷ l) (suc k) b is = map_there f l k b is
+
+-- a name belongs to one row
+pub same_row : {A : Type 0} (f : A → Leave) (l : List A) (x : Leave) (k : ℕ) (a : A)
+    → One (map f l)
+    → Is x (map f l)
+    → get_elem? l k ≡ some a
+    → (f a).name ≡ x.name
+    → f a ≡ x
+same_row f l x k a one known at name =
+    let i = known.0 in
+    let here : get_or (map f l) k nowhere ≡ f a = read_map f l k a nowhere at in
+    let there : get_or (map f l) i nowhere ≡ x = get_or_irrel (map f l) nowhere x known.1 ∙ known.2 in
+    let k_in : k < length (map f l) = omega (read_in l k a at, length-map l f) in
+    let same : k ≡ i = one k i k_in known.1 (ap (λ y. y.name) here ∙ name ∙ sym (ap (λ y. y.name) there)) in
+    sym here ∙ ap (λ n. get_or (map f l) n nowhere) same ∙ there
+
+-- the name of a stop is its number
+pub stop_there : (l : List door.Stop) (n : ℕ) (x : Leave) (i : ℕ)
+    → i < length (stops_from n l)
+    → get_or (stops_from n l) i x ≡ x
+    → (a : door.Stop) × (get_elem? l i ≡ some a) × (x ≡ record { name = n + i; pc = a.pc; owed = a.units })
+stop_there [] n x i i_in is = absurd omega
+stop_there (a ∷ l) n x zero i_in is =
+    let same : n ≡ n + 0 = omega in
+    (a, refl, sym is ∙ ap {B = Leave} (λ m. record { name = m; pc = a.pc; owed = a.units }) same)
+stop_there (a ∷ l) n x (suc i) i_in is =
+    let found = stop_there l (suc n) x i omega is in
+    let same : suc n + i ≡ n + suc i = omega in
+    (found.0, found.1, found.2 ∙ ap {B = Leave} (λ m. record { name = m; pc = found.0.pc; owed = found.0.units }) same)
+
+-- ## Numbers
+
+pub low_half : (f : ℕ → ℕ) → ((a : ℕ) → f a < 256) → (a : ℕ) → word f a % 2 ^ 32 ≡ half f a
+unfolding load_bytes
+low_half f small a =
+    omega (small a, small (suc a), small (suc (suc a)), small (suc (suc (suc a))), small (suc (suc (suc (suc a)))),
+      small (suc (suc (suc (suc (suc a))))), small (suc (suc (suc (suc (suc (suc a)))))),
+      small (suc (suc (suc (suc (suc (suc (suc a))))))))
+
+pub depth_is : (n : ℕ) → n < 64 → depth_of (2 ^ 33 + 4096 * suc n) ≡ n
+depth_is n n_in =
+    let up_is : less (2 ^ 33 + 4096 * suc n) (2 ^ 33) ≡ 4096 * suc n = omega n_in in
+    let whole : eqb (4096 * suc n % 4096) 0 ≡ true = (eqb-eq-true_iff (4096 * suc n % 4096) 0).1 omega in
+    let some : leb 4096 (4096 * suc n) ≡ true = (leb-eq-true_iff 4096 (4096 * suc n)).1 omega in
+    let few : leb (4096 * suc n) (65 * 4096) ≡ true = (leb-eq-true_iff (4096 * suc n) (65 * 4096)).1 (omega n_in) in
+    let value : 4096 * suc n / 4096 - 1 ≡ n = omega in
+    ap
+      {B = ℕ}
+      (λ up. cond (eqb (up % 4096) 0 && (leb 4096 up && leb up (65 * 4096))) (up / 4096 - 1) 64)
+      up_is
+    ∙ ap {B = ℕ} (λ b. cond (b && (leb 4096 (4096 * suc n) && leb (4096 * suc n) (65 * 4096)))
+      (4096 * suc n / 4096 - 1) 64) whole
+    ∙ ap {B = ℕ} (λ b. cond (b && leb (4096 * suc n) (65 * 4096)) (4096 * suc n / 4096 - 1) 64) some
+    ∙ ap {B = ℕ} (λ b. cond b (4096 * suc n / 4096 - 1) 64) few
+    ∙ value
+
+signed : (x : ℕ) → ((x < 2 ^ 31) × (sext 32 x ≡ x)) ⊎ ((2 ^ 31 ≤ x) × (sext 32 x ≡ x + (2 ^ 64 - 2 ^ 32)))
+signed x = by (ltb x (2 ^ 31)) refl
+  where
+    by : (b : Bool)
+        → ltb x (2 ^ 31) ≡ b
+        → ((x < 2 ^ 31) × (sext 32 x ≡ x)) ⊎ ((2 ^ 31 ≤ x) × (sext 32 x ≡ x + (2 ^ 64 - 2 ^ 32)))
+    by true is = inl ((ltb-eq-true_iff x (2 ^ 31)).0 is, ap {B = ℕ} (λ b. cond b x (x + (2 ^ 64 - 2 ^ 32))) is)
+    by false is = inr ((ltb-eq-false_iff x (2 ^ 31)).0 is, ap {B = ℕ} (λ b. cond b x (x + (2 ^ 64 - 2 ^ 32))) is)
+
+-- the units: word 11 has those that are left, in 32 bits with a sign
+units_are : (budget owed used w : ℕ)
+    → budget < 2 ^ 31
+    → used + owed ≤ budget + 2 ^ 31
+    → (w + owed + used) % 2 ^ 32 ≡ budget
+    → less budget ((sext 32 (w % 2 ^ 32) + owed) % 2 ^ 64) ≡ used
+units_are budget owed used w small near meter = elim (signed (w % 2 ^ 32)) [
+  | inl plus ↦ omega (small, near, meter, plus.0, plus.1)
+  | inr minus ↦ omega (small, near, meter, minus.0, minus.1) ]
+
+-- ## Regions and registers
+
+-- The areas have the regions of the program.
+pub mem_is : {place : ℕ → ℕ} {bytes : ℕ → ℕ} {mem : List Region} {areas : List Area}
+    → Lent place bytes mem areas
+    → ((k j : ℕ) → k < length mem → j < length (region mem k).bytes
+      → bytes (place k + j) ≡ get_or (region mem k).bytes j 0)
+    → mem_of areas ≡ mem
+mem_is {place} {bytes} {mem} {areas} lent holds =
+    ext_get_or sbpf.nowhere (mem_of areas) mem (length-map areas region_of ∙ lent.all)
+      λ k k_in. one k (omega (k_in, length-map areas region_of, lent.all))
+    where
+      one : (k : ℕ) → k < length mem → region (mem_of areas) k ≡ region mem k
+      one k k_in =
+          let a = region (mem_of areas) k in
+          let b = region mem k in
+          let same : a.bytes ≡ b.bytes =
+              ext_get_or 0 a.bytes b.bytes (lent.size k k_in) λ j j_in.
+                let j_there : j < length b.bytes = omega (j_in, lent.size k k_in) in
+                lent.holds k j k_in j_there ∙ holds k j k_in j_there in
+          ap {B = Region} (λ n. record { start = n; bytes = a.bytes; writable = a.writable }) (lent.start k k_in)
+          ∙ ap {B = Region} (λ l. record { start = b.start; bytes = l; writable = a.writable }) same
+          ∙ ap {B = Region} (λ w. record { start = b.start; bytes = b.bytes; writable = w }) (lent.writable k k_in)
+
+eleven_is : (l : List ℕ)
+    → length l ≡ 11
+    → l
+      ≡ [ get_or l 0 0, get_or l 1 0, get_or l 2 0, get_or l 3 0, get_or l 4 0, get_or l 5 0, get_or l 6 0,
+        get_or l 7 0, get_or l 8 0,
+          get_or l 9 0, get_or l 10 0 ]
+eleven_is (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ j ∷ k ∷ []) n = refl
+eleven_is _ n = absurd omega
+
+-- ## Where the code was left
+
+-- how the code says it, in the contracts of the two handlers
+abbrev pub Said : (e : Setting) (u : State) (bytes : ℕ → ℕ) (x : Leave) (owed : ℕ) → Type 0
+Said e u bytes x owed =
+    (((half bytes (left_how e.map) ≡ 0) ⊎ (half bytes (left_how e.map) ≡ 2))
+      × Is x e.tables.stops
+      × (word bytes (left_at e.map) ≡ x.name)
+      × (x.pc ≡ u.pc)
+      × (x.owed ≡ owed))
+    ⊎ ((half bytes (left_how e.map) ≡ 1)
+        × Is x e.tables.sites
+        × (word bytes (left_at e.map) ≡ e.map.start + x.name)
+        × (x.pc ≡ u.pc)
+        × (x.owed ≡ owed))
+    ⊎ ((half bytes (left_how e.map) ≡ 3)
+        × Is x e.tables.returns
+        × (word bytes (left_at e.map) ≡ e.map.start + x.name)
+        × (x.pc ≡ suc u.pc)
+        × (owed ≡ 1))
+
+mod _ {s : door.Shared} {p : door.Program} {e : Setting} (of : Of s p e) (accepted : Accepted s p) (loaded : Loaded e)
+    where
+
+  -- an address in the code, and the row of the way back that has it
+  pub at_low : p.at < 2 ^ 47
+  at_low = omega ((accepted.low e.map of.from_zero loaded.deep).code)
+
+  pub back_is : (program : Program)
+      → program.at ≡ p.at
+      → program.returns.now ≡ map return_of p.returns.now
+      → (x : Leave)
+      → Is x e.tables.returns
+      → (k : ℕ) (row : Return)
+      → get_elem? program.returns.now k ≡ some row
+      → address program.at row.place ≡ e.map.start + x.name
+      → row.pc ≡ x.pc
+  back_is program at_is rows_are x known k row at there =
+      let found = map_there return_of p.returns.now k row (subst (λ l. get_elem? l k ≡ some row) rows_are at) in
+      let a = found.0 in
+      let mine : Is (door.return_of p.at a) (tables_of s p).returns =
+          let k_in = read_in p.returns.now k a found.1 in
+          (k, omega (k_in, length-map p.returns.now (door.return_of p.at)),
+            read_map (door.return_of p.at) p.returns.now k a (door.return_of p.at a) found.1) in
+      let near : p.at + a.place < 2 ^ 47 = accepted.near (door.return_of p.at a) (inr mine) in
+      let same_place : a.place ≡ row.place = ap (λ r. r.place) found.2 in
+      let same_pc : a.pc ≡ row.pc = ap (λ r. r.pc) found.2 in
+      let name : (door.return_of p.at a).name ≡ x.name = omega (there, near, same_place, at_is, of.from_zero) in
+      let is = same_row (door.return_of p.at) p.returns.now x k a accepted.returns
+          (subst (λ t. Is x t.returns) of.tables_are known) found.1 name in
+      sym same_pc ∙ ap (λ y. y.pc) is
+
+  mod _ {program : Program} {shared : Shared} (rows : SameRows s p shared program) {u : State} {bytes : ℕ
+    → ℕ} {x : Leave}
+      {owed : ℕ} where
+
+    stop_known : (mark pc paid : ℕ) (y : Stop)
+        → get_elem? program.stops.now mark ≡ some y
+        → (y.pc ≡ pc) × (y.units ≡ paid)
+        → Is x e.tables.stops
+        → mark ≡ x.name
+        → (pc ≡ x.pc) × (paid ≡ x.owed)
+    stop_known mark pc paid y at row known name =
+        let found = map_there stop_of p.stops.now mark y (subst (λ l. get_elem? l mark ≡ some y) rows.stops at) in
+        let known = subst (λ t. Is x t.stops) of.tables_are known in
+        let there = stop_there p.stops.now 0 x known.0 known.1 known.2 in
+        let number : mark ≡ known.0 = omega (name, ap (λ l. l.name) there.2) in
+        let same : found.0 ≡ there.0 =
+            some_inj.0 (sym found.1 ∙ subst (λ n. get_elem? p.stops.now n ≡ some there.0) (sym number) there.1) in
+        (sym row.0 ∙ sym (ap (λ r. r.pc) found.2) ∙ ap (λ r. r.pc) same ∙ sym (ap (λ l. l.pc) there.2),
+          sym row.1 ∙ sym (ap (λ r. r.units) found.2) ∙ ap (λ r. r.units) same ∙ sym (ap (λ l. l.owed) there.2))
+
+    site_known : (mark pc paid k : ℕ) (y : Site)
+        → get_elem? program.sites.now k ≡ some y
+        → y.place < 2 ^ 32
+        → address program.at y.place ≡ mark
+        → (y.pc ≡ pc) × (y.units ≡ paid)
+        → Is x e.tables.sites
+        → mark ≡ e.map.start + x.name
+        → (pc ≡ x.pc) × (paid ≡ x.owed)
+    site_known mark pc paid k y at small there row known name =
+        let found = map_there site_of p.sites.now k y (subst (λ l. get_elem? l k ≡ some y) rows.sites at) in
+        let a = found.0 in
+        let same_place : a.place ≡ y.place = ap (λ r. r.place) found.2 in
+        let same_name : (door.site_of p.at a).name ≡ x.name =
+            omega (there, small, same_place, rows.at, at_low, name, of.from_zero) in
+        let is = same_row (door.site_of p.at) p.sites.now x k a accepted.sites
+            (subst (λ t. Is x t.sites) of.tables_are known) found.1 same_name in
+        (sym row.0 ∙ sym (ap (λ r. r.pc) found.2) ∙ ap (λ l. l.pc) is,
+          sym row.1 ∙ sym (ap (λ r. r.units) found.2) ∙ ap (λ l. l.owed) is)
+
+    -- **The place that `take_over` finds is the one that the code means.**
+    pub place_known : (pc paid : ℕ)
+        → LeftAt program (half bytes (left_how e.map)) (word bytes (left_at e.map)) pc paid
+        → Said e u bytes x owed
+        → (pc ≡ u.pc) × (paid ≡ owed)
+    place_known pc paid (inl stop) (inl said) =
+        let it = stop_known (word bytes (left_at e.map)) pc paid stop.1 stop.2 (stop.3, stop.4) said.1 said.2 in
+        (it.0 ∙ said.3, it.1 ∙ said.4)
+    place_known pc paid (inl stop) (inr (inl said)) = absurd (omega (stop.0, said.0))
+    place_known pc paid (inl stop) (inr (inr said)) = absurd (omega (stop.0, said.0))
+    place_known pc paid (inr (inl site)) (inl said) = absurd (omega (site.0, said.0))
+    place_known pc paid (inr (inl site)) (inr (inl said)) =
+        let it = site_known (word bytes (left_at e.map)) pc paid site.1 site.2 site.3 site.4 site.5 (site.6,
+          site.7) said.1
+            said.2 in
+        (it.0 ∙ said.3, it.1 ∙ said.4)
+    place_known pc paid (inr (inl site)) (inr (inr said)) = absurd (omega (site.0, said.0))
+    place_known pc paid (inr (inr call)) (inl said) = absurd (omega (call.0, said.0))
+    place_known pc paid (inr (inr call)) (inr (inl said)) = absurd (omega (call.0, said.0))
+    place_known pc paid (inr (inr call)) (inr (inr said)) =
+        let it = back_is program rows.at rows.returns x said.1 call.1 call.2 call.3 (call.4 ∙ said.2) in
+        (omega (call.5, it, said.3), call.6 ∙ sym said.4)
+
+  -- ## The state
+
+  mod _ {place : ℕ → ℕ} {u : State} {bytes : ℕ → ℕ} {owed : ℕ} (small : (a : ℕ) → bytes a < 256)
+      (holds : Holds e place owed u bytes) (near : u.used + owed ≤ e.budget + 2 ^ 31) where
+
+    -- the first five words of the state block that `take_over` reads
+    pub how_is : {front words : List ℕ} → Block e.map bytes front words
+      → get_or front 3 0 % 2 ^ 32 ≡ half bytes (left_how e.map)
+    how_is {front} block =
+        let above = holds.stays.world.above in
+        let at : rust_stack e.map + 8 * 3 ≡ left_how e.map = omega above in
+        ap (λ w. w % 2 ^ 32) (sym (block.first_five 3 omega) ∙ ap (λ a. word bytes a) at)
+          ∙ low_half bytes small (left_how e.map)
+
+    pub mark_is : {front words : List ℕ} → Block e.map bytes front words → get_or front 2 0 ≡ word bytes (left_at e.map)
+    mark_is block =
+        let above = holds.stays.world.above in
+        let at : rust_stack e.map + 8 * 2 ≡ left_at e.map = omega above in
+        sym (block.first_five 2 omega) ∙ ap (λ a. word bytes a) at
+
+    -- r10 as an address of the program
+    tenth_is : {front words : List ℕ} → Block e.map bytes front words
+      → less (get_or words 10 0) (get_or words 33 0) ≡ reg u 10
+    tenth_is {words = words} block =
+        let ten : get_or words 10 0 ≡ (reg u 10 + get_or words 33 0) % 2 ^ 64 =
+            sym (block.others 10 omega)
+            ∙ holds.frame
+            ∙ ap (λ w. (reg u 10 + w) % 2 ^ 64) (block.others 33 omega) in
+        let moves : get_or words 33 0 < 2 ^ 64 =
+            subst (λ w. w < 2 ^ 64) (block.others 33 omega) (word_small bytes small (cell e.map.block 33)) in
+        omega (ten, moves, holds.stays.deep, holds.stays.depth)
+
+    state_of_parts : List ℕ → (pc used : ℕ) → List Region → State
+    state_of_parts regs pc used mem = record {
+      regs = regs;
+      pc = pc;
+      used = used;
+      mem = mem;
+      frames = u.frames;
+      log = u.log }
+
+    mod _ {blank : Run} {front words : List ℕ} {pc paid : ℕ} (right : For s p e blank)
+      (lent : Lent place bytes u.mem blank.areas.old)
+        (block : Block e.map bytes front words) (at_pc : pc ≡ u.pc) (paid_is : paid ≡ owed) where
+
+      registers_are :
+          [ get_or words 0 0, get_or words 1 0, get_or words 2 0, get_or words 3 0, get_or words 4 0, get_or words 5 0,
+            get_or words 6 0, get_or words 7 0, get_or words 8 0, get_or words 9 0,
+              less (get_or words 10 0) (get_or words 33 0) ]
+          ≡ u.regs
+      registers_are =
+          let is = λ (i : ℕ) (i_in : i < 10). sym (block.others i (omega i_in)) ∙ holds.registers i i_in in
+          rw (is 0 omega, is 1 omega, is 2 omega, is 3 omega, is 4 omega, is 5 omega, is 6 omega, is 7 omega,
+            is 8 omega, is 9 omega,
+              tenth_is block)
+            (sym (eleven_is u.regs holds.eleven))
+
+      used_is : less blank.budget ((sext 32 (get_or words 11 0 % 2 ^ 32) + paid) % 2 ^ 64) ≡ u.used
+      used_is =
+          rw (right.budget, paid_is, sym (block.others 11 omega))
+            (units_are e.budget owed u.used (word bytes (cell e.map.block 11)) loaded.budget_small near holds.meter)
+
+      -- **The arguments behind `take_over` stand for u.**
+      pub state_is : state (record { frames = u.frames; log = u.log }) (taken blank words pc paid) ≡ u
+      unfolding state_of_parts
+      state_is =
+          ap (λ r. state_of_parts r pc (less blank.budget ((sext 32 (get_or words 11 0 % 2 ^ 32) + paid) % 2 ^ 64))
+            (mem_of blank.areas.old)) registers_are
+          ∙ ap (λ n. state_of_parts u.regs n
+            (less blank.budget ((sext 32 (get_or words 11 0 % 2 ^ 32) + paid) % 2 ^ 64))
+            (mem_of blank.areas.old)) at_pc
+          ∙ ap (λ n. state_of_parts u.regs u.pc n (mem_of blank.areas.old)) used_is
+          ∙ ap (λ m. state_of_parts u.regs u.pc u.used m) (mem_is lent holds.stays.world.holds)
+
+      -- the number of open calls that `take_over` finds
+      pub calls_are : (taken blank words pc paid).machine.depth ≡ length u.frames
+      calls_are = ap depth_of (tenth_is block ∙ holds.stays.deep) ∙ depth_is (length u.frames) holds.stays.depth
+
+    -- ## The open calls
+
+    frame_is : (f g : Frame)
+        → (f.r6 ≡ g.r6) × (f.r7 ≡ g.r7) × (f.r8 ≡ g.r8) × (f.r9 ≡ g.r9) × (f.fp ≡ g.fp) × (f.ret ≡ g.ret)
+        → f ≡ g
+    frame_is f g same = cc
+
+    -- **`open_calls` finds the frames of u.**
+    pub frames_are : (asked after : Run) (depth : ℕ)
+        → For s p e asked
+        → length asked.stack.now ≡ 5 * length u.frames
+        → ((i : ℕ) → i < length asked.stack.now
+          → get_or asked.stack.now i 0 ≡ word bytes (word bytes (code_stack e.map) + 8 * i))
+        → Opened asked after depth
+        → take after.machine.depth after.machine.frames ≡ u.frames
+    frames_are asked after depth right size words opened =
+        let sp = word bytes (code_stack e.map) in
+        let n = length u.frames in
+        let stays = holds.stays in
+        let depth_is : depth ≡ n = omega (opened.all, size) in
+        let count : after.machine.depth ≡ n = ap (λ r. r.machine.depth) opened.same ∙ depth_is in
+        let few : n ≤ length after.machine.frames = omega (opened.room, stays.depth) in
+        subst (λ d. take d after.machine.frames ≡ u.frames) (sym count)
+          (ext_get_or noframe (take n after.machine.frames) u.frames (length-take_of_le n after.machine.frames few)
+            λ j j_in.
+            let j_in : j < n = omega (j_in, length-take_of_le n after.machine.frames few) in
+            let i = n - 1 - j in
+            let i_in : i < n = omega j_in in
+            let back : depth - 1 - i ≡ j = omega (depth_is, j_in) in
+            let back_there : n - 1 - i ≡ j = omega j_in in
+            let f = get_or after.machine.frames j noframe in
+            let g = get_or u.frames j noframe in
+            let found : OpenCall asked.program.now asked.stack.now depth i f =
+                subst (λ k. OpenCall asked.program.now asked.stack.now depth i
+                  (get_or after.machine.frames k noframe)) back
+                  (opened.frames i (omega (i_in, depth_is))) in
+            let there : Way e.tables e.map bytes (sp + 40 * i) g × (g.fp + 4096 * suc i ≡ reg u 10) =
+                subst
+                  (λ k. Way e.tables e.map bytes (sp + 40 * i) (get_or u.frames k noframe)
+                    × ((get_or u.frames k noframe).fp + 4096 * suc i ≡ reg u 10))
+                  back_there (stays.frames i i_in) in
+            let read_word = λ (k at : ℕ) (k_in : k < 5) (is : sp + 8 * (5 * i + k) ≡ at).
+                words (5 * i + k) (omega (k_in, i_in, size)) ∙ ap (λ a. word bytes a) is in
+            let first : 5 * i + 0 ≡ 5 * i = omega in
+            get_take after.machine.frames n j noframe j_in
+            ∙ frame_is f g
+              (found.sixth ∙ read_word 3 (sp + 40 * i + 24) omega omega ∙ there.0.sixth,
+                found.seventh ∙ read_word 2 (sp + 40 * i + 16) omega omega ∙ there.0.seventh,
+                found.eighth ∙ read_word 1 (sp + 40 * i + 8) omega omega ∙ there.0.eighth,
+                found.ninth ∙ ap (λ k. get_or asked.stack.now k 0) (sym first) ∙ read_word 0 (sp + 40 * i) omega omega
+                  ∙ there.0.ninth,
+                omega (found.tenth, there.1, stays.deep, depth_is, j_in),
+                found.goes_on
+                ∙ back_is asked.program.now right.rows.at right.rows.returns there.0.back there.0.known found.back.k
+                  found.back.row
+                    found.back.known (sym found.back.leads ∙ read_word 4 (sp + 40 * i + 32) omega omega ∙ there.0.leads)
+                ∙ there.0.goes_on))

@@ -1,0 +1,123 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The handler of a store that no row allows. It is a function in Rust: it finds the row (`first_find`), and then either
+-- the written part of the heap grows (`heap_grow`), or Agave copies the region, which was shared until then, to a place
+-- of its own and the table takes that over (`first_done`). `Moved` in the entry contract follows from the promises of
+-- these functions (`Grown`, `Reopened`) and from the three records at the end, which say what is left to the rest of
+-- the handler: that it is a function in C (`Returns`), what it does not touch (`Spares`), and what is true of Agave's
+-- copy (`Copied`). lemmas/Handler has the proof. Definitions only, there is no proof here.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Theorem use Map, Program, gpr, rip, size, word
+from Rattle.tables.specs.Filled use Block, Filled, HeapOpen, area, bytes_of, distance, is_slot, opened, word as entry
+from Rattle.tables.types use Area
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Region
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use eqb
+from native.List use get_or, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## The tables
+
+-- the regions behind a first write to region `which`
+abbrev pub reopened : List Area → (which host : ℕ) → List Area
+reopened areas which host = set areas which (opened (area areas which) host)
+
+abbrev pub distance_of : List Area → ℕ → ℕ
+distance_of areas k = distance (area areas k).start (area areas k).host
+
+-- where the heap could be written, it still may be written
+abbrev pub Wider : (areas : List Area) (old new : Block) → Type 0
+Wider areas old new = (j : ℕ) → j < bytes_of (area areas 2) → HeapOpen old.rows j → HeapOpen new.rows j
+
+-- `first_done`: from then on region `which`, one of the input, lies at `host`.
+pub record Reopened (areas : List Area) (which host : ℕ) (old new : Block) : Type 0 where
+  pub input : 3 ≤ which
+  pub some : 0 < bytes_of (area areas which)
+  pub filled : Filled (reopened areas which host) new
+  -- a slot that held the old distance of the region holds the new one, all other words stay
+  pub words : (i : ℕ)
+      → i < 63
+      → entry new i
+        ≡ cond (is_slot i && eqb (entry old i) (distance_of areas which)) (distance (area areas which).start host)
+            (entry old i)
+  pub wider : Wider areas old new
+  -- no other region had this distance: the code may have it in a slot for either of the two
+  pub alone : (k : ℕ)
+      → k < length areas
+      → k ≢ which
+      → 0 < bytes_of (area areas k)
+      → distance_of areas k ≢ distance_of areas which
+
+-- `heap_grow`, for `bytes` bytes at `address`. The same holds if the handler has done nothing.
+pub record Grown (areas : List Area) (address bytes answer : ℕ) (old new : Block) : Type 0 where
+  pub filled : Filled areas new
+  pub words : (i : ℕ) → i < 63 → entry new i ≡ entry old i
+  pub wider : Wider areas old new
+  pub answers : (answer ≡ 0)
+      ⊎ ((answer ≡ distance_of areas 2)
+          × ((area areas 2).start ≤ address)
+          × (address + bytes ≤ (area areas 2).start + bytes_of (area areas 2))
+          × ((o : ℕ) → o < bytes → HeapOpen new.rows (address + o - (area areas 2).start)))
+
+-- ## The rest of the handler
+
+-- It is called like a function in C: it returns, and keeps rbx, rbp, r12 to r15 and the stack of its callers, up to the
+-- address of the return to Rust.
+pub record Returns (m : Map) (before after : Cpu Real) : Type 0 where
+  pub back : (rip after ≡ word before.bytes (gpr before 4)) × (gpr after 4 ≡ gpr before 4 + 8)
+  pub kept : (n : ℕ)
+      → ◌≡◌ {A = ℕ} (get_or [ 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 ] n 0) 1
+      → gpr after n ≡ gpr before n
+  pub stack_kept : (a : ℕ) → gpr before 4 ≤ a → a < m.top + 8 → after.bytes a ≡ before.bytes a
+  pub small : (a : ℕ) → after.bytes a < 256
+
+-- It does not touch the regions that stay where they are, the 13 words with the registers of the program, the word with
+-- the stack pointer of Rust, and the table of functions. `first` are the regions of the run, `goes k` says that region
+-- k moves.
+pub record Spares (p : Program) (m : Map) (first : List Region) (old : ℕ → ℕ) (goes : ℕ → Bool) (before after : ℕ → ℕ)
+    : Type 0 where
+  pub regions : (k j : ℕ)
+      → k < length first
+      → goes k ≡ false
+      → j < size first k
+      → after (old k + j) ≡ before (old k + j)
+  pub saved : (i : ℕ) → i < 13 → word after (m.block - 55440 + 8 * i) ≡ word before (m.block - 55440 + 8 * i)
+  pub front : (a : ℕ) → m.block - 55488 ≤ a → a < m.block - 55480 → after a ≡ before a
+  pub table : (j : ℕ) → j < 4 * (length p.bytes / 8) → after (m.table + j) ≡ before (m.table + j)
+
+-- Agave has copied region `which` to the host address `host`.
+pub record Copied (m : Map) (first : List Region) (old : ℕ → ℕ) (which host : ℕ) (before after : ℕ → ℕ) : Type 0 where
+  pub there : which < length first
+  -- it does so only if the program may write to the region,
+  pub may : (region first which).writable ≡ true
+  -- the copy has the same bytes,
+  pub same : (j : ℕ) → j < size first which → after (host + j) ≡ before (old which + j)
+  -- it lies apart from the other regions, the state block and the host stack,
+  pub apart : (k j i : ℕ)
+      → k < length first
+      → k ≢ which
+      → j < size first which
+      → i < size first k
+      → host + j ≢ old k + i
+  pub off_block : (j : ℕ)
+      → j < size first which
+      → (host + j < m.block - 55488) ⊎ (m.block + 27263104 ≤ host + j)
+  pub off_stack : (j : ℕ) → j < size first which → (host + j < m.top - 8192) ⊎ (m.top + 8 ≤ host + j)
+  -- and may be read and written
+  pub rights : (j : ℕ)
+      → j < size first which
+      → (m.readable (host + j) ≡ true) × (m.writable (host + j) ≡ true) × (host + j < 2 ^ 47)
+
+-- Where the regions lie afterwards: `which` at `host`. A region without bytes that had the same distance goes along,
+-- since a slot with this distance was right for it too.
+abbrev pub places : List Area → (old : ℕ → ℕ) → (which host : ℕ) → ℕ → ℕ
+places areas old which host k =
+    cond (eqb ((distance_of areas which + (area areas k).start) % 2 ^ 64) (old k))
+      ((distance (area areas which).start host + (area areas k).start) % 2 ^ 64) (old k)

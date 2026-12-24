@@ -1,0 +1,177 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The places and the rights in the example. The program may write its open regions, the shared one only at its new
+-- place, and of the state block only what the machine code writes for itself.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use OfRust
+from Rattle.checker.specs.Lemmas.Put use is_within, not_within, within
+from Rattle.checker.specs.Lemmas.Writes use by-bool
+from Rattle.checker.specs.Theorem use Map, own_place, own_size
+from Rattle.whole.specs.Lemmas.ExampleTables use Bytes, Sizes
+from native.List use get_or, length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists of spans
+
+-- whether one of them has this address: a start and a number of bytes
+abbrev pub any_of : List (ℕ × ℕ) → ℕ → Bool
+any_of [] a = false
+any_of (span ∷ rest) a = within span.0 span.1 a || any_of rest a
+
+abbrev pub Outside : List (ℕ × ℕ) → ℕ → Type 0
+Outside [] a = Unit
+Outside (span ∷ rest) a = ((a < span.0) ⊎ (span.0 + span.1 ≤ a)) × Outside rest a
+
+abbrev pub All_between : (low high : ℕ) → List (ℕ × ℕ) → Type 0
+All_between low high [] = Unit
+All_between low high (span ∷ rest) = (low ≤ span.0) × (span.0 + span.1 ≤ high) × All_between low high rest
+
+or_true : (b : Bool) → (b || true) ≡ true
+or_true true = refl
+or_true false = refl
+
+pub in_span : (spans : List (ℕ × ℕ)) (k a : ℕ)
+    → k < length spans
+    → (get_or spans k (0, 0)).0 ≤ a
+    → a < (get_or spans k (0, 0)).0 + (get_or spans k (0, 0)).1
+    → any_of spans a ≡ true
+in_span [] k a never _ _ = absurd (omega never)
+in_span (span ∷ rest) zero a _ low high = rw (is_within span.0 span.1 a low high) refl
+in_span (span ∷ rest) (suc k) a k_in low high =
+    ap (λ b. within span.0 span.1 a || b) (in_span rest k a (omega k_in) low high) ∙ or_true (within span.0 span.1 a)
+
+either_part : (spans more : List (ℕ × ℕ)) (a : ℕ) → any_of spans a ≡ true → any_of (spans ++ more) a ≡ true
+either_part [] more a never = absurd cc
+either_part (span ∷ rest) more a is =
+    by-bool (within span.0 span.1 a) (λ here. ap (λ b. b || any_of (rest ++ more) a) here)
+      (λ other.
+        ap (λ b. within span.0 span.1 a || b)
+          (either_part rest more a (sym (ap (λ b. b || any_of rest a) other) ∙ is))
+        ∙ or_true (within span.0 span.1 a))
+
+pub in_none : (spans : List (ℕ × ℕ)) (a : ℕ) → Outside spans a → any_of spans a ≡ false
+in_none [] a _ = refl
+in_none (span ∷ rest) a out = rw (not_within span.0 span.1 a out.0, in_none rest a out.1) refl
+
+pub all_near : (low high : ℕ) (spans : List (ℕ × ℕ)) (a : ℕ)
+    → All_between low high spans
+    → any_of spans a ≡ true
+    → (low ≤ a) × (a < high)
+all_near low high [] a _ never = absurd cc
+all_near low high (span ∷ rest) a near is =
+    by-bool (within span.0 span.1 a)
+      (λ here.
+        let it : (span.0 ≤ a) × (a < span.0 + span.1) = grind_qf here in
+        (omega (near.0, it.0), omega (near.1, it.1)))
+      (λ other. all_near low high rest a near.2 (sym (ap (λ b. b || any_of rest a) other) ∙ is))
+
+-- ## The places
+
+abbrev pub block_at : ℕ
+block_at = 2 ^ 46 + 2 ^ 26
+
+abbrev pub top_at : ℕ
+top_at = 2 ^ 46 + 2 ^ 30
+
+abbrev pub table_at : ℕ
+table_at = 2 ^ 46 + 2 ^ 20
+
+mod _ (x : Bytes) (count : ℕ) where
+
+  -- the words at the front of the state block, the registers that a first write saves, the stores' limits of the
+  -- stack's row, words 0 to 17, 32, 40 to 47 and 56 to 62, the rows to try first, the stack, the heap, the input, the
+  -- shared region at its new place, and the host stack
+  abbrev pub write_spans : List (ℕ × ℕ)
+  write_spans = [
+    (block_at - 55488, 40), (block_at - 55440, 104), (block_at - 39832, 24), (block_at - 384, 144),
+    (block_at - 128, 8), (block_at - 64, 64), (block_at + 64, 56), (block_at + 124, 2 ^ 24),
+    (2 ^ 44 + 2 ^ 20, 64 * 4096), (2 ^ 44 + 2 ^ 21, 32768), (2 ^ 44 + 2 ^ 22, length x.input),
+    (2 ^ 45 + 2 ^ 20, length x.shared), (top_at - 8192, 8192) ]
+
+  abbrev pub may_write : ℕ → Bool
+  may_write = any_of write_spans
+
+  -- besides them the read-only bytes, the shared region at its old place, all of the state block, the table of
+  -- functions, and the address of the return
+  abbrev pub more_spans : List (ℕ × ℕ)
+  more_spans = [
+    (2 ^ 44, length x.constants), (2 ^ 45, length x.shared), (block_at - 55488, 27318592), (table_at, 4 * count),
+    (top_at, 8) ]
+
+  abbrev pub read_spans : List (ℕ × ℕ)
+  read_spans = write_spans ++ more_spans
+
+  abbrev pub may_read : ℕ → Bool
+  may_read = any_of read_spans
+
+  -- `found` is a name for the bytes that lie in the stack and the heap: they are all 0.
+  abbrev pub map : Map
+  map = record {
+    start = 0;
+    block = block_at;
+    top = top_at;
+    table = table_at;
+    heap_size = 32768;
+    found = λ _. 0;
+    readable = may_read;
+    writable = may_write }
+
+  -- ## What may be written
+
+  pub writes_own : (i j : ℕ) → i < 7 → j < own_size i → may_write (own_place block_at i + j) ≡ true
+  writes_own zero j _ j_in = in_span write_spans 0 (own_place block_at 0 + j) omega omega (omega j_in)
+  writes_own (suc zero) j _ j_in = in_span write_spans 1 (own_place block_at 1 + j) omega omega (omega j_in)
+  writes_own (suc (suc zero)) j _ j_in = in_span write_spans 2 (own_place block_at 2 + j) omega omega (omega j_in)
+  writes_own (suc (suc (suc zero))) j _ j_in = in_span write_spans 4 (own_place block_at 3 + j) omega omega (omega j_in)
+  writes_own (suc (suc (suc (suc zero)))) j _ j_in =
+      in_span write_spans 5 (own_place block_at 4 + j) omega omega (omega j_in)
+  writes_own (suc (suc (suc (suc (suc zero))))) j _ j_in =
+      in_span write_spans 6 (own_place block_at 5 + j) omega omega (omega j_in)
+  writes_own (suc (suc (suc (suc (suc (suc zero)))))) j _ j_in =
+      in_span write_spans 7 (own_place block_at 6 + j) omega omega (omega j_in)
+  writes_own (suc (suc (suc (suc (suc (suc (suc _))))))) j never _ = absurd (omega never)
+
+  -- in front of the state block, behind the host stack, and in the parts of Rust
+  abbrev pub Away : ℕ → Type 0
+  Away a = ((table_at ≤ a) × (a < block_at - 55488)) ⊎ (top_at ≤ a) ⊎ OfRust block_at a
+
+  pub never_written : Sizes x → (a : ℕ) → Away a → may_write a ≡ false
+  never_written sizes a it = in_none write_spans a
+      (omega (it, sizes.input_long, sizes.shared_long),
+        (omega (it, sizes.input_long, sizes.shared_long),
+        (omega (it, sizes.input_long, sizes.shared_long),
+        (omega (it, sizes.input_long, sizes.shared_long),
+        (omega (it, sizes.input_long, sizes.shared_long),
+        (omega (it, sizes.input_long, sizes.shared_long),
+        (omega (it, sizes.input_long, sizes.shared_long),
+        (omega (it, sizes.input_long, sizes.shared_long),
+        (omega (it, sizes.input_long, sizes.shared_long),
+        (omega (it, sizes.input_long, sizes.shared_long),
+        (omega (it, sizes.input_long, sizes.shared_long),
+        (omega (it, sizes.input_long, sizes.shared_long),
+        (omega (it, sizes.input_long, sizes.shared_long),
+        tt)))))))))))))
+
+  -- ## What may be read
+
+  pub reads_written : (a : ℕ) → may_write a ≡ true → may_read a ≡ true
+  reads_written a it = either_part write_spans more_spans a it
+
+  pub reads_block : (a : ℕ) → block_at - 55488 ≤ a → a < block_at + 27263104 → may_read a ≡ true
+  reads_block a low high = in_span read_spans 15 a omega low (omega high)
+
+  -- behind the address of the return nothing is told to the code
+  pub never_read : Sizes x → count ≤ 2 ^ 22 → (a : ℕ) → top_at + 8 ≤ a → may_read a ≡ false
+  never_read sizes few a above =
+      in_none read_spans a
+        (inr (omega above), (inr (omega above), (inr (omega above), (inr (omega above), (inr (omega above),
+        (inr (omega above), (inr (omega above), (inr (omega above), (inr (omega above), (inr (omega above),
+        (inr (omega (above, sizes.input_long)), (inr (omega (above, sizes.shared_long)), (inr (omega above),
+        (inr (omega (above, sizes.constants_long)), (inr (omega (above, sizes.shared_long)), (inr (omega above),
+        (inr (omega (above, few)), (inr (omega above),
+        tt))))))))))))))))))

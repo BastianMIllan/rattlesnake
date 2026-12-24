@@ -1,0 +1,467 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The example of lemmas/Sample in the memory of the processor: the five regions and the lists of the state block lie
+-- there, and only the parts that the machine code writes may be written. So all premises of `world_right` can be met at
+-- once.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use AreaLies, Clean, Given, InMemory, RowLies
+from Rattle.checker.specs.Lemmas.Put use Behind, Part, lay, lay-lt, lay_there, no_part, one_byte
+from Rattle.checker.specs.Lemmas.Sample use
+    Either, Zeros, areas, input_area, instructions, program, regions, same_all, sample_filled, shared_area, tables
+from Rattle.checker.specs.Lemmas.SampleRights use
+    block_at, map, may_read, may_write, never_low, never_rust, reads_block, reads_other, reads_written,
+    text, writes_calls, writes_heap, writes_input, writes_own, writes_shared, writes_stack
+from Rattle.checker.specs.Lemmas.Worlds use world_right
+from Rattle.checker.specs.Theorem use World, half, size, word
+from Rattle.checker.specs.Used use Zero
+from Rattle.tables.specs.Filled use
+    Block, Filled, Names, area, blank, bytes_of, distance, is_open, made, nowhere, row, unused, word as entry
+from Rattle.tables.types use Area, Row
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Region
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_of_digits
+from native.Bool use eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_or, get_or-replicate, length
+from native.Nat use zero-div
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists of small numbers
+
+abbrev Small : (n : ℕ) → List ℕ → Type 0
+Small n xs = (i : ℕ) → get_or xs i 0 < n
+
+abbrev all_small : (n : ℕ) → List ℕ → Bool
+all_small n [] = true
+all_small n (x ∷ xs) = ltb x n && all_small n xs
+
+small_all : (n : ℕ) (xs : List ℕ) → 0 < n → all_small n xs ≡ true → Small n xs
+small_all n [] some _ i = some
+small_all n (x ∷ xs) some it zero = grind_qf it
+small_all n (x ∷ xs) some it (suc i) = small_all n xs some (grind_qf it) i
+
+-- ## The five regions and the state block in memory
+
+-- the words of an area and of a row
+abbrev area_word : Area → ℕ → ℕ
+area_word a i = get_or [ a.start, a.host, a.size ] i 0
+
+abbrev row_word : Row → ℕ → ℕ
+row_word r i =
+    get_or
+      [ r.start, r.delta, get_or r.loads 0 0, get_or r.loads 1 0, get_or r.loads 2 0, get_or r.stores 0 0,
+        get_or r.stores 1 0, get_or r.stores 2 0 ]
+      i 0
+
+area_small : (a : Area) → a.start < 2 ^ 64 → a.host < 2 ^ 64 → a.size < 2 ^ 64 → Small (2 ^ 64) [ a.start, a.host, a.size ]
+area_small a start host long zero = start
+area_small a start host long (suc zero) = host
+area_small a start host long (suc (suc zero)) = long
+area_small a start host long (suc (suc (suc _))) = omega
+
+row_small : (start delta loads stores : ℕ)
+    → start < 2 ^ 64
+    → delta < 2 ^ 64
+    → loads < 2 ^ 64
+    → stores < 2 ^ 64
+    → (i : ℕ) → row_word (made start delta loads stores) i < 2 ^ 64
+row_small start delta loads stores a b c d zero = a
+row_small start delta loads stores a b c d (suc zero) = b
+row_small start delta loads stores a b c d (suc (suc zero)) = c
+row_small start delta loads stores a b c d (suc (suc (suc zero))) = omega c
+row_small start delta loads stores a b c d (suc (suc (suc (suc zero)))) = omega c
+row_small start delta loads stores a b c d (suc (suc (suc (suc (suc zero))))) = d
+row_small start delta loads stores a b c d (suc (suc (suc (suc (suc (suc zero)))))) = omega d
+row_small start delta loads stores a b c d (suc (suc (suc (suc (suc (suc (suc zero))))))) = omega d
+row_small start delta loads stores a b c d (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) = omega
+
+named_small : (last entry : ℕ) → last ≤ 619 → Names last entry → entry < 2 ^ 32
+named_small last entry few (inl none) = omega none
+named_small last entry few (inr it) = omega (few, it.1, it.2)
+
+-- one behind the other: the regions, the table of functions, the front of the state block, its lists, the address of
+-- the return
+abbrev pub parts : (stack heap : List ℕ) (host : ℕ) → Block → List Part
+parts stack heap host b = [
+  record { n = 1; at = 2 ^ 44; count = 16; f = λ i. get_or instructions i 0 },
+  record { n = 1; at = 2 ^ 44 + 2 ^ 20; count = 64 * 4096; f = λ i. get_or stack i 0 },
+  record { n = 1; at = 2 ^ 44 + 2 ^ 21; count = 32768; f = λ i. get_or heap i 0 },
+  record { n = 1; at = 2 ^ 44 + 2 ^ 22; count = 8; f = λ i. get_or [ 1, 0, 0, 0, 0, 0, 0, 0 ] i 0 },
+  record { n = 1; at = host; count = 4; f = λ i. get_or [ 7, 8, 9, 10 ] i 0 },
+  record { n = 1; at = 2 ^ 46 + 2 ^ 20; count = 8; f = λ _. 0 },
+  record { n = 8; at = block_at - 55488; count = 57; f = λ _. 0 },
+  record { n = 8; at = block_at - 55032; count = 3;
+    f = λ i. get_or [ b.counts.rows, b.counts.pages, b.counts.constants ] i 0 },
+  record { n = 8; at = block_at - 54984; count = 1860; f = λ i. area_word (area b.kept (i / 3)) (i % 3) },
+  record { n = 8; at = block_at - 40064; count = 4960; f = λ i. row_word (row b (i / 8)) (i % 8) },
+  record { n = 8; at = block_at - 384; count = 63; f = λ i. get_or b.words i 0 },
+  record { n = 4; at = block_at + 124; count = 2 ^ 22; f = λ i. get_or b.guess i 0 },
+  record { n = 4; at = block_at + 16777344; count = 5 * 2 ^ 19; f = λ i. get_or b.first i 0 },
+  record { n = 8; at = 2 ^ 46 + 2 ^ 30; count = 1; f = λ _. 2 ^ 46 + 2 ^ 31 } ]
+
+pub memory : (stack heap : List ℕ) (host : ℕ) → Block → ℕ → ℕ
+memory stack heap host b = lay (parts stack heap host b)
+
+in_order : (stack heap : List ℕ) (host flag : ℕ) (b : Block) → Either host flag → Behind 0 (parts stack heap host b)
+in_order stack heap host flag b either =
+    (omega, (omega, (omega, (omega, (omega either, (omega either, (omega, (omega, (omega, (omega, (omega, (omega,
+      (omega, (omega, tt))))))))))))))
+
+mod _ (stack heap guess first : List ℕ) (stack_zero : Zeros (64 * 4096) stack) (heap_zero : Zeros 32768 heap)
+    (guess_zero : Zeros (2 ^ 22) guess) (first_zero : Zeros (5 * 2 ^ 19) first) (host flag : ℕ)
+    (either : Either host flag) where
+
+  abbrev b : Block
+  b = tables host flag guess first
+
+  abbrev now : ℕ → ℕ
+  now = memory stack heap host b
+
+  abbrev part : ℕ → Part
+  part j = get_or (parts stack heap host b) j no_part
+
+  -- number i of part j
+  pub there : (j i : ℕ)
+      → j < 14
+      → i < (part j).count
+      → (part j).f i < 256 ^ (part j).n
+      → load_bytes now (part j).n ((part j).at + (part j).n * i) ≡ (part j).f i
+  unfolding memory
+  there j i j_in i_in small = lay_there 0 (parts stack heap host b) (in_order stack heap host flag b either) j i j_in i_in small
+
+  -- ### The regions
+
+  pub byte_there : (j i a v : ℕ)
+      → j < 14
+      → (part j).n ≡ 1
+      → i < (part j).count
+      → a ≡ (part j).at + 1 * i
+      → (part j).f i ≡ v
+      → v < 256
+      → now a ≡ v
+  byte_there j i a v j_in one i_in place is small =
+      one_byte now a v
+        (ap (λ x. load_bytes now 1 x) place
+          ∙ subst (λ n. (part j).f i < 256 ^ n → load_bytes now n ((part j).at + n * i) ≡ (part j).f i) one
+              (there j i j_in i_in) (omega (is, small))
+          ∙ is)
+
+  pub sample_holds : (k j : ℕ)
+      → k < length (regions stack heap)
+      → j < size (regions stack heap) k
+      → now ((area (areas host flag) k).host + j) ≡ get_or (region (regions stack heap) k).bytes j 0
+  sample_holds zero j _ j_in = byte_there 0 j _ _ omega refl j_in omega refl (small_all 256 instructions omega refl j)
+  sample_holds (suc zero) j _ j_in =
+      byte_there 1 j _ _ omega refl (omega (j_in, stack_zero.many)) omega refl (omega (stack_zero.all_zero j))
+  sample_holds (suc (suc zero)) j _ j_in =
+      byte_there 2 j _ _ omega refl (omega (j_in, heap_zero.many)) omega refl (omega (heap_zero.all_zero j))
+  sample_holds (suc (suc (suc zero))) j _ j_in =
+      byte_there 3 j _ _ omega refl j_in omega refl (small_all 256 [ 1, 0, 0, 0, 0, 0, 0, 0 ] omega refl j)
+  sample_holds (suc (suc (suc (suc zero)))) j _ j_in =
+      byte_there 4 j _ _ omega refl j_in omega refl (small_all 256 [ 7, 8, 9, 10 ] omega refl j)
+  sample_holds (suc (suc (suc (suc (suc _))))) j never _ = absurd (omega never)
+
+  -- ### The state block
+
+  kept_small : (k : ℕ) → Small (2 ^ 64) [ (area b.kept k).start, (area b.kept k).host, (area b.kept k).size ]
+  kept_small zero = area_small nowhere omega omega omega
+  kept_small (suc zero) = area_small nowhere omega omega omega
+  kept_small (suc (suc zero)) = area_small nowhere omega omega omega
+  kept_small (suc (suc (suc zero))) = area_small nowhere omega omega omega
+  kept_small (suc (suc (suc (suc zero)))) = area_small nowhere omega omega omega
+  kept_small (suc (suc (suc (suc (suc zero))))) = area_small nowhere omega omega omega
+  kept_small (suc (suc (suc (suc (suc (suc zero)))))) = area_small input_area omega omega omega
+  kept_small (suc (suc (suc (suc (suc (suc (suc zero))))))) =
+      area_small (shared_area host flag) omega (omega either) (omega either)
+  kept_small (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) =
+      subst (λ a. Small (2 ^ 64) [ a.start, a.host, a.size ]) (sym (same_all 612 k nowhere))
+        (area_small nowhere omega omega omega)
+
+  kept_word : (k i : ℕ) → k < 620 → i < 3 → word now (block_at - 54984 + 24 * k + 8 * i) ≡ area_word (area b.kept k) i
+  kept_word k i k_in i_in =
+      let which : (3 * k + i) / 3 ≡ k = omega i_in in
+      let part_of : (3 * k + i) % 3 ≡ i = omega i_in in
+      ap (λ a. word now a) omega
+      ∙ there 8 (3 * k + i) omega (omega (k_in, i_in)) (kept_small ((3 * k + i) / 3) ((3 * k + i) % 3))
+      ∙ ap (λ n. area_word (area b.kept n) ((3 * k + i) % 3)) which
+      ∙ ap (λ n. area_word (area b.kept k) n) part_of
+
+  rows_small : (k : ℕ) → k < 620 → (i : ℕ) → row_word (row b k) i < 2 ^ 64
+  rows_small zero _ = row_small (2 ^ 33) (distance (2 ^ 33) (2 ^ 44 + 2 ^ 20)) 0 0 omega omega omega omega
+  rows_small (suc zero) _ = row_small (2 ^ 33) (distance (2 ^ 33) (2 ^ 44 + 2 ^ 20)) 0 0 omega omega omega omega
+  rows_small (suc (suc zero)) _ = row_small (2 ^ 32) (distance (2 ^ 32) (2 ^ 44)) 16 0 omega omega omega omega
+  rows_small (suc (suc (suc zero))) _ =
+      row_small (2 ^ 33) (distance (2 ^ 33) (2 ^ 44 + 2 ^ 20)) (64 * 4096) 4096 omega omega omega omega
+  rows_small (suc (suc (suc (suc zero)))) _ =
+      row_small (3 * 2 ^ 32) (distance (3 * 2 ^ 32) (2 ^ 44 + 2 ^ 21)) 32768 32768 omega omega omega omega
+  rows_small (suc (suc (suc (suc (suc zero))))) _ =
+      row_small (3 * 2 ^ 32 + 32768) (distance (3 * 2 ^ 32) (2 ^ 44 + 2 ^ 21)) 0 0 omega omega omega omega
+  rows_small (suc (suc (suc (suc (suc (suc zero)))))) _ =
+      row_small (4 * 2 ^ 32) (distance (4 * 2 ^ 32) (2 ^ 44 + 2 ^ 22)) 8 8 omega omega omega omega
+  rows_small (suc (suc (suc (suc (suc (suc (suc zero))))))) _ =
+      row_small (4 * 2 ^ 32 + 8) (distance (4 * 2 ^ 32 + 8) host) (bytes_of (shared_area host flag))
+        (cond (is_open (shared_area host flag)) (bytes_of (shared_area host flag)) 0) omega omega (omega either)
+        (few (is_open (shared_area host flag)))
+    where
+      few : (c : Bool) → cond c (bytes_of (shared_area host flag)) 0 < 2 ^ 64
+      few true = omega either
+      few false = omega
+  rows_small (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) k_in =
+      subst (λ r. (i : ℕ) → row_word r i < 2 ^ 64)
+        (sym (get_or-replicate (unused (distance (2 ^ 33) (2 ^ 44 + 2 ^ 20))) blank 612 (omega k_in)))
+        (row_small (2 ^ 33) (distance (2 ^ 33) (2 ^ 44 + 2 ^ 20)) 0 0 omega omega omega omega)
+
+  row_there : (k i : ℕ) → k < 620 → i < 8 → word now (block_at - 40064 + 64 * k + 8 * i) ≡ row_word (row b k) i
+  row_there k i k_in i_in =
+      let which : (8 * k + i) / 8 ≡ k = omega i_in in
+      let part_of : (8 * k + i) % 8 ≡ i = omega i_in in
+      ap (λ a. word now a) omega
+      ∙ there 9 (8 * k + i) omega (omega (k_in, i_in))
+          (rows_small ((8 * k + i) / 8) (omega (k_in, i_in)) ((8 * k + i) % 8))
+      ∙ ap (λ n. row_word (row b n) ((8 * k + i) % 8)) which
+      ∙ ap (λ n. row_word (row b k) n) part_of
+
+  words_small : Small (2 ^ 64) b.words
+  words_small = small_all (2 ^ 64) b.words omega
+      (ap (λ c. c && true) ((ltb-eq-true_iff (distance (4 * 2 ^ 32 + 8) host) (2 ^ 64)).1 omega))
+
+  word_there : (i : ℕ) → i < 63 → word now (block_at - 384 + 8 * i) ≡ entry b i
+  word_there i i_in = there 10 i omega i_in (words_small i)
+
+  pub table_right : Filled (areas host flag) b
+  table_right = sample_filled guess first guess_zero first_zero host flag either
+
+  area_there : (k : ℕ) → k < 620 → AreaLies now (block_at - 54984 + 24 * k) (area b.kept k)
+  area_there k k_in = record {
+    start = ap (λ a. word now a) omega ∙ kept_word k 0 k_in omega;
+    host = ap (λ a. word now a) omega ∙ kept_word k 1 k_in omega;
+    size = ap (λ a. word now a) omega ∙ kept_word k 2 k_in omega }
+
+  row_lies : (k : ℕ) → k < 620 → RowLies now (block_at - 40064 + 64 * k) (row b k)
+  row_lies k k_in = record {
+    start = ap (λ a. word now a) omega ∙ row_there k 0 k_in omega;
+    delta = ap (λ a. word now a) omega ∙ row_there k 1 k_in omega;
+    loads = loads;
+    stores = stores }
+    where
+      loads : (i : ℕ) → i < 3 → word now (block_at - 40064 + 64 * k + 16 + 8 * i) ≡ get_or (row b k).loads i 0
+      loads zero _ = ap (λ a. word now a) omega ∙ row_there k 2 k_in omega
+      loads (suc zero) _ = ap (λ a. word now a) omega ∙ row_there k 3 k_in omega
+      loads (suc (suc zero)) _ = ap (λ a. word now a) omega ∙ row_there k 4 k_in omega
+      loads (suc (suc (suc _))) never = absurd (omega never)
+      stores : (i : ℕ) → i < 3 → word now (block_at - 40064 + 64 * k + 40 + 8 * i) ≡ get_or (row b k).stores i 0
+      stores zero _ = ap (λ a. word now a) omega ∙ row_there k 5 k_in omega
+      stores (suc zero) _ = ap (λ a. word now a) omega ∙ row_there k 6 k_in omega
+      stores (suc (suc zero)) _ = ap (λ a. word now a) omega ∙ row_there k 7 k_in omega
+      stores (suc (suc (suc _))) never = absurd (omega never)
+
+  -- **The lists of the example are the bytes of the state block.**
+  pub sample_lies : InMemory block_at now b
+  sample_lies =
+      let it = table_right.exact.ready in
+      record {
+        counts_lie = (ap (λ a. word now a) omega ∙ there 7 0 omega omega omega,
+          ap (λ a. word now a) omega ∙ there 7 1 omega omega omega,
+          ap (λ a. word now a) omega ∙ there 7 2 omega omega omega);
+        kept_lie = λ k k_in. area_there k (omega (k_in, it.rows.kept_length));
+        rows_lie = λ k k_in. row_lies k (omega (k_in, it.rows.rows_length));
+        words_lie = λ i i_in. word_there i i_in;
+        guess_lie = λ i i_in.
+          there 11 i omega (omega (i_in, it.guess_length)) (named_small 619 (get_or b.guess i 0) omega (it.guesses i));
+        first_lie = λ i i_in.
+          there 12 i omega (omega (i_in, it.first_length)) (named_small 618 (get_or b.first i 0) omega (it.firsts i)) }
+
+  -- ### The premises about regions, places and rights
+
+  abbrev mem : List Region
+  mem = regions stack heap
+
+  abbrev place : ℕ → ℕ
+  place k = (area (areas host flag) k).host
+
+  -- length and place of each region
+  pub long : (k : ℕ) → k < 5 → size mem k ≡ get_or [ 16, 64 * 4096, 32768, 8, 4 ] k 0
+  long zero _ = refl
+  long (suc zero) _ = stack_zero.many
+  long (suc (suc zero)) _ = heap_zero.many
+  long (suc (suc (suc zero))) _ = refl
+  long (suc (suc (suc (suc zero)))) _ = refl
+  long (suc (suc (suc (suc (suc _))))) never = absurd (omega never)
+
+  sample_lengths : (k : ℕ) → k < 5 → size mem k ≡ bytes_of (area (areas host flag) k)
+  sample_lengths zero _ = refl
+  sample_lengths (suc zero) _ = stack_zero.many ∙ omega
+  sample_lengths (suc (suc zero)) _ = heap_zero.many ∙ omega
+  sample_lengths (suc (suc (suc zero))) _ = refl
+  sample_lengths (suc (suc (suc (suc zero)))) _ = omega either
+  sample_lengths (suc (suc (suc (suc (suc _))))) never = absurd (omega never)
+
+  -- the region of an address of the program, and of one of the host
+  abbrev guest : ℕ → ℕ
+  guest a =
+      cond (ltb a (2 ^ 33)) 0
+        (cond (ltb a (3 * 2 ^ 32)) 1 (cond (ltb a (4 * 2 ^ 32)) 2 (cond (ltb a (4 * 2 ^ 32 + 8)) 3 4)))
+
+  abbrev here : ℕ → ℕ
+  here a =
+      cond (ltb a (2 ^ 44 + 2 ^ 20)) 0
+        (cond (ltb a (2 ^ 44 + 2 ^ 21)) 1
+          (cond (ltb a (2 ^ 44 + 2 ^ 22)) 2 (cond (ltb a (2 ^ 45)) 3 4)))
+
+  in_guest : (k a : ℕ) → k < 5 → (region mem k).start ≤ a → a < (region mem k).start + size mem k → k ≡ guest a
+  in_guest zero a k_in low high = grind_qf (low, high)
+  in_guest (suc zero) a k_in low high =
+      let to : a < 2 ^ 33 + 64 * 4096 = omega (high, long 1 omega) in grind_qf only (low, to)
+  in_guest (suc (suc zero)) a k_in low high =
+      let to : a < 3 * 2 ^ 32 + 32768 = omega (high, long 2 omega) in grind_qf only (low, to)
+  in_guest (suc (suc (suc zero))) a k_in low high = grind_qf (low, high)
+  in_guest (suc (suc (suc (suc zero)))) a k_in low high = grind_qf (low, high)
+  in_guest (suc (suc (suc (suc (suc _))))) a never _ _ = absurd (omega never)
+
+  in_host : (k j : ℕ) → k < 5 → j < size mem k → k ≡ here (place k + j)
+  in_host zero j k_in j_in = grind_qf j_in
+  in_host (suc zero) j k_in j_in =
+      let to : j < 64 * 4096 = omega (j_in, long 1 omega) in grind_qf only to
+  in_host (suc (suc zero)) j k_in j_in =
+      let to : j < 32768 = omega (j_in, long 2 omega) in grind_qf only to
+  in_host (suc (suc (suc zero))) j k_in j_in = grind_qf j_in
+  in_host (suc (suc (suc (suc zero)))) j k_in j_in =
+      let from : 2 ^ 45 ≤ host + j = omega either in grind_qf only from
+  in_host (suc (suc (suc (suc (suc _))))) j never _ = absurd (omega never)
+
+  sample_reads : (k j : ℕ) → k < 5 → j < size mem k → (may_read (place k + j) ≡ true) × (place k + j < 2 ^ 47)
+  sample_reads zero j _ j_in = (reads_other (2 ^ 44 + j) (inl (omega, omega j_in)), omega j_in)
+  sample_reads (suc zero) j _ j_in =
+      let to : j < 64 * 4096 = omega (j_in, long 1 omega) in
+      (reads_written (2 ^ 44 + 2 ^ 20 + j) (writes_stack (2 ^ 44 + 2 ^ 20 + j) omega (omega to)), omega to)
+  sample_reads (suc (suc zero)) j _ j_in =
+      let to : j < 32768 = omega (j_in, long 2 omega) in
+      (reads_written (2 ^ 44 + 2 ^ 21 + j) (writes_heap (2 ^ 44 + 2 ^ 21 + j) omega (omega to)), omega to)
+  sample_reads (suc (suc (suc zero))) j _ j_in =
+      (reads_written (2 ^ 44 + 2 ^ 22 + j) (writes_input (2 ^ 44 + 2 ^ 22 + j) omega (omega j_in)), omega j_in)
+  sample_reads (suc (suc (suc (suc zero)))) j _ j_in = by either
+    where
+      by : Either host flag → (may_read (host + j) ≡ true) × (host + j < 2 ^ 47)
+      by (inl it) = (reads_other (host + j) (inr (inl (omega it, omega (it, j_in)))), omega (it, j_in))
+      by (inr it) = (reads_written (host + j) (writes_shared (host + j) (omega it) (omega (it, j_in))), omega (it, j_in))
+  sample_reads (suc (suc (suc (suc (suc _))))) j never _ = absurd (omega never)
+
+  sample_writes : (k j : ℕ)
+      → k < 5
+      → j < size mem k
+      → is_open (area (areas host flag) k) ≡ true
+      → may_write (place k + j) ≡ true
+  sample_writes zero j _ _ it = grind_qf it
+  sample_writes (suc zero) j _ j_in _ =
+      let to : j < 64 * 4096 = omega (j_in, long 1 omega) in
+      writes_stack (2 ^ 44 + 2 ^ 20 + j) omega (omega to)
+  sample_writes (suc (suc zero)) j _ j_in _ =
+      let to : j < 32768 = omega (j_in, long 2 omega) in
+      writes_heap (2 ^ 44 + 2 ^ 21 + j) omega (omega to)
+  sample_writes (suc (suc (suc zero))) j _ j_in _ = writes_input (2 ^ 44 + 2 ^ 22 + j) omega (omega j_in)
+  sample_writes (suc (suc (suc (suc zero)))) j _ j_in it = by either
+    where
+      by : Either host flag → may_write (host + j) ≡ true
+      by (inl is) = absurd (omega (is, (eqb-eq-true_iff ((2 * 4 + flag) % 2) 1).0 it))
+      by (inr is) = writes_shared (host + j) (omega is) (omega (is, j_in))
+  sample_writes (suc (suc (suc (suc (suc _))))) j never _ _ = absurd (omega never)
+
+  -- **Regions, places and rights**
+  pub sample_given : Given program map text place mem (areas host flag) now
+  sample_given = record {
+    count = refl;
+    starts = starts;
+    lengths = sample_lengths;
+    placed = λ _ _ _. refl;
+    allowed = allowed;
+    holds = sample_holds;
+    single = λ k l a k_in l_in k_low k_high l_low l_high.
+      in_guest k a k_in k_low k_high ∙ sym (in_guest l a l_in l_low l_high);
+    own_is = (refl, refl);
+    own_closed = refl;
+    heap_long = refl;
+    code_at = ap (λ a. word now a) omega ∙ word_there 19 omega;
+    text_at = ap (λ a. word now a) omega ∙ word_there 20 omega;
+    count_at = ap (λ a. word now a) omega ∙ word_there 28 omega;
+    table_at = ap (λ a. word now a) omega ∙ word_there 18 omega;
+    apart = apart;
+    off_block = λ k j k_in j_in. inl (low k j k_in j_in);
+    off_stack = λ k j k_in j_in. inl (omega (low k j k_in j_in));
+    above = omega;
+    aside = inr omega;
+    reads = sample_reads;
+    writes = sample_writes;
+    block_open = λ a from to. (reads_block a from to, omega to);
+    own_open = writes_own;
+    stack_open = λ a from to.
+      (reads_written a (writes_calls a from to), writes_calls a from to, omega to);
+    code_stays = λ j j_in. never_low (2 ^ 46 + 2 ^ 12 + j) omega (omega j_in);
+    shared_stays = λ j j_in. never_low (2 ^ 46 + 0 + j) omega (omega j_in);
+    table_stays = λ j j_in.
+      (reads_other (2 ^ 46 + 2 ^ 20 + j) (inr (inr (omega, omega j_in))),
+       never_low (2 ^ 46 + 2 ^ 20 + j) omega (omega j_in), omega j_in);
+    closed = never_rust }
+    where
+      starts : (k : ℕ) → k < 5 → (region mem k).start ≡ (area (areas host flag) k).start
+      starts zero _ = refl
+      starts (suc zero) _ = refl
+      starts (suc (suc zero)) _ = refl
+      starts (suc (suc (suc zero))) _ = refl
+      starts (suc (suc (suc (suc zero)))) _ = refl
+      starts (suc (suc (suc (suc (suc _))))) never = absurd (omega never)
+      allowed : (k : ℕ) → k < 5 → is_open (area (areas host flag) k) ≡ true → (region mem k).writable ≡ true
+      allowed zero _ it = grind_qf it
+      allowed (suc zero) _ _ = refl
+      allowed (suc (suc zero)) _ _ = refl
+      allowed (suc (suc (suc zero))) _ _ = refl
+      allowed (suc (suc (suc (suc zero)))) _ _ = refl
+      allowed (suc (suc (suc (suc (suc _))))) never _ = absurd (omega never)
+      low : (k j : ℕ) → k < 5 → j < size mem k → place k + j < block_at - 55488
+      low zero j _ j_in = omega j_in
+      low (suc zero) j _ j_in = omega (j_in, long 1 omega)
+      low (suc (suc zero)) j _ j_in = omega (j_in, long 2 omega)
+      low (suc (suc (suc zero))) j _ j_in = omega j_in
+      low (suc (suc (suc (suc zero)))) j _ j_in = omega (j_in, either)
+      low (suc (suc (suc (suc (suc _))))) j never _ = absurd (omega never)
+      apart : (k l j i : ℕ)
+          → k < 5
+          → l < 5
+          → j < size mem k
+          → i < size mem l
+          → place k + j ≡ place l + i
+          → (k ≡ l) × (j ≡ i)
+      apart k l j i k_in l_in j_in i_in meet =
+          let same : k ≡ l =
+              in_host k j k_in j_in ∙ ap (λ a. here a) meet ∙ sym (in_host l i l_in i_in) in
+          (same, omega (meet, ap (λ n. place n) same))
+
+  -- the program finds its stack and its heap all 0, whatever is open of them
+  pub sample_zero : Zero now (place 1) (64 * 4096) × Zero now (place 2) 32768
+  sample_zero =
+      (λ j j_in. sample_holds 1 j omega (omega (j_in, stack_zero.many)) ∙ stack_zero.all_zero j,
+       λ j j_in. sample_holds 2 j omega (omega (j_in, heap_zero.many)) ∙ heap_zero.all_zero j)
+
+  pub sample_clean : Clean map.found (areas host flag) b now
+  sample_clean = record { stack = λ j j_in _. sample_zero.0 j j_in; heap = λ j _ to. sample_zero.1 j to }
+
+  -- **So the machine code finds what it asks for.**
+  pub sample_world : World program map text place mem now
+  sample_world = world_right sample_given table_right sample_lies sample_clean
+
+  pub sample_table : (i : ℕ) → i < 2 → half now (2 ^ 46 + 2 ^ 20 + 4 * i) ≡ 0
+  sample_table i i_in =
+      load_bytes_of_digits now 4 (2 ^ 46 + 2 ^ 20 + 4 * i) 0 omega λ o o_in.
+        byte_there 5 (4 * i + o) _ 0 omega refl (omega (i_in, o_in)) omega refl omega
+        ∙ sym (ap (λ n. n % 256) (zero-div (256 ^ o)))
+
+  pub sample_way : word now (2 ^ 46 + 2 ^ 30) ≡ 2 ^ 46 + 2 ^ 31
+  sample_way = ap (λ a. word now a) omega ∙ there 13 0 omega omega omega
+
+  pub sample_small : (a : ℕ) → now a < 256
+  unfolding memory
+  sample_small = lay-lt (parts stack heap host b)

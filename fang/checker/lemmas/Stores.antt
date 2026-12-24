@@ -1,19 +1,19 @@
 -- Copyright 2026 The rattlesnake Authors
 -- SPDX-License-Identifier: Apache-2.0
 
--- A store of the program keeps the entry contract: a writable region gets other bytes, nothing outside of it changes,
--- and everything that `World` says about regions, rows, state block and host stack is as true as before. For any new
--- bytes, so one lemma serves stores of every size and the native memory routines.
+-- A store of the program keeps the entry contract: open bytes of a writable region change, nothing else does, and
+-- everything that `World` says about regions, rows, state block and host stack is as true as before. For any new bytes,
+-- so one lemma serves stores of every size and the native memory routines.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.checker.specs.Lemmas.Rows use same_first, same_guess
+from Rattle.checker.specs.Lemmas.Rows use known_there, same_first, same_guess, still_heap
 from Rattle.checker.specs.Theorem use Alike, Map, Program, Text, World, cell, half, size, word
 from Rattle.vm.specs.Spec use nowhere, region
 from Rattle.vm.types use Region
 from RattleLemmas.Proofs.Memory use load_bytes_alike
-from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
 from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
-from std.Bool use Bool, false, true
+from std.Bool use Bool, false, false≢true, true
 from std.List use List
 from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -35,7 +35,7 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
     (new : List ℕ) (after : ℕ → ℕ) (w : World p m text place mem bytes) (k_in : k < length mem)
     (opened : (region mem k).writable ≡ true) (long : length new ≡ size mem k)
     (here : (j : ℕ) → j < size mem k → after (place k + j) ≡ get_or new j 0)
-    (there : (a : ℕ) → ((j : ℕ) → j < size mem k → a ≢ place k + j) → after a ≡ bytes a) where
+    (there : (a : ℕ) → ((j : ℕ) → j < size mem k → w.is_open k j ≡ true → a ≢ place k + j) → after a ≡ bytes a) where
 
   count : length (renewed mem k new) ≡ length mem
   count = length-set mem k (record (region mem k) { bytes = new })
@@ -75,7 +75,7 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
 
   -- the state block and the rows in front of it lie outside of every region
   quiet : (a : ℕ) → m.block - 55488 ≤ a → a < m.block + 27263104 → after a ≡ bytes a
-  quiet a low high = there a λ j j_in same. by j same (w.off_block k j k_in j_in)
+  quiet a low high = there a λ j j_in _ same. by j same (w.off_block k j k_in j_in)
     where
       by : (j : ℕ) → a ≡ place k + j → (place k + j < m.block - 55488) ⊎ (m.block + 27263104 ≤ place k + j) → ⊥
       by j same (inl below) = omega (same, below, low)
@@ -99,7 +99,7 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
       ∙ sym (ap (λ i. get_or (region (renewed mem k new) i).bytes j 0) is ∙ ap (λ r. get_or (bytes_of r) j 0) changed)
   holds l j false other l_in j_in =
       let away : l ≢ k = (eqb-eq-false_iff l k).0 other in
-      there (place l + j) (λ i i_in same. away (w.apart l k j i l_in k_in j_in i_in same).0)
+      there (place l + j) (λ i i_in _ same. away (w.apart l k j i l_in k_in j_in i_in same).0)
       ∙ w.holds l j l_in j_in
       ∙ sym (ap (λ r. get_or (bytes_of r) j 0) (others l away))
 
@@ -109,14 +109,19 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
   halves : (a : ℕ) → m.block + 124 ≤ a → a + 4 ≤ m.block + 27263104 → half after a ≡ half bytes a
   halves a low high = same_half a (omega low) high
 
+  -- a closed byte of any region
+  closed_kept : (l j : ℕ) → l < length mem → j < size mem l → w.is_open l j ≡ false → after (place l + j) ≡ bytes (place l + j)
+  closed_kept l j l_in j_in closed = there (place l + j) λ i i_in opened same.
+      let is = w.apart l k j i l_in k_in j_in i_in same in
+      false≢true (sym closed ∙ ap (λ x. w.is_open x j) is.0 ∙ ap (λ x. w.is_open k x) is.1 ∙ opened)
+
   -- the table for calls through a register
-  pub table_unchanged : w.is_open k ≡ true
-      → (i : ℕ)
+  pub table_unchanged : (i : ℕ)
       → i < length p.bytes / 8
       → half after (m.table + 4 * i) ≡ half bytes (m.table + 4 * i)
-  table_unchanged is_open i i_in =
+  table_unchanged i i_in =
       load_bytes_alike after bytes 4 (m.table + 4 * i) (m.table + 4 * i) λ o o_in.
-        there (m.table + 4 * i + o) λ j j_in same.
+        there (m.table + 4 * i + o) λ j j_in is_open same.
           let at : m.table + (4 * i + o) ≡ place k + j = omega same in
           let not_so : m.writable (m.table + (4 * i + o)) ≡ false = (w.table_stays (4 * i + o) (omega (i_in, o_in))).1 in
           let so : m.writable (m.table + (4 * i + o)) ≡ true =
@@ -148,11 +153,20 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
     stack = w.stack;
     stack_is = (omega (w.stack_is.0, count), (kept w.stack).0 ∙ w.stack_is.1, (kept w.stack).2 ∙ w.stack_is.2);
     stack_writes = ((kept w.stack).1 ∙ w.stack_writes.0, w.stack_writes.1);
+    stack_opens = λ j j_in.
+      w.stack_opens j j_in ∙ ap (λ v. ltb (place w.stack + j) v) (sym (same_word (cell m.block 32) omega omega));
     stack_moves = ap (λ v. (v + 2 ^ 33) % 2 ^ 64) (same_word (cell m.block 33) omega omega) ∙ w.stack_moves;
     heap = w.heap;
     heap_is = (omega (w.heap_is.0, count), (kept w.heap).0 ∙ w.heap_is.1, omega (w.heap_is.2, (kept w.heap).2));
-    heap_writes = ((kept w.heap).1 ∙ w.heap_writes.0, w.heap_writes.1);
+    heap_long = (kept w.heap).2 ∙ w.heap_long;
+    heap_writes = (kept w.heap).1 ∙ w.heap_writes;
+    heap_opens = λ j j_in so.
+      still_heap m (same_word (m.block - 39768) omega omega) (same_word (m.block - 39744) omega omega)
+        (w.heap_opens j (omega (j_in, (kept w.heap).2)) so);
     heap_there = same_word (cell m.block 34) omega omega ∙ w.heap_there;
+    clean = λ l j is j_in closed.
+      let long : j < size mem l = omega (j_in, (kept l).2) in
+      closed_kept l j (known_there w l is) long closed ∙ w.clean l j is long closed;
     own = w.own;
     own_is =
       (omega (w.own_is.0, count), (kept w.own).0 ∙ w.own_is.1,
@@ -168,7 +182,7 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
     deepest = omega (w.deepest, same_word (cell m.block 22) omega omega, same_word (cell m.block 32) omega omega);
     steps = ap (λ v. v % 4096) (same_word (cell m.block 32) omega omega) ∙ w.steps;
     grows = λ i i_in.
-      omega (w.grows i i_in, same_word (cell m.block 22) omega omega, same_word (cell m.block 32) omega omega,
+      omega (w.grows i i_in, same_word (cell m.block 32) omega omega,
         same_word (m.block - 39832 + 8 * i) omega (omega i_in));
     code_at = same_word (cell m.block 19) omega omega ∙ w.code_at;
     text_at = same_word (cell m.block 20) omega omega ∙ w.text_at;

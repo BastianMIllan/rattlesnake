@@ -1,0 +1,353 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The tables that Rust has filled are the ones that the machine code asks for: `Given`, the bytes of the state block
+-- and `Filled` give `World`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use Clean, Given, InMemory
+from Rattle.checker.specs.Lemmas.RowsOpen use allows_open, heap_byte, open_byte, other_byte
+from Rattle.checker.specs.Lemmas.RegionEnds use input_end
+from Rattle.checker.specs.Lemmas.RowNames use
+    names, row_at, row_even, row_high, row_low, row_three
+from Rattle.checker.specs.Theorem use
+    First, Map, Program, Row, Text, World, cell, half, heap_high, heap_low, named, size, span, word
+from Rattle.tables.specs.Filled use
+    Block, Filled, HeapOpen, Names, area, bytes_of, high, is_open, low, row, word as entry
+from Rattle.tables.types use Area
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Region
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- a limit for a region that is open stays one if more regions are open
+widen : (few more : Bool) (x n : ℕ) → (few ≡ true → more ≡ true) → x ≤ cond few n 0 → x ≤ cond more n 0
+widen true more x n opens le = subst (λ c. x ≤ cond c n 0) (sym (opens refl)) le
+widen false more x n opens le = omega le
+
+-- word i of the state block
+pub cell_lies : {block : ℕ} {bytes : ℕ → ℕ} {b : Block}
+    → 55488 < block
+    → InMemory block bytes b
+    → length b.words ≡ 63
+    → (i : ℕ) → i < 63 → word bytes (cell block i) ≡ entry b i
+cell_lies {bytes} above l many i i_in = ap (λ a. word bytes a) (omega above) ∙ l.words_lie i (omega (i_in, many))
+
+-- the two ends of the heap that may be written
+pub heap_ends : {block : ℕ} {bytes : ℕ → ℕ} {b : Block}
+    → 55488 < block
+    → InMemory block bytes b
+    → length b.rows ≡ 620
+    → (word bytes (block - 39768) ≡ low b.rows) × (word bytes (block - 39744) - 3 * 2 ^ 32 ≡ high b.rows)
+heap_ends {bytes} above l long =
+    (ap (λ a. word bytes a) (omega above) ∙ (l.rows_lie 4 (omega long)).stores 0 omega,
+     ap (λ w. w - 3 * 2 ^ 32) (ap (λ a. word bytes a) (omega above) ∙ (l.rows_lie 5 (omega long)).start))
+
+-- `knew` may say of more bytes than those of regions with an open area that they can be written where they lie: the
+-- machine code asks for it only behind a row that allows the store.
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {areas : List Area} {b : Block}
+    {bytes : ℕ → ℕ} (g : Given p m text place mem areas bytes) (f : Filled areas b) (l : InMemory m.block bytes b)
+    (knew : ℕ → ℕ → Bool)
+    (knows : (k j : ℕ) → is_open (area areas k) ≡ true → knew k j ≡ true) where
+
+  abbrev opened : ℕ → ℕ → Bool
+  opened = open_byte areas b knew
+
+  cell_is : (i : ℕ) → i < 63 → word bytes (cell m.block i) ≡ entry b i
+  cell_is = cell_lies g.above l f.exact.ready.words_length
+
+  -- ## Rows
+
+  pub row_right : (k : ℕ) → k ≤ 619 → Row m place opened mem bytes (row_at m.block k)
+  row_right k k_in =
+      let r = f.rights k (omega k_in) in
+      let lies = l.rows_lie k (omega (k_in, f.exact.ready.rows.rows_length)) in
+      let there : r.which < length mem = omega (r.is_there, g.count) in
+      let long : size mem r.which ≡ bytes_of (area areas r.which) = g.lengths r.which there in
+      record {
+        low = row_low m.block k g.above;
+        high = row_high m.block k g.above k_in;
+        even = row_even m.block k g.above k_in;
+        which = r.which;
+        is_there = there;
+        skip = r.skip;
+        inside = omega (r.inside, long);
+        stack_row = λ here.
+          let it = r.stack_row (row_three m.block k g.above here) in
+          (g.starts r.which there ∙ it.0, long ∙ it.1, it.2);
+        start = lies.start ∙ r.start ∙ ap (λ v. v + r.skip) (sym (g.starts r.which there));
+        moves =
+          ap (λ v. (v + (region mem r.which).start) % 2 ^ 64) lies.delta
+          ∙ ap (λ v. ((row b k).delta + v) % 2 ^ 64) (g.starts r.which there)
+          ∙ r.moves
+          ∙ sym (g.placed r.which there (omega (r.some, long)));
+        loads = λ i i_in. omega (lies.loads i i_in, r.loads i i_in, long);
+        stores = λ i i_in.
+          widen (is_open (area areas r.which)) (region mem r.which).writable
+            (word bytes (row_at m.block k + 40 + 8 * i)) (suc (size mem r.which) - span i - r.skip)
+            (g.allowed r.which there)
+            (subst (λ z. word bytes (row_at m.block k + 40 + 8 * i)
+                ≤ cond (is_open (area areas r.which)) (suc z - span i - r.skip) 0) (sym long)
+              (subst (λ v. v ≤ cond (is_open (area areas r.which))
+                (suc (bytes_of (area areas r.which)) - span i - r.skip) 0) (sym (lies.stores i i_in)) (r.stores i i_in)));
+        opens = λ i x o i_in x_in o_in.
+          allows_open g f knew knows k (omega k_in) r i x o i_in (omega (lies.stores i i_in, x_in)) o_in }
+
+  -- ## The two indices
+
+  pub guesses_right : (n : ℕ)
+      → n < 2 ^ 22
+      → (half bytes (m.block + 124 + 4 * n) ≡ 0)
+        ⊎ Row m place opened mem bytes (named m bytes (m.block + 124 + 4 * n))
+  guesses_right n n_in = by (f.guesses n n_in)
+    where
+      at : ℕ
+      at = m.block + 124 + 4 * n
+      it : half bytes at ≡ get_or b.guess n 0
+      it = l.guess_lie n (omega (n_in, f.exact.ready.guess_length))
+      by : Names 619 (get_or b.guess n 0)
+          → (half bytes at ≡ 0) ⊎ Row m place opened mem bytes (named m bytes at)
+      by (inl none) = inl (it ∙ none)
+      by (inr named_one) =
+          inr (subst (λ r. Row m place opened mem bytes r)
+            (sym (names m bytes at g.above named_one.0 (it ∙ named_one.2))) (row_right named_one.0 named_one.1))
+
+  pub firsts_right : (n : ℕ)
+      → n < 5 * 2 ^ 19
+      → (half bytes (m.block + 16777344 + 4 * n) ≡ 0)
+        ⊎ First m place opened mem bytes (named m bytes (m.block + 16777344 + 4 * n))
+  firsts_right n n_in = by (f.firsts n n_in)
+    where
+      at : ℕ
+      at = m.block + 16777344 + 4 * n
+      it : half bytes at ≡ get_or b.first n 0
+      it = l.first_lie n (omega (n_in, f.exact.ready.first_length))
+      by : Names 618 (get_or b.first n 0)
+          → (half bytes at ≡ 0) ⊎ First m place opened mem bytes (named m bytes at)
+      by (inl none) = inl (it ∙ none)
+      by (inr named_one) =
+          let k = named_one.0 in
+          let next : row_at m.block (suc k) ≡ row_at m.block k + 64 = omega in
+          inr (subst (λ r. First m place opened mem bytes r)
+            (sym (names m bytes at g.above k (it ∙ named_one.2)))
+            (row_right k (omega named_one.1),
+             inl (subst (λ r. Row m place opened mem bytes r) next (row_right (suc k) (omega named_one.1)))))
+
+  -- the row at rdi itself
+  pub never_fits : (i : ℕ) → i < 6 → word bytes (m.block + 16 + 8 * i) ≡ 0
+  never_fits i i_in =
+      ap (λ a. word bytes a) (omega g.above) ∙ cell_is (50 + i) (omega i_in) ∙ f.never i i_in
+
+  pub pages_end : word bytes (cell m.block 21) ≤ 5 * 2 ^ 32
+  pages_end = omega (cell_is 21 omega, f.paged)
+
+  -- ## The stack
+
+  pub stack_there : (1 < length mem) × ((region mem 1).start ≡ 2 ^ 33) × (size mem 1 ≡ 64 * 4096)
+  stack_there =
+      let there : 1 < length mem = omega (g.count, f.three) in
+      (there, g.starts 1 there ∙ f.stack_is.0, g.lengths 1 there ∙ f.stack_is.1)
+
+  pub stack_open : ((region mem 1).writable ≡ true) × ((j : ℕ) → j < 64 * 4096 → m.writable (place 1 + j) ≡ true)
+  stack_open =
+      (g.allowed 1 stack_there.0 f.stack_is.2, λ j j_in.
+        g.writes 1 j stack_there.0 (omega (stack_there.2, j_in)) f.stack_is.2)
+
+  stack_place : place 1 ≡ (area areas 1).host
+  stack_place = g.placed 1 stack_there.0 (omega stack_there.2)
+
+  -- it is open below the deepest frame
+  pub stack_byte : (j : ℕ) → opened 1 j ≡ ltb (place 1 + j) (word bytes (cell m.block 32))
+  stack_byte j = λ i. ltb (sym stack_place i + j) (sym (cell_is 32 omega) i)
+
+  pub stack_distance : (word bytes (cell m.block 33) + 2 ^ 33) % 2 ^ 64 ≡ place 1
+  stack_distance = ap (λ v. (v + 2 ^ 33) % 2 ^ 64) (cell_is 33 omega) ∙ f.stack_moves ∙ sym stack_place
+
+  pub limit_right : word bytes (cell m.block 22) ≤ place 1 + 64 * 4096
+  limit_right = omega (cell_is 22 omega, f.limit, stack_place)
+
+  pub deepest_right : word bytes (cell m.block 32) ≤ word bytes (cell m.block 22)
+  deepest_right = omega (cell_is 22 omega, cell_is 32 omega, f.deepest)
+
+  pub steps_right : word bytes (cell m.block 32) % 4096 ≡ place 1 % 4096
+  steps_right = ap (λ v. v % 4096) (cell_is 32 omega) ∙ f.steps ∙ ap (λ v. v % 4096) (sym stack_place)
+
+  pub grows_right : (i : ℕ)
+      → i < 3
+      → place 1 + word bytes (m.block - 39832 + 8 * i) + span i ≤ suc (word bytes (cell m.block 32))
+  grows_right i i_in =
+      let lies = l.rows_lie 3 (omega f.exact.ready.rows.rows_length) in
+      let here : m.block - 39832 + 8 * i ≡ m.block - 40064 + 64 * 3 + 40 + 8 * i = omega g.above in
+      omega (ap (λ a. word bytes a) here ∙ lies.stores i i_in, stack_place, cell_is 32 omega, f.grows i i_in)
+
+  -- ## The heap, and the bytes of the program
+
+  pub heap_there : (2 < length mem) × ((region mem 2).start ≡ 3 * 2 ^ 32) × (32768 ≤ size mem 2)
+  heap_there =
+      let there : 2 < length mem = omega (g.count, f.three) in
+      (there, g.starts 2 there ∙ f.heap_is.0, omega (g.lengths 2 there, f.heap_is.1))
+
+  heap_at : place 2 ≡ (area areas 2).host
+  heap_at = g.placed 2 heap_there.0 (omega heap_there.2)
+
+  pub heap_place : word bytes (cell m.block 34) ≡ place 2
+  heap_place = cell_is 34 omega ∙ f.heap_there ∙ sym heap_at
+
+  -- it is open at its two ends
+  pub heap_opens : (j : ℕ) → opened 2 j ≡ true → (j < heap_low m bytes) ⊎ (heap_high m bytes ≤ j)
+  heap_opens j it =
+      let one : HeapOpen b.rows j = grind_qf it in
+      omega (one, heap_ends g.above l f.exact.ready.rows.rows_length)
+
+  pub own_there : (0 < length mem) × ((region mem 0).start ≡ p.ro) × ((region mem 0).bytes ≡ p.constants)
+  own_there = (omega stack_there.0, g.own_is.0, g.own_is.1)
+
+  -- ## The ends of the regions
+
+  -- region 0 begins below the stack and does not meet it
+  own_end : (region mem 0).start + size mem 0 ≤ 2 ^ 33
+  own_end = by omega
+    where
+      by : ((region mem 0).start + size mem 0 ≤ 2 ^ 33) ⊎ (2 ^ 33 < (region mem 0).start + size mem 0)
+          → (region mem 0).start + size mem 0 ≤ 2 ^ 33
+      by (inl low) = low
+      by (inr high) =
+          let there : 0 < length mem = omega stack_there.0 in
+          absurd (omega (g.single 0 1 (2 ^ 33) there stack_there.0 (omega (g.starts 0 there, f.constants_are.0)) high
+            (omega stack_there.1) (omega (stack_there.1, stack_there.2))))
+
+  -- a region of the input ends below 5 * 2 ^ 32, or it has no bytes
+  other_end : (k : ℕ) → 3 ≤ k → k < length mem → (region mem k).start + size mem k ≤ 2 ^ 64
+  other_end k from k_in = by (size mem k) refl
+    where
+      by : (n : ℕ) → size mem k ≡ n → (region mem k).start + size mem k ≤ 2 ^ 64
+      by zero none = omega (g.starts k k_in, none, (f.exact.fits k).0)
+      by (suc n) some =
+          let long : size mem k ≡ bytes_of (area areas k) = g.lengths k k_in in
+          omega (g.starts k k_in, long, input_end f k from (omega (k_in, g.count)) (omega (long, some)))
+
+  pub region_ends : (k : ℕ) → k < length mem → (region mem k).start + size mem k ≤ 2 ^ 64
+  region_ends zero _ = omega own_end
+  region_ends (suc zero) _ = omega (stack_there.1, stack_there.2)
+  region_ends (suc (suc zero)) k_in = omega (heap_there.1, g.lengths 2 k_in, f.heap_is.3)
+  region_ends (suc (suc (suc k))) k_in = other_end (suc (suc (suc k))) omega k_in
+
+  -- ## All of it
+
+  closed_byte : Clean m.found areas b bytes
+      → (k j : ℕ)
+      → (k ≡ 1) ⊎ (k ≡ 2)
+      → j < size mem k
+      → opened k j ≡ false
+      → bytes (place k + j) ≡ m.found (place k + j)
+  closed_byte clean k j (inl is) j_in shut =
+      let deep : entry b 32 ≤ (area areas 1).host + j =
+          (ltb-eq-false_iff _ _).0 (subst (λ k. opened k j ≡ false) is shut) in
+      ap (λ a. bytes (a + j)) (ap place is ∙ stack_place)
+      ∙ clean.stack j (omega (j_in, ap (λ k. size mem k) is, stack_there.2)) deep
+      ∙ ap (λ a. m.found (a + j)) (sym (ap place is ∙ stack_place))
+  closed_byte clean k j (inr is) j_in shut =
+      let between : (low b.rows ≤ j) × (j < high b.rows) = grind_qf (subst (λ k. opened k j ≡ false) is shut) in
+      ap (λ a. bytes (a + j)) (ap place is ∙ heap_at)
+      ∙ clean.heap j between.0 between.1
+      ∙ ap (λ a. m.found (a + j)) (sym (ap place is ∙ heap_at))
+
+  pub world_with : Clean m.found areas b bytes
+      → ((k j : ℕ) → k < length mem → j < size mem k → knew k j ≡ true → m.writable (place k + j) ≡ true)
+      → World p m text place mem bytes
+  world_with clean may_write = record {
+    holds = g.holds;
+    apart = g.apart;
+    off_block = g.off_block;
+    off_stack = λ k j k_in j_in. omega (g.off_stack k j k_in j_in);
+    reads = g.reads;
+    is_open = opened;
+    writes = λ k j k_in j_in it. writes_there k j k_in j_in it (eqb k 1) (eqb k 2) refl refl;
+    above = g.above;
+    aside = omega g.aside;
+    block_open = g.block_open;
+    own_open = g.own_open;
+    stack_open = g.stack_open;
+    code_stays = g.code_stays;
+    shared_stays = g.shared_stays;
+    ends = region_ends;
+    single = g.single;
+    stack = 1;
+    stack_is = stack_there;
+    stack_writes = stack_open;
+    stack_opens = λ j _. stack_byte j;
+    stack_moves = stack_distance;
+    heap = 2;
+    heap_is = heap_there;
+    heap_long = g.lengths 2 heap_there.0 ∙ g.heap_long;
+    heap_writes = g.allowed 2 heap_there.0 f.heap_is.2;
+    heap_opens = λ j _. heap_opens j;
+    heap_there = heap_place;
+    clean = closed_byte clean;
+    own = 0;
+    own_is = own_there;
+    own_closed = g.own_closed;
+    never = never_fits;
+    guesses = guesses_right;
+    paged = pages_end;
+    firsts = firsts_right;
+    limit = limit_right;
+    deepest = deepest_right;
+    steps = steps_right;
+    grows = grows_right;
+    code_at = g.code_at;
+    text_at = g.text_at;
+    count_at = g.count_at;
+    table_at = g.table_at;
+    table_stays = g.table_stays }
+    where
+      writes_there : (k j : ℕ)
+          → k < length mem
+          → j < size mem k
+          → opened k j ≡ true
+          → (one two : Bool) → eqb k 1 ≡ one → eqb k 2 ≡ two
+          → m.writable (place k + j) ≡ true
+      writes_there k j k_in j_in it true _ is _ =
+          g.writes k j k_in j_in (ap (λ k. is_open (area areas k)) ((eqb-eq-true_iff k 1).0 is) ∙ f.stack_is.2)
+      writes_there k j k_in j_in it false true _ is =
+          g.writes k j k_in j_in (ap (λ k. is_open (area areas k)) ((eqb-eq-true_iff k 2).0 is) ∙ f.heap_is.2)
+      writes_there k j k_in j_in it false false one two =
+          may_write k j k_in j_in (sym (other_byte {areas = areas} {b = b} knew k j one two) ∙ it)
+
+  -- which bytes the code may take as open
+  pub opened_by : (clean : Clean m.found areas b bytes)
+      (may_write : (k j : ℕ) → k < length mem → j < size mem k → knew k j ≡ true → m.writable (place k + j) ≡ true)
+      (k j : ℕ)
+      → (world_with clean may_write).is_open k j ≡ open_byte areas b knew k j
+  unfolding world_with
+  opened_by clean may_write k j = refl
+
+-- ## The theorem
+
+mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {areas : List Area} {b : Block}
+    {bytes : ℕ → ℕ} (g : Given p m text place mem areas bytes) (f : Filled areas b) (l : InMemory m.block bytes b)
+    (clean : Clean m.found areas b bytes) where
+
+  -- **The regions, their places and rights, and tables that are right for them are what the machine code asks for.**
+  pub world_right : World p m text place mem bytes
+  world_right = world_with g f l (λ k _. is_open (area areas k)) (λ k _ it. it) clean g.writes
+
+  -- the stack is open below the deepest frame, and the heap at its two ends
+  pub stack_right : (j : ℕ) → (area areas 1).host + j < entry b 32 → world_right.is_open world_right.stack j ≡ true
+  unfolding world_right world_with
+  stack_right j less = (ltb-eq-true_iff _ _).1 less
+
+  pub heap_right : (j : ℕ) → HeapOpen b.rows j → world_right.is_open world_right.heap j ≡ true
+  unfolding world_right world_with
+  heap_right j is = heap_byte b.rows j is
+
+  -- and a region of the input is open if its area is
+  pub input_right : (k j : ℕ) → 3 ≤ k → world_right.is_open k j ≡ is_open (area areas k)
+  unfolding world_right world_with
+  input_right k j from =
+      other_byte {areas = areas} {b = b} (λ k _. is_open (area areas k)) k j
+        ((eqb-eq-false_iff k 1).1 λ is. omega (is, from)) ((eqb-eq-false_iff k 2).1 λ is. omega (is, from))

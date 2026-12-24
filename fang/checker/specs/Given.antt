@@ -1,0 +1,212 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the table of regions is made from. `Filled` (crate `tables`) says that the table is right for a list of areas;
+-- `Given` says what that list has to do with the memory of the program and of the processor. `Given` is not proved:
+-- each part names who keeps it. Together with the bytes of the state block (`InMemory`) they give `World`, the first
+-- part of the entry contract: `world_right` in lemmas/Worlds. Definitions only, there is no proof here.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Laid use Lies
+from Rattle.checker.specs.Theorem use Alike, Map, Program, Text, cell, own_place, own_size, size, word
+from Rattle.tables.specs.Filled use
+    Block, Filled, Names, Ready, area, bytes_of, high, is_open, is_slot, low, row, span, word as entry
+from Rattle.tables.types use Area, Row
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Region
+from native.Bool use eqb
+from native.List use get_or, length, set
+from std.Bool use false, true, ◌||◌
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- The parts of the state block that only Rust writes: counts, kept areas and rows, but for the stores' limits of row 3;
+-- the words from 18 on, but for the deepest frame and the 15 slots; the index with the first row of a page.
+abbrev pub OfRust : (block a : ℕ) → Type 0
+OfRust block a =
+    ((block - 55032 ≤ a) × (a < block - 39832))
+    ⊎ ((block - 39808 ≤ a) × (a < block - 384))
+    ⊎ ((cell block 18 ≤ a) × (a < cell block 32))
+    ⊎ ((cell block 33 ≤ a) × (a < cell block 40))
+    ⊎ ((cell block 48 ≤ a) × (a < cell block 56))
+    ⊎ ((block + 16777344 ≤ a) × (a < block + 27263104))
+
+-- Region k of the specification is area k of the list, and lies at the host address `place k`.
+pub record Given (p : Program) (m : Map) (text : Text) (place : ℕ → ℕ) (mem : List Region) (areas : List Area)
+    (bytes : ℕ → ℕ) : Type 0 where
+  -- ## Agave's list of regions, the one that its own memory accesses go by
+  pub count : length mem ≡ length areas
+  pub starts : (k : ℕ) → k < length mem → (region mem k).start ≡ (area areas k).start
+  pub lengths : (k : ℕ) → k < length mem → size mem k ≡ bytes_of (area areas k)
+  -- nothing lies in a region without bytes, so its place does not matter
+  pub placed : (k : ℕ) → k < length mem → 0 < size mem k → place k ≡ (area areas k).host
+  -- An area is only open if the program may write to its region. A region that is shared with others is not open, even
+  -- if the program may write to it: the first store gets it a place of its own
+  pub allowed : (k : ℕ) → k < length mem → is_open (area areas k) ≡ true → (region mem k).writable ≡ true
+  -- the memory of the program is what lies at these places
+  pub holds : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → bytes (place k + j) ≡ get_or (region mem k).bytes j 0
+  -- `MemoryMapping::new` refuses a list in which two regions meet
+  pub single : (k l a : ℕ)
+      → k < length mem
+      → l < length mem
+      → (region mem k).start ≤ a
+      → a < (region mem k).start + size mem k
+      → (region mem l).start ≤ a
+      → a < (region mem l).start + size mem l
+      → k ≡ l
+
+  -- ## The loader: region 0 holds the bytes of the program, which never change
+  pub own_is : ((region mem 0).start ≡ p.ro) × ((region mem 0).bytes ≡ p.constants)
+  pub own_closed : (region mem 0).writable ≡ false
+  -- and how long the heap is, the program says itself
+  pub heap_long : bytes_of (area areas 2) ≡ m.heap_size
+
+  -- ## The engine: `run` writes these four words before each start
+  pub code_at : word bytes (cell m.block 19) ≡ m.start + text.at
+  pub text_at : word bytes (cell m.block 20) ≡ p.text
+  pub count_at : word bytes (cell m.block 28) ≡ length p.bytes / 8
+  pub table_at : word bytes (cell m.block 18) ≡ m.table
+
+  -- ## The allocators: the regions, the state block and the host stack share no byte with each other. The stack ends behind
+  -- the address of the return to Rust, which lies at `m.top`
+  pub apart : (k l j i : ℕ)
+      → k < length mem
+      → l < length mem
+      → j < size mem k
+      → i < size mem l
+      → place k + j ≡ place l + i
+      → (k ≡ l) × (j ≡ i)
+  pub off_block : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → (place k + j < m.block - 55488) ⊎ (m.block + 27263104 ≤ place k + j)
+  pub off_stack : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → (place k + j < m.top - 8192) ⊎ (m.top + 8 ≤ place k + j)
+  pub above : 55488 < m.block
+  pub aside : (m.top + 8 ≤ m.block - 55488) ⊎ (m.block + 27263104 ≤ m.top - 8192)
+
+  -- ## The rights of the process: every region may be read, and written if it is open; the state block and the host stack
+  -- may be read and written; nobody may write the machine code and the table of functions
+  pub reads : (k j : ℕ) → k < length mem → j < size mem k → (m.readable (place k + j) ≡ true) × (place k + j < 2 ^ 47)
+  pub writes : (k j : ℕ)
+      → k < length mem
+      → j < size mem k
+      → is_open (area areas k) ≡ true
+      → m.writable (place k + j) ≡ true
+  pub block_open : (a : ℕ) → m.block - 55488 ≤ a → a < m.block + 27263104 → (m.readable a ≡ true) × (a < 2 ^ 47)
+  pub own_open : (i j : ℕ) → i < 7 → j < own_size i → m.writable (own_place m.block i + j) ≡ true
+  pub stack_open : (a : ℕ)
+      → m.top - 8192 ≤ a
+      → a < m.top
+      → (m.readable a ≡ true) × (m.writable a ≡ true) × (a < 2 ^ 47)
+  pub code_stays : (j : ℕ) → j < length text.code → m.writable (m.start + text.at + j) ≡ false
+  pub shared_stays : (j : ℕ) → j < length text.shared → m.writable (m.start + text.far + j) ≡ false
+  pub table_stays : (j : ℕ)
+      → j < 4 * (length p.bytes / 8)
+      → (m.readable (m.table + j) ≡ true) × (m.writable (m.table + j) ≡ false) × (m.table + j < 2 ^ 47)
+  -- `writable` is the right that the statement gives to the machine code, and it gives none for the parts of the state
+  -- block that only Rust writes
+  pub closed : (a : ℕ) → OfRust m.block a → m.writable a ≡ false
+
+-- ## The state block in memory
+
+-- the 64 bytes of a row
+pub record RowLies (bytes : ℕ → ℕ) (at : ℕ) (r : Row) : Type 0 where
+  pub start : word bytes at ≡ r.start
+  pub delta : word bytes (at + 8) ≡ r.delta
+  pub loads : (i : ℕ) → i < 3 → word bytes (at + 16 + 8 * i) ≡ get_or r.loads i 0
+  pub stores : (i : ℕ) → i < 3 → word bytes (at + 40 + 8 * i) ≡ get_or r.stores i 0
+
+-- the 24 bytes of an area
+pub record AreaLies (bytes : ℕ → ℕ) (at : ℕ) (a : Area) : Type 0 where
+  pub start : word bytes at ≡ a.start
+  pub host : word bytes (at + 8) ≡ a.host
+  pub size : word bytes (at + 16) ≡ a.size
+
+-- The lists that Rust works on are these bytes of the state block; rdi is `block` in the machine code.
+pub record InMemory (block : ℕ) (bytes : ℕ → ℕ) (b : Block) : Type 0 where
+  pub counts_lie : (word bytes (block - 55032) ≡ b.counts.rows)
+      × (word bytes (block - 55024) ≡ b.counts.pages)
+      × (word bytes (block - 55016) ≡ b.counts.constants)
+  pub kept_lie : (k : ℕ) → k < length b.kept → AreaLies bytes (block - 54984 + 24 * k) (area b.kept k)
+  pub rows_lie : (k : ℕ) → k < length b.rows → RowLies bytes (block - 40064 + 64 * k) (row b k)
+  pub words_lie : Lies bytes 8 (block - 384) b.words
+  pub guess_lie : Lies bytes 4 (block + 124) b.guess
+  pub first_lie : Lies bytes 4 (block + 16777344) b.first
+
+-- The lists that lie there are in order, whatever regions they are for. `prepare` asks for no more before the next
+-- run.
+abbrev pub InOrder : (block : ℕ) → (bytes : ℕ → ℕ) → Type 0
+InOrder block bytes = (b : Block) × Ready b × InMemory block bytes b
+
+-- The lengths that the lists have in Rust
+pub record Sized (b : Block) : Type 0 where
+  pub kept : length b.kept ≡ 620
+  pub rows : length b.rows ≡ 620
+  pub limits : (k : ℕ) → k < 620 → (length (row b k).loads ≡ 3) × (length (row b k).stores ≡ 3)
+  pub words : length b.words ≡ 63
+  pub guess : length b.guess ≡ 2 ^ 22
+  pub first : length b.first ≡ 5 * 2 ^ 19
+
+-- ## What a program has not written yet
+
+-- What the tables keep closed of stack and heap is as the run has found it: the stack from the deepest frame on, and the
+-- heap between its two open ends.
+pub record Clean (found : ℕ → ℕ) (areas : List Area) (b : Block) (bytes : ℕ → ℕ) : Type 0 where
+  pub stack : (j : ℕ)
+      → j < 64 * 4096
+      → entry b 32 ≤ (area areas 1).host + j
+      → bytes ((area areas 1).host + j) ≡ found ((area areas 1).host + j)
+  pub heap : (j : ℕ)
+      → low b.rows ≤ j
+      → j < high b.rows
+      → bytes ((area areas 2).host + j) ≡ found ((area areas 2).host + j)
+
+-- ## Between two calls of Rust
+
+-- What the machine code may have done to the tables when it is left. It has changed the guesses, the stores' limits of
+-- row 3, the deepest frame and the 15 slots, and what it has noted there is right. Words 0 to 17 are not part of the
+-- tables: they hold registers.
+pub record Changed (areas : List Area) (old new : Block) : Type 0 where
+  pub kept : new.kept ≡ old.kept
+  pub first : new.first ≡ old.first
+  pub counts : new.counts ≡ old.counts
+  pub limits_only : (stores : List ℕ) × (new.rows ≡ set old.rows 3 (record (row old 3) { stores = stores }))
+  pub guess_length : length new.guess ≡ 2 ^ 22
+  pub guesses : (g : ℕ) → g < 2 ^ 22 → Names 619 (get_or new.guess g 0)
+  pub words_length : length new.words ≡ 63
+  pub others : (i : ℕ) → 18 ≤ i → i < 63 → eqb i 32 || is_slot i ≡ false → entry new i ≡ entry old i
+  pub deepest : entry new 32 ≤ entry new 22
+  pub steps : entry new 32 % 4096 ≡ (area areas 1).host % 4096
+  pub grows : (i : ℕ) → i < 3 → (area areas 1).host + get_or (row new 3).stores i 0 + span i ≤ suc (entry new 32)
+
+-- What Rust begins with, and what it has to leave: the lists that lie in the state block are right for these areas, and
+-- what they keep closed of stack and heap is as the run has found it.
+abbrev pub TablesRight : (p : Program) (m : Map) (text : Text) (place : ℕ → ℕ) (mem : List Region) (areas : List Area)
+    (bytes : ℕ → ℕ) → Type 0
+TablesRight p m text place mem areas bytes =
+    (b : Block)
+    × Filled areas b
+    × InMemory m.block bytes b
+    × Given p m text place mem areas bytes
+    × Clean m.found areas b bytes
+
+-- What Rust knows while the machine code runs: how it has left the tables, for which regions, and that nobody has
+-- written since where the code has no right to. With `World` it finds the tables right again (`filled_again` in
+-- lemmas/Found). For whole runs this is the part of `Fit` in `Notes` that is about the tables.
+pub record Noted (p : Program) (m : Map) (text : Text) (place : ℕ → ℕ) (mem : List Region) (bytes : ℕ → ℕ) : Type 0 where
+  pub areas : List Area
+  pub b : Block
+  pub left_mem : List Region
+  pub left_bytes : ℕ → ℕ
+  pub given : Given p m text place left_mem areas left_bytes
+  pub filled : Filled areas b
+  pub in_memory : InMemory m.block left_bytes b
+  pub alike : Alike left_mem mem
+  pub closed : (a : ℕ) → m.writable a ≡ false → bytes a ≡ left_bytes a

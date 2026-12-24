@@ -15,7 +15,9 @@ from Rattle.checker.specs.Lemmas.Example use Blank, widest
 from Rattle.checker.specs.Lemmas.SpecSame use own, own_fair
 from Rattle.checker.specs.Lemmas.Writes use by-bool
 from Rattle.checker.specs.Run use Notes, Setting
-from Rattle.checker.specs.Theorem use Map, World, cell, gpr, half, own_place, own_size, rip, size, word
+from Rattle.checker.specs.Theorem use
+    Map, World, cell, gpr, half, heap_high, heap_low, own_place, own_size, rip, size, word
+from Rattle.checker.specs.Used use Within
 from Rattle.vm.specs.Spec use reg, region
 from Rattle.vm.types use Region, State
 from Rattle.x86_processor.specs.Instruction use Registers as Real, is_code
@@ -29,7 +31,7 @@ use X86.Base.Table
 use X86.State.Regs
 use X86.Proofs.Unfold
 from X86.State.Regs use Gpr
-from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Bool use eqb, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
 from native.List use get_or, length
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
@@ -101,10 +103,10 @@ is_inside : (start count a : ℕ) → start ≤ a → a < start + count → insi
 is_inside start count a low high =
     rw ((leb-eq-true_iff start a).1 low, (ltb-eq-true_iff a (start + count)).1 high) refl
 
-below : (start count a : ℕ) → a < start → inside start count a ≡ false
+pub below : (start count a : ℕ) → a < start → inside start count a ≡ false
 below start count a low = rw ((leb-eq-false_iff start a).1 low) refl
 
-behind : (start count a : ℕ) → start + count ≤ a → inside start count a ≡ false
+pub behind : (start count a : ℕ) → start + count ≤ a → inside start count a ≡ false
 behind start count a high =
     by-bool (leb start a) (λ yes. rw (yes, (ltb-eq-false_iff a (start + count)).1 high) refl) (λ no. rw no refl)
 
@@ -197,6 +199,8 @@ map count size = record {
   block = 2 ^ 40;
   top = 2 ^ 41;
   table = 2 ^ 36;
+  heap_size = 32768;
+  found = λ _. 0;
   readable = may_read count size;
   writable = may_write }
 
@@ -211,20 +215,35 @@ regions p wide deep = [
 abbrev pub count_of : Program → ℕ
 count_of p = length p.text.now / 8
 
+-- The heap is open as far as the code writes to it without a look at the table of regions.
+abbrev pub open_heap : Program → ℕ
+open_heap p = cond (leb p.heap_end 32768) p.heap_end 32768
+
+in_heap : (p : Program) → open_heap p ≤ 32768
+in_heap p = by-bool (leb p.heap_end 32768) (λ yes. rw yes ((leb-eq-true_iff _ _).0 yes)) (λ no. rw no omega)
+
+to_heap_end : (p : Program) (j : ℕ) → j < p.heap_end → j < 32768 → j < open_heap p
+to_heap_end p j j_in few = by-bool (leb p.heap_end 32768) (λ yes. rw yes j_in) (λ no. rw no few)
+
 mod _ (s : Shared) (p : Program) (budget : ℕ) where
   -- words 0 to 34 of the state block; the others are 0
   abbrev pub words : ℕ → ℕ
   words i =
       get_or
-        [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 ^ 33 + 4096, budget, 0, 0, 0, 0, 0, 0, 2 ^ 36, p.at, p.text_at, 0, 0, 0, 0, 0,
-          0, 0, count_of p, p.at + p.first, 0, 0, 0, 0, 2 ^ 32 ]
+        [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 ^ 33 + 4096, budget, 0, 0, 0, 0, 0, 0, 2 ^ 36, p.at, p.text_at, 0,
+          2 ^ 33 + 4096, 0, 0, 0, 0, 0, count_of p, p.at + p.first, 0, 0, 2 ^ 33 + 4096, 0, 2 ^ 32 ]
         i 0
+
+  -- Of the rows of the heap there are only the two words that say how far it is open: the limit for stores of one byte
+  -- in the first one, and the start of the second one. That is the end of the heap.
+  abbrev limits : ℕ → ℕ
+  limits i = get_or [ open_heap p, 0, 0, 3 * 2 ^ 32 + 32768 ] i 0
 
   abbrev code_byte : ℕ → ℕ
   code_byte a = elim ((image_of s p).bytes a) [ some n ↦ n | none ↦ 0 ]
 
-  -- The words of the state block, the address of the return, the table, the bytes of the program, and the code. The
-  -- heap and the stack are 0.
+  -- The words of the state block, the address of the return, the table, the bytes of the program, the limits of the
+  -- heap, and the code. The heap and the stack are 0.
   abbrev pub memory : ℕ → ℕ
   memory a =
       cond (inside (2 ^ 40 - 384) 384 a) (byte (words ((a - (2 ^ 40 - 384)) / 8)) ((a - (2 ^ 40 - 384)) % 8))
@@ -232,7 +251,9 @@ mod _ (s : Shared) (p : Program) (budget : ℕ) where
           (cond (inside (2 ^ 36) (4 * count_of p) a)
             (byte (get_or p.entries.now ((a - 2 ^ 36) / 4) 0) ((a - 2 ^ 36) % 4))
             (cond (inside (3 * 2 ^ 32) (length p.constants.now) a) (get_or p.constants.now (a - 3 * 2 ^ 32) 0)
-              (code_byte a))))
+              (cond (inside (2 ^ 40 - 39768) 32 a)
+                (byte (limits ((a - (2 ^ 40 - 39768)) / 8)) ((a - (2 ^ 40 - 39768)) % 8))
+                (code_byte a)))))
 
   word_is : (i v : ℕ) → i < 48 → words i ≡ v → v < 2 ^ 64 → word memory (cell (2 ^ 40) i) ≡ v
   word_is i v i_in is small = gathers memory (cell (2 ^ 40) i) v small λ j j_in.
@@ -252,7 +273,8 @@ mod _ (s : Shared) (p : Program) (budget : ℕ) where
     high_is a high =
         rw (behind (2 ^ 40 - 384) 384 a (omega high), behind (2 ^ 41) 8 a (omega high),
           behind (2 ^ 36) (4 * count_of p) a (omega (high, room.few)),
-          behind (3 * 2 ^ 32) (length p.constants.now) a (omega (high, room.few_constants)))
+          behind (3 * 2 ^ 32) (length p.constants.now) a (omega (high, room.few_constants)),
+          behind (2 ^ 40 - 39768) 32 a (omega high))
           refl
 
     no_code : (a : ℕ) → a < 2 ^ 42 → code_byte a ≡ 0
@@ -282,27 +304,41 @@ mod _ (s : Shared) (p : Program) (budget : ℕ) where
           is_inside (3 * 2 ^ 32) (length p.constants.now) a omega (omega j_in), there)
           refl
 
+    limit_is : (i v : ℕ) → i < 4 → limits i ≡ v → v < 2 ^ 64 → word memory (2 ^ 40 - 39768 + 8 * i) ≡ v
+    limit_is i v i_in is small = gathers memory (2 ^ 40 - 39768 + 8 * i) v small λ j j_in.
+        let a = 2 ^ 40 - 39768 + 8 * i + j in
+        let which : (a - (2 ^ 40 - 39768)) / 8 ≡ i = omega j_in in
+        let part : (a - (2 ^ 40 - 39768)) % 8 ≡ j = omega j_in in
+        rw (below (2 ^ 40 - 384) 384 a (omega (i_in, j_in)), below (2 ^ 41) 8 a (omega (i_in, j_in)),
+          behind (2 ^ 36) (4 * count_of p) a (omega (room.few)),
+          behind (3 * 2 ^ 32) (length p.constants.now) a (omega (room.few_constants)),
+          is_inside (2 ^ 40 - 39768) 32 a omega (omega (i_in, j_in)), which, part, is)
+          refl
+
     -- Everywhere else there is a 0.
     abbrev Quiet : (a n : ℕ) → Type 0
     Quiet a n =
         (a + n ≤ 3 * 2 ^ 32)
-        ⊎ ((2 ^ 38 ≤ a) × (a + n ≤ 2 ^ 40 - 384))
+        ⊎ ((2 ^ 38 ≤ a) × (a + n ≤ 2 ^ 40 - 39768))
         ⊎ ((2 ^ 40 ≤ a) × (a + n ≤ 2 ^ 41))
 
     zero_is : (a : ℕ) → Quiet a 1 → memory a ≡ 0
     zero_is a (inl low) =
         rw (below (2 ^ 40 - 384) 384 a (omega low), below (2 ^ 41) 8 a (omega low),
-          below (2 ^ 36) (4 * count_of p) a (omega low), below (3 * 2 ^ 32) (length p.constants.now) a (omega low))
+          below (2 ^ 36) (4 * count_of p) a (omega low), below (3 * 2 ^ 32) (length p.constants.now) a (omega low),
+          below (2 ^ 40 - 39768) 32 a (omega low))
           (no_code a (omega low))
     zero_is a (inr (inl (low, up))) =
         rw (below (2 ^ 40 - 384) 384 a (omega up), below (2 ^ 41) 8 a (omega up),
           behind (2 ^ 36) (4 * count_of p) a (omega (low, room.few)),
-          behind (3 * 2 ^ 32) (length p.constants.now) a (omega (low, room.few_constants)))
+          behind (3 * 2 ^ 32) (length p.constants.now) a (omega (low, room.few_constants)),
+          below (2 ^ 40 - 39768) 32 a (omega up))
           (no_code a (omega up))
     zero_is a (inr (inr (low, up))) =
         rw (behind (2 ^ 40 - 384) 384 a (omega low), below (2 ^ 41) 8 a (omega up),
           behind (2 ^ 36) (4 * count_of p) a (omega (low, room.few)),
-          behind (3 * 2 ^ 32) (length p.constants.now) a (omega (low, room.few_constants)))
+          behind (3 * 2 ^ 32) (length p.constants.now) a (omega (low, room.few_constants)),
+          behind (2 ^ 40 - 39768) 32 a (omega low))
           (no_code a (omega up))
 
     zero_there : (n a : ℕ) → Quiet a n → load_bytes memory n a ≡ 0
@@ -315,21 +351,24 @@ mod _ (s : Shared) (p : Program) (budget : ℕ) where
     are_bytes : (a : ℕ) → memory a < 256
     are_bytes a =
         by (inside (2 ^ 40 - 384) 384 a) (inside (2 ^ 41) 8 a) (inside (2 ^ 36) (4 * count_of p) a)
-          (inside (3 * 2 ^ 32) (length p.constants.now) a) ((image_of s p).bytes a) refl
+          (inside (3 * 2 ^ 32) (length p.constants.now) a) (inside (2 ^ 40 - 39768) 32 a) ((image_of s p).bytes a) refl
       where
-        by : (one two three four : Bool) (b : Option ℕ)
+        by : (one two three four five : Bool) (b : Option ℕ)
             → (image_of s p).bytes a ≡ b
             → cond one (byte (words ((a - (2 ^ 40 - 384)) / 8)) ((a - (2 ^ 40 - 384)) % 8))
                 (cond two (byte (2 ^ 32) (a - 2 ^ 41))
                   (cond three (byte (get_or p.entries.now ((a - 2 ^ 36) / 4) 0) ((a - 2 ^ 36) % 4))
-                    (cond four (get_or p.constants.now (a - 3 * 2 ^ 32) 0) (elim b [ some n ↦ n | none ↦ 0 ]))))
+                    (cond four (get_or p.constants.now (a - 3 * 2 ^ 32) 0)
+                      (cond five (byte (limits ((a - (2 ^ 40 - 39768)) / 8)) ((a - (2 ^ 40 - 39768)) % 8))
+                        (elim b [ some n ↦ n | none ↦ 0 ])))))
               < 256
-        by true _ _ _ _ _ = omega
-        by false true _ _ _ _ = omega
-        by false false true _ _ _ = omega
-        by false false false true _ _ = room.constant_bytes (a - 3 * 2 ^ 32)
-        by false false false false (some n) is = (is_high s p room a n is).2
-        by false false false false none _ = omega
+        by true _ _ _ _ _ _ = omega
+        by false true _ _ _ _ _ = omega
+        by false false true _ _ _ _ = omega
+        by false false false true _ _ _ = room.constant_bytes (a - 3 * 2 ^ 32)
+        by false false false false true _ _ = omega
+        by false false false false false (some n) is = (is_high s p room a n is).2
+        by false false false false false none _ = omega
 
 -- ## Rights
 
@@ -440,6 +479,10 @@ mod _ (s : Shared) (p : Program) (budget : ℕ) (room : Room s p) (wide deep : L
   zero_word : (i : ℕ) → i < 48 → words s p budget i ≡ 0 → word there (cell (2 ^ 40) i) ≡ 0
   zero_word i i_in is = word_is s p budget i 0 i_in is omega
 
+  -- the two words that hold the end of the first frame
+  frame_word : (i : ℕ) → i < 48 → words s p budget i ≡ 2 ^ 33 + 4096 → word there (cell (2 ^ 40) i) ≡ 2 ^ 33 + 4096
+  frame_word i i_in is = word_is s p budget i (2 ^ 33 + 4096) i_in is omega
+
   short : (k : ℕ) → k < 3 → size (regions p wide deep) k ≤ 2 ^ 32
   short zero _ = omega (it.wide_is)
   short (suc zero) _ = omega (it.deep_is)
@@ -486,10 +529,21 @@ mod _ (s : Shared) (p : Program) (budget : ℕ) (room : Room s p) (wide deep : L
       ap there same ∙ constant_is s p budget room j j_in
   holds (suc (suc (suc k))) j k_in _ = absurd (omega k_in)
 
+  -- the start of the heap and the first frame are open
+  abbrev is_open : ℕ → ℕ → Bool
+  is_open k j = cond (eqb k 1) (ltb (place k + j) (2 ^ 33 + 4096)) (eqb k 0 && ltb j (open_heap p))
+
+  -- so far, and no further
+  first_part : heap_low (map (count_of p) (length p.constants.now)) there ≡ open_heap p
+  first_part = limit_is s p budget room 0 (open_heap p) omega refl (omega (in_heap p))
+
+  no_second_part : heap_high (map (count_of p) (length p.constants.now)) there ≡ 32768
+  no_second_part = ap (λ w. w - 3 * 2 ^ 32) (limit_is s p budget room 3 (3 * 2 ^ 32 + 32768) omega refl omega)
+
   writes : (k j : ℕ)
       → k < 3
       → j < size (regions p wide deep) k
-      → ltb k 2 ≡ true
+      → is_open k j ≡ true
       → may_write (place k + j) ≡ true
   writes zero j _ j_in _ = writes_region 0 j omega (omega (j_in, it.wide_is))
   writes (suc zero) j _ j_in _ = writes_region 1 j omega (omega (j_in, it.deep_is))
@@ -500,8 +554,8 @@ mod _ (s : Shared) (p : Program) (budget : ℕ) (room : Room s p) (wide deep : L
       → k < 3
       → j < size (regions p wide deep) k
       → may_read (count_of p) (length p.constants.now) (place k + j) ≡ true
-  reads zero j k_in j_in = left_of (writes 0 j k_in j_in refl)
-  reads (suc zero) j k_in j_in = left_of (writes 1 j k_in j_in refl)
+  reads zero j _ j_in = left_of (writes_region 0 j omega (omega (j_in, it.wide_is)))
+  reads (suc zero) j _ j_in = left_of (writes_region 1 j omega (omega (j_in, it.deep_is)))
   reads (suc (suc zero)) j _ j_in =
       reads_constants (count_of p) (length p.constants.now) (place 2 + j) omega
         (let less : j < length p.constants.now = j_in in omega less)
@@ -515,7 +569,7 @@ mod _ (s : Shared) (p : Program) (budget : ℕ) (room : Room s p) (wide deep : L
     off_block = λ k j k_in j_in. inl (omega (k_in, j_in, short k k_in));
     off_stack = λ k j k_in j_in. inl (omega (k_in, j_in, short k k_in));
     reads = λ k j k_in j_in. (reads k j k_in j_in, omega (k_in, j_in, short k k_in));
-    is_open = λ k. ltb k 2;
+    is_open = is_open;
     writes = writes;
     above = omega;
     aside = inr omega;
@@ -533,12 +587,17 @@ mod _ (s : Shared) (p : Program) (budget : ℕ) (room : Room s p) (wide deep : L
       grind_qf (one, two);
     stack = 1;
     stack_is = (omega, refl, it.deep_is);
-    stack_writes = (refl, refl);
+    stack_writes = (refl, λ j j_in. writes_region 1 j omega (omega j_in));
+    stack_opens = λ j _. ap (ltb (place 1 + j)) (sym (frame_word 32 omega refl));
     stack_moves = ap (λ w. (w + 2 ^ 33) % 2 ^ 64) (zero_word 33 omega refl);
     heap = 0;
     heap_is = (omega, refl, omega (it.wide_is));
-    heap_writes = (refl, refl);
+    heap_long = it.wide_is;
+    heap_writes = refl;
+    heap_opens = λ j _ so. inl (omega ((ltb-eq-true_iff j (open_heap p)).0 so, first_part));
     heap_there = word_is s p budget 34 (2 ^ 32) omega refl omega;
+    clean = λ k j which j_in _.
+      zero_is s p budget room (place k + j) (inl (omega (which, j_in, short k (omega which))));
     own = 2;
     own_is = (omega, refl, refl);
     own_closed = refl;
@@ -547,13 +606,13 @@ mod _ (s : Shared) (p : Program) (budget : ℕ) (room : Room s p) (wide deep : L
     paged = omega (zero_word 21 omega refl);
     firsts = λ g g_in.
       inl (zero_there s p budget room 4 (2 ^ 40 + 16777344 + 4 * g) (inr (inr (omega, omega g_in))));
-    limit = omega (zero_word 22 omega refl);
-    deepest = omega (zero_word 32 omega refl);
-    steps = ap (λ v. v % 4096) (zero_word 32 omega refl);
+    limit = omega (frame_word 22 omega refl);
+    deepest = omega (frame_word 22 omega refl, frame_word 32 omega refl);
+    steps = ap (λ v. v % 4096) (frame_word 32 omega refl);
     grows = λ i i_in.
       let row : word there (2 ^ 40 - 39832 + 8 * i) ≡ 0 =
           zero_there s p budget room 8 (2 ^ 40 - 39832 + 8 * i) (inr (inl (omega, omega i_in))) in
-      omega (row, zero_word 22 omega refl, widest i i_in);
+      omega (row, frame_word 32 omega refl, widest i i_in);
     code_at = word_is s p budget 19 p.at omega refl (omega (room.code_there)) ∙ omega;
     text_at = word_is s p budget 20 p.text_at omega refl room.text_low;
     count_at = word_is s p budget 28 (count_of p) omega refl (omega (room.few));
@@ -563,14 +622,22 @@ mod _ (s : Shared) (p : Program) (budget : ℕ) (room : Room s p) (wide deep : L
       (reads_table (count_of p) (length p.constants.now) (2 ^ 36 + j) omega (omega less),
         never_between (2 ^ 36 + j) omega (omega (less, room.few)), omega (less, room.few)) }
 
+  opens : ((j : ℕ) → j < 4096 → world.is_open world.stack j ≡ true)
+      × ((j : ℕ) → j < p.heap_end → j < 32768 → world.is_open world.heap j ≡ true)
+  unfolding world
+  opens =
+      (λ j j_in. (ltb-eq-true_iff (place 1 + j) (2 ^ 33 + 4096)).1 (omega j_in),
+        λ j j_in few. (ltb-eq-true_iff j (open_heap p)).1 (to_heap_end p j j_in few))
+
 -- ## The whole of it
 
--- Rust's notes are a byte that says whether an outcome is told.
+-- Rust's notes are a byte that says whether an outcome is told. When it is, stack and heap are 0 outside of the part
+-- that the state block names.
 abbrev pub flag : (count size : ℕ) → Notes (map count size)
 flag count size = record {
   Fit = λ _ _ b. b (2 ^ 38) ≡ 0;
-  Told = λ _ b. b (2 ^ 38) ≡ 1;
-  distinct = λ fits told. omega (fits, told);
+  Told = λ _ b. (b (2 ^ 38) ≡ 1) × Within (map count size) b;
+  distinct = λ fits told. omega (fits, told.0);
   lasts = λ fits _ _ same. same (2 ^ 38) (never_between (2 ^ 38) omega omega) ∙ fits }
 
 mod _ (s : Shared) (p : Program) (budget : ℕ) where
@@ -721,5 +788,7 @@ mod _ (s : Shared) (p : Program) (budget : ℕ) (room : Room s p) (less : budget
       first = word_at 29 (p.at + p.first) omega refl (omega (accepted.near _ (inl accepted.begins)));
       functions = λ i i_in. entry_is s p budget room i (omega (i_in, accepted.entries));
       world = world s p budget room wide deep it;
+      frame_open = (opens s p budget room wide deep it).0;
+      heap_open = (opens s p budget room wide deep it).1;
       notes = zero_is s p budget room (2 ^ 38) (inr (inl (omega, omega)));
       small = are_bytes s p budget room }

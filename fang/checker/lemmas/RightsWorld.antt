@@ -89,7 +89,7 @@ parts_free block (suc (suc (suc (suc (suc (suc (suc _))))))) j never _ = absurd 
 
 -- ## The table of regions says the same with other rights
 
-mod _ {m : Map} (w : ℕ → Bool) {place : ℕ → ℕ} {is_open : ℕ → Bool} {mem : List Region} {bytes : ℕ → ℕ} where
+mod _ {m : Map} (w : ℕ → Bool) {place : ℕ → ℕ} {is_open : ℕ → ℕ → Bool} {mem : List Region} {bytes : ℕ → ℕ} where
   abbrev other : Map
   other = record m { writable = w }
 
@@ -106,7 +106,8 @@ mod _ {m : Map} (w : ℕ → Bool) {place : ℕ → ℕ} {is_open : ℕ → Bool
     start = it.start;
     moves = it.moves;
     loads = it.loads;
-    stores = it.stores }
+    stores = it.stores;
+    opens = it.opens }
 
   idle_too : {at : ℕ} → Idle m bytes at → Idle other bytes at
   idle_too it = record { low = it.low; high = it.high; free = it.free; zero = it.zero }
@@ -143,12 +144,13 @@ closed was = record {
 mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} (w : ℕ → Bool)
     (was : World p m text place mem bytes) where
   world_with :
-      ((k j : ℕ) → k < length mem → j < size mem k → was.is_open k ≡ true → w (place k + j) ≡ true)
+      ((k j : ℕ) → k < length mem → j < size mem k → was.is_open k j ≡ true → w (place k + j) ≡ true)
+      → ((j : ℕ) → j < 64 * 4096 → w (place was.stack + j) ≡ true)
       → ((i j : ℕ) → i < 7 → j < own_size i → w (own_place m.block i + j) ≡ true)
       → ((a : ℕ) → m.top - 8192 ≤ a → a < m.top → w a ≡ true)
       → Closed p (record m { writable = w }) text
       → World p (record m { writable = w }) text place mem bytes
-  world_with regions parts stack never = record {
+  world_with regions frames parts stack never = record {
     holds = was.holds;
     apart = was.apart;
     off_block = was.off_block;
@@ -167,12 +169,16 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
     single = was.single;
     stack = was.stack;
     stack_is = was.stack_is;
-    stack_writes = was.stack_writes;
+    stack_writes = (was.stack_writes.0, frames);
+    stack_opens = was.stack_opens;
     stack_moves = was.stack_moves;
     heap = was.heap;
     heap_is = was.heap_is;
+    heap_long = was.heap_long;
     heap_writes = was.heap_writes;
+    heap_opens = was.heap_opens;
     heap_there = was.heap_there;
+    clean = was.clean;
     own = was.own;
     own_is = was.own_is;
     own_closed = was.own_closed;
@@ -193,18 +199,23 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
 mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Region} {bytes : ℕ → ℕ} where
   -- with all rights, so with those of the code
   pub world_for_code : World p m text place mem bytes → World p (for_code m) text place mem bytes
-  world_for_code was = world_with (for_code m).writable was regions parts stack never
+  world_for_code was = world_with (for_code m).writable was regions frames parts stack never
     where
       free : (a : ℕ) → m.writable a ≡ true → reserved m.block a ≡ false → (for_code m).writable a ≡ true
       free a may is = grind_qf (may, is)
       regions : (k j : ℕ)
           → k < length mem
           → j < size mem k
-          → was.is_open k ≡ true
+          → was.is_open k j ≡ true
           → (for_code m).writable (place k + j) ≡ true
       regions k j k_in j_in opened =
           free (place k + j) (was.writes k j k_in j_in opened)
             (off_block_free m.block (place k + j) (was.off_block k j k_in j_in))
+      frames : (j : ℕ) → j < 64 * 4096 → (for_code m).writable (place was.stack + j) ≡ true
+      frames j j_in =
+          free (place was.stack + j) (was.stack_writes.1 j j_in)
+            (off_block_free m.block (place was.stack + j)
+              (was.off_block was.stack j was.stack_is.0 (omega (was.stack_is.2, j_in))))
       parts : (i j : ℕ) → i < 7 → j < own_size i → (for_code m).writable (own_place m.block i + j) ≡ true
       parts i j i_in j_in =
           free (own_place m.block i + j) (was.own_open i j i_in j_in) (parts_free m.block i j i_in j_in)
@@ -225,8 +236,8 @@ mod _ {p : Program} {m : Map} {text : Text} {place : ℕ → ℕ} {mem : List Re
   pub world_with_all : Closed p m text → World p (for_code m) text place mem bytes → World p m text place mem bytes
   world_with_all never was =
       world_with m.writable was (λ k j k_in j_in opened. more _ (was.writes k j k_in j_in opened))
-        (λ i j i_in j_in. more _ (was.own_open i j i_in j_in)) (λ a low high. more _ (was.stack_open a low high).1)
-        never
+        (λ j j_in. more _ (was.stack_writes.1 j j_in)) (λ i j i_in j_in. more _ (was.own_open i j i_in j_in))
+        (λ a low high. more _ (was.stack_open a low high).1) never
     where
       more : (a : ℕ) → (for_code m).writable a ≡ true → m.writable a ≡ true
       more a may = grind_qf (may)
@@ -260,6 +271,7 @@ mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {
   pub stays_for_code : {bytes : ℕ → ℕ}
       → Stays p t m text place sp s bytes
       → Stays p t (for_code m) text place sp s bytes
+  unfolding world_for_code world_with
   stays_for_code was = record {
     world = world_for_code was.world;
     depth = was.depth;
@@ -267,12 +279,15 @@ mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {
     stack = was.stack;
     last = was.last;
     frames = λ i i_in. (way_too (for_code m).writable (was.frames i i_in).0, (was.frames i i_in).1);
-    functions = was.functions }
+    functions = was.functions;
+    frames_open = was.frames_open;
+    heap_open = was.heap_open }
 
   pub stays_with_all : {bytes : ℕ → ℕ}
       → Closed p m text
       → Stays p t (for_code m) text place sp s bytes
       → Stays p t m text place sp s bytes
+  unfolding world_with_all world_with
   stays_with_all never was = record {
     world = world_with_all never was.world;
     depth = was.depth;
@@ -280,7 +295,9 @@ mod _ {p : Program} {t : Tables} {m : Map} {text : Text} {place : ℕ → ℕ} {
     stack = was.stack;
     last = was.last;
     frames = λ i i_in. (way_too m.writable (was.frames i i_in).0, (was.frames i i_in).1);
-    functions = was.functions }
+    functions = was.functions;
+    frames_open = was.frames_open;
+    heap_open = was.heap_open }
 
   pub contract_for_code : {budget owed : ℕ} {cpu : Cpu Real}
       → Contract p t m text place budget owed sp s cpu

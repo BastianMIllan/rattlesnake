@@ -10,23 +10,27 @@ use Rattle.assembly_theory.specs.Names as X
 from Rattle.checker.specs.Fronts use
     Calling, DeeperRead, EntryRead, FrontRight, IsFront, JumpTo, LeapTo, Stand, cell_at, in_block, noting, opening, undoing
 from Rattle.checker.specs.Insts use mem
+from Rattle.checker.specs.Lemmas.Access use alike_self
 from Rattle.checker.specs.Lemmas.Accesses use address_is
 from Rattle.checker.specs.Lemmas.Calls use called, enters
-from Rattle.checker.specs.Lemmas.Fronts use below_only, contract_kept
+from Rattle.checker.specs.Lemmas.Fronts use contract_kept
 from Rattle.checker.specs.Lemmas.FrontsOut use undone
 from Rattle.checker.specs.Lemmas.FrontsSteps use
     After, adding, calling as calling_there, comparing, in_64, jumping, popping, pushing, raising, returning, storing, taking
 from Rattle.checker.specs.Lemmas.FrontsWorld use
-    at_frame, byte_beside, byte_in, contract_grown, noted, same_frames, word_beside, word_there
+    Grows, at_frame, beside, byte_beside, byte_in, noted, same_distance, same_frames, stays_grown, word_beside, word_there
 from Rattle.checker.specs.Lemmas.Known use Part, own, shared
+from Rattle.checker.specs.Lemmas.Opened use below_deepest, same_stack
+from Rattle.checker.specs.Lemmas.Own use Free
+from Rattle.checker.specs.Lemmas.Staying use stays_free
 from Rattle.checker.specs.Lemmas.Trace use one_more
 from Rattle.checker.specs.Lemmas.Writes use by-bool
 from Rattle.checker.specs.Reading use Reads
 from Rattle.checker.specs.Tested use Tested
-from Rattle.checker.specs.Theorem use Contract, Leave, Map, World, cell, gpr, own_place, own_size, rip, word
+from Rattle.checker.specs.Theorem use Contract, Leave, Map, Stays, World, cell, gpr, own_place, own_size, rip, word
 from Rattle.checker.specs.Walk use Bound, Due, Job, Later, Right, Root, Run, Tree, count, enter, tables
 from Rattle.checker.types use Alu, Cmp, Near, Pop, Push
-from Rattle.vm.specs.Spec use sext
+from Rattle.vm.specs.Spec use reg, sext
 from Rattle.vm.types use State
 from Rattle.x64.specs.State use address
 from Rattle.x86_processor.specs.Instruction use Registers as Real
@@ -233,23 +237,30 @@ mod _ {job : Job} {x : Leave} (r : Run job) {tree : Tree} {early : ℕ} {place :
       → suc (length s.frames) < 64
   shallow it below = omega (it.up, at_frame was, below, w.limit)
 
-  -- the contract at the first instruction of the function
+  -- the way back from the function, above the four registers
+  way_kept : {end pc : ℕ} {now : Cpu Real} → Opened end pc now → word now.bytes (sp + 32) ≡ m.start + calling.back.name
+  way_kept {now} it =
+      load_bytes_alike now.bytes cpu.bytes 8 (sp + 32) (sp + 32) (λ o _. it.outside (sp + 32 + o) (inr omega))
+      ∙ ap (λ a. word cpu.bytes a) (sym high) ∙ calling.way
+
+  -- the contract at the first instruction of the function, whose frame is not deeper than all before
   entered : {pc : ℕ} {now : Cpu Real}
       → Opened sp pc now
       → suc (length s.frames) < 64
+      → gpr now 15 ≤ word cpu.bytes (cell m.block 32)
       → Contract (program_in job) (tables job) m (text_in job) place r.budget 0 sp (called s x.pc) now
-  entered {now} it left =
-      enters calling.back x.pc now was calling.is_known calling.behind left (record {
-        same = it.same;
-        up = omega (it.up, r15_low);
-        outside = λ a away. it.outside a (elim away [ | inl low ↦ inl low | inr over ↦ inr (omega over) ]);
-        ninth = it.ninth;
-        eighth = it.eighth;
-        seventh = it.seventh;
-        sixth = it.sixth;
-        way =
-          load_bytes_alike now.bytes cpu.bytes 8 (sp + 32) (sp + 32) (λ o _. it.outside (sp + 32 + o) (inr omega))
-          ∙ ap (λ a. word cpu.bytes a) (sym high) ∙ calling.way })
+  entered {now} it left below =
+      enters calling.back x.pc now was calling.is_known calling.behind left
+        (below_deepest w (4096 * suc (suc (length s.frames))) (omega left) (omega (at_frame was, it.up, below)))
+        (record {
+          same = it.same;
+          up = omega (it.up, r15_low);
+          outside = λ a away. it.outside a (elim away [ | inl low ↦ inl low | inr over ↦ inr (omega over) ]);
+          ninth = it.ninth;
+          eighth = it.eighth;
+          seventh = it.seventh;
+          sixth = it.sixth;
+          way = way_kept it })
 
   begins : {body : ℕ} (now : Cpu Real)
       → IsFront job body x.pc
@@ -493,13 +504,62 @@ mod _ {job : Job} {x : Leave} (r : Run job) {tree : Tree} {early : ℕ} {place :
                   a2.regs n n_in ∙ update_other (gpr n1) 15 ((gpr n1 15 + 2 ^ 64 - 4096) % 2 ^ 64) n other
                   ∙ first n n_in not_4 ∙ it.same n n_in not_4 other ]
 
+  -- Until now only the host stack below the frames of the open calls has other bytes.
+  kept_below : {pc : ℕ} {now : Cpu Real}
+      → Opened (sp - 8) pc now
+      → Stays (program_in job) (tables job) m (text_in job) place (sp + 40) s now.bytes
+  kept_below {now} it = stays_free now.bytes was.stays λ a away.
+      it.outside a (beside a (sp - 8) (sp + 32) (λ on. away (inl (omega (on, floor), omega on))))
+
+  same_place : {pc : ℕ} {now : Cpu Real} (it : Opened (sp - 8) pc now)
+      → place (kept_below it).world.stack ≡ place w.stack
+  same_place it = ap place (same_stack w (kept_below it).world (alike_self s.mem))
+
+  -- The contract at the first instruction of the function when its frame is noted as the deepest one: it is open then.
+  deepened : {pc : ℕ} {now : Cpu Real} (next : Cpu Real) (it : Opened (sp - 8) pc now)
+      → suc (length s.frames) < 64
+      → ((n : ℕ) → n < 16 → gpr next n ≡ gpr now n)
+      → Grows m (place (kept_below it).world.stack) (gpr now 15) now.bytes next.bytes
+      → Contract (program_in job) (tables job) m (text_in job) place r.budget 0 sp (called s x.pc) next
+  deepened {now} next it left regs more =
+      enters calling.back x.pc next before calling.is_known calling.behind left
+        (below_deepest before.stays.world (4096 * suc (suc (length s.frames))) (omega left) deep)
+        (record {
+          same = λ n n_in not_4 not_15. regs n n_in ∙ it.same n n_in not_4 not_15;
+          up = omega (regs 15 omega, it.up, r15_low);
+          outside = λ _ _. refl;
+          ninth = words sp omega omega ∙ it.ninth;
+          eighth = words (sp + 8) omega omega ∙ it.eighth;
+          seventh = words (sp + 16) omega omega ∙ it.seventh;
+          sixth = words (sp + 24) omega omega ∙ it.sixth;
+          way = words (sp + 32) omega omega ∙ way_kept it })
+    where
+      words : (a : ℕ) → sp ≤ a → a ≤ sp + 32 → word next.bytes a ≡ word now.bytes a
+      words a low up = same_frames next.bytes (kept_below it).world more a (omega (room, low)) (omega (room, up))
+      distance : word next.bytes (cell m.block 33) ≡ word cpu.bytes (cell m.block 33)
+      distance =
+          same_distance next.bytes (kept_below it).world more
+          ∙ block_same it floor (cell m.block 33) (omega w.above) (omega w.above)
+      -- the state in front of the entry code, with the memory behind it
+      before : Contract (program_in job) (tables job) m (text_in job) place r.budget 1 (sp + 40) s
+          (record cpu { bytes = next.bytes })
+      before = record {
+        stays = stays_grown next.bytes (kept_below it) more;
+        eleven = was.eleven;
+        registers = was.registers;
+        frame = was.frame ∙ ap (λ v. (reg s 10 + v) % 2 ^ 64) (sym distance);
+        block_at = was.block_at;
+        meter = was.meter }
+      deep : place before.stays.world.stack + 4096 * suc (suc (length s.frames)) ≤ word next.bytes (cell m.block 32)
+      deep =
+          omega (ap place (same_stack w before.stays.world (alike_self s.mem)), more.deepest, it.up, at_frame was)
+
   -- With a frame left, the routine notes that it is the deepest and lets stores go up to it. Then the function begins.
   noted_down : {free end back body last : ℕ} (now : Cpu Real)
       → Stand (text_in job).shared free noting end
       → JumpTo (text_in job).code (text_in job).at back ((text_in job).at + body) last
       → Opened (sp - 8) ((text_in job).far + free) now
       → word now.bytes (sp - 8) ≡ m.start + ((text_in job).at + back)
-      → Contract (program_in job) (tables job) m (text_in job) place r.budget 0 sp (called s x.pc) now
       → word cpu.bytes (m.block - 128) < gpr now 15
       → gpr now 15 ≤ word cpu.bytes (m.block - 208)
       → IsFront job ((text_in job).at + body) x.pc
@@ -508,7 +568,7 @@ mod _ {job : Job} {x : Leave} (r : Run job) {tree : Tree} {early : ℕ} {place :
       → body ≤ length (text_in job).code
       → Right job r place now
   noted_down {back} {body} now (m1, r1, (m2, r2, (m3, r3, (m4, r4, (m5, r5, is_end))))) (by, jmp, by_in, leads) it way
-    contract deeper allowed is_front inside left body_in =
+    deeper allowed is_front inside left body_in =
       storing r shared it.at (cell_at (2 ^ 32 - 128)) (m.block - 128) (lies (2 ^ 32 - 128) 128 omega refl omega omega it) 15
         r1 (writes 3 0 128 omega omega (omega w.above)) λ n1 a1.
       raising r shared a1.at (cell_at (2 ^ 32 - 39832)) (m.block - 39832)
@@ -523,12 +583,11 @@ mod _ {job : Job} {x : Leave} (r : Run job) {tree : Tree} {early : ℕ} {place :
         (lies_too n3 regs_3 (2 ^ 32 - 39816) 39816 omega refl omega omega) r4 (reads_there 39816 omega omega)
         (writes 2 16 39816 omega omega (omega w.above)) λ n4 a4.
       let regs_4 : (n : ℕ) → n < 16 → gpr n4 n ≡ gpr now n = λ n n_in. a4.regs n n_in ∙ regs_3 n n_in in
-      let more = noted m (place contract.stays.world.stack) (gpr now 15) now.bytes n1.bytes n2.bytes n3.bytes n4.bytes
+      let more = noted m (place (kept_below it).world.stack) (gpr now 15) now.bytes n1.bytes n2.bytes n3.bytes n4.bytes
             w.above (in_64 now 15) a1.bytes a2.bytes a3.bytes a4.bytes few (omega (value 32 128 omega omega, deeper))
-            (omega (value 22 208 omega omega, allowed)) (omega (at_frame contract)) in
-      let grown = contract_grown contract n4 (λ n n_in _ _ _. regs_4 n n_in) more in
+            (omega (value 22 208 omega omega, allowed)) (omega (same_place it, it.up, at_frame was)) in
       let way_4 : word n4.bytes (sp - 8) ≡ m.start + ((text_in job).at + back) =
-          same_frames n4.bytes contract.stays.world more (sp - 8) (omega floor) (omega room) ∙ way in
+          same_frames n4.bytes (kept_below it).world more (sp - 8) (omega floor) (omega room) ∙ way in
       let small_4 = byte_in (m.block - 39816) ((word n3.bytes (m.block - 39816) + 4096) % 2 ^ 64) a4.bytes
             (byte_in (m.block - 39824) ((word n2.bytes (m.block - 39824) + 4096) % 2 ^ 64) a3.bytes
               (byte_in (m.block - 39832) ((word n1.bytes (m.block - 39832) + 4096) % 2 ^ 64) a2.bytes
@@ -540,7 +599,7 @@ mod _ {job : Job} {x : Leave} (r : Run job) {tree : Tree} {early : ℕ} {place :
         begins n6 is_front inside left a6.at
           (a6.regs 4 omega ∙ a5.regs 4 omega ∙ update_same (gpr n4) 4 (sp - 8 + 8) ∙ omega room)
           (λ a. subst (λ v. v < 256) (sym (a6.bytes a ∙ a5.bytes a)) (small_4 a))
-          (contract_kept n6 grown
+          (contract_kept n6 (deepened n4 it left regs_4 more)
             (λ n n_in not_4 _ _. a6.regs n n_in ∙ a5.regs n n_in ∙ update_other (gpr n4) 4 (sp - 8 + 8) n not_4)
             (λ a _. a6.bytes a ∙ a5.bytes a))
     where
@@ -567,7 +626,9 @@ mod _ {job : Job} {x : Leave} (r : Run job) {tree : Tree} {early : ℕ} {place :
           ap (λ a. m.writable a) {x = m.block - to + o} {y = own_place m.block part + (k + o)} (omega here)
           ∙ w.own_open part (k + o) part_in (omega (k_in, o_in))
       few : (i : ℕ) → i < 3 → word now.bytes (m.block - 39832 + 8 * i) ≤ 2 ^ 20
-      few i i_in = omega (contract.stays.world.grows i i_in)
+      few i i_in =
+          let now_there = (kept_below it).world in
+          omega (now_there.grows i i_in, now_there.deepest, now_there.limit)
       -- word i of the state block is as in front of the call
       value : (i to : ℕ) → 8 * i + to ≡ 384 → 8 ≤ to → word now.bytes (cell m.block i) ≡ word cpu.bytes (m.block - to)
       value i to here far =
@@ -609,17 +670,13 @@ mod _ {job : Job} {x : Leave} (r : Run job) {tree : Tree} {early : ℕ} {place :
               let left = shallow it7 (omega (below, in_block_is 22 208 omega)) in
               noted_down n8 routine.notes front.returns it8
                 (load_bytes_alike n8.bytes n7.bytes 8 (sp - 8) (sp - 8) (λ o _. a8.bytes (sp - 8 + o)) ∙ way)
-                (contract_kept n8 (entered it6 left)
-                  (λ n n_in not_4 _ _. a8.regs n n_in ∙ a7.regs n n_in ∙ update_other (gpr n6) 4 (sp - 8) n not_4)
-                  λ a away.
-                    a8.bytes a ∙ a7.bytes a
-                    ∙ below_only m sp (sp - 8) (m.start + ((text_in job).at + front.back)) n6.bytes floor (omega room) a away)
                 (omega (deeper, it5.up, it8.up)) (omega (below, it7.up, it8.up)) front.enters front.inside left body_in)
         λ n6 below a6.
-          let left = shallow it5 (omega (below, w.deepest, in_block_is 32 128 omega)) in
+          let not_deeper : gpr n5 15 ≤ word cpu.bytes (cell m.block 32) = omega (below, in_block_is 32 128 omega) in
+          let left = shallow it5 (omega (not_deeper, w.deepest)) in
           begins n6 front.enters front.inside left a6.at (a6.regs 4 omega ∙ it5.ends)
             (λ a. subst (λ v. v < 256) (sym (a6.bytes a)) (it5.small a))
-            (contract_kept n6 (entered it5 left) (λ n n_in _ _ _. a6.regs n n_in) (λ a _. a6.bytes a))
+            (contract_kept n6 (entered it5 left not_deeper) (λ n n_in _ _ _. a6.regs n n_in) (λ a _. a6.bytes a))
 
 -- what the checker reads for the entry code of a function is enough
 pub front_right : {job : Job} (x : Leave) → Tested job → DeeperRead job → EntryRead job x → FrontRight job x

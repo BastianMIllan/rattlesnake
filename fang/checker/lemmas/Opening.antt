@@ -1,0 +1,182 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The tables in a whole run. What Rust knows about them (`Noted`) can be a part of its notes; the handler of a first
+-- write keeps its whole contract, `Opens`; and behind the other handlers the tables are right again.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.checker.specs.Given use Clean, InMemory, InOrder, Noted, TablesRight
+from Rattle.checker.specs.Handler use Copied, Grown, Reopened, Returns, Spares, places
+from Rattle.checker.specs.Lemmas.Found use asked_right, filled_again, handed_over, noted_lasts
+from Rattle.checker.specs.Lemmas.Handler use grown_fits, grown_right, moved_fits, moved_right, saves_stay, way_stays
+from Rattle.checker.specs.Lemmas.Served use right_still
+from Rattle.checker.specs.Run use Notes, Opens, Setting
+from Rattle.checker.specs.Theorem use Alike, Asked, Map, Program, Text, World, cell, gpr, size, word
+from Rattle.checker.specs.Used use HeapPart, StackPart, Within, heap_at, stack_at
+from Rattle.checker.specs.Lemmas.Worlds use cell_lies, heap_ends
+from Rattle.tables.specs.Filled use Block, Filled, area, bytes_of, distance, high, low, word as entry
+from Rattle.tables.types use Area
+from Rattle.vm.specs.Spec use region
+from Rattle.vm.types use Entry, Outcome, Region, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use false
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The notes
+
+-- All that Rust keeps about a run besides the tables: which regions there are and where they lie, the log, and at the
+-- end the outcome
+pub record Rest (m : Map) : Type 1 where
+  pub Knows : (place : ℕ → ℕ) → List Region → List Entry → (bytes : ℕ → ℕ) → Type 0
+  pub Told : Outcome → (bytes : ℕ → ℕ) → Type 0
+  pub distinct : {place : ℕ → ℕ} {mem : List Region} {log : List Entry} {o : Outcome} {bytes : ℕ → ℕ}
+      → Knows place mem log bytes
+      → Told o bytes
+      → ⊥
+  -- While the code runs, only bytes of the regions change.
+  pub lasts : {place : ℕ → ℕ} {mem next : List Region} {log : List Entry} {before after : ℕ → ℕ}
+      → Knows place mem log before
+      → Alike mem next
+      → ((a : ℕ) → m.writable a ≡ false → after a ≡ before a)
+      → Knows place next log after
+
+-- **The notes about the tables last as long as `Notes` wants.** A handler that ends the run and tells its outcome
+-- leaves tables that name what the run has written to stack and heap and are in order for the next one, as every other
+-- handler does (`tables_name`).
+abbrev pub notes_of : (p : Program) (m : Map) (text : Text) → Rest m → Notes m
+notes_of p m text rest = record {
+  Fit = λ place s bytes. Noted p m text place s.mem bytes × rest.Knows place s.mem s.log bytes;
+  Told = λ o bytes. rest.Told o bytes × Within m bytes × InOrder m.block bytes;
+  distinct = λ fit told. rest.distinct fit.1 told.0;
+  lasts = λ {place} {s} {u} {before} {after} fit alike log quiet.
+    (noted_lasts fit.0 alike quiet,
+     subst (λ l. rest.Knows place u.mem l after) (sym log) (rest.lasts fit.1 alike quiet)) }
+
+-- **Tables that keep closed only what is as the run has found it name all other bytes of stack and heap.** And they are
+-- in order for the next run.
+pub tables_name : {m : Map} {areas : List Area} {b : Block} {bytes : ℕ → ℕ}
+    → 55488 < m.block
+    → bytes_of (area areas 2) ≡ m.heap_size
+    → Filled areas b
+    → InMemory m.block bytes b
+    → Clean m.found areas b bytes
+    → Within m bytes × InOrder m.block bytes
+tables_name {m} {areas} {b} {bytes} above long f l clean = (record {
+  stack = λ j j_in some.
+    let cases : (word bytes (cell m.block 32) ≤ stack_at m bytes + j) ⊎ StackPart m bytes j = omega in
+    elim cases [
+      | inl deep ↦
+        absurd (some
+          (ap (λ a. bytes (a + j)) stack_is
+           ∙ clean.stack j j_in (omega (deep, stack_is, is 32 omega))
+           ∙ ap (λ a. m.found (a + j)) (sym stack_is)))
+      | inr there ↦ there ];
+  heap = λ j j_in some.
+    let ends = heap_ends above l f.exact.ready.rows.rows_length in
+    let cases : ((low b.rows ≤ j) × (j < high b.rows)) ⊎ HeapPart m bytes j = omega ends in
+    elim cases [
+      | inl shut ↦
+        absurd (some
+          (ap (λ a. bytes (a + j)) heap_is ∙ clean.heap j shut.0 shut.1 ∙ ap (λ a. m.found (a + j)) (sym heap_is)))
+      | inr there ↦ there ] }, (b, f.exact.ready, l))
+  where
+    is : (i : ℕ) → i < 63 → word bytes (cell m.block i) ≡ entry b i
+    is = cell_lies above l f.exact.ready.words_length
+    stack_is : stack_at m bytes ≡ (area areas 1).host
+    stack_is = ap (λ w. (w + 2 ^ 33) % 2 ^ 64) (is 33 omega) ∙ f.stack_moves
+    heap_is : heap_at m bytes ≡ (area areas 2).host
+    heap_is = is 34 omega ∙ f.heap_there
+
+-- ## The start
+
+-- the setting of a run in which Rust's notes are these
+abbrev pub with_notes : (e : Setting) → Rest e.map → Setting
+with_notes e rest = record e { notes = notes_of e.program e.map e.text rest }
+
+-- **The two parts of `Ready` that are about the tables**
+pub begins_ready : (e : Setting) (rest : Rest e.map) {place : ℕ → ℕ} {s : State} {areas : List Area} {bytes : ℕ → ℕ}
+    → TablesRight e.program e.map e.text place s.mem areas bytes
+    → rest.Knows place s.mem s.log bytes
+    → World e.program e.map e.text place s.mem bytes × (with_notes e rest).notes.Fit place s bytes
+begins_ready e rest right knows = ((handed_over right).0, ((handed_over right).1, knows))
+
+-- ## A system call, or the interpreter for some instructions
+
+mod _ (e : Setting) (rest : Rest e.map) (u : State) (place : ℕ → ℕ) (before : ℕ → ℕ)
+    (fit : (with_notes e rest).notes.Fit place u before) (world : World e.program e.map e.text place u.mem before)
+    (are_bytes : (a : ℕ) → before a < 256) where
+
+  -- the tables when the handler is called
+  pub called : TablesRight e.program e.map e.text place u.mem fit.0.areas before
+  called = filled_again fit.0 world are_bytes
+
+  -- **The regions are still the same ones, at the same places**: the parts of `Answers` and `GoesOn` that are about
+  -- them. If a system call has changed the list of regions, the tables are filled again, and `begins_ready` says this.
+  pub served : {next : State} {after : ℕ → ℕ} {new : Block}
+      → Alike u.mem next.mem
+      → ((k j : ℕ) → k < length next.mem → j < size next.mem k → after (place k + j) ≡ get_or (region next.mem k).bytes j 0)
+      → (region next.mem 0).bytes ≡ e.program.constants
+      → Filled fit.0.areas new
+      → InMemory e.map.block after new
+      → ((i : ℕ) → 18 ≤ i → i < 32 → entry new i ≡ entry called.0 i)
+      -- what the handler itself has written to stack and heap lies where these tables say that they are open
+      → Clean e.map.found fit.0.areas new after
+      → rest.Knows place next.mem next.log after
+      → World e.program e.map e.text place next.mem after × (with_notes e rest).notes.Fit place next after
+  served {next} alike holds own filled now same clean knows =
+      begins_ready e rest {s = next} (right_still called.3 called.1 called.2 alike holds own filled now same clean) knows
+
+-- ## The first write
+
+mod _ (e : Setting) (rest : Rest e.map) (u : State) (old : ℕ → ℕ) (before after : Cpu Real)
+    (fit : (with_notes e rest).notes.Fit old u before.bytes) (asked : Asked e.program e.map e.text u.mem old before)
+    (are_bytes : (a : ℕ) → before.bytes a < 256) where
+
+  -- the tables when the handler is called
+  pub begins : TablesRight e.program e.map e.text old asked.now fit.0.areas before.bytes
+  begins = asked_right fit.0 asked are_bytes
+
+  same_regions : Alike u.mem asked.now
+  same_regions = asked.alike
+
+  -- **Agave has given region `which` a place of its own.**
+  pub first_opens : {which host : ℕ} {new : Block}
+      → Reopened fit.0.areas which host begins.0 new
+      → InMemory e.map.block after.bytes new
+      → gpr after 0 ≡ distance (area fit.0.areas which).start host
+      → (area fit.0.areas which).start ≤ gpr before 6
+      → gpr before 6 + gpr before 2 ≤ (area fit.0.areas which).start + bytes_of (area fit.0.areas which)
+      → Returns e.map before after
+      → Copied e.map u.mem old which host before.bytes after.bytes
+      → Spares e.program e.map u.mem old (λ k. eqb k which) before.bytes after.bytes
+      → rest.Knows (places fit.0.areas old which host) u.mem u.log after.bytes
+      → Opens (with_notes e rest) u old (places fit.0.areas old which host) before after
+  first_opens done now answer low high returns copied spares knows =
+      let moved =
+          moved_right same_regions begins.3 begins.1 begins.2 are_bytes done now answer low high returns copied spares in
+      record {
+        moved = moved;
+        saved_kept = saves_stay begins.3.above are_bytes moved spares;
+        way_kept = way_stays returns asked.room.1;
+        notes = (moved_fits same_regions begins.3 begins.1 begins.2 done now copied spares, knows) }
+
+  -- **The written part of the heap has grown, or the handler has refused the store.**
+  pub heap_opens : {new : Block}
+      → Grown fit.0.areas (gpr before 6) (gpr before 2) (gpr after 0) begins.0 new
+      → InMemory e.map.block after.bytes new
+      → Returns e.map before after
+      → Spares e.program e.map u.mem old (λ _. false) before.bytes after.bytes
+      → rest.Knows old u.mem u.log after.bytes
+      → Opens (with_notes e rest) u old old before after
+  heap_opens grown now returns spares knows =
+      let moved = grown_right same_regions begins.3 begins.1 begins.2 grown now returns spares in
+      record {
+        moved = moved;
+        saved_kept = saves_stay begins.3.above are_bytes moved spares;
+        way_kept = way_stays returns asked.room.1;
+        notes = (grown_fits same_regions begins.3 begins.1 begins.2 grown now spares, knows) }

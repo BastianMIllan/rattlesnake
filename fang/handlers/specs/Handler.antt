@@ -1,0 +1,257 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `slow` and `finish` do, the two handlers that interpret a program. They call the functions of the interpreter,
+-- and between two of these calls they do what only Rust can do: system calls, and places for bytes. Here stands which
+-- things those are, and what is left to believe about them.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.checker.specs.Door as door
+from Rattle.checker.specs.Run use Final, Returned, Setting, code_stack, counted, longer, rust_stack
+from Rattle.checker.specs.Theorem use Map, World, cell, gpr, word
+from Rattle.handlers.specs.Rows use SameRows
+from Rattle.steps.specs.Answer use Answers, meant, state
+from Rattle.steps.specs.Block use GoesOnAt, LeftAt, Opened, address, given, taken
+from Rattle.steps.specs.State use Rest, area, mem_of
+from Rattle.steps.types use Area, Run
+from Rattle.vm.specs.Spec use fits, region
+from Rattle.vm.types use AccessViolation, ExceededMaxInstructions, Exited, Faulted, Outcome, Region, Running, State
+from Rattle.x86_processor.specs.Instruction use Registers as Real
+from RattleFunction.Processor use Cpu
+from native.List use get_or, length, set
+from std.Bool use false, true
+from std.List use List, map
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## The marks
+
+-- Areas 1 and 2 are the stack and the heap. Each area has two marks, `low` and `high`, and between them lies what nobody
+-- has written yet.
+abbrev pub low_of : List Area → (k : ℕ) → ℕ
+low_of areas k = get_or (map (λ a. a.low) areas) k 0
+
+abbrev pub high_of : List Area → (k : ℕ) → ℕ
+high_of areas k = get_or (map (λ a. a.high) areas) k 0
+
+-- The stack is written from its first byte on, so its upper mark is only a number far behind its end.
+abbrev pub Far : List Area → Type 0
+Far areas = 2 * length (area areas 1).bytes ≤ high_of areas 1
+
+-- What lies between the marks of the stack and of the heap is as in this memory.
+abbrev pub Spared : (mem : List Region) → List Area → Type 0
+Spared mem areas = (k j : ℕ)
+    → 1 ≤ k
+    → k < 3
+    → low_of areas k ≤ j
+    → j < high_of areas k
+    → get_or (area areas k).bytes j 0 ≡ get_or (region mem k).bytes j 0
+
+-- The handler has made the areas again: it has not forgotten a mark.
+pub record Marked (before next : List Area) : Type 0 where
+  pub far : Far next
+  pub nearer : (k : ℕ) → 1 ≤ k → k < 3 → (low_of before k ≤ low_of next k) × (high_of next k ≤ high_of before k)
+
+-- ## The arguments
+
+-- The interpreter gets the rows that the checker has read, and the budget of the run.
+pub record For (s : door.Shared) (p : door.Program) (e : Setting) (run : Run) : Type 0 where
+  pub rows : SameRows s p run.shared.now run.program.now
+  pub budget : run.budget ≡ e.budget
+
+-- The areas are the regions of the program, with the bytes that are in memory.
+pub record Lent (place : ℕ → ℕ) (bytes : ℕ → ℕ) (mem : List Region) (areas : List Area) : Type 0 where
+  pub all : length areas ≡ length mem
+  pub start : (k : ℕ) → k < length mem → (area areas k).start ≡ (region mem k).start
+  pub writable : (k : ℕ) → k < length mem → (area areas k).writable ≡ (region mem k).writable
+  pub size : (k : ℕ) → k < length mem → length (area areas k).bytes ≡ length (region mem k).bytes
+  pub holds : (k j : ℕ)
+      → k < length mem
+      → j < length (region mem k).bytes
+      → get_or (area areas k).bytes j 0 ≡ bytes (place k + j)
+  pub far : Far areas
+
+-- The two arrays are words of the state block: the five at its front, and words 0 to 62.
+pub record Block (m : Map) (bytes : ℕ → ℕ) (front words : List ℕ) : Type 0 where
+  pub five : length front ≡ 5
+  pub all : length words ≡ 63
+  pub first_five : (i : ℕ) → i < 5 → word bytes (rust_stack m + 8 * i) ≡ get_or front i 0
+  pub others : (i : ℕ) → i < 63 → word bytes (cell m.block i) ≡ get_or words i 0
+
+-- ## What the handler does
+
+-- `take_over` has said 1, and `first` are the arguments behind it.
+pub record Takes (s : door.Shared) (p : door.Program) (e : Setting) (place : ℕ → ℕ) (mem : List Region) (bytes : ℕ → ℕ)
+    (first : Run) : Type 0 where
+  pub blank : Run
+  pub right : For s p e blank
+  pub lent : Lent place bytes mem blank.areas.old
+  pub front : List ℕ
+  pub words : List ℕ
+  pub block : Block e.map bytes front words
+  pub pc : ℕ
+  pub owed : ℕ
+  pub left : LeftAt blank.program.now (get_or front 3 0 % 2 ^ 32) (get_or front 2 0) pc owed
+  pub first_is : first ≡ taken blank words pc owed
+
+-- Once the open calls are read, they are those of the machine up to the end.
+abbrev pub Further : (run next : Run) → Type 0
+Further run next = (next.to_the_end ≡ 1) ⊎ (next.to_the_end ≡ run.to_the_end)
+
+-- The handler has got from `first`, which stands for u, to these arguments. `Rest` is what they leave open. `bytes` is
+-- memory when the handler was called, with the stack of the machine code from sp on.
+pub data Gets (s : door.Shared) (p : door.Program) (e : Setting) (u : State) (first : Run) (sp : ℕ) (bytes : ℕ → ℕ)
+    : Rest → Run → Type 0 where
+  begins : Gets s p e u first sp bytes (record { frames = u.frames; log = u.log }) first
+  -- `run_on` was called, and the run goes on: all kinds but 2, 3, 4 and 8
+  ran : {rest : Rest} {run after : Run}
+      → Gets s p e u first sp bytes rest run
+      → Answers run after
+      → (after.halt.kind ≢ 2) × (after.halt.kind ≢ 3) × (after.halt.kind ≢ 4) × (after.halt.kind ≢ 8)
+      → Gets s p e u first sp bytes rest after
+  -- Other arguments for the same state: a region has got a place to write to.
+  same : {rest again : Rest} {run next : Run}
+      → Gets s p e u first sp bytes rest run
+      → For s p e next
+      → state again next ≡ state rest run
+      → next.behind ≡ run.behind
+      → Further run next
+      → Marked run.areas.old next.areas.old
+      → Gets s p e u first sp bytes again next
+  -- The open calls were not read yet. `open_calls` has read them, from the stack of the machine code.
+  reads : {rest : Rest} {run asked after : Run} (depth : ℕ)
+      → Gets s p e u first sp bytes rest run
+      → run.to_the_end ≢ 1
+      → asked ≡ record run { stack = asked.stack }
+      → length asked.stack.now ≡ 5 * first.machine.depth
+      → ((i : ℕ) → i < length asked.stack.now → get_or asked.stack.now i 0 ≡ word bytes (sp + 8 * i))
+      → Opened asked after depth
+      → Gets s p e u first sp bytes rest (record after { to_the_end = 1 })
+  -- Kind 4. The system call is done and has returned. What it has written to the stack or the heap by itself lies outside
+  -- of the marks.
+  calls : {rest again : Rest} {run after next : Run} {done : State}
+      → Gets s p e u first sp bytes rest run
+      → Answers run after
+      → after.halt.kind ≡ 4
+      → e.Does after.halt.a (state rest after) (Running done)
+      → For s p e next
+      → state again next ≡ record done { pc = after.machine.pc }
+      → next.behind ≡ 1
+      → Further after next
+      → Marked after.areas.old next.areas.old
+      → Spared (mem_of after.areas.old) next.areas.old
+      → Gets s p e u first sp bytes again next
+  -- Kind 6. Region k has got longer, the data of an account. The program may write there, and it holds the bytes of the
+  -- store now, which no region held.
+  grows : {rest again : Rest} {run after next : Run} (k : ℕ) (more : List ℕ)
+      → Gets s p e u first sp bytes rest run
+      → Answers run after
+      → after.halt.kind ≡ 6
+      → e.Grows (state rest after) k more
+      → 3 ≤ k
+      → k < length (state rest after).mem
+      → (region (state rest after).mem k).writable ≡ true
+      → fits (region (longer (state rest after) k more).mem k) after.halt.a after.halt.b ≡ true
+      → ((j : ℕ)
+          → j < length (state rest after).mem
+          → fits (region (state rest after).mem j) after.halt.a after.halt.b ≡ false)
+      → For s p e next
+      → state again next ≡ longer (state rest after) k more
+      → next.behind ≢ 1
+      → Further after next
+      → Marked after.areas.old next.areas.old
+      → Gets s p e u first sp bytes again next
+
+-- The run is over, and this is its outcome.
+pub data Ends (s : door.Shared) (p : door.Program) (e : Setting) (u : State) (first : Run) (sp : ℕ) (bytes : ℕ → ℕ)
+    : Outcome → Type 0 where
+  -- kind 2: the program has ended
+  ended : {rest : Rest} {run after : Run}
+      → Gets s p e u first sp bytes rest run
+      → Answers run after
+      → after.halt.kind ≡ 2
+      → Ends s p e u first sp bytes (Exited after.halt.a (state rest after))
+  -- kind 3: an error, which the numbers name
+  wrong : {rest : Rest} {run after : Run}
+      → Gets s p e u first sp bytes rest run
+      → Answers run after
+      → after.halt.kind ≡ 3
+      → Ends s p e u first sp bytes (Faulted (meant after.halt.number after.halt.a after.halt.b) (state rest after))
+  -- kind 4: the system call has ended it
+  stopped : {rest : Rest} {run after : Run} {o : Outcome}
+      → Gets s p e u first sp bytes rest run
+      → Answers run after
+      → after.halt.kind ≡ 4
+      → e.Does after.halt.a (state rest after) o
+      → Final o
+      → Ends s p e u first sp bytes o
+  -- kind 6: a store that no region takes
+  missed : {rest : Rest} {run after : Run}
+      → Gets s p e u first sp bytes rest run
+      → Answers run after
+      → after.halt.kind ≡ 6
+      → Ends s p e u first sp bytes (Faulted (AccessViolation true after.halt.a after.halt.b)
+        (counted (state rest after)))
+
+-- `run_on` has stopped at an entry, and `hand_back` has said 1.
+pub record Gives (e : Setting) (before after : ℕ → ℕ) (last : Run) : Type 0 where
+  pub place : ℕ
+  pub owed : ℕ
+  pub at : GoesOnAt last.program.now last.halt place owed
+  pub front : List ℕ
+  pub words : List ℕ
+  -- Until then nobody has written to words 10 and 33, nor to the word with the stack pointer of the machine code.
+  pub tenth : get_or words 10 0 ≡ word before (cell e.map.block 10)
+  pub moves : get_or words 33 0 ≡ word before (cell e.map.block 33)
+  pub stack : get_or front 1 0 ≡ word before (code_stack e.map)
+  pub fits : get_or last.machine.regs 10 0 < 2 ^ 64
+  pub same : get_or words 10 0 ≡ (get_or last.machine.regs 10 0 + get_or words 33 0) % 2 ^ 64
+  pub block : Block e.map after (set front 4 (address last.program.now.at place)) (given last owed words)
+
+-- ## What is left to believe
+
+-- The handler returns as a function in C does, and leaves these things alone: the stack from the address of its own
+-- return on, what `entry` has saved, and the table for calls through a register.
+pub record Quiet (e : Setting) (before after : Cpu Real) : Type 0 where
+  pub returned : Returned e.map before after
+  pub stack : (a : ℕ) → gpr before 4 ≤ a → a < e.map.top → after.bytes a ≡ before.bytes a
+  pub table : (a : ℕ)
+      → e.map.table ≤ a
+      → a < e.map.table + 4 * (length e.program.bytes / 8)
+      → after.bytes a ≡ before.bytes a
+
+-- **`slow` answers 0.** `new` says where the regions lie behind it. The tables of regions are right for them, and its
+-- notes fit.
+pub record Slow (s : door.Shared) (p : door.Program) (e : Setting) (place new : ℕ → ℕ) (u : State)
+    (before after : Cpu Real) : Type 0 where
+  pub first : Run
+  pub takes : Takes s p e place u.mem before.bytes first
+  pub rest : Rest
+  pub run : Run
+  pub last : Run
+  pub gets : Gets s p e u first (word before.bytes (code_stack e.map)) before.bytes rest run
+  pub answers : Answers run last
+  pub gives : Gives e before.bytes after.bytes last
+  pub answer : gpr after 0 % 2 ^ 32 ≡ 0
+  pub quiet : Quiet e before after
+  pub world : World e.program e.map e.text new (state rest last).mem after.bytes
+  pub notes : e.notes.Fit new (state rest last) after.bytes
+  -- The tables say that this is open: the frames of the open calls, and the start of the heap in front of `heap_end`.
+  -- The code writes there without a look at them.
+  pub frames_open : (j : ℕ) → j < 4096 * suc (length u.frames) → world.is_open world.stack j ≡ true
+  pub heap_open : (j : ℕ) → j < e.tables.heap_end → j < 32768 → world.is_open world.heap j ≡ true
+
+-- **`finish`, and `slow` with another answer.** The outcome is told. If the units are used up, only the log is told
+-- with it.
+pub record Finish (s : door.Shared) (p : door.Program) (e : Setting) (place : ℕ → ℕ) (u : State)
+    (before after : Cpu Real) : Type 0 where
+  pub first : Run
+  pub takes : Takes s p e place u.mem before.bytes first
+  pub outcome : Outcome
+  pub ends : Ends s p e u first (word before.bytes (code_stack e.map)) before.bytes outcome
+  pub returned : Returned e.map before after
+  pub told : e.notes.Told outcome after.bytes
+  pub only_log : (v w : State)
+      → v.log ≡ w.log
+      → e.notes.Told (Faulted ExceededMaxInstructions w) after.bytes
+      → e.notes.Told (Faulted ExceededMaxInstructions v) after.bytes
