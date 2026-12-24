@@ -3,7 +3,7 @@
 The race runs in a replay program that we wrote, and in our own format of the data. You need to trust neither: `agave-ledger-tool` from a release of Agave, the unchanged program, replays the same blocks from the same accounts.
 It checks what a validator checks when it replays its ledger, among other things signatures, the chain of hashes, the certificates and the cost limits. After every block it compares the bank hash with the one that the leader wrote into the footer, and stops at the first that differs.
 
-We did this with the first 128 slots of the open hour, 484198447 to 484198574, and `agave-ledger-tool` 4.5.0: all 128 bank hashes are those of the chain.
+We did this with the first 128 slots of the raced hour, 484398597 to 484398724, and `agave-ledger-tool` 4.5.0: all 128 bank hashes are those of the chain.
 
 ## Do it yourself
 
@@ -12,7 +12,7 @@ You need `agave-ledger-tool` and `genesis.bin`:
 - The program is in the [releases of Agave](https://github.com/anza-xyz/agave/releases), or you build it from the source. We used the one of release 4.5.0, `src:889c59a6`.
 - `genesis.bin` is in `genesis.tar.bz2`, which `http://api.mainnet-beta.solana.com/genesis.tar.bz2` and other RPC nodes hand out. Its SHA-256, written in base 58, is the name of mainnet: `5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`.
 
-`ledger` makes the folder from a [window](../data/README.md), with as many of its blocks as you like. It needs a C++ compiler and libclang, because Agave keeps its blocks in RocksDB:
+`ledger` makes the folder from a [window](../data/README.md), with as many of its blocks as you like. It needs a C++ compiler and libclang (Ubuntu: `g++` and `libclang-dev`), because Agave keeps its blocks in RocksDB:
 
 ```sh
 ../setup.sh ledger

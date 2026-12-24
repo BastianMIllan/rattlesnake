@@ -157,7 +157,7 @@ BIN=$PWD/work/controls replay/race.py windows/SLOT STATE_CHECK=1 --rounds=1 --js
 
 - **`ONE_BY_ONE=1`**: a block is read only when the previous one is finished. How much does Fang gain by its work on the next blocks? [The answer](../results/README.md#controls)
 - **`STATE_CHECK=1`**: does the store hold, at the end, what the last bank hash says? A bank hash is made from the accounts that a block writes. An account that gets lost after that, on its way into the store, is noticed when a later block uses it, and not before.
-  So this adds up the hashes of all accounts in the store, after the clock has stopped, and compares the sum with the one in the last bank. `STATE_CHECK=2` changes one bit before, and the answer has to be `WRONG`. We did this for Agave and for Fang over four short windows, the longest with 192 slots: `RIGHT` each time. When Fang was made to lose one of 200 writes on their way into the store, every bank hash and every receipt was still right, and only this comparison noticed it.
+  So, after the clock has stopped, this takes the hash over all accounts of the chain that came with the snapshot, takes the accounts of the window out of it as they were at the start, puts in every account that is in the store now, and compares the result with the hash in the last bank. `STATE_CHECK=2` changes one bit before, and the answer has to be `WRONG`. We did this for Agave and for Fang over four short windows, the longest with 192 slots: `RIGHT` each time. Over the whole open hour we did it for Fang, with the settings of the race: `RIGHT`, too, with 839,559 accounts and 2.1 GB at the end. When Fang was made to lose one of 200 writes on their way into the store, every bank hash and every receipt was still right, and only this comparison noticed it.
 
 ### Wrong blocks
 
@@ -171,4 +171,4 @@ BIN=$PWD/work/tests replay/race.py windows/SLOT fang --rounds=1 --slots=64 --ref
 ```
 
 Agave runs one transaction after the other here (`--engine=serial`). In a race a wrong block ends the run, so our loop around Agave's threads has nothing that throws away what is still being checked of a refused block.
-We did this with five seeds on the first 64 slots of the open hour: both refused all 100 wrong blocks, each time for the same reason, and were right after them. (`refused` is `null` in the result of a program that was built without `FEATURES=refuse`.)
+We did this with five seeds on the first 64 slots of the open hour: both refused all 100 wrong blocks, each time for the same reason, and were right after them. This test has only the kinds of damage that are named above. One other kind is not refused as it should be: a block with two footers ends Fang on several cores with an error of its own program ([known faults](../engine/README.md#known-faults)). (`refused` is `null` in the result of a program that was built without `FEATURES=refuse`.)

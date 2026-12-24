@@ -8,7 +8,7 @@
 #   ./setup.sh agave    agave: the replay program with the crates of Agave 4.5.1 as published. And madeup, which makes chains with skipped slots, and spin.so, for a control
 #   ./setup.sh fang     fang: the same replay program with the crates of Fang (engine/README.md). Needs also Bazel, and Rattle next to this repository
 #   ./setup.sh others   agave-next, trjitt, and fang-compiler if there is Bazel: the same replay program with Agave and another engine for programs. Not trjitt-newest: others/build.sh trjitt-newest
-#   ./setup.sh ledger   ledger: makes a ledger folder that Agave's own agave-ledger-tool can replay (ledger/README.md). Needs also a C++ compiler and libclang
+#   ./setup.sh ledger   ledger: makes a ledger folder that Agave's own agave-ledger-tool can replay (ledger/README.md). Needs also a C++ compiler and libclang (Ubuntu: g++ and libclang-dev)
 #
 #   JOBS=N   compiler jobs (default: all processors)      OFFLINE=1  no network, only crates that cargo has already
 #   WORK=DIR sources and compiler output (default work)   BIN=DIR    the finished programs (default bin)
@@ -36,6 +36,10 @@ build(){ # FOLDER PROFILE PROGRAM NAME [cargo arguments] : compile the package i
   cp "$WORK/target/$name/$profile/$program" "$BIN/$name.new"; mv "$BIN/$name.new" "$BIN/$name"
 }
 ledger(){ # Agave's block store needs a few things that the published crate rocksdb does not have: they are put into a copy of it
+  # the build needs libclang and would stop without it, but only after some minutes. So we look first, in the places where it will look
+  [ -n "${LIBCLANG_PATH:-}" ] || command -v llvm-config > /dev/null ||
+    [ -n "$(IFS=:; find -L /usr/lib* /usr/local/lib* /usr/local/llvm* ${LD_LIBRARY_PATH:-} ${LIBRARY_PATH:-} -maxdepth 3 \( -name libclang.so -o -name 'libclang-[0-9]*.so' \) 2> /dev/null | head -1)" ] ||
+    die "libclang.so is missing (Ubuntu: the package libclang-dev). If you have it in an unusual place, name its folder in LIBCLANG_PATH"
   local v=0.24.0 d="$WORK/rocksdb" f; f=$(ls "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/rocksdb-$v.crate 2> /dev/null | head -1 || true)
   if [ -z "$f" ]; then
     f=$WORK/rocksdb-$v.crate; [ "$OFFLINE" != 1 ] || [ -f "$f" ] || die "rocksdb-$v.crate is not in the cache of cargo, and OFFLINE=1"

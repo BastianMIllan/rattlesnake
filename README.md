@@ -172,9 +172,12 @@ logs, balances and the bank hash of every block. What the numbers mean:
   replayed the same blocks in its own harness, in a separate series. It was 3.2 times as fast as
   Agave, and Fang was 1.3 times as fast as Emberdancer. Its fastest mode needs functions that the
   trjitt version in this race did not have, so it is not measured here. On 23 December Emberdancer's
-  author repeated this race on another PC, with a newer Emberdancer and the Fang that had raced:
-  Fang was first there, too, 1.10 times as fast as Emberdancer (1.10 to 1.14) and 4.6 times as fast
-  as Agave ([their page](https://github.com/emberian/trjitt/blob/main/docs/running-block-race.md)).
+  author repeated this race on another PC, with two newer versions of it and the Fang that had raced
+  ([their page](https://github.com/emberian/trjitt/blob/main/docs/running-block-race.md)).
+  With Emberdancer `1513406` Fang was 1.10 times as fast as Emberdancer (1.10 to 1.14) and 4.6 times
+  as fast as Agave. With `96eff5e`, whose native code is laid out by what ran in the blocks before,
+  the two are level: after it had replayed the same blocks once, as in our race, Emberdancer was
+  1.02 times as fast as Fang (1.00 to 1.04); on its first replay Fang was 1.04 times as fast.
 
 [`research/block-race`](research/block-race) has the rules, the code, every raw result, what the
 race does not show, and the steps to repeat it.
@@ -196,6 +199,12 @@ second hour, with lighter blocks, which was opened after the race, Fang was 5.19
 Agave with the best setting, and 5.71 times as fast as Agave as we had set it before the race, one
 run each. Every run over the raced hour was right: 16,367 bank hashes and 7,770,941 receipts in
 each. For Emberdancer a receipt means error, fee and units.
+
+The 188.2 seconds of Emberdancer are its best series with nothing compiled before. Later runs of the
+same version took 189.1 to 203.5 seconds, and four more 203.8 to 213.5, each of them with a reason
+on our side. In three more rounds, in turns in the evening of 23 December, Fang was 2.18 times as
+fast as this Emberdancer (2.14 to 2.26) and 2.15 times as fast as a newer version, commit `96eff5e`
+of that day (2.13 to 2.19), which needed 188.9 seconds.
 
 The machine code that Fang's compiler made was read by the proved checker before it ran. In the
 raced hour 832 of 1,537 programs got it, and it ran 98.8 % of all instructions that on-chain
