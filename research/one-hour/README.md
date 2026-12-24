@@ -1,6 +1,6 @@
 # One hour of Solana mainnet, replayed on one PC
 
-> **Experimental.** Fang is a prototype in Rust, made of changes to Agave and solana-sbpf. It replays recorded blocks. It is not a validator, and it must not run in one.
+> **Experimental.** Fang is a prototype in Rust, made of changes to Agave and solana-sbpf. It replays recorded blocks. It is not a validator. [`research/validator`](../validator) shows its crates inside Agave's validator, in a private cluster; they must not run on a public network.
 > The machine code that its compiler makes for on-chain programs is read by a [checker that has a proof](../../fang) before it runs. Programs that are not worth this compiler run in the code of Agave's compiler, as in Agave.
 > The Rust code around it is tested, not proved.
 

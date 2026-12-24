@@ -222,6 +222,22 @@ the accounts that the hour does not touch, the end of an epoch.
 [`research/one-hour`](research/one-hour) has the rules, the code, the tools that build the hour from
 public archives, and every run of the race.
 
+### Inside Agave's validator
+
+On 23 and 24 December 2026 we put Fang's crates into the validator of Agave 4.5.1 and ran it for 3
+hours and 15 minutes in a private cluster on one PC, beside three unchanged validators with the
+same stake. Fang's node and at least one unchanged node finished 63,790 slots, and every bank hash
+was the same. Fang's node voted, and 16,210 blocks that it made were replayed by the others and
+became final. The unchanged `agave-ledger-tool` replayed the 63,791 blocks in its ledger and came
+to the same hashes.
+
+This is a test of correctness, not of speed. In Agave's own replay stage the parts of Fang that
+stay on in a validator were 1.36 times as fast as Agave's crates, over 64 blocks: most of the
+difference in the hour above comes from the replay program around them, which a validator does not
+have. The cluster reached nobody outside. Nothing here makes Fang fit for a public network.
+[`research/validator`](research/validator) has the patch, the scripts, the results, and what this
+test does not show.
+
 ## What is trusted
 
 - **The specification.** It is checked against Agave by the tests above, not by proof.
@@ -249,6 +265,7 @@ public archives, and every run of the race.
 | [`fang/`](fang) | The proof of Fang's machine code: the checker, a smaller theorem about the memory check, and the engine with the checker in front |
 | [`research/block-race/`](research/block-race) | Fang, the experimental engine, as it raced on 128 blocks on one core, without the checker |
 | [`research/one-hour/`](research/one-hour) | One hour of mainnet (59 minutes and 15 seconds), replayed with Agave 4.5.1, Fang and Emberdancer on several cores: the tools for the data, the replay program, the patch of the engine, every run of the race |
+| [`research/validator/`](research/validator) | Fang's crates inside the validator of Agave 4.5.1, in a private cluster on one PC: the patch, the scripts, the load, the results |
 
 ## Building
 
