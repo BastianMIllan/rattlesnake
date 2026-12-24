@@ -55,20 +55,28 @@ the archive of that epoch has to reach its end.
 
 ## Can I get the same hour?
 
-**Yes, as long as its snapshot is on the server.** That is a few days. Every file comes out with the SHA-256 of [our list](windows), but for two that depend on the version of zstd; `compare` leaves these out:
+**Yes, as a download.** The window of the race lies at the [release `one-hour`](https://github.com/BastianMIllan/rattlesnake/releases/tag/one-hour) of this repository, in two files with together 2.4 GB:
+
+```sh
+data/download.sh                    # -> windows/484398596; needs curl, xz, and 9 GB of disk while it unpacks
+```
+
+It checks every part, unpacks them, and compares every file of the window with [our list](windows). After a stop the same command goes on.
+
+These are public data of the chain: the blocks and receipts come from the archive of [Old Faithful](https://docs.old-faithful.net), the accounts and the bank before the first block from the public snapshot of slot 484398596. That snapshot stays on its server for some days only.
+As long as it is there you can make the same window from the beginning. Every file comes out with the SHA-256 of our list, but for two that depend on the version of zstd; `compare` leaves these out:
 
 ```sh
 data/hour.py snapshot-484398596-BTiyQTaVTsKD8SjjUq9gpfiTdwSsbio85efgtemFMjHw.tar.zst 16384 windows/484398596      # the raced hour
 data/hour.py compare windows/484398596 data/windows/484398596.sha256
 ```
 
-**After that, no.** The accounts and the bank before the first block come from the snapshot, and they are too large for this repository (2.1 GB of accounts). Take another hour then, after a newer snapshot: the tools, the checks and the
-programs are the same, only the blocks are others.
+Or take another hour, after a newer snapshot: the tools, the checks and the programs are the same, only the blocks are others.
 
-The blocks and receipts of the raced hour stay public. [Old Faithful](https://docs.old-faithful.net) keeps the whole history of the chain. The archive of an epoch is one file (344 GB for epoch 1120), and its index says where every
+The blocks and receipts stay public in any case: Old Faithful keeps the whole history of the chain. The archive of an epoch is one file (344 GB for epoch 1120), and its index says where every
 slot lies, so `hour.py` reads only what belongs to the window.
 
-A wrong account that a block writes would show in the bank hash of that block; the next section says what else is checked, and what is not.
+A wrong account that a block writes would show in the bank hash of that block; the next section says what else is checked, and what is not. `bin/reread check` and the replay with stock Agave need nothing but the window.
 
 ## Why the data are right
 
@@ -96,6 +104,8 @@ bin/reread cut windows/484198446 work/small 12      # a small window: the first 
 bin/reread selftest work/small work/planted         # plants 36 errors into copies of it, one each, and says whether they were found
 ```
 
+The small window is for `selftest` only. It has no `window.json`. Without that file the replay does not start, and `reread check` only with `sums=0`. To replay 12 slots, take the whole window and `--slots=12`.
+
 `data/receipt.py SLOT INDEX --dir=windows/SLOT` prints the full receipt of one transaction, read again from the archive by a third way. That is the tool for finding out what a difference is.
 
 ## Files
@@ -103,6 +113,7 @@ bin/reread selftest work/small work/planted         # plants 36 errors into copi
 | file | |
 |---|---|
 | `hour.py` | the whole way, step by step; calls the others |
+| `download.sh` | the raced hour as a finished window, from the release of this repository |
 | `fetch.py`, `snap.py` | blocks and snapshot, in ranges on several connections |
 | `hourtool/` | makes the files of a window from the pieces, with every check that a single piece allows |
 | `fixed.py` | the accounts that a bank uses although no transaction names them |

@@ -41,13 +41,13 @@ The main thread opens, closes and freezes the blocks, and between that it works 
 ## Programs that are seen for the first time
 
 A run starts with no program compiled. Compiling and checking a large program takes longer than a block, so no transaction waits for our compiler. A program starts in Agave's interpreter as soon as it is loaded and verified. Two helper threads look into the next
-blocks, load and verify the programs that are named there, and make better code for those that pay for it: first with Agave's compiler, then with ours. In the raced hour 832 of 1,537 programs got it, and it ran 98.8 % of all instructions that on-chain programs executed; the code of Agave's compiler ran 0.9 %, the interpreter 0.3 %. Which of the three runs a program makes no difference to the result, and it changes only between
+blocks, load and verify the programs that are named there, and make better code for those that pay for it: first with Agave's compiler, then with ours. In the raced hour 830 to 836 of 1,527 to 1,544 programs got it, depending on the round, and it ran 98.8 % of all instructions that on-chain programs executed; the code of Agave's compiler ran 0.9 %, the interpreter 0.3 %. Which of the three runs a program makes no difference to the result, and it changes only between
 two runs. Our code is used only after the checker has accepted it and its pages are closed for writing. The helper threads run on the same processors as everything else, on the clock.
 
 Verified programs are kept by their content: the environment that they run in, their length and the BLAKE3 hash of their bytes, not their address. After an upgrade the bytes are others, so the old code cannot be found. They may take 3 GB, then those that nobody
 has asked for the longest go first. A program that is running keeps its code until the run is over.
 
-This saves work that Agave does more than once. Its own cache keeps 921 compiled programs: whenever it has loaded one and has more, it throws out others, and if one of them is called again, it is read, verified and compiled again. In the raced hour that happened 6,607 times. Reading, verifying and compiling programs took Agave 18 seconds of processor time in all, on the threads that run the transactions.
+This saves work that Agave does more than once. Its own cache keeps 921 compiled programs: whenever it has loaded one and has more, it throws out others, and if one of them is called again, it is read, verified and compiled again. In the raced hour that happened about 6,600 times. Reading, verifying and compiling programs took Agave 18 seconds of processor time in all, on the threads that run the transactions.
 Fang has the same cache, but finds a program that was thrown out by its content, together with its code. This part of its advantage has nothing to do with how fast the code is.
 
 The interpreter and the code of Agave's compiler find their memory with a changed function here: it remembers the memory regions that were used last, until a region changes. `RS_LATER_ROWS=0` turns that off.

@@ -161,6 +161,13 @@ def look(cpus, judge, tmp):
         print('NOTE: less than 20 GB are free in', tmp)
 
 
+def elsewhere(words, cpus):
+    """settings that put threads on processors that are not on the clock here: [(setting, [processors])]"""
+    env = dict(w.split('=', 1) for w in words if not w.startswith('--'))
+    named = {k: numbers(','.join(p for p in v.replace('/', ',').split(',') if p)) for k, v in env.items() if k.endswith('_CPUS') and v}
+    return [('%s=%s' % (k, env[k]), sorted(set(v) - set(cpus))) for k, v in named.items() if set(v) - set(cpus)]
+
+
 def main():
     own, names, extra, window = dict(OWN), [], [], None
     known = contestants()
@@ -196,6 +203,10 @@ def main():
     say = (lambda *x: None) if own['json'] else (lambda *x: print(*x, flush=True))
     if not own['json']:
         look(cpus, judge, tmp)
+        for n in names:
+            for setting, others in elsewhere(known[n][1] + extra, cpus):
+                print('NOTE: %s puts threads of %s on processors that the others do not have here: %s. Name those of this PC, behind the window or in a list of your own (contestants.txt)'
+                      % (setting, n, ','.join(map(str, others))))
     slots = next((int(w.split('=')[1]) for w in extra if w.startswith('--slots=')), None)
     old = [json.loads(l) for l in open(out)] if out.exists() else []
     if any((x['window'], x.get('slots')) != (window.name, slots) for x in old):

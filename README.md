@@ -201,15 +201,18 @@ run each. Every run over the raced hour was right: 16,367 bank hashes and 7,770,
 each. For Emberdancer a receipt means error, fee and units.
 
 The 188.2 seconds of Emberdancer are its best series with nothing compiled before. Later runs of the
-same version took 189.1 to 203.5 seconds, and four more 203.8 to 213.5, each of them with a reason
-on our side. In three more rounds, in turns in the evening of 23 December, Fang was 2.18 times as
-fast as this Emberdancer (2.14 to 2.26) and 2.15 times as fast as a newer version, commit `96eff5e`
-of that day (2.13 to 2.19), which needed 188.9 seconds.
+same version took 189.1 to 203.5 seconds, and four more 203.8 to 213.5: beside three of them another
+program of ours searched through files; in the fourth the free memory of Linux was in small pieces, as
+by day. How much of the difference comes from that we do not know. In three more rounds, in turns in
+the evening of 23 December, Fang was 2.18 times as fast as this Emberdancer (2.14 to 2.26) and 2.15
+times as fast as a newer version, commit `96eff5e` of that day (2.13 to 2.19), which needed 188.9
+seconds.
 
 The machine code that Fang's compiler made was read by the proved checker before it ran. In the
-raced hour 832 of 1,537 programs got it, and it ran 98.8 % of all instructions that on-chain
-programs executed; the code of Agave's compiler ran 0.9 %, the interpreter 0.3 %. The rest of Fang,
-also what spreads the transactions over the cores, is tested, not proved.
+raced hour 830 to 836 of 1,527 to 1,544 programs got it, depending on the round, and it ran 98.8 %
+of all instructions that on-chain programs executed; the code of Agave's compiler ran 0.9 %, the
+interpreter 0.3 %. The rest of Fang, also what spreads the transactions over the cores, is tested,
+not proved.
 
 This is the replay of recorded blocks, not a validator. They lay ready on the disk, and Fang starts
 on the next blocks before their turn; the others only take them apart. In a control over this hour

@@ -8,6 +8,7 @@ alone changes, and nothing about a complete validator with it.
 | one run each | seconds for the hour | times as fast as Agave as it raced (its median) | processor time, if Agave takes 1 | per block | most memory |
 |---|---:|---:|---:|---:|---:|
 | Agave with the compiler of Fang | 515.6 | 1.35 | 0.79 | 31.50 ms | 10.8 GB |
+| Agave with lean-svm-jit `ec0f91e` in lazy mode, with a repair of ours for fault 1 of [this report](https://github.com/aeyakovenko/lean-svm-jit/issues/16) | 526.7 | 1.32 | 0.81 | 32.18 ms | 11.2 GB |
 | Agave with trjitt `7316c4f` (`tiered`) | 536.4 | 1.30 | 1.09 | 32.77 ms | 11.2 GB |
 | Agave with trjitt (`tiered`) | 546.9 | 1.27 | 1.11 | 33.41 ms | 11.6 GB |
 | Agave with solana-sbpf 0.32.0 | 600.9 | 1.16 | 0.89 | 36.72 ms | 11.2 GB |
@@ -19,7 +20,7 @@ The processor time is that of all threads while the clock ran, also of those on 
 
 "Agave with the compiler of Fang" has the compiler, its proved checker, and a few lines in Agave's runtime that confirm to the compiler what memory calls cost. It has nothing else of Fang. In its run the checker was asked 9,323 times about the machine code of a program and accepted it 9,323 times; 113 times Agave's compiler made the code, and 0 times the interpreter ran a program. A program that Agave's cache had thrown out is compiled and checked again when it comes back, and counts again. Before that run each of them replayed the whole open hour once, the same program with the same settings, without a clock: every bank hash and every receipt was right.
 
-One single run is not published yet, that of Agave with lean-svm-jit. Its line follows. Everything in the table can be built and started with what is in this folder.
+Of lean-svm-jit the row is here, the setup is not; the [report to its author](https://github.com/aeyakovenko/lean-svm-jit/issues/16) offers it. It ran behind an adapter of ours to `solana-sbpf`. The repair is 36 added lines, written before the four lines that the report proposes. With the four lines alone every bank hash and every receipt of the same blocks was right, too; that run was not timed and has no row here. The row in the table came later than the others, in the evening of 23 December 2026 (UTC-6), when the report was public ([`RULES.md`](../RULES.md#added)). Everything else in the table can be built and started with what is in this folder.
 
 For trjitt our tries on 64 slots before the race ([settings](#settings)) had put `lazy` in the first place. That was wrong for an hour: here `tiered` was the faster mode with both versions, so `tiered` is its result, and `lazy` stands beside it. `quick` compiles whole programs when they are loaded, so it pays for that inside of this hour; with everything compiled before it is trjitt's best mode, 1.23 times as fast as Agave on 64 slots ([below](#settings)). With nothing compiled before, the compiler of Fang was only half as fast as Agave on these 64 slots, because it and its checker start slowly; over an hour that counts less. In the five runs with trjitt 9,471 to 9,697 programs were compiled, none of them by Agave's compiler; trjitt refused none.
 
@@ -48,7 +49,7 @@ That the library computes the right thing here is what the receipts and bank has
 
 ## Settings
 
-The settings are in [`replay/contestants.txt`](../replay/contestants.txt). These engines have several modes. After the race we measured them all with the programs of the race, each beside Agave in the same rounds:
+The settings are in [`replay/contestants.txt`](../replay/contestants.txt). These engines have several modes. After the race we measured them with the programs of the race, each beside Agave in the same rounds. The table has those whose setup is here, so not lean-svm-jit:
 
 | times as fast as Agave, on the first 64 slots of the open hour | nothing compiled before | everything compiled before | everything compiled before, both with threads that spin |
 |---|---:|---:|---:|
@@ -67,7 +68,7 @@ The settings are in [`replay/contestants.txt`](../replay/contestants.txt). These
 
 `tiered` with everything compiled before: `trjitt-newest-tiered` has a series of its own there, with the two background threads that the library starts by itself, as over the hour. An earlier version of this page had it with four (`TRJITT_BG_THREADS=4`), and that is slower: 1.00 (0.95 to 1.05), and 1.03 (1.00 to 1.07) in the same rounds as the number that stands here now. The two rows of the older `trjitt` with `tiered` ran with four, and so did `tiered` in the last column. With two they were not measured; they are probably too low as well.
 
-The last column has [the better setting for Agave](../README.md#agave-with-the-best-setting-that-we-have-found): 6 threads for transactions and 4 for signatures, which look for work for up to 200 microseconds before they sleep. Agave beside them had it, too, and was 1.16 times (1.07 to 1.22) as fast as without it. The library was a variant of [`spin.c`](../replay/spin.c) whose threads begin to spin when the clock starts. The rows of this column are in [`results/controls/`](../results/README.md#controls), `engines-with-spin`; those of a contestant that is not published yet are left out.
+The last column has [the better setting for Agave](../README.md#agave-with-the-best-setting-that-we-have-found): 6 threads for transactions and 4 for signatures, which look for work for up to 200 microseconds before they sleep. Agave beside them had it, too, and was 1.16 times (1.07 to 1.22) as fast as without it. The library was a variant of [`spin.c`](../replay/spin.c) whose threads begin to spin when the clock starts. The rows of this column are in [`results/controls/`](../results/README.md#controls), `engines-with-spin`; those of lean-svm-jit are left out there, too.
 
 Which mode runs was decided before the race, by an earlier series with fewer rounds, in which the modes had the same order. The column "everything compiled before" decided, as with the settings of Agave itself: we expected an hour to be like that; for trjitt it was not ([result](#result)).
 
@@ -78,7 +79,7 @@ Which mode runs was decided before the race, by an earlier series with fewer rou
 
 ## What to keep in mind
 
-- **This race starts cold.** No program is compiled before the clock. A validator has most programs compiled when a block comes, so an engine that compiles slowly and then runs fast looks worse here than it would there. [The table above](#settings) has them with everything compiled before, over 64 slots. Not all of them stay, though: Agave keeps about 900 compiled programs, and one that had to go is compiled again when it comes back. In one run over the open hour that was so 4,720 of 7,614 times.
+- **This race starts cold.** No program is compiled before the clock. A validator has most programs compiled when a block comes, so an engine that compiles slowly and then runs fast looks worse here than it would there. [The table above](#settings) has them with everything compiled before, over 64 slots. Not all of them stay, though: Agave keeps about 900 compiled programs, and one that had to go is compiled again when it comes back. In the rehearsal over the open hour that was so 4,877 of 7,767 times.
 - **An engine must not fail.** In Agave 4.5.1 a program whose compiler returns an error cannot be loaded at all. The adapters hand such a program to Agave's own compiler instead.
 - trjitt comes with proofs of its own about the code that it makes. We did not check these proofs, and nothing here says anything about them.
 - If you maintain one of these projects and know a better setting or adapter: the race can be repeated, and we would like to correct it.

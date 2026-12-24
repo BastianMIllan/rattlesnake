@@ -10,7 +10,7 @@
 #   ./setup.sh others   agave-next, trjitt, and fang-compiler if there is Bazel: the same replay program with Agave and another engine for programs. Not trjitt-newest: others/build.sh trjitt-newest
 #   ./setup.sh ledger   ledger: makes a ledger folder that Agave's own agave-ledger-tool can replay (ledger/README.md). Needs also a C++ compiler and libclang (Ubuntu: g++ and libclang-dev)
 #
-#   JOBS=N   compiler jobs (default: all processors)      OFFLINE=1  no network, only crates that cargo has already
+#   JOBS=N   compiler jobs (default: all processors)      OFFLINE=1  no network, only crates that cargo has already. That is for cargo: Bazel asks its own registry once in a fresh clone
 #   WORK=DIR sources and compiler output (default work)   BIN=DIR    the finished programs (default bin)
 #   FEATURES=refuse,mistakes   for tests only: programs that can be fed wrong blocks, or that make mistakes on purpose (fang). Use another BIN for them
 #

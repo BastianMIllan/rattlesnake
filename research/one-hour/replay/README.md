@@ -106,7 +106,7 @@ replay/race.py windows/SLOT                      # the contestants in turn, five
 replay/race.py --help
 ```
 
-[`contestants.txt`](contestants.txt) has the settings of the race. `race.py` gives every contestant the same processors, starts one process per run, and writes one line per run with everything that the program said. It does not
+[`contestants.txt`](contestants.txt) has the settings of the race. `race.py` gives every contestant the same processors, and says so if a setting of Fang names others: those in `contestants.txt` are the ones of our PC, where 2k and 2k+1 are one core. It starts one process per run, and writes one line per run with everything that the program said. It does not
 stop other programs on your machine; how many processors they used meanwhile is in each line (`foreign`), and so is how often memory had to be made free first (`stalls`). Both cost time.
 
 The race itself was run by longer scripts that are made for our PC ([`original/`](../original/README.md)): in the same order they start the same programs with the same options, and besides they stop our other programs while a clock is on, make pages of 2 MB free before a contestant starts,
@@ -128,6 +128,11 @@ One run for each of 27 errors, on the first eight slots, and the program has to 
 - one in the state before the first block: one lamport more on one account.
 
 `bin/agave windows/SLOT --audit` goes further: it changes every field of every receipt once and stops if one change is not noticed. That is slow, so use it with `--slots`.
+
+**Does an engine look at the recorded results?** They lie in the memory of the same program, because the judge reads them there. Change a number in the file `receipts.bin` itself, for example the units of one transaction, and replay: an engine that took its results from there would agree with the wrong number. Agave and Fang do not: `units differs: the chain has 104191, here 104190`. We tried it with the units, the fee, the balance of the payer and the log of one transaction.
+
+**What the 27 do not show.** None of them makes a block that is too expensive. Without its check of the limits for the cost of a block Fang still finds all 27. For that we lowered these limits (cost of the block, of one account, new account data) in three blocks to one less than the block had used: Agave and Fang refused it each time, for the same reason, and in twelve blocks they had counted the same costs.
+And a mistake in the scheduler can need many blocks before it changes a result: a Fang that we built so that it does not compare the accounts that a transaction only reads was right in 2 of 3 runs over the first 64 slots of the open hour, and in 5 of 6 over the first 192. Over 1,000 slots it was wrong in each of three runs, and the replay stopped at the first difference. These tries have no rows here.
 
 For the checker that reads Fang's machine code there is a test of the same kind, `RS_MISTAKE` ([`fang/engine`](../../../fang/engine/README.md#see-it-refuse-a-mistake)).
 
