@@ -1,0 +1,182 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reading the file. Each function takes something off the front of the bytes, and gives it with the bytes that are left. It
+//! gives None if the bytes are wrong or too few.
+
+use rule::{Account, Block, Proof, Shown, Vote};
+
+/// So many bytes.
+#[total]
+fn cut(bytes: &[u8], count: usize) -> Option<(&[u8], &[u8])>
+    ensures { specs.cut count bytes.now ≡ elim result [ Some it ↦ Some (it.0.now, it.1.now) | None ↦ None ] }
+    ensures size { elim result [ Some it ↦ length it.0.now ≡ count | None ↦ ⊤ ] }
+{
+    if bytes.len() < count {
+        return None;
+    }
+    Some(bytes.split_at(count))
+}
+
+/// These bytes as an array.
+#[total]
+fn array<const N: usize>(bytes: &[u8]) -> [u8; N]
+    requires { length bytes.now ≡ N }
+    ensures { result ≡ bytes.now }
+{
+    let mut out = [0u8; N];
+    out.copy_from_slice(bytes);
+    out
+}
+
+/// A number of 4 bytes, the lowest byte first.
+#[total]
+fn number4(bytes: &[u8]) -> Option<(u32, &[u8])>
+    ensures { specs.number 4 bytes.now ≡ elim result [ Some it ↦ Some (it.0, it.1.now) | None ↦ None ] }
+{
+    let (part, rest) = cut(bytes, 4)?;
+    Some((u32::from_le_bytes(array::<4>(part)), rest))
+}
+
+/// A number of 8 bytes, the lowest byte first.
+#[total]
+fn number8(bytes: &[u8]) -> Option<(u64, &[u8])>
+    ensures { specs.number 8 bytes.now ≡ elim result [ Some it ↦ Some (it.0, it.1.now) | None ↦ None ] }
+{
+    let (part, rest) = cut(bytes, 8)?;
+    Some((u64::from_le_bytes(array::<8>(part)), rest))
+}
+
+/// An account in a record.
+#[total]
+fn account(bytes: &[u8]) -> Option<(Account, &[u8])>
+    ensures { specs.account bytes.now ≡ elim result [ Some it ↦ Some (it.0, it.1.now) | None ↦ None ] }
+{
+    let (address, after_address) = cut(bytes, 32)?;
+    let (stake, after_stake) = number8(after_address)?;
+    let (key, rest) = cut(after_stake, 1312)?;
+    Some((Account { address: array::<32>(address), stake, key: array::<1312>(key) }, rest))
+}
+
+/// A record.
+#[total]
+fn accounts(bytes: &[u8]) -> Option<(Vec<Account>, &[u8])>
+    ensures {
+        specs.counted specs.account bytes.now ≡ elim result [ Some it ↦ Some (it.0, it.1.now) | None ↦ None ]
+    }
+{
+    let (count, body) = number4(bytes)?;
+    let mut list = Vec::new();
+    let mut rest = body;
+    let mut left = count;
+    while left > 0 {
+        let (one, after) = account(rest)?;
+        list.push(one);
+        rest = after;
+        left -= 1;
+    }
+    Some((list, rest))
+}
+
+/// A vote.
+#[total]
+fn vote(bytes: &[u8]) -> Option<(Vote, &[u8])>
+    ensures { specs.vote bytes.now ≡ elim result [ Some it ↦ Some (it.0, it.1.now) | None ↦ None ] }
+{
+    let (place, after_place) = number4(bytes)?;
+    let (signature, rest) = cut(after_place, 2420)?;
+    Some((Vote { account: place as usize, signature: array::<2420>(signature) }, rest))
+}
+
+/// The votes for a block.
+#[total]
+fn votes(bytes: &[u8]) -> Option<(Vec<Vote>, &[u8])>
+    ensures { specs.counted specs.vote bytes.now ≡ elim result [ Some it ↦ Some (it.0, it.1.now) | None ↦ None ] }
+{
+    let (count, body) = number4(bytes)?;
+    let mut list = Vec::new();
+    let mut rest = body;
+    let mut left = count;
+    while left > 0 {
+        let (one, after) = vote(rest)?;
+        list.push(one);
+        rest = after;
+        left -= 1;
+    }
+    Some((list, rest))
+}
+
+/// A block and its votes.
+#[total]
+fn proof(bytes: &[u8]) -> Option<(Proof, &[u8])>
+    ensures { specs.proof bytes.now ≡ elim result [ Some it ↦ Some (it.0, it.1.now) | None ↦ None ] }
+{
+    let (slot, after_slot) = number8(bytes)?;
+    let (id, after_id) = cut(after_slot, 32)?;
+    let (votes, rest) = votes(after_id)?;
+    Some((Proof { block: Block { slot, id: array::<32>(id) }, votes }, rest))
+}
+
+/// The blocks of an epoch.
+#[total]
+fn proofs(bytes: &[u8]) -> Option<(Vec<Proof>, &[u8])>
+    ensures { specs.counted specs.proof bytes.now ≡ elim result [ Some it ↦ Some (it.0, it.1.now) | None ↦ None ] }
+{
+    let (count, body) = number4(bytes)?;
+    let mut list = Vec::new();
+    let mut rest = body;
+    let mut left = count;
+    while left > 0 {
+        let (one, after) = proof(rest)?;
+        list.push(one);
+        rest = after;
+        left -= 1;
+    }
+    Some((list, rest))
+}
+
+/// What the client is shown in one epoch.
+#[total]
+fn epoch(bytes: &[u8]) -> Option<(Shown, &[u8])>
+    ensures { specs.epoch bytes.now ≡ elim result [ Some it ↦ Some (it.0, it.1.now) | None ↦ None ] }
+{
+    let (next, after_next) = accounts(bytes)?;
+    let (proofs, rest) = proofs(after_next)?;
+    Some((Shown { next, proofs }, rest))
+}
+
+/// What the client is shown.
+#[total]
+fn epochs(bytes: &[u8]) -> Option<(Vec<Shown>, &[u8])>
+    ensures { specs.counted specs.epoch bytes.now ≡ elim result [ Some it ↦ Some (it.0, it.1.now) | None ↦ None ] }
+{
+    let (count, body) = number4(bytes)?;
+    let mut list = Vec::new();
+    let mut rest = body;
+    let mut left = count;
+    while left > 0 {
+        let (one, after) = epoch(rest)?;
+        list.push(one);
+        rest = after;
+        left -= 1;
+    }
+    Some((list, rest))
+}
+
+/// The whole file: the epoch in which the client begins, the record of this epoch, and what it is shown.
+#[total]
+pub fn file(bytes: &[u8]) -> Option<(u64, Vec<Account>, Vec<Shown>)>
+    ensures { result ≡ specs.file bytes.now }
+{
+    let (word, after_word) = cut(bytes, 8)?;
+    if array::<8>(word) != *b"PQFINAL1" {
+        return None;
+    }
+    let (first, after_first) = number8(after_word)?;
+    let (start, after_start) = accounts(after_first)?;
+    let (shown, rest) = epochs(after_start)?;
+    if rest.len() > 0 {
+        return None;
+    }
+    Some((first, start, shown))
+}

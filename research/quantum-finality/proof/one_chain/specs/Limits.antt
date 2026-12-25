@@ -1,0 +1,90 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Three checks of the theorem in World.antt. Its assumptions can hold together (`possible-claim`), 20% is the limit
+-- (`tight-claim`), and an epoch without a direct proof has to end the run (`skipping-claim`). Definitions only; the proofs are in
+-- example/, with real ML-DSA-44 signatures under test keys.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use ⊤
+from Rattle.rule.specs.Rule use epoch_of, reported, run, stake, total, valid
+from Rattle.rule.types use Account, Block, Proof, Shown, Vote
+from Rattle.one_chain.specs.World use
+    Accepted, FaultyBelow20, FewFaulty, HonestRule, In, LastBefore, NextFromReplay, NotForged, OneChain, RecordsFromReplay,
+    VotesAreReal, World
+
+-- ---- The assumptions can hold together
+
+-- What the client is shown has a vote for block b with a valid signature under the key of account a.
+abbrev pub HasSigned : List Shown → Account → Block → Type 0
+HasSigned shown a b =
+    (s : Shown) × In s shown × (p : Proof) × In p s.proofs × (p.block ≡ b)
+    × (v : Vote) × In v p.votes × (valid a.key b v.signature ≡ true)
+
+-- There is a world in which all assumptions hold for two clients that are shown different things. The first client reports b in
+-- epoch E and d in the next epoch, the second one only b. The next epoch has another record. And a faulty account f has signed two
+-- blocks of one slot: the first client is shown its vote for b, the second one its vote for c.
+abbrev pub possible-claim : Type 0
+possible-claim =
+    (w : World) × (E : ℕ) × (r : List Account) × (one : List Shown) × (two : List Shown)
+    × HonestRule w
+    × RecordsFromReplay w E r one × RecordsFromReplay w E r two
+    × NotForged w E r one × NotForged w E r two
+    × FaultyBelow20 w E r one × FaultyBelow20 w E r two
+    × (b : Block) × (c : Block) × (d : Block)
+    × (run E r one ≡ [ b, d ]) × (run E r two ≡ [ b ]) × (epoch_of d ≡ suc (epoch_of b))
+    × (s : Shown) × (later : List Shown) × (one ≡ s ∷ later) × (s.next ≢ r)
+    × (f : Account) × In f r × (w.faulty E f.address ≡ true) × HasSigned one f b × HasSigned two f c
+    × (b.slot ≡ c.slot) × (b ≢ c)
+
+-- ---- 20% is the limit
+
+-- There is a world in which the faulty accounts have exactly 20% of the stake, all other assumptions hold, and two clients report two
+-- different blocks in the same slot, which are not on one chain.
+abbrev pub tight-claim : Type 0
+tight-claim =
+    (w : World) × (E : ℕ) × (r : List Account) × (one : List Shown) × (two : List Shown)
+    × HonestRule w × RecordsFromReplay w E r one × RecordsFromReplay w E r two × NotForged w E r one × NotForged w E r two
+    × (5 * stake r (w.faulty E) ≡ total r)
+    × (b : Block) × (c : Block) × In b (run E r one) × In c (run E r two)
+    × (b.slot ≡ c.slot) × (b ≢ c) × (OneChain w b c → ⊥)
+
+-- ---- An epoch without a direct proof has to end the run
+
+-- `run` without this rule: after an epoch in which it has reported no block, the client goes on with the next record that it was
+-- shown.
+abbrev pub run_skipping : ℕ → List Account → List Shown → List Block
+run_skipping _ _ [] = []
+run_skipping E r (s ∷ later) = reported E r s.next s.proofs ++ run_skipping (suc E) s.next later
+
+-- P holds in each epoch that the client is shown, also if it reports no block there.
+abbrev pub InEveryEpoch : (ℕ → List Account → Shown → Type 0) → ℕ → List Account → List Shown → Type 0
+InEveryEpoch P E r [] = ⊤
+InEveryEpoch P E r (s ∷ later) = P E r s × InEveryEpoch P (suc E) s.next later
+
+-- The next record is the one that a node computes when it replays the chain of some block y. If the client has accepted a block in
+-- this epoch, then y is such a block (assumption 1). If not, nothing says which chain it is.
+abbrev pub NextFromSomeChain : World → ℕ → List Account → Shown → Type 0
+NextFromSomeChain w E r s =
+    ((y : Block) × (x : Option Block) × LastBefore w E y x × (s.next ≡ w.record_of (suc E) x))
+    × ((p : Proof) → Accepted E r s p → NextFromReplay w E r s)
+
+-- There is a world in which nobody is faulty, the assumptions hold in every epoch that the two clients are shown, and yet they
+-- report two different blocks in the same slot. The first client has no direct proof in epoch E, and its next record comes from
+-- another chain than the second one's: there, the only account is an honest one that has voted on that chain. This shows that the
+-- theorem needs the rule. It does not say that such a chain can come about on Solana.
+abbrev pub skipping-claim : Type 0
+skipping-claim =
+    (w : World) × (E : ℕ) × (r : List Account) × (one : List Shown) × (two : List Shown)
+    × ((epoch : ℕ) (address : List ℕ) → w.faulty epoch address ≡ false)
+    × HonestRule w
+    × InEveryEpoch (NextFromSomeChain w) E r one × InEveryEpoch (NextFromSomeChain w) E r two
+    × InEveryEpoch (VotesAreReal w) E r one × InEveryEpoch (VotesAreReal w) E r two
+    × InEveryEpoch (FewFaulty w) E r one × InEveryEpoch (FewFaulty w) E r two
+    × (b : Block) × (c : Block) × In b (run_skipping E r one) × In c (run_skipping E r two)
+    × (b.slot ≡ c.slot) × (b ≢ c)

@@ -1,0 +1,149 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- What we assume about the chain and the validators, and what then holds for every two clients (SIMD-0772, "Safety
+-- proof"). Definitions only; the proof is in lemmas/OneChain.antt. Limits.antt has three checks of the theorem.
+--
+-- Nothing here is about our program, about BLS signatures or about Alpenglow's certificates. Nor is it about the strength of
+-- ML-DSA-44: that nobody can forge a vote is assumption 3.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use ⊤
+from Rattle.rule.specs.Rule use accepts, epoch_of, run, stake, total, valid
+from Rattle.rule.types use Account, Block, Proof, Shown, Vote
+
+-- x stands in the list.
+abbrev pub In : {A : Type 0} → A → List A → Type 0
+In _ [] = ⊥
+In x (y ∷ later) = (x ≡ y) ⊎ In x later
+
+-- ---- The world
+
+-- The chain and the validators as they really are. The clients do not see any of this.
+pub record World : Type 0 where
+  -- The parent of a block, by slot and block id, or none. It is a function: a block id commits to one parent.
+  pub parent : Block → Option Block
+  -- A parent has a smaller slot than its child.
+  pub parent_is_older : (b p : Block) → parent b ≡ some p → p.slot < b.slot
+  -- Deterministic replay. The record of an epoch, as every node computes it that has replayed the same blocks. SIMD-0772 fixes
+  -- the record of epoch E + 1 when epoch E begins, so it depends on the last block before epoch E, and on nothing later.
+  pub record_of : ℕ → Option Block → List Account
+  -- The blocks for which the account at this address has cast a finalization vote, the oldest vote first.
+  pub votes_of : List ℕ → List Block
+  -- The accounts that count as faulty for the record of epoch E. The next epoch may have other ones. Two cases go further than one
+  -- may expect. A stolen key counts whenever it is stolen, also years after epoch E, as long as a client may still be shown votes
+  -- of that epoch. And an account that has lost the memory of its last vote counts, if its next vote does not build on that one,
+  -- even if it has done what SIMD-0772 asks for in this case: not to vote before it sees a block with a direct proof.
+  pub faulty : ℕ → List ℕ → Bool
+
+-- Block a is block b, or an ancestor of b: the parents lead from b to a.
+pub data Ancestor (w : World) (a : Block) : Block → Type 0 where
+  itself : {b : Block} → a ≡ b → Ancestor w a b
+  older : {p b : Block} → w.parent b ≡ some p → Ancestor w a p → Ancestor w a b
+
+-- Two blocks lie on one chain: one of them is the other, or an ancestor of the other.
+abbrev pub OneChain : World → Block → Block → Type 0
+OneChain w b c = Ancestor w b c ⊎ Ancestor w c b
+
+-- ---- What one run has used
+
+-- In epoch E, with record r, the client was shown s, and proof p made its block final.
+abbrev pub Accepted : ℕ → List Account → Shown → Proof → Type 0
+Accepted E r s p = In p s.proofs × (epoch_of p.block ≡ E) × (accepts r s.next p.block p.votes ≡ true)
+
+-- P holds in each epoch in which the client reports a block, from the first one on. (Epoch, record of this epoch, what was shown.)
+abbrev pub InEachEpoch : (ℕ → List Account → Shown → Type 0) → ℕ → List Account → List Shown → Type 0
+InEachEpoch P E r [] = ⊤
+InEachEpoch P E r (s ∷ later) = (p : Proof) → Accepted E r s p → P E r s × InEachEpoch P (suc E) s.next later
+
+-- ---- Assumption 1: the records come from replay
+
+-- x is the last block before epoch E on the chain of block b, or none if this chain has no block before epoch E.
+abbrev pub LastBefore : World → ℕ → Block → Option Block → Type 0
+LastBefore w E b none = (a : Block) → Ancestor w a b → E ≤ epoch_of a
+LastBefore w E b (some x) =
+    Ancestor w x b × (epoch_of x < E) × ((a : Block) → Ancestor w a b → epoch_of a < E → a.slot ≤ x.slot)
+
+-- The next record that the client was shown in epoch E is the one that a node computes when it replays the chain of a block that
+-- the client has accepted in this epoch.
+abbrev pub NextFromReplay : World → ℕ → List Account → Shown → Type 0
+NextFromReplay w E r s =
+    (p : Proof) × Accepted E r s p × (x : Option Block) × LastBefore w E p.block x × (s.next ≡ w.record_of (suc E) x)
+
+abbrev pub RecordsFromReplay : World → ℕ → List Account → List Shown → Type 0
+RecordsFromReplay w = InEachEpoch (NextFromReplay w)
+
+-- ---- Assumption 2: honest accounts keep the voting rule
+
+-- Rule 3 of "Casting a post-quantum finalization vote", for a list of votes with the oldest first: each vote is for the same
+-- block as the vote before it, or for a descendant of that block.
+abbrev pub KeepsTheRule : World → List Block → Type 0
+KeepsTheRule w [] = ⊤
+KeepsTheRule w (b ∷ []) = ⊤
+KeepsTheRule w (b ∷ c ∷ later) = Ancestor w b c × KeepsTheRule w (c ∷ later)
+
+-- Those of the votes that are for blocks of epoch E or of the epoch before it: the two epochs that use the record of epoch E.
+abbrev pub in_two_epochs : ℕ → List Block → List Block
+in_two_epochs E [] = []
+in_two_epochs E (b ∷ later) = cond (eqb (epoch_of b) E || eqb (suc (epoch_of b)) E) [ b ] [] ++ in_two_epochs E later
+
+-- An account that does not count as faulty for a record has kept the rule in the two epochs that use this record.
+abbrev pub HonestRule : World → Type 0
+HonestRule w = (E : ℕ) (address : List ℕ) → w.faulty E address ≡ false → KeepsTheRule w (in_two_epochs E (w.votes_of address))
+
+-- ---- Assumption 3: nobody has forged the votes that made a block final for this client
+
+-- Take a proof that the client accepted in epoch E, a vote in it, and the account that the vote names. If the signature is
+-- valid under the account's key, and the account is not faulty for one of the two records that the proof was checked with,
+-- then the account has voted for this block. (Nothing is said of signatures that this client was not shown.)
+--
+-- Only this rules out harm from two accounts of a record that have the same key. A signature of the one is then valid for the
+-- other too, which may not have voted. SIMD-0772 lets no such account into a record (its VAT selection asks for unique keys). Our
+-- rule and our program do not check it: they count both accounts.
+abbrev pub VotesAreReal : World → ℕ → List Account → Shown → Type 0
+VotesAreReal w E r s =
+    (p : Proof) → Accepted E r s p
+    → (v : Vote) → In v p.votes
+    → (a : Account) → get_elem? r v.account ≡ some a
+    → valid a.key p.block v.signature ≡ true
+    → (w.faulty E a.address ≡ false) ⊎ (w.faulty (suc E) a.address ≡ false)
+    → In p.block (w.votes_of a.address)
+
+abbrev pub NotForged : World → ℕ → List Account → List Shown → Type 0
+NotForged w = InEachEpoch (VotesAreReal w)
+
+-- ---- Assumption 4: less than 20% of the stake is faulty
+
+-- The accounts that are faulty for the record r of epoch E have less than 20% of the stake in it.
+abbrev pub FewFaulty : World → ℕ → List Account → Shown → Type 0
+FewFaulty w E r _ = 5 * stake r (w.faulty E) < total r
+
+abbrev pub FaultyBelow20 : World → ℕ → List Account → List Shown → Type 0
+FaultyBelow20 w = InEachEpoch (FewFaulty w)
+
+-- ---- The claim
+
+-- "Post-quantum finalized block": a block that the client has reported, or an ancestor of one.
+abbrev pub Final : World → List Block → Block → Type 0
+Final w blocks b = (c : Block) × In c blocks × Ancestor w b c
+
+-- Whatever is final for one client and whatever is final for the other lies on one chain, and in one slot it is the same block.
+abbrev pub Agree : World → List Block → List Block → Type 0
+Agree w one two = (b c : Block) → Final w one b → Final w two c → OneChain w b c × (b.slot ≡ c.slot → b ≡ c)
+
+-- Two clients start with the same record r of epoch E. One is shown `one`, the other `two`, whatever that is.
+abbrev pub one_chain-claim : Type 0
+one_chain-claim =
+    (w : World) (E : ℕ) (r : List Account) (one two : List Shown)
+    → HonestRule w
+    → RecordsFromReplay w E r one → RecordsFromReplay w E r two
+    → NotForged w E r one → NotForged w E r two
+    → FaultyBelow20 w E r one → FaultyBelow20 w E r two
+    → Agree w (run E r one) (run E r two)

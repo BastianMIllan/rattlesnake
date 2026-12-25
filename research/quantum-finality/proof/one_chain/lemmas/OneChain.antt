@@ -1,0 +1,476 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- The safety theorem of SIMD-0772 for every two clients: `one_chain`, at the end. The way is that of the SIMD: two sets of 60% share an
+-- honest account, whose own votes lie on one chain; and one chain gives one next record.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
+from Rattle.rule.specs.Rule use
+    accepts, admitted, direct, epoch_of, has_valid_vote, is_empty, reported, run, same, signers, stake, total, valid,
+    votes_for, well_formed
+from Rattle.rule.types use Account, Block, Proof, Shown, Vote
+from Rattle.one_chain.specs.World use
+    Accepted, Agree, Ancestor, FaultyBelow20, FewFaulty, Final, HonestRule, In, InEachEpoch, KeepsTheRule, LastBefore,
+    NextFromReplay, NotForged, OneChain, RecordsFromReplay, VotesAreReal, World, in_two_epochs, itself, older,
+    one_chain-claim
+
+-- ---- Ancestors
+
+pub ancestor_trans : {w : World} {a b c : Block} → Ancestor w a b → Ancestor w b c → Ancestor w a c
+ancestor_trans {w} {a} p (itself e) = subst (λ x. Ancestor w a x) e p
+ancestor_trans p (older e q) = older e (ancestor_trans p q)
+
+pub slot_le : {w : World} {a b : Block} → Ancestor w a b → a.slot ≤ b.slot
+slot_le {a} (itself e) = subst (λ x. a.slot ≤ x.slot) e omega
+slot_le {w} (older {p} {b} e q) = omega (slot_le q, w.parent_is_older b p e)
+
+-- On one chain there is one block for each slot.
+pub same_slot : {w : World} {a b : Block} → Ancestor w a b → a.slot ≡ b.slot → a ≡ b
+same_slot (itself e) _ = e
+same_slot {w} (older {p} {b} e q) h = absurd (omega (slot_le q, w.parent_is_older b p e, h))
+
+-- Two ancestors of one block lie on one chain.
+pub one_line : {w : World} {a b c : Block} → Ancestor w a c → Ancestor w b c → OneChain w a b
+one_line {w} {a} {b} (itself e) q = inr (subst (λ x. Ancestor w b x) (sym e) q)
+one_line {w} {a} {b} (older e p) (itself f) = inl (subst (λ x. Ancestor w a x) (sym f) (older e p))
+one_line {w} {a} {b} (older {p} e q) (older {p = p'} f q') =
+    one_line q (subst (λ x. Ancestor w b x) (some-injective p' p (sym f ∙ e)) q')
+
+-- ---- Tests and lists
+
+pub and_first : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_first true _ _ = refl
+and_first false _ h = h
+
+pub and_second : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_second true _ h = h
+and_second false _ h = absurd (false≢true h)
+
+pub or_either : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+or_either true _ _ = inl refl
+or_either false _ h = inr h
+
+pub or_first : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or_first true _ _ = refl
+or_first false _ h = absurd (false≢true h)
+
+pub or_second : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or_second true _ _ = refl
+or_second false _ h = h
+
+pub at_most : (a b : ℕ) → leb a b ≡ true → a ≤ b
+at_most a b = (leb-eq-true_iff a b).0
+
+pub same_is_equal : (x y : List ℕ) → same x y ≡ true → x ≡ y
+same_is_equal x y h = same_if_list_eq eqb x y h (λ a b. (eqb-eq-true_iff a b).0)
+
+pub in_front : {A : Type 0} {x : A} (xs ys : List A) → In x xs → In x (xs ++ ys)
+in_front [] ys h = absurd h
+in_front (y ∷ xs) ys (inl e) = inl e
+in_front (y ∷ xs) ys (inr h) = inr (in_front xs ys h)
+
+pub in_back : {A : Type 0} {x : A} (xs ys : List A) → In x ys → In x (xs ++ ys)
+in_back [] ys h = h
+in_back (y ∷ xs) ys h = inr (in_back xs ys h)
+
+pub in_parts : {A : Type 0} {x : A} (xs ys : List A) → In x (xs ++ ys) → In x xs ⊎ In x ys
+in_parts [] ys h = inr h
+in_parts (y ∷ xs) ys (inl e) = inl (inl e)
+in_parts (y ∷ xs) ys (inr h) = elim (in_parts xs ys h) [ inl a ↦ inl (inr a) | inr b ↦ inr b ]
+
+-- ---- What a client reports comes from an accepted proof
+
+abbrev FromProof : ℕ → List Account → List Account → List Proof → Block → Type 0
+FromProof E r r' proofs b =
+    (p : Proof) × In p proofs × (epoch_of p.block ≡ E) × (accepts r r' p.block p.votes ≡ true) × (p.block ≡ b)
+
+from_more :
+    (E : ℕ) (r r' : List Account) (p : Proof) (proofs : List Proof) {b : Block}
+    → FromProof E r r' proofs b → FromProof E r r' (p ∷ proofs) b
+from_more E r r' p proofs x = (x.0, inr x.1, x.2, x.3, x.4)
+
+from_one_more :
+    (E : ℕ) (r r' : List Account) (p : Proof) (proofs : List Proof) {b : Block} (t : Bool)
+    → (eqb (epoch_of p.block) E && accepts r r' p.block p.votes) ≡ t
+    → (In b (reported E r r' proofs) → FromProof E r r' proofs b)
+    → In b (cond t [ p.block ] [] ++ reported E r r' proofs) → FromProof E r r' (p ∷ proofs) b
+from_one_more E r r' p proofs true e before (inl here) =
+    (p, inl refl,
+     (eqb-eq-true_iff (epoch_of p.block) E).0 (and_first (eqb (epoch_of p.block) E) (accepts r r' p.block p.votes) e),
+     and_second (eqb (epoch_of p.block) E) (accepts r r' p.block p.votes) e, sym here)
+from_one_more E r r' p proofs true e before (inr h) = from_more E r r' p proofs (before h)
+from_one_more E r r' p proofs false e before h = from_more E r r' p proofs (before h)
+
+pub from_reported :
+    (E : ℕ) (r r' : List Account) (proofs : List Proof) {b : Block} → In b (reported E r r' proofs) → FromProof E r r' proofs b
+from_reported E r r' [] h = absurd h
+from_reported E r r' (p ∷ proofs) h =
+    from_one_more E r r' p proofs (eqb (epoch_of p.block) E && accepts r r' p.block p.votes) refl
+      (λ g. from_reported E r r' proofs g) h
+
+went_on : (here rest : List Block) {c : Block} → In c (cond (is_empty here) [] rest) → ((b : Block) × In b here) × In c rest
+went_on [] rest h = absurd h
+went_on (b ∷ here) rest h = ((b, inl refl), h)
+
+-- A block of the run is one of this epoch, or the client went on after an accepted proof and reported it later.
+abbrev Reported : ℕ → List Account → Shown → List Shown → Block → Type 0
+Reported E r s later c =
+    ((p : Proof) × Accepted E r s p × (p.block ≡ c))
+    ⊎ ((p : Proof) × Accepted E r s p × In c (run (suc E) s.next later))
+
+now_reported : (E : ℕ) (r : List Account) (s : Shown) {b : Block} → In b (reported E r s.next s.proofs)
+    → (p : Proof) × Accepted E r s p × (p.block ≡ b)
+now_reported E r s h = let x = from_reported E r s.next s.proofs h in (x.0, (x.1, x.2, x.3), x.4)
+
+pub run_step :
+    (E : ℕ) (r : List Account) (s : Shown) (later : List Shown) {c : Block}
+    → In c (run E r (s ∷ later)) → Reported E r s later c
+run_step E r s later {c} h =
+    elim (in_parts here (cond (is_empty here) [] rest) h) [
+        inl now ↦ inl (now_reported E r s now)
+      | inr on ↦ let x = went_on here rest on in let y = now_reported E r s x.0.1 in inr (y.0, y.1, x.1)
+    ]
+  where
+    here : List Block
+    here = reported E r s.next s.proofs
+
+    rest : List Block
+    rest = run (suc E) s.next later
+
+-- ---- Two sets of 60% share an account outside any set of less than 20%
+
+abbrev Shared : List Account → (List ℕ → Bool) → (List ℕ → Bool) → (List ℕ → Bool) → Type 0
+Shared r S T F =
+    (a : Account) × In a r × (S a.address ≡ true) × (T a.address ≡ true) × (F a.address ≡ false)
+
+add_account :
+    (s t f : Bool) (x A B T F : ℕ) → (s ≡ true → t ≡ true → f ≡ false → ⊥) → A + B ≤ T + F
+    → (cond s x 0 + A) + (cond t x 0 + B) ≤ (x + T) + (cond f x 0 + F)
+add_account true true true x A B T F _ h = omega h
+add_account true true false x A B T F other _ = absurd (other refl refl refl)
+add_account true false true x A B T F _ h = omega h
+add_account true false false x A B T F _ h = omega h
+add_account false true true x A B T F _ h = omega h
+add_account false true false x A B T F _ h = omega h
+add_account false false true x A B T F _ h = omega h
+add_account false false false x A B T F _ h = omega h
+
+found_or_not : (s t f : Bool) → ((s ≡ true) × (t ≡ true) × (f ≡ false)) ⊎ (s ≡ true → t ≡ true → f ≡ false → ⊥)
+found_or_not true true false = inl (refl, refl, refl)
+found_or_not true true true = inr (λ _ _ e. true≢false e)
+found_or_not true false _ = inr (λ _ e _. false≢true e)
+found_or_not false _ _ = inr (λ e _ _. false≢true e)
+
+both_in_one_more :
+    (a : Account) (rest : List Account) (S T F : List ℕ → Bool)
+    → ((S a.address ≡ true) × (T a.address ≡ true) × (F a.address ≡ false))
+      ⊎ (S a.address ≡ true → T a.address ≡ true → F a.address ≡ false → ⊥)
+    → Shared rest S T F ⊎ (stake rest S + stake rest T ≤ total rest + stake rest F)
+    → Shared (a ∷ rest) S T F
+      ⊎ (stake (a ∷ rest) S + stake (a ∷ rest) T ≤ total (a ∷ rest) + stake (a ∷ rest) F)
+both_in_one_more a rest S T F (inl x) _ = inl (a, inl refl, x.0, x.1, x.2)
+both_in_one_more a rest S T F (inr _) (inl x) = inl (x.0, inr x.1, x.2, x.3, x.4)
+both_in_one_more a rest S T F (inr other) (inr h) =
+    inr
+      (add_account (S a.address) (T a.address) (F a.address) a.stake (stake rest S) (stake rest T) (total rest)
+         (stake rest F) other h)
+
+both_in :
+    (r : List Account) (S T F : List ℕ → Bool)
+    → Shared r S T F ⊎ (stake r S + stake r T ≤ total r + stake r F)
+both_in [] S T F = inr omega
+both_in (a ∷ rest) S T F =
+    both_in_one_more a rest S T F (found_or_not (S a.address) (T a.address) (F a.address)) (both_in rest S T F)
+
+pub overlap :
+    (r : List Account) (S T F : List ℕ → Bool)
+    → 3 * total r ≤ 5 * stake r S → 3 * total r ≤ 5 * stake r T → 5 * stake r F < total r → Shared r S T F
+overlap r S T F many many₂ few =
+    elim (both_in r S T F) [ inl x ↦ x | inr h ↦ absurd (omega (h, many, many₂, few)) ]
+
+-- ---- What an accepted proof says of an honest signer
+
+pub first_tally :
+    (r r' : List Account) (b : Block) (votes : List Vote)
+    → accepts r r' b votes ≡ true → 3 * total r ≤ 5 * stake r (signers r r' b votes)
+first_tally r r' b votes h =
+    at_most (3 * total r) (5 * stake r (signers r r' b votes))
+      (and_first (leb (3 * total r) (5 * stake r (signers r r' b votes)))
+         (leb (3 * total r') (5 * stake r' (signers r r' b votes)))
+         (and_second (well_formed r && well_formed r') (direct r r' b votes) h))
+
+pub second_tally :
+    (r r' : List Account) (b : Block) (votes : List Vote)
+    → accepts r r' b votes ≡ true → 3 * total r' ≤ 5 * stake r' (signers r r' b votes)
+second_tally r r' b votes h =
+    at_most (3 * total r') (5 * stake r' (signers r r' b votes))
+      (and_second (leb (3 * total r) (5 * stake r (signers r r' b votes)))
+         (leb (3 * total r') (5 * stake r' (signers r r' b votes)))
+         (and_second (well_formed r && well_formed r') (direct r r' b votes) h))
+
+abbrev ItsVote : List Account → Block → List Vote → List ℕ → Type 0
+ItsVote r b votes address =
+    (v : Vote) × In v votes × (a : Account) × (get_elem? r v.account ≡ some a) × (a.address ≡ address)
+      × (valid a.key b v.signature ≡ true)
+
+this_vote :
+    (r : List Account) (b : Block) (v : Vote) (votes : List Vote) (address : List ℕ) (x : Option Account)
+    → get_elem? r v.account ≡ x → votes_for x b v.signature address ≡ true → ItsVote r b (v ∷ votes) address
+this_vote r b v votes address none e h = absurd (false≢true h)
+this_vote r b v votes address (some a) e h =
+    (v, inl refl, a, e,
+     same_is_equal a.address address (and_first (same a.address address) (valid a.key b v.signature) h),
+     and_second (same a.address address) (valid a.key b v.signature) h)
+
+pub its_vote :
+    (r : List Account) (b : Block) (votes : List Vote) (address : List ℕ)
+    → has_valid_vote r b votes address ≡ true → ItsVote r b votes address
+its_vote r b [] address h = absurd (false≢true h)
+its_vote r b (v ∷ votes) address h =
+    elim
+      (or_either (votes_for (get_elem? r v.account) b v.signature address) (has_valid_vote r b votes address) h) [
+        inl now ↦ this_vote r b v votes address (get_elem? r v.account) refl now
+      | inr later ↦ let x = its_vote r b votes address later in (x.0, inr x.1, x.2, x.3, x.4, x.5)
+    ]
+
+-- A signer of an accepted proof who is not faulty for one of the two records has voted for the block.
+pub signer_voted :
+    (w : World) (E : ℕ) (r : List Account) (s : Shown) (p : Proof) (address : List ℕ)
+    → VotesAreReal w E r s → Accepted E r s p → signers r s.next p.block p.votes address ≡ true
+    → (w.faulty E address ≡ false) ⊎ (w.faulty (suc E) address ≡ false) → In p.block (w.votes_of address)
+signer_voted w E r s p address real ok signed honest =
+    let voted : has_valid_vote r p.block p.votes address ≡ true =
+          and_second (admitted s.next address) (has_valid_vote r p.block p.votes address)
+            (and_second (admitted r address) (admitted s.next address && has_valid_vote r p.block p.votes address) signed) in
+    let x = its_vote r p.block p.votes address voted in
+    let honest' : (w.faulty E x.2.address ≡ false) ⊎ (w.faulty (suc E) x.2.address ≡ false) =
+          subst (λ y. (w.faulty E y ≡ false) ⊎ (w.faulty (suc E) y ≡ false)) (sym x.4) honest in
+    subst (λ y. In p.block (w.votes_of y)) x.4 (real p ok x.0 x.1 x.2 x.3 x.5 honest')
+
+-- ---- The votes of an honest account lie on one chain
+
+pub first_is_ancestor :
+    {w : World} {c : Block} (b : Block) (later : List Block) → KeepsTheRule w (b ∷ later) → In c later → Ancestor w b c
+first_is_ancestor b [] _ h = absurd h
+first_is_ancestor {w} b (d ∷ later) rule (inl e) = subst (λ x. Ancestor w b x) (sym e) rule.0
+first_is_ancestor b (d ∷ later) rule (inr h) = ancestor_trans rule.0 (first_is_ancestor d later rule.1 h)
+
+pub without_first : {w : World} (b : Block) (later : List Block) → KeepsTheRule w (b ∷ later) → KeepsTheRule w later
+without_first b [] _ = tt
+without_first b (d ∷ later) rule = rule.1
+
+pub on_one_chain :
+    {w : World} {b c : Block} (votes : List Block) → KeepsTheRule w votes → In b votes → In c votes → OneChain w b c
+on_one_chain [] _ h _ = absurd h
+on_one_chain (d ∷ later) _ (inl e) (inl f) = inl (itself (e ∙ sym f))
+on_one_chain {w} {b} {c} (d ∷ later) rule (inl e) (inr k) =
+    inl (subst (λ x. Ancestor w x c) (sym e) (first_is_ancestor d later rule k))
+on_one_chain {w} {b} {c} (d ∷ later) rule (inr h) (inl f) =
+    inr (subst (λ x. Ancestor w x b) (sym f) (first_is_ancestor d later rule h))
+on_one_chain (d ∷ later) rule (inr h) (inr k) = on_one_chain later (without_first d later rule) h k
+
+abbrev InTwoEpochs : ℕ → Block → Type 0
+InTwoEpochs E b = (epoch_of b ≡ E) ⊎ (suc (epoch_of b) ≡ E)
+
+is_in_two_epochs : (E : ℕ) (b : Block) → InTwoEpochs E b → (eqb (epoch_of b) E || eqb (suc (epoch_of b)) E) ≡ true
+is_in_two_epochs E b (inl e) =
+    or_first (eqb (epoch_of b) E) (eqb (suc (epoch_of b)) E) ((eqb-eq-true_iff (epoch_of b) E).1 e)
+is_in_two_epochs E b (inr e) =
+    or_second (eqb (epoch_of b) E) (eqb (suc (epoch_of b)) E) ((eqb-eq-true_iff (suc (epoch_of b)) E).1 e)
+
+kept : (t : Bool) {b d : Block} → t ≡ true → b ≡ d → In b (cond t [ d ] [])
+kept true _ e = inl e
+kept false h _ = absurd (false≢true h)
+
+pub still_in : (E : ℕ) (votes : List Block) {b : Block} → InTwoEpochs E b → In b votes → In b (in_two_epochs E votes)
+still_in E [] _ h = absurd h
+still_in E (d ∷ votes) when (inl e) =
+    in_front (cond (eqb (epoch_of d) E || eqb (suc (epoch_of d)) E) [ d ] []) (in_two_epochs E votes)
+      (kept (eqb (epoch_of d) E || eqb (suc (epoch_of d)) E)
+         (is_in_two_epochs E d (subst (λ x. InTwoEpochs E x) e when)) e)
+still_in E (d ∷ votes) when (inr h) =
+    in_back (cond (eqb (epoch_of d) E || eqb (suc (epoch_of d)) E) [ d ] []) (in_two_epochs E votes)
+      (still_in E votes when h)
+
+pub both_votes :
+    (w : World) → HonestRule w → (E : ℕ) (address : List ℕ) (b c : Block) → w.faulty E address ≡ false
+    → In b (w.votes_of address) → In c (w.votes_of address) → InTwoEpochs E b → InTwoEpochs E c → OneChain w b c
+both_votes w rule E address b c honest vb vc eb ec =
+    on_one_chain (in_two_epochs E (w.votes_of address)) (rule E address honest)
+      (still_in E (w.votes_of address) eb vb) (still_in E (w.votes_of address) ec vc)
+
+-- ---- Two accepted proofs in one epoch, and in two epochs that follow each other
+
+pub same_epoch :
+    (w : World) → HonestRule w → (E : ℕ) (r r₂ : List Account) → r ≡ r₂ → (s s₂ : Shown) (p q : Proof)
+    → Accepted E r s p → Accepted E r₂ s₂ q → VotesAreReal w E r s → VotesAreReal w E r₂ s₂
+    → 5 * stake r (w.faulty E) < total r → OneChain w p.block q.block
+same_epoch w rule E r r₂ same_record s s₂ p q ok ok₂ real real₂ few =
+    let one = first_tally r s.next p.block p.votes ok.2 in
+    let two : 3 * total r ≤ 5 * stake r (signers r₂ s₂.next q.block q.votes) =
+          subst (λ x. 3 * total x ≤ 5 * stake x (signers r₂ s₂.next q.block q.votes)) (sym same_record)
+            (first_tally r₂ s₂.next q.block q.votes ok₂.2) in
+    let a = overlap r (signers r s.next p.block p.votes) (signers r₂ s₂.next q.block q.votes) (w.faulty E) one two few in
+    both_votes w rule E a.0.address p.block q.block a.4
+      (signer_voted w E r s p a.0.address real ok a.2 (inl a.4))
+      (signer_voted w E r₂ s₂ q a.0.address real₂ ok₂ a.3 (inl a.4)) (inl ok.1) (inl ok₂.1)
+
+pub next_epoch :
+    (w : World) → HonestRule w → (E : ℕ) (r r₂ : List Account) (s s₂ : Shown) (p q : Proof) → s.next ≡ r₂
+    → Accepted E r s p → Accepted (suc E) r₂ s₂ q → VotesAreReal w E r s → VotesAreReal w (suc E) r₂ s₂
+    → 5 * stake r₂ (w.faulty (suc E)) < total r₂ → Ancestor w p.block q.block
+next_epoch w rule E r r₂ s s₂ p q link ok ok₂ real real₂ few =
+    let one : 3 * total r₂ ≤ 5 * stake r₂ (signers r s.next p.block p.votes) =
+          subst (λ x. 3 * total x ≤ 5 * stake x (signers r s.next p.block p.votes)) link
+            (second_tally r s.next p.block p.votes ok.2) in
+    let two = first_tally r₂ s₂.next q.block q.votes ok₂.2 in
+    let a =
+          overlap r₂ (signers r s.next p.block p.votes) (signers r₂ s₂.next q.block q.votes) (w.faulty (suc E)) one two few in
+    let chain : OneChain w p.block q.block =
+          both_votes w rule (suc E) a.0.address p.block q.block a.4
+            (signer_voted w E r s p a.0.address real ok a.2 (inr a.4))
+            (signer_voted w (suc E) r₂ s₂ q a.0.address real₂ ok₂ a.3 (inl a.4)) (inr (ap suc ok.1)) (inl ok₂.1) in
+    elim chain [ inl up ↦ up | inr down ↦ absurd (omega (slot_le down, ok.1, ok₂.1)) ]
+
+-- ---- One chain gives one next record
+
+same_last :
+    (w : World) (E : ℕ) (b c : Block) (x y : Option Block)
+    → Ancestor w b c → epoch_of b ≡ E → LastBefore w E b x → LastBefore w E c y → x ≡ y
+same_last w E b c none none up eb hx hy = refl
+same_last w E b c none (some y) up eb hx hy =
+    absurd (elim (one_line hy.0 up) [ inl g ↦ omega (hx y g, hy.1) | inr g ↦ omega (slot_le g, hy.1, eb) ])
+same_last w E b c (some x) none up eb hx hy = absurd (omega (hy x (ancestor_trans hx.0 up), hx.1))
+same_last w E b c (some x) (some y) up eb hx hy =
+    let on_b : Ancestor w y b =
+          elim (one_line hy.0 up) [ inl g ↦ g | inr g ↦ absurd (omega (slot_le g, hy.1, eb)) ] in
+    let xy : x.slot ≤ y.slot = hy.2 x (ancestor_trans hx.0 up) hx.1 in
+    let yx : y.slot ≤ x.slot = hx.2 y on_b hy.1 in
+    ap some
+      (elim (one_line hx.0 on_b) [ inl g ↦ same_slot g (omega (xy, yx)) | inr g ↦ sym (same_slot g (omega (xy, yx))) ])
+
+last_on_one_chain :
+    (w : World) (E : ℕ) (b c : Block) (x y : Option Block)
+    → OneChain w b c → epoch_of b ≡ E → epoch_of c ≡ E → LastBefore w E b x → LastBefore w E c y → x ≡ y
+last_on_one_chain w E b c x y (inl up) eb ec hx hy = same_last w E b c x y up eb hx hy
+last_on_one_chain w E b c x y (inr up) eb ec hx hy = sym (same_last w E c b y x up ec hy hx)
+
+pub same_next_record :
+    (w : World) → HonestRule w → (E : ℕ) (r r₂ : List Account) → r ≡ r₂ → (s s₂ : Shown)
+    → NextFromReplay w E r s → NextFromReplay w E r₂ s₂ → VotesAreReal w E r s → VotesAreReal w E r₂ s₂
+    → 5 * stake r (w.faulty E) < total r → s.next ≡ s₂.next
+same_next_record w rule E r r₂ same_record s s₂ (p, ok, x, hx, ex) (q, ok₂, y, hy, ey) real real₂ few =
+    let chain = same_epoch w rule E r r₂ same_record s s₂ p q ok ok₂ real real₂ few in
+    ex ∙ (ap (w.record_of (suc E)) (last_on_one_chain w E p.block q.block x y chain ok.1 ok₂.1 hx hy) ∙ sym ey)
+
+-- ---- All epochs
+
+-- What a client reports in later epochs descends from a block with an accepted proof in this one, also if another client accepted it.
+descends :
+    (w : World) → HonestRule w → (E : ℕ) (r r₂ : List Account) (s : Shown) (p : Proof) (shown : List Shown) (c : Block)
+    → s.next ≡ r₂ → Accepted E r s p → VotesAreReal w E r s
+    → NotForged w (suc E) r₂ shown → FaultyBelow20 w (suc E) r₂ shown
+    → In c (run (suc E) r₂ shown) → Ancestor w p.block c
+descends w rule E r r₂ s p [] c link ok real reals few h = absurd h
+descends w rule E r r₂ s p (t ∷ later) c link ok real reals few h =
+    elim (run_step (suc E) r₂ t later h) [
+        inl (q, okq, e) ↦
+            subst (λ x. Ancestor w p.block x) e
+              (next_epoch w rule E r r₂ s t p q link ok okq real (reals q okq).0 (few q okq).0)
+      | inr (q, okq, on) ↦
+            ancestor_trans (next_epoch w rule E r r₂ s t p q link ok okq real (reals q okq).0 (few q okq).0)
+              (descends w rule (suc E) r₂ t.next t q later c refl okq (reals q okq).0 (reals q okq).1 (few q okq).1 on)
+    ]
+
+pub reported_blocks :
+    (w : World) → HonestRule w → (E : ℕ) (r r₂ : List Account) → r ≡ r₂ → (one two : List Shown)
+    → RecordsFromReplay w E r one → RecordsFromReplay w E r₂ two
+    → NotForged w E r one → NotForged w E r₂ two
+    → FaultyBelow20 w E r one → FaultyBelow20 w E r₂ two
+    → (b c : Block) → In b (run E r one) → In c (run E r₂ two) → OneChain w b c
+reported_blocks w rule E r r₂ same_record [] two R R₂ U U₂ F F₂ b c hb hc = absurd hb
+reported_blocks w rule E r r₂ same_record (s ∷ one) [] R R₂ U U₂ F F₂ b c hb hc = absurd hc
+reported_blocks w rule E r r₂ same_record (s ∷ one) (t ∷ two) R R₂ U U₂ F F₂ b c hb hc =
+    elim (run_step E r s one hb) [
+        inl (p, ok, e) ↦
+            elim (run_step E r₂ t two hc) [
+                inl (q, okq, f) ↦
+                    subst (λ x. OneChain w x c) e
+                      (subst (λ y. OneChain w p.block y) f
+                         (same_epoch w rule E r r₂ same_record s t p q ok okq (U p ok).0 (U₂ q okq).0 (F p ok).0))
+              | inr (q, okq, on) ↦
+                    inl
+                      (subst (λ x. Ancestor w x c) e
+                         (descends w rule E r t.next s p two c (link p ok q okq) ok (U p ok).0 (U₂ q okq).1 (F₂ q okq).1 on))
+            ]
+      | inr (p, ok, on) ↦
+            elim (run_step E r₂ t two hc) [
+                inl (q, okq, f) ↦
+                    inr
+                      (subst (λ x. Ancestor w x b) f
+                         (descends w rule E r₂ s.next t q one b (sym (link p ok q okq)) okq (U₂ q okq).0 (U p ok).1
+                            (F p ok).1 on))
+              | inr (q, okq, on₂) ↦
+                    reported_blocks w rule (suc E) s.next t.next (link p ok q okq) one two (R p ok).1 (R₂ q okq).1
+                      (U p ok).1 (U₂ q okq).1 (F p ok).1 (F₂ q okq).1 b c on on₂
+            ]
+    ]
+  where
+    link : (p : Proof) → Accepted E r s p → (q : Proof) → Accepted E r₂ t q → s.next ≡ t.next
+    link p ok q okq =
+        same_next_record w rule E r r₂ same_record s t (R p ok).0 (R₂ q okq).0 (U p ok).0 (U₂ q okq).0 (F p ok).0
+
+-- ---- The theorem
+
+lower : {w : World} {b b' c c' : Block} → OneChain w b' c' → Ancestor w b b' → Ancestor w c c' → OneChain w b c
+lower (inl up) hb hc = one_line (ancestor_trans hb up) hc
+lower (inr up) hb hc = one_line hb (ancestor_trans hc up)
+
+one_block : {w : World} {b c : Block} → OneChain w b c → b.slot ≡ c.slot → b ≡ c
+one_block (inl up) h = same_slot up h
+one_block (inr up) h = sym (same_slot up (sym h))
+
+pub one_chain : one_chain-claim
+one_chain w E r one two rule R R₂ U U₂ F F₂ b c (b', hb, ub) (c', hc, uc) =
+    let chain : OneChain w b c =
+          lower (reported_blocks w rule E r r refl one two R R₂ U U₂ F F₂ b' c' hb hc) ub uc in
+    (chain, λ h. one_block chain h)
+
+-- ---- Rule 3 of the SIMD gives assumption 2
+
+keeps_from :
+    {w : World} (b : Block) (later : List Block)
+    → KeepsTheRule w later → ((c : Block) → In c later → Ancestor w b c) → KeepsTheRule w (b ∷ later)
+keeps_from b [] rule each = tt
+keeps_from b (c ∷ later) rule each = (each c (inl refl), rule)
+
+was_in : (E : ℕ) (votes : List Block) {b : Block} → In b (in_two_epochs E votes) → In b votes
+was_in E [] h = absurd h
+was_in E (d ∷ votes) h = from (eqb (epoch_of d) E || eqb (suc (epoch_of d)) E) (λ g. was_in E votes g) h
+  where
+    from : (t : Bool) {b : Block} → (In b (in_two_epochs E votes) → In b votes)
+        → In b (cond t [ d ] [] ++ in_two_epochs E votes) → In b (d ∷ votes)
+    from true _ (inl e) = inl e
+    from true before (inr g) = inr (before g)
+    from false before g = inr (before g)
+
+-- An account that has kept the rule with every vote of its life has also kept it in any two epochs.
+pub whole_life :
+    {w : World} (votes : List Block) → KeepsTheRule w votes → (E : ℕ) → KeepsTheRule w (in_two_epochs E votes)
+whole_life [] _ E = tt
+whole_life {w} (b ∷ later) rule E =
+    more (eqb (epoch_of b) E || eqb (suc (epoch_of b)) E) (whole_life later (without_first b later rule) E)
+  where
+    more : (t : Bool) → KeepsTheRule w (in_two_epochs E later)
+        → KeepsTheRule w (cond t [ b ] [] ++ in_two_epochs E later)
+    more true before =
+        keeps_from b (in_two_epochs E later) before (λ c g. first_is_ancestor b later rule (was_in E later g))
+    more false before = before

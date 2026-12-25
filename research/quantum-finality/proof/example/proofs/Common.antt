@@ -1,0 +1,117 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Small facts that the three examples use.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself
+from Rattle.rule.specs.Rule use accepts, epoch_of, has_valid_vote, reported, same, valid, votes_for
+from Rattle.rule.types use Account, Block, Proof, Shown, Vote
+from Rattle.one_chain.specs.World use Ancestor, In, LastBefore, VotesAreReal, World, itself, older
+
+abbrev has : Option Block → Bool
+has none = false
+has (some _) = true
+
+pub none_is_not_some : {q : Block} → none ≡ some q → ⊥
+none_is_not_some h = false≢true (ap has h)
+
+pub same_itself : (x : List ℕ) → same x x ≡ true
+same_itself x = list_eq_itself eqb x (λ n. (eqb-eq-true_iff n n).1 refl)
+
+-- A vote that names account a of record r, with a signature that is valid for block b under a's key, counts for a's address.
+pub counts :
+    (r : List Account) (b : Block) (v : Vote) (more : List Vote) (a : Account)
+    → get_elem? r v.account ≡ some a → valid a.key b v.signature ≡ true
+    → has_valid_vote r b (v ∷ more) a.address ≡ true
+counts r b v more a found ok =
+    ap (λ o. votes_for o b v.signature a.address || has_valid_vote r b more a.address) found
+    ∙ ap (λ t. (t && valid a.key b v.signature) || has_valid_vote r b more a.address) (same_itself a.address)
+    ∙ ap (λ t. (true && t) || has_valid_vote r b more a.address) ok
+
+-- ---- Chains of one or two blocks
+
+-- A block without a parent has no other ancestor than itself.
+pub alone : (w : World) (a y : Block) → w.parent y ≡ none → Ancestor w a y → a ≡ y
+alone w a y h (itself e) = e
+alone w a y h (older g _) = absurd (none_is_not_some (sym h ∙ g))
+
+pub one_of_two :
+    (w : World) (a y p : Block) → w.parent y ≡ some p → w.parent p ≡ none → Ancestor w a y → (a ≡ y) ⊎ (a ≡ p)
+one_of_two w a y p h k (itself e) = inl e
+one_of_two w a y p h k (older {p = q} g anc) =
+    let is : p ≡ q = some-injective p q (sym h ∙ g) in
+    inr (alone w a p k (subst (λ x. Ancestor w a x) (sym is) anc))
+
+pub nothing_before : (w : World) (E : ℕ) (y : Block) → w.parent y ≡ none → E ≤ epoch_of y → LastBefore w E y none
+nothing_before w E y h le a anc = subst (λ x. E ≤ epoch_of x) (sym (alone w a y h anc)) le
+
+pub parent_before :
+    (w : World) (E : ℕ) (y p : Block) → w.parent y ≡ some p → w.parent p ≡ none → epoch_of p < E → E ≤ epoch_of y
+    → LastBefore w E y (some p)
+parent_before w E y p h k lt le =
+    ( older {p = p} {b = y} h (itself refl), lt
+    , λ a anc small. elim (one_of_two w a y p h k anc) [
+          inl e ↦ let in-y : epoch_of y < E = subst (λ x. epoch_of x < E) e small in absurd (omega (in-y, le))
+        | inr e ↦ subst (λ x. a.slot ≤ x.slot) e omega
+      ] )
+
+-- ---- What a client is shown
+
+-- The votes are real: each names an account that has voted for the block.
+abbrev pub Cast : World → List Account → Block → List Vote → Type 0
+Cast w r b [] = Unit
+Cast w r b (v ∷ later) =
+    ((a : Account) → get_elem? r v.account ≡ some a → In b (w.votes_of a.address)) × Cast w r b later
+
+cast_in :
+    (w : World) (r : List Account) (b : Block) (votes : List Vote) → Cast w r b votes
+    → (v : Vote) → In v votes → (a : Account) → get_elem? r v.account ≡ some a → In b (w.votes_of a.address)
+cast_in w r b [] g v h a got = absurd h
+cast_in w r b (u ∷ later) g v (inl e) a got = g.0 a (subst (λ x. get_elem? r x.account ≡ some a) e got)
+cast_in w r b (u ∷ later) g v (inr h) a got = cast_in w r b later g.1 v h a got
+
+abbrev pub AllCast : World → List Account → List Proof → Type 0
+AllCast w r [] = Unit
+AllCast w r (p ∷ later) = Cast w r p.block p.votes × AllCast w r later
+
+all_cast_in : (w : World) (r : List Account) (proofs : List Proof) → AllCast w r proofs → (p : Proof) → In p proofs → Cast w r p.block p.votes
+all_cast_in w r [] g p h = absurd h
+all_cast_in w r (q ∷ later) g p (inl e) = subst (λ x. Cast w r x.block x.votes) (sym e) g.0
+all_cast_in w r (q ∷ later) g p (inr h) = all_cast_in w r later g.1 p h
+
+pub all_real : (w : World) (E : ℕ) (r : List Account) (s : Shown) → AllCast w r s.proofs → VotesAreReal w E r s
+all_real w E r s g p ok v inv a got _ _ = cast_in w r p.block p.votes (all_cast_in w r s.proofs g p ok.0) v inv a got
+
+-- The only proof that is shown.
+pub only_block : (p q : Proof) → In p [ q ] → p.block ≡ q.block
+only_block p q (inl e) = ap (λ x. x.block) e
+only_block p q (inr never) = absurd never
+
+-- ---- What a client reports
+
+-- Both tallies, for the stake that has signed
+pub tallies :
+    (t t' : ℕ) {s s' : ℕ} (n n' : ℕ) → s ≡ n → s' ≡ n'
+    → (leb t (5 * s) && leb t' (5 * s')) ≡ (leb t (5 * n) && leb t' (5 * n'))
+tallies t t' {s} {s'} n n' e e' = ap (λ x. leb t (5 * x) && leb t' (5 * s')) e ∙ ap (λ x. leb t (5 * n) && leb t' (5 * x)) e'
+
+or_nothing : (b : Block) (t : Bool) → cond t [ b ] [] ++ [] ≡ cond t [ b ] []
+or_nothing b true = refl
+or_nothing b false = refl
+
+-- Where one proof is shown, its block is reported if the client accepts the proof.
+pub one_proof :
+    (E : ℕ) (r r' : List Account) (p : Proof) (t : Bool) → eqb (epoch_of p.block) E ≡ true
+    → accepts r r' p.block p.votes ≡ t → reported E r r' [ p ] ≡ cond t [ p.block ] []
+one_proof E r r' p t e h =
+    ap (λ x. cond (x && accepts r r' p.block p.votes) [ p.block ] [] ++ []) e
+    ∙ ap (λ x. cond x [ p.block ] [] ++ []) h
+    ∙ or_nothing p.block t

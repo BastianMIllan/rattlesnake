@@ -1,0 +1,209 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- 20% is the limit: `tight`. Accounts A and B have 40% of the stake each and are honest. F has 20% and is faulty: its key was
+-- stolen, or it lost the memory of its vote. Blocks b and c are in the same slot of epoch 1, with other ids, and no block has a
+-- parent. A has voted for b, B for c, and F for both. One client is shown A's and F's votes for b, the other B's and F's votes
+-- for c. Each set has 60% in both epochs, so one client reports b and the other c, which are not on one chain. Every
+-- assumption holds but the one on faulty stake, which is exactly 20% here.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, leb-eq-true_iff, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.rule.specs.Rule use accepts, epoch_of, has_valid_vote, is_empty, reported, run, same, signers, stake, total, valid
+from Rattle.rule.types use Account, Block, Proof, Shown, Vote
+from Rattle.one_chain.specs.World use
+    Accepted, Ancestor, HonestRule, In, InEachEpoch, KeepsTheRule, LastBefore, NextFromReplay, NotForged, OneChain,
+    RecordsFromReplay, VotesAreReal, World, itself, older
+from Rattle.one_chain.specs.Limits use tight-claim
+from Rattle.one_chain.specs.Lemmas.OneChain use whole_life
+from Rattle.example.crate.proofs.Common use counts, none_is_not_some
+from Rattle.example.crate.proofs.Signatures use A-b-σ, B-c-σ, F-b-σ, F-c-σ, key-A-pk, key-B-pk, key-F-pk
+from Rattle.example.crate.proofs.Votes use b-is-not-c, repeat, block-b, block-c, valid-A-b, valid-B-c, valid-F-b, valid-F-c
+
+abbrev address-A : List ℕ
+address-A = repeat 32 10
+
+abbrev address-B : List ℕ
+address-B = repeat 32 11
+
+abbrev address-F : List ℕ
+address-F = repeat 32 15
+
+abbrev account-A : Account
+account-A = record { address = address-A; stake = 2; key = key-A-pk; }
+
+abbrev account-B : Account
+account-B = record { address = address-B; stake = 2; key = key-B-pk; }
+
+abbrev account-F : Account
+account-F = record { address = address-F; stake = 1; key = key-F-pk; }
+
+-- The record of every epoch.
+abbrev record-ABF : List Account
+record-ABF = [ account-A, account-B, account-F ]
+
+abbrev vote-A-b : Vote
+vote-A-b = record { account = 0; signature = A-b-σ; }
+
+abbrev vote-F-b : Vote
+vote-F-b = record { account = 2; signature = F-b-σ; }
+
+abbrev vote-B-c : Vote
+vote-B-c = record { account = 1; signature = B-c-σ; }
+
+abbrev vote-F-c : Vote
+vote-F-c = record { account = 2; signature = F-c-σ; }
+
+abbrev proof-b : Proof
+proof-b = record { block = block-b; votes = [ vote-A-b, vote-F-b ]; }
+
+abbrev proof-c : Proof
+proof-c = record { block = block-c; votes = [ vote-B-c, vote-F-c ]; }
+
+abbrev shown-b : Shown
+shown-b = record { next = record-ABF; proofs = [ proof-b ]; }
+
+abbrev shown-c : Shown
+shown-c = record { next = record-ABF; proofs = [ proof-c ]; }
+
+-- ---- The world
+
+no-parent : (x p : Block) → none ≡ some p → p.slot < x.slot
+no-parent _ _ h = absurd (none_is_not_some h)
+
+abbrev world : World
+world = record {
+  parent = λ _. none;
+  parent_is_older = no-parent;
+  record_of = λ _ _. record-ABF;
+  votes_of = λ address. [ cond (same address address-B) block-c block-b ];
+  faulty = λ _ address. same address address-F;
+}
+
+-- No block has a parent, so a block's only ancestor is the block itself.
+same-block : (a y : Block) → Ancestor world a y → a ≡ y
+same-block a y (itself e) = e
+same-block a y (older h _) = absurd (none_is_not_some h)
+
+-- ---- Each client reports its block
+
+three-AF : (S : List ℕ → Bool) → S address-A ≡ true → S address-B ≡ false → S address-F ≡ true → stake record-ABF S ≡ 3
+three-AF S hA hB hF =
+    ap (λ t. cond t 2 0 + (cond (S address-B) 2 0 + (cond (S address-F) 1 0 + 0))) hA
+    ∙ ap (λ t. 2 + (cond t 2 0 + (cond (S address-F) 1 0 + 0))) hB
+    ∙ ap (λ t. 2 + (0 + (cond t 1 0 + 0))) hF
+
+three-BF : (S : List ℕ → Bool) → S address-A ≡ false → S address-B ≡ true → S address-F ≡ true → stake record-ABF S ≡ 3
+three-BF S hA hB hF =
+    ap (λ t. cond t 2 0 + (cond (S address-B) 2 0 + (cond (S address-F) 1 0 + 0))) hA
+    ∙ ap (λ t. 0 + (cond t 2 0 + (cond (S address-F) 1 0 + 0))) hB
+    ∙ ap (λ t. 0 + (2 + (cond t 1 0 + 0))) hF
+
+stake-b : stake record-ABF (signers record-ABF record-ABF block-b [ vote-A-b, vote-F-b ]) ≡ 3
+stake-b =
+    three-AF (signers record-ABF record-ABF block-b [ vote-A-b, vote-F-b ])
+      (counts record-ABF block-b vote-A-b [ vote-F-b ] account-A refl valid-A-b)
+      refl
+      (counts record-ABF block-b vote-F-b [] account-F refl valid-F-b)
+
+stake-c : stake record-ABF (signers record-ABF record-ABF block-c [ vote-B-c, vote-F-c ]) ≡ 3
+stake-c =
+    three-BF (signers record-ABF record-ABF block-c [ vote-B-c, vote-F-c ])
+      refl
+      (counts record-ABF block-c vote-B-c [ vote-F-c ] account-B refl valid-B-c)
+      (counts record-ABF block-c vote-F-c [] account-F refl valid-F-c)
+
+-- 3 of 5 is 60%, in both epochs.
+accepts-b : accepts record-ABF record-ABF block-b [ vote-A-b, vote-F-b ] ≡ true
+accepts-b = ap (λ n. leb 15 (5 * n) && leb 15 (5 * n)) stake-b
+
+accepts-c : accepts record-ABF record-ABF block-c [ vote-B-c, vote-F-c ] ≡ true
+accepts-c = ap (λ n. leb 15 (5 * n) && leb 15 (5 * n)) stake-c
+
+run-b : run 1 record-ABF [ shown-b ] ≡ [ block-b ]
+run-b =
+    ap (λ h. h ++ cond (is_empty h) [] (run 2 record-ABF []))
+      (ap (λ t. cond (eqb (epoch_of block-b) 1 && t) [ block-b ] [] ++ reported 1 record-ABF record-ABF []) accepts-b)
+
+run-c : run 1 record-ABF [ shown-c ] ≡ [ block-c ]
+run-c =
+    ap (λ h. h ++ cond (is_empty h) [] (run 2 record-ABF []))
+      (ap (λ t. cond (eqb (epoch_of block-c) 1 && t) [ block-c ] [] ++ reported 1 record-ABF record-ABF []) accepts-c)
+
+-- ---- The other assumptions hold
+
+honest : HonestRule world
+honest E address _ = whole_life [ cond (same address address-B) block-c block-b ] tt E
+
+last : (y : Block) → epoch_of y ≡ 1 → LastBefore world 1 y none
+last y ey a anc =
+    subst (λ z. 1 ≤ epoch_of z) (sym (same-block a y anc)) (subst (λ n. 1 ≤ n) (sym ey) ((leb-eq-true_iff 1 1).0 refl))
+
+replay-b : RecordsFromReplay world 1 record-ABF [ shown-b ]
+replay-b p ok = ((p, ok, none, last p.block ok.1, refl), tt)
+
+replay-c : RecordsFromReplay world 1 record-ABF [ shown-c ]
+replay-c p ok = ((p, ok, none, last p.block ok.1, refl), tt)
+
+proof-is : (p q : Proof) → In p [ q ] → p ≡ q
+proof-is p q (inl e) = e
+proof-is p q (inr never) = absurd never
+
+-- The account that a vote names.
+named : (v w : Vote) (a : Account) → v ≡ w → get_elem? record-ABF v.account ≡ some a → get_elem? record-ABF w.account ≡ some a
+named v w a e got = sym (ap (λ u. get_elem? record-ABF u.account) e) ∙ got
+
+-- F is faulty in every epoch.
+not-F : (a : Account) → account-F ≡ a → (world.faulty 1 a.address ≡ false) ⊎ (world.faulty 2 a.address ≡ false) → ⊥
+not-F a e h =
+    elim (subst (λ x. (world.faulty 1 x.address ≡ false) ⊎ (world.faulty 2 x.address ≡ false)) (sym e) h)
+      [ inl bad ↦ true≢false bad | inr bad ↦ true≢false bad ]
+
+-- The votes for b are A's, who has voted for b, and F's, who is faulty.
+real-b : VotesAreReal world 1 record-ABF shown-b
+real-b p ok v inv a got _ honest-a =
+    let e : p ≡ proof-b = proof-is p proof-b ok.0 in
+    let block-is : p.block ≡ block-b = ap (λ q. q.block) e in
+    elim (subst (λ q. In v q.votes) e inv) [
+      inl ev ↦
+        subst (λ x. In p.block (world.votes_of x.address)) (some-injective account-A a (named v vote-A-b a ev got)) (inl block-is)
+    | inr rest ↦ elim rest [
+        inl ev ↦ absurd (not-F a (some-injective account-F a (named v vote-F-b a ev got)) honest-a)
+      | inr never ↦ absurd never
+      ]
+    ]
+
+-- The votes for c are B's, who has voted for c, and F's.
+real-c : VotesAreReal world 1 record-ABF shown-c
+real-c p ok v inv a got _ honest-a =
+    let e : p ≡ proof-c = proof-is p proof-c ok.0 in
+    let block-is : p.block ≡ block-c = ap (λ q. q.block) e in
+    elim (subst (λ q. In v q.votes) e inv) [
+      inl ev ↦
+        subst (λ x. In p.block (world.votes_of x.address)) (some-injective account-B a (named v vote-B-c a ev got)) (inl block-is)
+    | inr rest ↦ elim rest [
+        inl ev ↦ absurd (not-F a (some-injective account-F a (named v vote-F-c a ev got)) honest-a)
+      | inr never ↦ absurd never
+      ]
+    ]
+
+apart : OneChain world block-b block-c → ⊥
+apart chain =
+    elim chain [ inl anc ↦ b-is-not-c (same-block block-b block-c anc) | inr anc ↦ b-is-not-c (sym (same-block block-c block-b anc)) ]
+
+in-b : In block-b (run 1 record-ABF [ shown-b ])
+in-b = subst (λ l. In block-b l) (sym run-b) (inl refl)
+
+in-c : In block-c (run 1 record-ABF [ shown-c ])
+in-c = subst (λ l. In block-c l) (sym run-c) (inl refl)
+
+pub tight : tight-claim
+tight =
+    ( world, 1, record-ABF, [ shown-b ], [ shown-c ], honest, replay-b, replay-c, (λ _ _. (real-b, tt)), (λ _ _. (real-c, tt))
+    , refl, block-b, block-c, in-b, in-c, refl, b-is-not-c, apart )

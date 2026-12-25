@@ -1,0 +1,464 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- The safety theorem for two runs of pqfinal: `no_conflict`, at the end. The program prints a line for each block of the rule's
+-- `run`, and the text names each of these blocks in one way only. So a printed block is one of `run`, and `one_chain` applies.
+
+mod Safety where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.cli.specs.Filter use AreBytes, NoneFailed
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.one_chain.specs.Lemmas.OneChain use and_first, and_second, one_chain, run_step
+from Rattle.one_chain.specs.World use In, itself
+from Rattle.pqfinal.specs.Answer use answer, decimal, digit, hex, line, lines
+from Rattle.pqfinal.specs.File use account, epoch, file, magic, parts, proof, vote
+from Rattle.pqfinal.specs.Reader use Reader, and_then, counted, cut, more, number, pure, require, ◌>>=◌, ◌>>◌
+from Rattle.pqfinal.specs.Safety use Ended, Printed, Ran, no_conflict-claim
+from Rattle.rule.specs.Rule use run, same
+from Rattle.rule.types use Account, Block, Proof, Shown, Vote
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Options use all
+from native.Bool use leb, ltb, ltb-eq-true_iff
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists
+
+-- P holds for each item.
+abbrev Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each P [] = Unit
+Each P (x ∷ xs) = P x × Each P xs
+
+each-append : {A : Type 0} (P : A → Type 0) (xs ys : List A) → Each P xs → Each P ys → Each P (xs ++ ys)
+each-append P [] ys _ h = h
+each-append P (x ∷ xs) ys g h = (g.0, each-append P xs ys g.1 h)
+
+each-weaker : {A : Type 0} (P Q : A → Type 0) (xs : List A) → ((x : A) → P x → Q x) → Each P xs → Each Q xs
+each-weaker P Q [] _ _ = tt
+each-weaker P Q (x ∷ xs) f g = (f x g.0, each-weaker P Q xs f g.1)
+
+each-has : {A : Type 0} (P : A → Type 0) (xs : List A) (x : A) → Each P xs → In x xs → P x
+each-has P [] x _ h = absurd h
+each-has P (y ∷ xs) x g (inl e) = subst P (sym e) g.0
+each-has P (y ∷ xs) x g (inr h) = each-has P xs x g.1 h
+
+abbrev head-of : List ℕ → ℕ
+head-of [] = 0
+head-of (x ∷ _) = x
+
+abbrev tail-of : List ℕ → List ℕ
+tail-of [] = []
+tail-of (_ ∷ xs) = xs
+
+abbrev has-any : List ℕ → Bool
+has-any [] = false
+has-any (_ ∷ _) = true
+
+never : (x : ℕ) (xs : List ℕ) → [] ≡ x ∷ xs → ⊥
+never x xs e = false≢true (ap has-any e)
+
+-- Two texts that are the same up to the first x, and x stands in neither of the two first parts.
+cut-at :
+    (x : ℕ) (xs ys us vs : List ℕ) → Each (λ y. y ≢ x) xs → Each (λ y. y ≢ x) ys
+    → xs ++ (x ∷ us) ≡ ys ++ (x ∷ vs) → (xs ≡ ys) × (us ≡ vs)
+cut-at x [] [] us vs _ _ e = (refl, ap tail-of e)
+cut-at x [] (y ∷ ys) us vs _ g e = absurd (g.0 (sym (ap head-of e)))
+cut-at x (y ∷ xs) [] us vs f _ e = absurd (f.0 (ap head-of e))
+cut-at x (y ∷ xs) (z ∷ ys) us vs f g e =
+    let r = cut-at x xs ys us vs f.1 g.1 (ap tail-of e) in
+    (ap (λ h. h ∷ xs) (ap head-of e) ∙ ap (λ t. z ∷ t) r.0, r.1)
+
+-- ---- A slot in decimal
+
+-- The number that the digits after n say.
+abbrev value : ℕ → List ℕ → ℕ
+value n [] = n
+value n (d ∷ ds) = value (n * 10 + (d - 48)) ds
+
+value-more : (n : ℕ) (ds : List ℕ) (d : ℕ) → value n (ds ++ [ d ]) ≡ value n ds * 10 + (d - 48)
+value-more n [] d = refl
+value-more n (c ∷ ds) d = value-more (n * 10 + (c - 48)) ds d
+
+-- Below this number, so many digits are enough.
+abbrev top : ℕ → ℕ
+top zero = 1
+top (suc k) = top k * 10
+
+decimal-step :
+    (k n : ℕ) (t : Bool) → n < top k * 10 → (n / 10 < top k → value 0 (decimal k (n / 10)) ≡ n / 10)
+    → value 0 (cond t [ 48 + n ] (decimal k (n / 10) ++ [ 48 + n % 10 ])) ≡ n
+decimal-step k n true h before = omega
+decimal-step k n false h before =
+    value-more 0 (decimal k (n / 10)) (48 + n % 10)
+    ∙ ap (λ v. v * 10 + (48 + n % 10 - 48)) (before (omega h))
+    ∙ omega
+
+decimal-back : (k n : ℕ) → n < top k → value 0 (decimal k n) ≡ n
+decimal-back zero n h = omega h
+decimal-back (suc k) n h = decimal-step k n (ltb n 10) h (decimal-back k (n / 10))
+
+-- The letters that stand in a number: from 48, and below 58.
+decimal-letters-step :
+    (k n : ℕ) (t : Bool) → ltb n 10 ≡ t → Each (λ y. (48 ≤ y) × (y < 58)) (decimal k (n / 10))
+    → Each (λ y. (48 ≤ y) × (y < 58)) (cond t [ 48 + n ] (decimal k (n / 10) ++ [ 48 + n % 10 ]))
+decimal-letters-step k n true e _ = ((omega, omega ((ltb-eq-true_iff n 10).0 e)), tt)
+decimal-letters-step k n false _ before =
+    each-append (λ y. (48 ≤ y) × (y < 58)) (decimal k (n / 10)) [ 48 + n % 10 ] before ((omega, omega), tt)
+
+decimal-letters : (k n : ℕ) → Each (λ y. (48 ≤ y) × (y < 58)) (decimal k n)
+decimal-letters zero n = tt
+decimal-letters (suc k) n = decimal-letters-step k n (ltb n 10) refl (decimal-letters k (n / 10))
+
+-- ---- A block's id in hex
+
+digit-cases : (m n : ℕ) (s t : Bool) → ltb m 10 ≡ s → ltb n 10 ≡ t → cond s (48 + m) (87 + m) ≡ cond t (48 + n) (87 + n) → m ≡ n
+digit-cases m n true true _ _ h = omega h
+digit-cases m n true false e _ h = absurd (omega ((ltb-eq-true_iff m 10).0 e, h))
+digit-cases m n false true _ f h = absurd (omega ((ltb-eq-true_iff n 10).0 f, h))
+digit-cases m n false false _ _ h = omega h
+
+digit-back : (m n : ℕ) → digit m ≡ digit n → m ≡ n
+digit-back m n h = digit-cases m n (ltb m 10) (ltb n 10) refl refl h
+
+digit-low-cases : (n : ℕ) (t : Bool) → 48 ≤ cond t (48 + n) (87 + n)
+digit-low-cases n true = omega
+digit-low-cases n false = omega
+
+digit-high-cases : (n : ℕ) (t : Bool) → n < 16 → cond t (48 + n) (87 + n) < 103
+digit-high-cases n true h = omega h
+digit-high-cases n false h = omega h
+
+hex-back : (xs ys : List ℕ) → hex xs ≡ hex ys → xs ≡ ys
+hex-back [] [] _ = refl
+hex-back [] (y ∷ ys) e = absurd (never (digit (y / 16)) (digit (y % 16) ∷ hex ys) e)
+hex-back (x ∷ xs) [] e = absurd (never (digit (x / 16)) (digit (x % 16) ∷ hex xs) (sym e))
+hex-back (x ∷ xs) (y ∷ ys) e =
+    let a : x / 16 ≡ y / 16 = digit-back (x / 16) (y / 16) (ap head-of e) in
+    let b : x % 16 ≡ y % 16 = digit-back (x % 16) (y % 16) (ap (λ l. head-of (tail-of l)) e) in
+    let c : x ≡ y = omega (a, b) in
+    ap (λ z. z ∷ xs) c ∙ ap (λ z. y ∷ z) (hex-back xs ys (ap (λ l. tail-of (tail-of l)) e))
+
+hex-low : (xs : List ℕ) → Each (λ y. 48 ≤ y) (hex xs)
+hex-low [] = tt
+hex-low (x ∷ xs) = (digit-low-cases (x / 16) (ltb (x / 16) 10), (digit-low-cases (x % 16) (ltb (x % 16) 10), hex-low xs))
+
+abbrev Bytes : List ℕ → Type 0
+Bytes = Each (λ x. x < 256)
+
+hex-high : (xs : List ℕ) → Bytes xs → Each (λ y. y < 103) (hex xs)
+hex-high [] _ = tt
+hex-high (x ∷ xs) g =
+    ( digit-high-cases (x / 16) (ltb (x / 16) 10) (omega g.0)
+    , (digit-high-cases (x % 16) (ltb (x % 16) 10) omega, hex-high xs g.1) )
+
+-- ---- The text of one line
+
+-- A line without "fi" in front and without its end. The number of digits is a variable, so that nothing is computed.
+abbrev inner : ℕ → Block → List ℕ
+inner k b = 110 ∷ (97 ∷ (108 ∷ (32 ∷ (decimal k b.slot ++ (32 ∷ hex b.id)))))
+
+abbrev text : ℕ → Block → List ℕ → List ℕ
+text k b after = 102 ∷ (105 ∷ (inner k b ++ (10 ∷ after)))
+
+end-is : (D H after : List ℕ) → (D ++ (32 ∷ (H ++ [ 10 ]))) ++ after ≡ (D ++ (32 ∷ H)) ++ (10 ∷ after)
+end-is D H after =
+    append_assoc D (32 ∷ (H ++ [ 10 ])) after
+    ∙ ap (λ t. D ++ (32 ∷ t)) (append_assoc H [ 10 ] after)
+    ∙ sym (append_assoc D (32 ∷ H) (10 ∷ after))
+
+line-is : (b : Block) (after : List ℕ) → line b ++ after ≡ text 20 b after
+line-is b after =
+    ap (λ t. 102 ∷ (105 ∷ (110 ∷ (97 ∷ (108 ∷ (32 ∷ t)))))) (end-is (decimal 20 b.slot) (hex b.id) after)
+
+abbrev texts : ℕ → List Block → List ℕ
+texts k [] = []
+texts k (b ∷ blocks) = text k b (texts k blocks)
+
+lines-is : (blocks : List Block) → lines blocks ≡ texts 20 blocks
+lines-is [] = refl
+lines-is (b ∷ blocks) = line-is b (lines blocks) ∙ ap (λ t. text 20 b t) (lines-is blocks)
+
+-- The slot has at most k digits, and the id is made of bytes.
+abbrev Good : ℕ → Block → Type 0
+Good k b = (b.slot < top k) × Bytes b.id
+
+-- A line has one end only.
+inner-10 : (k : ℕ) (b : Block) → Each (λ y. y ≢ 10) (inner k b)
+inner-10 k b =
+    (λ e. omega e, (λ e. omega e, (λ e. omega e, (λ e. omega e, each-append (λ y. y ≢ 10) (decimal k b.slot) (32 ∷ hex b.id)
+        (each-weaker (λ y. (48 ≤ y) × (y < 58)) (λ y. y ≢ 10) (decimal k b.slot) (λ y h e. omega (h.0, e)) (decimal-letters k b.slot))
+        (λ e. omega e, each-weaker (λ y. 48 ≤ y) (λ y. y ≢ 10) (hex b.id) (λ y h e. omega (h, e)) (hex-low b.id))))))
+
+-- An "i" stands only in "final".
+inner-105 : (k : ℕ) (b : Block) → Bytes b.id → Each (λ y. y ≢ 105) (inner k b)
+inner-105 k b g =
+    (λ e. omega e, (λ e. omega e, (λ e. omega e, (λ e. omega e, each-append (λ y. y ≢ 105) (decimal k b.slot) (32 ∷ hex b.id)
+        (each-weaker (λ y. (48 ≤ y) × (y < 58)) (λ y. y ≢ 105) (decimal k b.slot) (λ y h e. omega (h.1, e)) (decimal-letters k b.slot))
+        (λ e. omega e, each-weaker (λ y. y < 103) (λ y. y ≢ 105) (hex b.id) (λ y h e. omega (h, e)) (hex-high b.id g))))))
+
+block-is : (b c : Block) → b.slot ≡ c.slot → b.id ≡ c.id → b ≡ c
+block-is b c e f = ap (λ s. record { slot = s; id = b.id; }) e ∙ ap (λ i. record { slot = c.slot; id = i; }) f
+
+-- One line, one block.
+same-block :
+    (k : ℕ) (b c : Block) (us vs : List ℕ) → b.slot < top k → c.slot < top k
+    → inner k c ++ (10 ∷ us) ≡ inner k b ++ (10 ∷ vs) → b ≡ c
+same-block k b c us vs hb hc e =
+    let whole : inner k c ≡ inner k b = (cut-at 10 (inner k c) (inner k b) us vs (inner-10 k c) (inner-10 k b) e).0 in
+    let no-space : (n : ℕ) → Each (λ y. y ≢ 32) (decimal k n) =
+      λ n. each-weaker (λ y. (48 ≤ y) × (y < 58)) (λ y. y ≢ 32) (decimal k n) (λ y h q. omega (h.0, q)) (decimal-letters k n) in
+    let two = cut-at 32 (decimal k c.slot) (decimal k b.slot) (hex c.id) (hex b.id) (no-space c.slot) (no-space b.slot)
+      (ap (λ l. tail-of (tail-of (tail-of (tail-of l)))) whole) in
+    let slot : b.slot ≡ c.slot = sym (decimal-back k b.slot hb) ∙ ap (λ l. value 0 l) (sym two.0) ∙ decimal-back k c.slot hc in
+    block-is b c slot (hex-back b.id c.id (sym two.1))
+
+-- ---- A line that stands in the output is the line of a block of the run
+
+not-second : (xs rest u : List ℕ) → Each (λ y. y ≢ 105) xs → xs ++ (10 ∷ rest) ≡ 105 ∷ u → ⊥
+not-second [] rest u _ e = omega (ap head-of e)
+not-second (x ∷ xs) rest u g e = g.0 (ap head-of e)
+
+-- "fi" can only stand behind the end of this line.
+behind :
+    (xs rest before u : List ℕ) → Each (λ y. y ≢ 105) xs → xs ++ (10 ∷ rest) ≡ before ++ (102 ∷ (105 ∷ u))
+    → (before₂ : List ℕ) × (rest ≡ before₂ ++ (102 ∷ (105 ∷ u)))
+behind [] rest [] u _ e = absurd (omega (ap head-of e))
+behind [] rest (y ∷ before) u _ e = (before, ap tail-of e)
+behind (x ∷ xs) rest [] u g e = absurd (not-second xs rest u g.1 (ap tail-of e))
+behind (x ∷ xs) rest (y ∷ before) u g e = behind xs rest before u g.1 (ap tail-of e)
+
+is-printed :
+    (k : ℕ) (blocks : List Block) (b : Block) (before after : List ℕ)
+    → ((c : Block) → In c blocks → Good k c) → b.slot < top k
+    → texts k blocks ≡ before ++ text k b after → In b blocks
+is-printed k [] b [] after g h e = absurd (never 102 (105 ∷ (inner k b ++ (10 ∷ after))) e)
+is-printed k [] b (y ∷ before) after g h e = absurd (never y (before ++ text k b after) e)
+is-printed k (c ∷ blocks) b [] after g h e =
+    inl (same-block k b c (texts k blocks) after h (g c (inl refl)).0 (ap (λ l. tail-of (tail-of l)) e))
+is-printed k (c ∷ blocks) b (y ∷ []) after g h e = absurd (omega (ap (λ l. head-of (tail-of l)) e))
+is-printed k (c ∷ blocks) b (y ∷ (z ∷ before)) after g h e =
+    let on = behind (inner k c) (texts k blocks) before (inner k b ++ (10 ∷ after)) (inner-105 k c (g c (inl refl)).1)
+      (ap (λ l. tail-of (tail-of l)) e) in
+    inr (is-printed k blocks b on.0 after (λ d at. g d (inr at)) h on.1)
+
+-- ---- What the reader gives
+
+-- From bytes, the reader gives only values for which P holds, and it leaves bytes.
+abbrev Gives : {A : Type 0} → (A → Type 0) → Reader A → Type 0
+Gives {A} P reader =
+    (bytes : List ℕ) → Bytes bytes → (found : A × List ℕ) → reader bytes ≡ some found → P found.0 × Bytes found.1
+
+nothing-found : {A : Type 0} (x : A) → none ≡ some x → ⊥
+nothing-found {A} x e = false≢true (ap (λ o. elim o as (λ _. Bool) [ none ↦ false | some _ ↦ true ]) e)
+
+bind-step :
+    {A B : Type 0} (P : A → Type 0) (Q : B → Type 0) (reader : Reader A) (next : A → Reader B)
+    → Gives P reader → ((x : A) → P x → Gives Q (next x))
+    → (bytes : List ℕ) → Bytes bytes → (found : B × List ℕ) (got : Option (A × List ℕ)) → reader bytes ≡ got
+    → and_then got next ≡ some found → Q found.0 × Bytes found.1
+bind-step P Q reader next g h bytes ok found none _ e = absurd (nothing-found found e)
+bind-step P Q reader next g h bytes ok found (some x) is e =
+    let a : P x.0 × Bytes x.1 = g bytes ok x is in h x.0 a.0 x.1 a.1 found e
+
+gives-bind :
+    {A B : Type 0} (P : A → Type 0) (Q : B → Type 0) (reader : Reader A) (next : A → Reader B)
+    → Gives P reader → ((x : A) → P x → Gives Q (next x)) → Gives Q (reader >>= next)
+gives-bind P Q reader next g h bytes ok found e = bind-step P Q reader next g h bytes ok found (reader bytes) refl e
+
+gives-pure : {A : Type 0} (P : A → Type 0) (x : A) → P x → Gives P (pure x)
+gives-pure P x h bytes ok found e = subst (λ f. P f.0 × Bytes f.1) (some-injective (x, bytes) found e) (h, ok)
+
+-- Bytes, and not more than so many.
+abbrev Few : ℕ → List ℕ → Type 0
+Few n xs = Bytes xs × (length xs ≤ n)
+
+each-take : (n : ℕ) (xs : List ℕ) → Bytes xs → Few n (take n xs)
+each-take zero xs _ = (tt, omega)
+each-take (suc n) [] _ = (tt, omega)
+each-take (suc n) (x ∷ xs) g = let r = each-take n xs g.1 in ((g.0, r.0), omega r.1)
+
+each-drop : (n : ℕ) (xs : List ℕ) → Bytes xs → Bytes (drop n xs)
+each-drop zero xs g = g
+each-drop (suc n) [] _ = tt
+each-drop (suc n) (x ∷ xs) g = each-drop n xs g.1
+
+cut-step :
+    (n : ℕ) (bytes : List ℕ) (t : Bool) (found : List ℕ × List ℕ) → Bytes bytes
+    → cond t (some (take n bytes, drop n bytes)) none ≡ some found → Few n found.0 × Bytes found.1
+cut-step n bytes true found ok e =
+    subst (λ f. Few n f.0 × Bytes f.1) (some-injective (take n bytes, drop n bytes) found e) (each-take n bytes ok, each-drop n bytes ok)
+cut-step n bytes false found ok e = absurd (nothing-found found e)
+
+gives-cut : (n : ℕ) → Gives (Few n) (cut n)
+gives-cut n bytes ok found e = cut-step n bytes (leb n (length bytes)) found ok e
+
+abbrev room : ℕ → ℕ
+room zero = 1
+room (suc n) = 256 * room n
+
+room-some : (n : ℕ) → 0 < room n
+room-some zero = omega
+room-some (suc n) = omega (room-some n)
+
+number-below : (n : ℕ) (xs : List ℕ) → Few n xs → of_little_endian xs < room n
+number-below n [] _ = room-some n
+number-below zero (x ∷ xs) g = absurd (omega g.1)
+number-below (suc n) (x ∷ xs) g = omega (g.0.0, number-below n xs (g.0.1, omega g.1))
+
+gives-number : (n : ℕ) → Gives (λ v. v < room n) (number n)
+gives-number n =
+    gives-bind (Few n) (λ v. v < room n) (cut n) (λ bytes. pure (of_little_endian bytes)) (gives-cut n)
+      (λ bytes h. gives-pure (λ v. v < room n) (of_little_endian bytes) (number-below n bytes h))
+
+gives-more :
+    {A : Type 0} (P : A → Type 0) (item : Reader A) → Gives P item
+    → (count : ℕ) (list : List A) → Each P list → Gives (Each P) (more count item list)
+gives-more P item g zero list h = gives-pure (Each P) list h
+gives-more P item g (suc count) list h =
+    gives-bind P (Each P) item (λ x. more count item (list ++ [ x ])) g
+      (λ x hx. gives-more P item g count (list ++ [ x ]) (each-append P list [ x ] h (hx, tt)))
+
+gives-counted : {A : Type 0} (P : A → Type 0) (item : Reader A) → Gives P item → Gives (Each P) (counted item)
+gives-counted P item g =
+    gives-bind (λ v. v < room 4) (Each P) (number 4) (λ count. more count item []) (gives-number 4)
+      (λ count _. gives-more P item g count [] tt)
+
+abbrev Any : {A : Type 0} → A → Type 0
+Any _ = Unit
+
+gives-account : Gives Any account
+unfolding account
+gives-account =
+    gives-bind (Few 32) Any (cut 32) _ (gives-cut 32) (λ address _.
+      gives-bind (λ v. v < room 8) Any (number 8) _ (gives-number 8) (λ stake _.
+        gives-bind (Few 1312) Any (cut 1312) _ (gives-cut 1312) (λ key _. gives-pure Any _ tt)))
+
+gives-vote : Gives Any vote
+unfolding vote
+gives-vote =
+    gives-bind (λ v. v < room 4) Any (number 4) _ (gives-number 4) (λ place _.
+      gives-bind (Few 2420) Any (cut 2420) _ (gives-cut 2420) (λ signature _. gives-pure Any _ tt))
+
+-- The slot is below 2^64, and the id is made of bytes.
+abbrev Fits : Block → Type 0
+Fits b = (b.slot < room 8) × Bytes b.id
+
+gives-proof : Gives (λ p. Fits p.block) proof
+unfolding proof
+gives-proof =
+    gives-bind (λ v. v < room 8) (λ p. Fits p.block) (number 8) _ (gives-number 8) (λ slot hs.
+      gives-bind (Few 32) (λ p. Fits p.block) (cut 32) _ (gives-cut 32) (λ id hi.
+        gives-bind (Each Any) (λ p. Fits p.block) (counted vote) _ (gives-counted Any vote gives-vote) (λ votes _.
+          gives-pure (λ p. Fits p.block) (record { block = record { slot = slot; id = id; }; votes = votes; }) (hs, hi.0))))
+
+abbrev AllFit : Shown → Type 0
+AllFit s = Each (λ p. Fits p.block) s.proofs
+
+gives-epoch : Gives AllFit epoch
+unfolding epoch
+gives-epoch =
+    gives-bind (Each Any) AllFit (counted account) _ (gives-counted Any account gives-account) (λ next _.
+      gives-bind (Each (λ p. Fits p.block)) AllFit (counted proof) _ (gives-counted (λ p. Fits p.block) proof gives-proof) (λ proofs h.
+        gives-pure AllFit (record { next = next; proofs = proofs; }) h))
+
+abbrev Shows : ℕ × List Account × List Shown → Type 0
+Shows it = Each AllFit it.2
+
+gives-require : (holds : Bool) → Gives Any (require holds)
+gives-require true bytes ok found e = (tt, subst (λ f. Bytes f.1) (some-injective (tt, bytes) found e) ok)
+gives-require false bytes ok found e = absurd (nothing-found found e)
+
+gives-parts : Gives Shows parts
+gives-parts =
+    gives-bind (Few 8) Shows (cut 8) _ (gives-cut 8) (λ word _.
+      gives-bind Any Shows (require (same word magic)) _ (gives-require (same word magic)) (λ _ _.
+        gives-bind (λ v. v < room 8) Shows (number 8) _ (gives-number 8) (λ first _.
+          gives-bind (Each Any) Shows (counted account) _ (gives-counted Any account gives-account) (λ start _.
+            gives-bind (Each AllFit) Shows (counted epoch) _ (gives-counted AllFit epoch gives-epoch) (λ shown h.
+              gives-pure Shows (first, start, shown) h)))))
+
+all-step :
+    (it : ℕ × List Account × List Shown) (found : (ℕ × List Account × List Shown) × List ℕ) (t : Bool)
+    → cond t (some found.0) none ≡ some it → Shows found.0 → Shows it
+all-step it found true e h = subst Shows (some-injective found.0 it e) h
+all-step it found false e h = absurd (nothing-found it e)
+
+file-step :
+    (input : List ℕ) (it : ℕ × List Account × List Shown) → Bytes input
+    → (got : Option ((ℕ × List Account × List Shown) × List ℕ)) → parts input ≡ got
+    → elim got as (λ _. Option (ℕ × List Account × List Shown)) [
+          none ↦ none
+        | some found ↦ cond (leb (length found.1) 0) (some found.0) none
+        ] ≡ some it
+    → Shows it
+file-step input it ok none _ e = absurd (nothing-found it e)
+file-step input it ok (some found) is e =
+    all-step it found (leb (length found.1) 0) e (gives-parts input ok found is).0
+
+file-fits : (input : List ℕ) (it : ℕ × List Account × List Shown) → Bytes input → file input ≡ some it → Shows it
+unfolding file
+file-fits input it ok e = file-step input it ok (parts input) refl e
+
+-- ---- The theorem
+
+bytes-are : (xs : List ℕ) → all (λ it. ltb it 256) xs ≡ true → Bytes xs
+bytes-are [] _ = tt
+bytes-are (x ∷ xs) h =
+    ( (ltb-eq-true_iff x 256).0 (and_first (ltb x 256) (all (λ it. ltb it 256) xs) h)
+    , bytes-are xs (and_second (ltb x 256) (all (λ it. ltb it 256) xs) h) )
+
+run-fits :
+    (E : ℕ) (r : List Account) (shown : List Shown) → Each AllFit shown → (b : Block) → In b (run E r shown) → Fits b
+run-fits E r [] _ b h = absurd h
+run-fits E r (s ∷ later) g b h =
+    elim (run_step E r s later h) [
+        inl now ↦ subst Fits now.2 (each-has (λ p. Fits p.block) s.proofs now.0 g.0 now.1.0)
+      | inr on ↦ run-fits (suc E) s.next later g.1 b on.2
+    ]
+
+-- A run that ends with 0 had no failed call. So its output is the right one.
+right-output :
+    (input output : List ℕ) (calls : List Exchange) (t : Bool)
+    → all (λ it. elim it.result [ pos _ ↦ true | negsuc _ ↦ false ]) calls ≡ t
+    → bytes_in 0 calls ≡ input → bytes_out 1 calls ≡ output → Ended 0 calls
+    → (text : List ℕ) → answer input ≡ some text → output ≡ text
+right-output input output calls true no-error i o ended text a =
+    let right = (ended.0 no-error).1 in
+    let there = subst (λ x. elim (answer x) as (λ _. Type 0) [
+          some text ↦ (◌≡◌ {A = ℕ} 0 0) × (bytes_out 1 calls ≡ text)
+        | none ↦ (◌≡◌ {A = ℕ} 0 2) × (bytes_out 1 calls ≡ [])
+        ]) i right in
+    let known = subst (λ x. elim x as (λ _. Type 0) [
+          some text ↦ (◌≡◌ {A = ℕ} 0 0) × (bytes_out 1 calls ≡ text)
+        | none ↦ (◌≡◌ {A = ℕ} 0 2) × (bytes_out 1 calls ≡ [])
+        ]) a there in
+    sym o ∙ known.1
+right-output input output calls false an-error i o ended text a =
+    absurd (omega (ended.1 (λ h. false≢true (sym an-error ∙ h))))
+
+in-run :
+    (E : ℕ) (r : List Account) (shown : List Shown) (input output : List ℕ)
+    → Ran input output → file input ≡ some (E, r, shown) → (b : Block) → Printed output b → In b (run E r shown)
+in-run E r shown input output ran is b printed =
+    let calls = ran.1 in
+    let its-answer : answer input ≡ some (lines (run E r shown)) =
+      ap (λ o. elim o as (λ _. Option (List ℕ)) [ none ↦ none | some it ↦ some (lines (run it.0 it.1 it.2)) ]) is in
+    let its-text : output ≡ lines (run E r shown) =
+      right-output input output calls (all (λ it. elim it.result [ pos _ ↦ true | negsuc _ ↦ false ]) calls) refl ran.2 ran.3 ran.4
+        (lines (run E r shown)) its-answer in
+    let fits : (c : Block) → In c (run E r shown) → Fits c =
+      λ c h. run-fits E r shown (file-fits input (E, r, shown) (bytes-are input ran.0) is) c h in
+    is-printed 20 (run E r shown) b printed.1 printed.2
+      (λ c h. (omega (fits c h).0, (fits c h).1)) (omega printed.0)
+      (sym (lines-is (run E r shown)) ∙ sym its-text ∙ printed.3 ∙ ap (λ t. printed.1 ++ t) (line-is b printed.2))
+
+pub no_conflict : no_conflict-claim
+no_conflict w E r one two input input₂ output output₂ ran is ran₂ is₂ rule R R₂ U U₂ F F₂ b c pb pc =
+    one_chain w E r one two rule R R₂ U U₂ F F₂ b c
+      (b, in-run E r one input output ran is b pb, itself refl) (c, in-run E r two input₂ output₂ ran₂ is₂ c pc, itself refl)

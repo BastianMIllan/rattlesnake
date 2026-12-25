@@ -1,0 +1,193 @@
+-- Copied from rattle-mldsa, fips204/kats/specs/Joins.antt: MIT License, Copyright (c) 2026 Mike Kelly, see NOTICE. Only this line is new.
+--
+-- Whole functions of the twin, cut where they hash and sample.
+--
+-- One permutation of KECCAK-f costs the FIPS 202 twin some 8 million steps, and AnTT's limit is
+-- 50,000,000 steps for one declaration. A whole ML-DSA.KeyGen_internal runs k·ℓ RejNTTPolys
+-- (each 5 permutations), k + ℓ RejBoundedPolys and H on a 1,952- or 2,592-byte pk; a pass of
+-- ML-DSA.Sign_internal's loop runs ℓ ExpandMask samples (each 5 permutations) and H on up to
+-- 1,088 bytes. None fits one declaration. So a test of a whole function is cut in pieces, each
+-- proved by `refl` within the limit, and joined:
+--
+-- 1. A law, proved here once for any arguments: the function equals `…_parts` applied to its
+--    costly calls (H, ExpandA, ExpandS, skDecode, ExpandMask, SampleInBall, …). `…_parts` is the
+--    rest of its body, word for word, and `refl` checks that the two agree. Where a costly part
+--    of the body is no call of the twin, it is named here as one (`KeyGen_pk`, `Attempt_w`,
+--    `Verify_w1e`), so that a join compares it by its arguments and never computes it.
+-- 2. For a vector, one theorem for each of those calls, with its value written out.
+-- 3. One theorem that `…_parts`, on those values, gives the vector's answer.
+-- 4. The join: the law, then a path that puts each value in place of its call (by the theorems
+--    of 2), then 3. Nothing is computed in it.
+--
+-- So each joined theorem is a statement about the twin's own function. The values in 2 come from
+-- anywhere (tools/antt_kats_204.py computes them with tools/mldsa_ref.py), since AnTT checks each.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use leb, ltb
+from native.List use drop, length, replicate, take, take-append-drop
+from std.Bool use Bool, cond, false, ◌&&◌, ◌||◌
+from std.List use List, [], foldl, foldl-append, ◌++◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.fips202.specs.Fips202 use
+    KECCAK_f, SHAKE256, SPONGE_squeeze, b as keccak_b, bits_xor, blocks, pad10*1, xofSuffix,
+    zero_extend
+from Rattle.fips204.specs.Fips204 use
+    BitsToBytes, BytesToBits, ExpandA, ExpandMask, ExpandS, H, H_bits, IntegerToBytes,
+    MatrixVectorNTT, NTT, ParameterSet, PolyMatrix, PolyVector, Polynomial, SampleInBall,
+    ScalarVectorNTT, Sign, Sign_attempt, Sign_internal, Sign_loop, Verify, Verify_core,
+    Verify_internal, KeyGen, KeyGen_internal, bytes_eq, count_ones, format_message, fuel, k,
+    pkEncode, sigEncode, skDecode, skEncode, slice, vec_HighBits, vec_LowBits, vec_MakeHint,
+    vec_NTT, vec_NTTInv, vec_Power2Round, vec_UseHint, vec_add, vec_neg, vec_norm, vec_scale,
+    vec_sub, w1Encode, β, γ₁, γ₂, λ_, ℓ, ω, d
+
+-- §6.1, Algorithm 6, steps 5 to 8: pk, given (ρ, ρ′, K) (step 1), Â and (s₁, s₂).
+unfoldable pub KeyGen_pk : ParameterSet → List ℕ → PolyMatrix → PolyVector × PolyVector → List ℕ
+KeyGen_pk p seeds A_hat s =
+    let t = vec_add (k p) (vec_NTTInv (MatrixVectorNTT (k p) (ℓ p) A_hat (vec_NTT s.0))) s.1 in
+    pkEncode p (slice seeds 0 32) (vec_Power2Round t).0
+
+-- Steps 5 to 11, given also tr (step 9).
+unfoldable pub KeyGen_parts : ParameterSet → List ℕ → PolyMatrix → PolyVector × PolyVector → List ℕ → List ℕ × List ℕ
+KeyGen_parts p seeds A_hat s tr =
+    let ρ = slice seeds 0 32 in
+    let K = slice seeds 96 32 in
+    let t = vec_add (k p) (vec_NTTInv (MatrixVectorNTT (k p) (ℓ p) A_hat (vec_NTT s.0))) s.1 in
+    let t₁t₀ = vec_Power2Round t in
+    (pkEncode p ρ t₁t₀.0, skEncode p ρ K tr s.0 s.1 t₁t₀.1)
+
+pub KeyGen-law : (p : ParameterSet) (ξ : List ℕ) →
+    KeyGen_internal p ξ ≡
+      KeyGen_parts p (H (ξ ++ IntegerToBytes (k p) 1 ++ IntegerToBytes (ℓ p) 1) 128)
+        (ExpandA p (slice (H (ξ ++ IntegerToBytes (k p) 1 ++ IntegerToBytes (ℓ p) 1) 128) 0 32))
+        (ExpandS p (slice (H (ξ ++ IntegerToBytes (k p) 1 ++ IntegerToBytes (ℓ p) 1) 128) 32 64))
+        (H (KeyGen_pk p (H (ξ ++ IntegerToBytes (k p) 1 ++ IntegerToBytes (ℓ p) 1) 128)
+              (ExpandA p (slice (H (ξ ++ IntegerToBytes (k p) 1 ++ IntegerToBytes (ℓ p) 1) 128) 0 32))
+              (ExpandS p (slice (H (ξ ++ IntegerToBytes (k p) 1 ++ IntegerToBytes (ℓ p) 1) 128) 32 64))) 64)
+unfolding KeyGen_internal KeyGen_parts KeyGen_pk
+KeyGen-law p ξ = refl
+
+-- §5.1, Algorithm 1.
+pub KeyGen-external-law : (p : ParameterSet) (ξ : List ℕ) → KeyGen p ξ ≡ KeyGen_internal p ξ
+unfolding KeyGen
+KeyGen-external-law p ξ = refl
+
+-- §6.2, Algorithm 7, steps 1 to 7: the loop's arguments.
+pub Sign_internal-law : (p : ParameterSet) (sk : List ℕ) (M' : List Bool) (rnd : List ℕ) →
+    Sign_internal p sk M' rnd ≡
+      Sign_loop fuel p (ExpandA p (skDecode p sk).0) (vec_NTT (skDecode p sk).3)
+        (vec_NTT (skDecode p sk).4) (vec_NTT (skDecode p sk).5)
+        (H_bits (BytesToBits (skDecode p sk).2 ++ M') 64)
+        (H ((skDecode p sk).1 ++ rnd ++ H_bits (BytesToBits (skDecode p sk).2 ++ M') 64) 64) 0
+unfolding Sign_internal
+Sign_internal-law p sk M' rnd = refl
+
+-- Steps 10 to 34: one pass of the loop, and what follows it.
+unfoldable pub Sign_step : ℕ → ParameterSet → PolyMatrix → PolyVector → PolyVector → PolyVector → List ℕ → List ℕ → ℕ → Option (List ℕ × PolyVector × PolyVector) → Option (List ℕ)
+Sign_step n p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' κ a =
+    elim a [
+      none ↦ Sign_loop n p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' (κ + ℓ p)
+    | some r ↦ some (sigEncode p r.0 r.1 r.2) ]
+
+pub Sign_loop-law : (n : ℕ) (p : ParameterSet) (A_hat : PolyMatrix) (s₁_hat s₂_hat t₀_hat : PolyVector) (μ ρ'' : List ℕ) (κ : ℕ) →
+    Sign_loop (suc n) p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' κ ≡
+      Sign_step n p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' κ (Sign_attempt p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' κ)
+unfolding Sign_loop Sign_step
+Sign_loop-law n p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' κ = refl
+
+pub Sign_step-none : (n : ℕ) (p : ParameterSet) (A_hat : PolyMatrix) (s₁_hat s₂_hat t₀_hat : PolyVector) (μ ρ'' : List ℕ) (κ : ℕ) →
+    Sign_step n p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' κ none ≡ Sign_loop n p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' (κ + ℓ p)
+unfolding Sign_step
+Sign_step-none n p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' κ = refl
+
+pub Sign_step-some : (n : ℕ) (p : ParameterSet) (A_hat : PolyMatrix) (s₁_hat s₂_hat t₀_hat : PolyVector) (μ ρ'' : List ℕ) (κ : ℕ) (r : List ℕ × PolyVector × PolyVector) →
+    Sign_step n p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' κ (some r) ≡ some (sigEncode p r.0 r.1 r.2)
+unfolding Sign_step
+Sign_step-some n p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' κ r = refl
+
+-- One pass, steps 11 to 30. w (step 12) as a call, and the rest of the pass given y, w, c̃ and c.
+unfoldable pub Attempt_w : ParameterSet → PolyMatrix → PolyVector → PolyVector
+Attempt_w p A_hat y = vec_NTTInv (MatrixVectorNTT (k p) (ℓ p) A_hat (vec_NTT y))
+
+unfoldable pub Attempt_parts : ParameterSet → PolyVector → PolyVector → PolyVector → PolyVector → PolyVector → List ℕ → Polynomial → Option (List ℕ × PolyVector × PolyVector)
+Attempt_parts p s₁_hat s₂_hat t₀_hat y w c_tilde c =
+    let c_hat = NTT c in
+    let cs₁ = vec_NTTInv (ScalarVectorNTT (ℓ p) c_hat s₁_hat) in
+    let cs₂ = vec_NTTInv (ScalarVectorNTT (k p) c_hat s₂_hat) in
+    let z = vec_add (ℓ p) y cs₁ in
+    let r₀ = vec_LowBits p (vec_sub (k p) w cs₂) in
+    cond (leb (γ₁ p - β p) (vec_norm z) || leb (γ₂ p - β p) (vec_norm r₀))
+      none
+      (let ct₀ = vec_NTTInv (ScalarVectorNTT (k p) c_hat t₀_hat) in
+       let h = vec_MakeHint p (vec_neg ct₀) (vec_add (k p) (vec_sub (k p) w cs₂) ct₀) in
+       cond (leb (γ₂ p) (vec_norm ct₀) || ltb (ω p) (count_ones h))
+         none
+         (some (c_tilde, z, h)))
+
+pub Sign_attempt-law : (p : ParameterSet) (A_hat : PolyMatrix) (s₁_hat s₂_hat t₀_hat : PolyVector) (μ ρ'' : List ℕ) (κ : ℕ) →
+    Sign_attempt p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' κ ≡
+      Attempt_parts p s₁_hat s₂_hat t₀_hat (ExpandMask p ρ'' κ) (Attempt_w p A_hat (ExpandMask p ρ'' κ))
+        (H (μ ++ w1Encode p (vec_HighBits p (Attempt_w p A_hat (ExpandMask p ρ'' κ)))) (λ_ p / 4))
+        (SampleInBall p (H (μ ++ w1Encode p (vec_HighBits p (Attempt_w p A_hat (ExpandMask p ρ'' κ)))) (λ_ p / 4)))
+unfolding Sign_attempt Attempt_parts Attempt_w
+Sign_attempt-law p A_hat s₁_hat s₂_hat t₀_hat μ ρ'' κ = refl
+
+-- §5.2, Algorithm 2.
+pub Sign-law : (p : ParameterSet) (sk : List ℕ) (M : List Bool) (ctx rnd : List ℕ) →
+    Sign p sk M ctx rnd ≡ cond (ltb 255 (length ctx)) none (Sign_internal p sk (format_message ctx M) rnd)
+unfolding Sign
+Sign-law p sk M ctx rnd = refl
+
+-- §6.3, Algorithm 8, steps 5 to 13, given (ρ, t₁), c̃, z and h. w′₁ encoded (steps 8 to 10, and
+-- w1Encode of step 12) as a call, and step 13 given c̃′.
+unfoldable pub Verify_w1e : ParameterSet → List ℕ × PolyVector → PolyVector → PolyVector → PolyMatrix → Polynomial → List ℕ
+Verify_w1e p keys z h A_hat c =
+    let w'_Approx = vec_NTTInv (vec_sub (k p) (MatrixVectorNTT (k p) (ℓ p) A_hat (vec_NTT z))
+                      (ScalarVectorNTT (k p) (NTT c) (vec_NTT (vec_scale (2 ^ d) keys.1)))) in
+    w1Encode p (vec_UseHint p h w'_Approx)
+
+unfoldable pub Verify_parts : ParameterSet → PolyVector → List ℕ → List ℕ → Bool
+Verify_parts p z c_tilde c_tilde' = ltb (vec_norm z) (γ₁ p - β p) && bytes_eq c_tilde c_tilde'
+
+pub Verify_core-law : (p : ParameterSet) (pk : List ℕ) (keys : List ℕ × PolyVector) (c_tilde : List ℕ) (z h : PolyVector) (M' : List Bool) →
+    Verify_core p pk keys c_tilde z h M' ≡
+      Verify_parts p z c_tilde
+        (H (H_bits (BytesToBits (H pk 64) ++ M') 64 ++ Verify_w1e p keys z h (ExpandA p keys.0) (SampleInBall p c_tilde)) (λ_ p / 4))
+unfolding Verify_core Verify_parts Verify_w1e
+Verify_core-law p pk keys c_tilde z h M' = refl
+
+-- §5.3, Algorithm 3.
+pub Verify-law : (p : ParameterSet) (pk : List ℕ) (M : List Bool) (σ ctx : List ℕ) →
+    Verify p pk M σ ctx ≡ cond (ltb 255 (length ctx)) none (some (Verify_internal p pk (format_message ctx M) σ))
+unfolding Verify
+Verify-law p pk M σ ctx = refl
+
+-- H and H_bits through FIPS 202's sponge (Algorithm 8), with the absorbing cut after any number
+-- of blocks. SHAKE256 has rate 1088.
+
+-- Step 6 of Algorithm 8: one block absorbed.
+abbrev pub absorb_step : List Bool → List Bool → List Bool
+absorb_step S Pi = KECCAK_f (bits_xor S (zero_extend Pi keccak_b))
+
+-- The absorbing of blocks l from S, cut after n of them.
+pub absorb-split : (S : List Bool) (l : List (List Bool)) (n : ℕ) →
+    foldl absorb_step S l ≡ foldl absorb_step (foldl absorb_step S (take n l)) (drop n l)
+absorb-split S l n = ap (foldl absorb_step S) (sym (take-append-drop n l)) ∙ foldl-append absorb_step S (take n l) (drop n l)
+
+-- P = N ‖ pad10*1(1088, |N|) for N = M ‖ 1111, SHAKE's suffix.
+abbrev pub sponge_P : List Bool → List Bool
+sponge_P M = (M ++ xofSuffix) ++ pad10*1 1088 (length (M ++ xofSuffix))
+
+-- n bytes squeezed from the state S.
+abbrev pub squeeze : ℕ → List Bool → List ℕ
+squeeze n S = BitsToBytes (SPONGE_squeeze KECCAK_f 1088 (8 * n) (8 * n) [] S)
+
+pub H_bits-law : (M : List Bool) (n : ℕ) →
+    H_bits M n ≡ squeeze n (foldl absorb_step (replicate keccak_b false) (blocks (sponge_P M) 1088))
+unfolding H_bits SHAKE256
+H_bits-law M n = refl
+
+pub H-law : (M : List ℕ) (n : ℕ) →
+    H M n ≡ squeeze n (foldl absorb_step (replicate keccak_b false) (blocks (sponge_P (BytesToBits M)) 1088))
+unfolding H H_bits SHAKE256
+H-law M n = refl

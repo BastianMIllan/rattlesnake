@@ -1,0 +1,314 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- The four assumptions can hold together while two clients are shown different things: `possible`.
+--
+--     Epoch   Record (stake)     First client is shown       Second client is shown
+--     1       A 7, B 2, F 1      b with votes of A and F     c with votes of B and F, and b with a vote of A
+--     2       F 2, A 9           d with a vote of A          e with a vote of F
+--     3       A 8, B 3, F 1
+--
+-- Blocks b and c are in the last slot of epoch 1 and have no parent. Blocks d and e are in the first slot of epoch 2, and b is their
+-- parent. A is honest and has voted for b, then for d. B is honest and has voted for c. F is faulty and has voted for b, c and e.
+-- The first client reports b and d, the second one only b. All votes are real ML-DSA-44 signatures under test keys.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.rule.specs.Rule use accepts, epoch_of, has_valid_vote, is_empty, reported, run, same, signers, stake, total, valid
+from Rattle.rule.types use Account, Block, Proof, Shown, Vote
+from Rattle.one_chain.specs.World use
+    Accepted, Ancestor, FaultyBelow20, FewFaulty, HonestRule, In, InEachEpoch, KeepsTheRule, LastBefore, NextFromReplay,
+    NotForged, RecordsFromReplay, VotesAreReal, World, in_two_epochs, itself, older
+from Rattle.one_chain.specs.Limits use HasSigned, possible-claim
+from Rattle.one_chain.specs.Lemmas.OneChain use whole_life
+from Rattle.example.crate.proofs.Common use
+    all_real, counts, none_is_not_some, nothing_before, one_proof, only_block, parent_before, tallies
+from Rattle.example.crate.proofs.Signatures use A-b-σ, A-d-σ, B-c-σ, F-b-σ, F-c-σ, F-e-σ, key-A-pk, key-B-pk, key-F-pk
+from Rattle.example.crate.proofs.Votes use
+    b-is-not-c, repeat, block-b, block-c, block-d, block-e, valid-A-b, valid-A-d, valid-B-c, valid-F-b, valid-F-c, valid-F-e
+
+abbrev address-A : List ℕ
+address-A = repeat 32 10
+
+abbrev address-B : List ℕ
+address-B = repeat 32 11
+
+abbrev address-F : List ℕ
+address-F = repeat 32 15
+
+-- The accounts with their stake of one epoch.
+abbrev A-with : ℕ → Account
+A-with stake = record { address = address-A; stake = stake; key = key-A-pk; }
+
+abbrev B-with : ℕ → Account
+B-with stake = record { address = address-B; stake = stake; key = key-B-pk; }
+
+abbrev F-with : ℕ → Account
+F-with stake = record { address = address-F; stake = stake; key = key-F-pk; }
+
+abbrev record-1 : List Account
+record-1 = [ A-with 7, B-with 2, F-with 1 ]
+
+abbrev record-2 : List Account
+record-2 = [ F-with 2, A-with 9 ]
+
+abbrev record-3 : List Account
+record-3 = [ A-with 8, B-with 3, F-with 1 ]
+
+-- ---- What the clients are shown. A vote names its account by the place in the record of the block's epoch.
+
+abbrev vote-A-b : Vote
+vote-A-b = record { account = 0; signature = A-b-σ; }
+
+abbrev vote-F-b : Vote
+vote-F-b = record { account = 2; signature = F-b-σ; }
+
+abbrev vote-B-c : Vote
+vote-B-c = record { account = 1; signature = B-c-σ; }
+
+abbrev vote-F-c : Vote
+vote-F-c = record { account = 2; signature = F-c-σ; }
+
+abbrev vote-A-d : Vote
+vote-A-d = record { account = 1; signature = A-d-σ; }
+
+abbrev vote-F-e : Vote
+vote-F-e = record { account = 0; signature = F-e-σ; }
+
+-- The first client, in epoch 1 and in epoch 2
+abbrev proof-b : Proof
+proof-b = record { block = block-b; votes = [ vote-A-b, vote-F-b ]; }
+
+abbrev proof-d : Proof
+proof-d = record { block = block-d; votes = [ vote-A-d ]; }
+
+abbrev one-1 : Shown
+one-1 = record { next = record-2; proofs = [ proof-b ]; }
+
+abbrev one-2 : Shown
+one-2 = record { next = record-3; proofs = [ proof-d ]; }
+
+abbrev one : List Shown
+one = [ one-1, one-2 ]
+
+-- The second client
+abbrev proof-c : Proof
+proof-c = record { block = block-c; votes = [ vote-B-c, vote-F-c ]; }
+
+abbrev proof-b₂ : Proof
+proof-b₂ = record { block = block-b; votes = [ vote-A-b ]; }
+
+abbrev proof-e : Proof
+proof-e = record { block = block-e; votes = [ vote-F-e ]; }
+
+abbrev two-1 : Shown
+two-1 = record { next = record-2; proofs = [ proof-c, proof-b₂ ]; }
+
+abbrev two-2 : Shown
+two-2 = record { next = record-3; proofs = [ proof-e ]; }
+
+abbrev two : List Shown
+two = [ two-1, two-2 ]
+
+-- ---- The world
+
+-- Every block in slot 864,000 has parent b. No other block has a parent.
+abbrev parent-of : Block → Option Block
+parent-of x = cond (eqb x.slot 864000) (some block-b) none
+
+by-slot : (x p : Block) (t : Bool) → eqb x.slot 864000 ≡ t → cond t (some block-b) none ≡ some p → p.slot < x.slot
+by-slot x p true e h =
+    let at : x.slot ≡ 864000 = (eqb-eq-true_iff x.slot 864000).0 e in
+    let is : block-b ≡ p = some-injective block-b p h in
+    subst (λ q. q.slot < x.slot) is (subst (λ n. 863999 < n) (sym at) ((ltb-eq-true_iff 863999 864000).0 refl))
+by-slot x p false _ h = absurd (none_is_not_some h)
+
+older-of : (x p : Block) → parent-of x ≡ some p → p.slot < x.slot
+older-of x p h = by-slot x p (eqb x.slot 864000) refl h
+
+abbrev world : World
+world = record {
+  parent = parent-of;
+  parent_is_older = older-of;
+  -- The record of epoch 2 comes from a chain without a block before epoch 1, that of epoch 3 from a chain with block b.
+  record_of = λ _ last. elim last [ none ↦ record-2 | some _ ↦ record-3 ];
+  votes_of = λ address.
+    cond (same address address-F) [ block-b, block-c, block-e ] (cond (same address address-B) [ block-c ] [ block-b, block-d ]);
+  faulty = λ _ address. same address address-F;
+}
+
+b-before-d : Ancestor world block-b block-d
+b-before-d = older {p = block-b} {b = block-d} refl (itself refl)
+
+-- ---- What the clients report
+
+in-1 : (S : List ℕ → Bool) (x y z : Bool) → S address-A ≡ x → S address-B ≡ y → S address-F ≡ z
+    → stake record-1 S ≡ cond x 7 0 + (cond y 2 0 + (cond z 1 0 + 0))
+in-1 S x y z hA hB hF =
+    ap (λ t. cond t 7 0 + (cond (S address-B) 2 0 + (cond (S address-F) 1 0 + 0))) hA
+    ∙ ap (λ t. cond x 7 0 + (cond t 2 0 + (cond (S address-F) 1 0 + 0))) hB
+    ∙ ap (λ t. cond x 7 0 + (cond y 2 0 + (cond t 1 0 + 0))) hF
+
+in-2 : (S : List ℕ → Bool) (x z : Bool) → S address-A ≡ x → S address-F ≡ z → stake record-2 S ≡ cond z 2 0 + (cond x 9 0 + 0)
+in-2 S x z hA hF =
+    ap (λ t. cond t 2 0 + (cond (S address-A) 9 0 + 0)) hF ∙ ap (λ t. cond z 2 0 + (cond t 9 0 + 0)) hA
+
+in-3 : (S : List ℕ → Bool) (x y z : Bool) → S address-A ≡ x → S address-B ≡ y → S address-F ≡ z
+    → stake record-3 S ≡ cond x 8 0 + (cond y 3 0 + (cond z 1 0 + 0))
+in-3 S x y z hA hB hF =
+    ap (λ t. cond t 8 0 + (cond (S address-B) 3 0 + (cond (S address-F) 1 0 + 0))) hA
+    ∙ ap (λ t. cond x 8 0 + (cond t 3 0 + (cond (S address-F) 1 0 + 0))) hB
+    ∙ ap (λ t. cond x 8 0 + (cond y 3 0 + (cond t 1 0 + 0))) hF
+
+-- A and F have 8 of 10 in epoch 1, and all in the next record.
+accepts-b : accepts record-1 record-2 block-b proof-b.votes ≡ true
+accepts-b =
+    let S = signers record-1 record-2 block-b proof-b.votes in
+    let hA : S address-A ≡ true = counts record-1 block-b vote-A-b [ vote-F-b ] (A-with 7) refl valid-A-b in
+    let hF : S address-F ≡ true = counts record-1 block-b vote-F-b [] (F-with 1) refl valid-F-b in
+    tallies 30 33 8 11 (in-1 S true false true hA refl hF) (in-2 S true true hA hF)
+
+-- A alone has 7 of 10, and 9 of 11.
+accepts-b₂ : accepts record-1 record-2 block-b proof-b₂.votes ≡ true
+accepts-b₂ =
+    let S = signers record-1 record-2 block-b proof-b₂.votes in
+    let hA : S address-A ≡ true = counts record-1 block-b vote-A-b [] (A-with 7) refl valid-A-b in
+    tallies 30 33 7 9 (in-1 S true false false hA refl refl) (in-2 S true false hA refl)
+
+-- For c, only F counts: B is not in the next record. That is 1 of 10, and 2 of 11.
+refuses-c : accepts record-1 record-2 block-c proof-c.votes ≡ false
+refuses-c =
+    let S = signers record-1 record-2 block-c proof-c.votes in
+    let hF : S address-F ≡ true = counts record-1 block-c vote-F-c [] (F-with 1) refl valid-F-c in
+    tallies 30 33 1 2 (in-1 S false false true refl refl hF) (in-2 S false true refl hF)
+
+-- A has 9 of 11, and 8 of 12.
+accepts-d : accepts record-2 record-3 block-d proof-d.votes ≡ true
+accepts-d =
+    let S = signers record-2 record-3 block-d proof-d.votes in
+    let hA : S address-A ≡ true = counts record-2 block-d vote-A-d [] (A-with 9) refl valid-A-d in
+    tallies 33 36 9 8 (in-2 S true false hA refl) (in-3 S true false false hA refl refl)
+
+-- F has 2 of 11, and 1 of 12.
+refuses-e : accepts record-2 record-3 block-e proof-e.votes ≡ false
+refuses-e =
+    let S = signers record-2 record-3 block-e proof-e.votes in
+    let hF : S address-F ≡ true = counts record-2 block-e vote-F-e [] (F-with 2) refl valid-F-e in
+    tallies 33 36 2 1 (in-2 S false true refl hF) (in-3 S false false true refl refl hF)
+
+run-one-2 : run 2 record-2 [ one-2 ] ≡ [ block-d ]
+run-one-2 =
+    ap (λ h. h ++ cond (is_empty h) [] (run 3 record-3 [])) (one_proof 2 record-2 record-3 proof-d true refl accepts-d)
+
+run-one : run 1 record-1 one ≡ [ block-b, block-d ]
+run-one =
+    ap (λ h. h ++ cond (is_empty h) [] (run 2 record-2 [ one-2 ])) (one_proof 1 record-1 record-2 proof-b true refl accepts-b)
+    ∙ ap (λ l. block-b ∷ l) run-one-2
+
+run-two-2 : run 2 record-2 [ two-2 ] ≡ []
+run-two-2 =
+    ap (λ h. h ++ cond (is_empty h) [] (run 3 record-3 [])) (one_proof 2 record-2 record-3 proof-e false refl refuses-e)
+
+two-reports : reported 1 record-1 record-2 [ proof-c, proof-b₂ ] ≡ [ block-b ]
+two-reports =
+    ap (λ t. cond (eqb (epoch_of block-c) 1 && t) [ block-c ] [] ++ reported 1 record-1 record-2 [ proof-b₂ ]) refuses-c
+    ∙ one_proof 1 record-1 record-2 proof-b₂ true refl accepts-b₂
+
+run-two : run 1 record-1 two ≡ [ block-b ]
+run-two =
+    ap (λ h. h ++ cond (is_empty h) [] (run 2 record-2 [ two-2 ])) two-reports ∙ ap (λ l. block-b ∷ l) run-two-2
+
+-- ---- The four assumptions hold
+
+honest-step :
+    (E : ℕ) (f o : Bool) → f ≡ false
+    → KeepsTheRule world
+        (in_two_epochs E (cond f [ block-b, block-c, block-e ] (cond o [ block-c ] [ block-b, block-d ])))
+honest-step E true _ h = absurd (true≢false h)
+honest-step E false true _ = whole_life [ block-c ] tt E
+honest-step E false false _ = whole_life [ block-b, block-d ] (b-before-d, tt) E
+
+honest : HonestRule world
+honest E address h = honest-step E (same address address-F) (same address address-B) h
+
+-- Blocks b and c have no block before epoch 1. The last block before epoch 2 on the chains of d and e is b.
+before-b : LastBefore world 1 block-b none
+before-b = nothing_before world 1 block-b refl omega
+
+before-c : LastBefore world 1 block-c none
+before-c = nothing_before world 1 block-c refl omega
+
+before-d : LastBefore world 2 block-d (some block-b)
+before-d = parent_before world 2 block-d block-b refl refl omega omega
+
+before-e : LastBefore world 2 block-e (some block-b)
+before-e = parent_before world 2 block-e block-b refl refl omega omega
+
+replay-one : RecordsFromReplay world 1 record-1 one
+replay-one p ok =
+    ( (p, ok, none, subst (λ y. LastBefore world 1 y none) (sym (only_block p proof-b ok.0)) before-b, refl)
+    , λ q ok₂.
+        ((q, ok₂, some block-b, subst (λ y. LastBefore world 2 y (some block-b)) (sym (only_block q proof-d ok₂.0)) before-d, refl), tt) )
+
+before-c-or-b : (p : Proof) → In p [ proof-c, proof-b₂ ] → LastBefore world 1 p.block none
+before-c-or-b p (inl e) = subst (λ y. LastBefore world 1 y none) (sym (ap (λ q. q.block) e)) before-c
+before-c-or-b p (inr h) = subst (λ y. LastBefore world 1 y none) (sym (only_block p proof-b₂ h)) before-b
+
+replay-two : RecordsFromReplay world 1 record-1 two
+replay-two p ok =
+    ( (p, ok, none, before-c-or-b p ok.0, refl)
+    , λ q ok₂.
+        ((q, ok₂, some block-b, subst (λ y. LastBefore world 2 y (some block-b)) (sym (only_block q proof-e ok₂.0)) before-e, refl), tt) )
+
+-- The account that a vote names has voted for the block.
+voted : (b : Block) (x a : Account) → In b (world.votes_of x.address) → some x ≡ some a → In b (world.votes_of a.address)
+voted b x a h e = subst (λ y. In b (world.votes_of y.address)) (some-injective x a e) h
+
+real-one : NotForged world 1 record-1 one
+real-one _ _ =
+    ( all_real world 1 record-1 one-1
+        ((λ a e. voted block-b (A-with 7) a (inl refl) e, (λ a e. voted block-b (F-with 1) a (inl refl) e, tt)), tt)
+    , λ _ _. (all_real world 2 record-2 one-2 ((λ a e. voted block-d (A-with 9) a (inr (inl refl)) e, tt), tt), tt) )
+
+real-two : NotForged world 1 record-1 two
+real-two _ _ =
+    ( all_real world 1 record-1 two-1
+        ( (λ a e. voted block-c (B-with 2) a (inl refl) e, (λ a e. voted block-c (F-with 1) a (inr (inl refl)) e, tt))
+        , ((λ a e. voted block-b (A-with 7) a (inl refl) e, tt), tt) )
+    , λ _ _. (all_real world 2 record-2 two-2 ((λ a e. voted block-e (F-with 2) a (inr (inr (inl refl))) e, tt), tt), tt) )
+
+-- F has 1 of the 10 stake in epoch 1, and 2 of 11 in epoch 2.
+few-1 : 5 * stake record-1 (world.faulty 1) < total record-1
+few-1 = (ltb-eq-true_iff 5 10).0 refl
+
+few-2 : 5 * stake record-2 (world.faulty 2) < total record-2
+few-2 = (ltb-eq-true_iff 10 11).0 refl
+
+few-one : FaultyBelow20 world 1 record-1 one
+few-one _ _ = (few-1, λ _ _. (few-2, tt))
+
+few-two : FaultyBelow20 world 1 record-1 two
+few-two _ _ = (few-1, λ _ _. (few-2, tt))
+
+-- ---- F has signed b and c
+
+signed-b : HasSigned one (F-with 1) block-b
+signed-b = (one-1, inl refl, proof-b, inl refl, refl, vote-F-b, inr (inl refl), valid-F-b)
+
+signed-c : HasSigned two (F-with 1) block-c
+signed-c = (two-1, inl refl, proof-c, inl refl, refl, vote-F-c, inr (inl refl), valid-F-c)
+
+changes : record-2 ≢ record-1
+changes e = omega (ap total e)
+
+pub possible : possible-claim
+possible =
+    ( world, 1, record-1, one, two, honest, replay-one, replay-two, real-one, real-two, few-one, few-two
+    , block-b, block-c, block-d, run-one, run-two, refl
+    , one-1, [ one-2 ], refl, changes
+    , F-with 1, inr (inr (inl refl)), refl, signed-b, signed-c, refl, b-is-not-c )

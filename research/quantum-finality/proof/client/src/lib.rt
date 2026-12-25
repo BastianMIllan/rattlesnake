@@ -1,0 +1,239 @@
+// Copyright 2026 The rattlesnake Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The client of SIMD-0772: it decides which blocks are final by the post-quantum rule.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use mldsa::ml_dsa_44;
+use rule::{Account, Block, Proof, Shown, Vote};
+
+ghost { use Rattle.rule.specs.Rule as rules };
+
+/// The context string of the signature.
+const CONTEXT: [u8; 13] = *b"ALPENGLOW_PQF";
+
+const SLOTS_PER_EPOCH: u64 = 432_000;
+
+/// What a vote signs: the slot in 8 bytes, little-endian, then the block id.
+fn message(block: &Block) -> [u8; 40]
+    ensures { result ≡ rules.message block.now }
+{
+    let mut out = [0u8; 40];
+    let (slot, id) = out.split_at_mut(8);
+    slot.copy_from_slice(&block.slot.to_le_bytes());
+    id.copy_from_slice(&block.id);
+    out
+}
+
+/// Whether the signature is a valid vote for the block under this key.
+fn is_valid(key: &[u8; 1312], block: &Block, signature: &[u8; 2420]) -> bool
+    ensures { result ≡ rules.valid key.now block.now signature.now }
+{
+    match ml_dsa_44::verify(key, &message(block), &CONTEXT, signature) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+/// Whether the record has an account with this address.
+fn admits(record: &[Account], address: &[u8; 32]) -> bool
+    ensures { result ≡ rules.admitted record.now address.now }
+{
+    for account in record {
+        if account.address == *address {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the first address stands before the second one, byte by byte.
+fn is_less(one: &[u8; 32], other: &[u8; 32]) -> bool
+    ensures { result ≡ specs.is_less one.now other.now }
+{
+    let mut i = 0;
+    while i < 32 {
+        if one[i] != other[i] {
+            return one[i] < other[i];
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether each address stands before the next one. No address stands twice in such a record.
+fn is_sorted(record: &[Account]) -> bool
+    ensures { result ≡ specs.is_sorted record.now }
+{
+    let mut rest = record;
+    'each: while let Some((first, others)) = rest.split_first() {
+        if let Some(second) = others.first() {
+            if !is_less(&first.address, &second.address) {
+                return false;
+            }
+        }
+        rest = others;
+    }
+    true
+}
+
+/// Whether no address stands twice in the record. Usually the record is sorted, and one pass is enough. Otherwise each
+/// address is compared with all that follow.
+fn is_distinct(record: &[Account]) -> bool
+    ensures { result ≡ rules.distinct record.now }
+{
+    if is_sorted(record) {
+        return true;
+    }
+    let mut rest = record;
+    'each: while let Some((first, others)) = rest.split_first() {
+        if admits(others, &first.address) {
+            return false;
+        }
+        rest = others;
+    }
+    true
+}
+
+/// All the stake in the record.
+fn total(record: &[Account]) -> u128
+    ensures { result ≡ rules.total record.now }
+{
+    let mut sum: u128 = 0;
+    for account in record {
+        sum += account.stake as u128;
+    }
+    sum
+}
+
+/// Whether a client may use the record: no address stands in it twice, and it has some stake.
+fn is_well_formed(record: &[Account]) -> bool
+    ensures { result ≡ rules.well_formed record.now }
+{
+    is_distinct(record) && total(record) > 0
+}
+
+/// The addresses that count for the block: those of the accounts that are in both records and have a valid vote. The key
+/// is that of the first record. An address may stand here twice, and still counts once.
+fn signers(record: &[Account], next: &[Account], block: &Block, votes: &[Vote]) -> Vec<[u8; 32]>
+    ensures { result ≡ specs.signers record.now next.now block.now votes.now }
+{
+    let mut found = Vec::new();
+    for vote in votes {
+        if vote.account < record.len() {
+            let account = &record[vote.account];
+            if admits(next, &account.address) && is_valid(&account.key, block, &vote.signature) {
+                found.push(account.address);
+            }
+        }
+    }
+    found
+}
+
+/// Whether the address is in the list.
+fn is_among(list: &[[u8; 32]], address: &[u8; 32]) -> bool
+    ensures { result ≡ specs.is_among list.now address.now }
+{
+    for one in list {
+        if *one == *address {
+            return true;
+        }
+    }
+    false
+}
+
+/// The stake, in this record, of the accounts whose addresses are in the list. Each account counts once.
+fn stake(record: &[Account], signers: &[[u8; 32]]) -> u128
+    ensures { result ≡ rules.stake record.now (specs.is_among signers.now) }
+{
+    let mut sum: u128 = 0;
+    for account in record {
+        if is_among(signers, &account.address) {
+            sum += account.stake as u128;
+        }
+    }
+    sum
+}
+
+/// Whether 5 · part ≥ 3 · all, without a product that could overflow.
+fn is_three_fifths(part: u128, all: u128) -> bool
+    ensures { result ≡ leb (3 * all) (5 * part) }
+{
+    part >= all / 5 * 3 + (all % 5 * 3 + 4) / 5
+}
+
+/// Whether the votes are a direct post-quantum proof of the block.
+fn is_direct(record: &[Account], next: &[Account], block: &Block, votes: &[Vote]) -> bool
+    ensures { result ≡ rules.direct record.now next.now block.now votes.now }
+{
+    let signers = signers(record, next, block, votes);
+    is_three_fifths(stake(record, &signers), total(record)) && is_three_fifths(stake(next, &signers), total(next))
+}
+
+/// What a client checks before it reports a block: both records are well formed, and the votes are a direct proof.
+pub fn check_direct(record: &[Account], next: &[Account], block: &Block, votes: &[Vote]) -> bool
+    ensures { result ≡ rules.accepts record.now next.now block.now votes.now }
+{
+    is_well_formed(record) && is_well_formed(next) && is_direct(record, next, block, votes)
+}
+
+/// The epoch of a block.
+fn epoch_of(block: &Block) -> u64
+    ensures { result ≡ rules.epoch_of block.now }
+{
+    block.slot / SLOTS_PER_EPOCH
+}
+
+/// Whether a client that is in this epoch reports the block: it is a block of this epoch, and the votes are a direct proof.
+/// Both records have been checked.
+fn accept(epoch: u64, record: &[Account], next: &[Account], proof: &Proof) -> bool
+    requires { (rules.well_formed record.now ≡ true) × (rules.well_formed next.now ≡ true) }
+    ensures {
+        result
+        ≡ (eqb (rules.epoch_of proof.now.block) epoch
+            && rules.accepts record.now next.now proof.now.block proof.now.votes)
+    }
+    ensures early { result ≡ true → epoch * 432000 < 2 ^ 64 }
+{
+    epoch_of(&proof.block) == epoch && is_direct(record, next, &proof.block, &proof.votes)
+}
+
+/// The blocks that a client reports in this epoch. All of them are checked against the same record of the next epoch.
+fn report(epoch: u64, record: &[Account], next: &[Account], proofs: &[Proof]) -> Vec<Block>
+    ensures { result ≡ rules.reported epoch record.now next.now proofs.now }
+    ensures early { (length result ≡ 0) ⊎ (epoch * 432000 < 2 ^ 64) }
+{
+    let mut blocks = Vec::new();
+    if !is_well_formed(record) || !is_well_formed(next) {
+        return blocks;
+    }
+    for proof in proofs {
+        if accept(epoch, record, next, proof) {
+            blocks.push(proof.block);
+        }
+    }
+    blocks
+}
+
+/// All blocks that a client reports as final. It begins in this epoch with a record that it trusts, and is shown one epoch
+/// after the other: the record of the next epoch, and blocks with their votes. It goes on to the next epoch only if it has
+/// reported a block of this one.
+pub fn run(epoch: u64, start: &[Account], shown: &[Shown]) -> Vec<Block>
+    ensures { result ≡ rules.run epoch start.now shown.now }
+{
+    let mut blocks = Vec::new();
+    let mut epoch = epoch;
+    let mut record = start;
+    for one in shown {
+        let mut here = report(epoch, record, &one.next, &one.proofs);
+        if here.is_empty() {
+            return blocks;
+        }
+        blocks.append(&mut here);
+        epoch += 1;
+        record = &one.next;
+    }
+    blocks
+}

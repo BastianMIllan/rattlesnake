@@ -1,0 +1,218 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- An epoch without a direct proof has to end the run: `skipping`.
+--
+-- There are two chains. Block d (epoch 2) has parent b (epoch 1), which has no parent. Block e, in the slot of d, has parent z, which is in
+-- epoch 0. Account A has 90% of the stake in the record of epoch 1 and has voted for b, then for d. Account G has 10% and has
+-- voted for e. Both are honest, and nobody is faulty. A node that replays the chain of e computes records with only G in them.
+--
+-- The second client is shown b and d with A's votes. The first one is shown no proof in epoch 1, and the next record from the
+-- replay of e's chain. If it goes on with that, G alone is 100%, and G's real vote makes e final.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.rule.specs.Rule use accepts, epoch_of, has_valid_vote, reported, same, signers, stake, total, valid
+from Rattle.rule.types use Account, Block, Proof, Shown, Vote
+from Rattle.one_chain.specs.World use
+    Accepted, Ancestor, FewFaulty, HonestRule, In, KeepsTheRule, LastBefore, NextFromReplay, VotesAreReal, World,
+    in_two_epochs, itself, older
+from Rattle.one_chain.specs.Limits use InEveryEpoch, NextFromSomeChain, run_skipping, skipping-claim
+from Rattle.one_chain.specs.Lemmas.OneChain use whole_life
+from Rattle.example.crate.proofs.Common use
+    all_real, counts, none_is_not_some, nothing_before, one_proof, only_block, parent_before, tallies
+from Rattle.example.crate.proofs.Signatures use A-b-σ, A-d-σ, F-e-σ, key-A-pk, key-F-pk
+from Rattle.example.crate.proofs.Votes use repeat, block-b, block-d, block-e, valid-A-b, valid-A-d, valid-F-e
+
+abbrev address-G : List ℕ
+address-G = repeat 32 15
+
+abbrev account-A : Account
+account-A = record { address = repeat 32 10; stake = 9; key = key-A-pk; }
+
+-- G has the test key that is called F elsewhere. Here its account is honest.
+abbrev account-G : Account
+account-G = record { address = address-G; stake = 1; key = key-F-pk; }
+
+abbrev record-AG : List Account
+record-AG = [ account-A, account-G ]
+
+abbrev record-G : List Account
+record-G = [ account-G ]
+
+abbrev vote-A-b : Vote
+vote-A-b = record { account = 0; signature = A-b-σ; }
+
+abbrev vote-A-d : Vote
+vote-A-d = record { account = 0; signature = A-d-σ; }
+
+abbrev vote-G-e : Vote
+vote-G-e = record { account = 0; signature = F-e-σ; }
+
+abbrev proof-b : Proof
+proof-b = record { block = block-b; votes = [ vote-A-b ]; }
+
+abbrev proof-d : Proof
+proof-d = record { block = block-d; votes = [ vote-A-d ]; }
+
+abbrev proof-e : Proof
+proof-e = record { block = block-e; votes = [ vote-G-e ]; }
+
+-- What the first client is shown: no proof in epoch 1, then G's vote for e
+abbrev one-1 : Shown
+one-1 = record { next = record-G; proofs = []; }
+
+abbrev one-2 : Shown
+one-2 = record { next = record-G; proofs = [ proof-e ]; }
+
+abbrev one : List Shown
+one = [ one-1, one-2 ]
+
+-- What the second client is shown
+abbrev two-1 : Shown
+two-1 = record { next = record-AG; proofs = [ proof-b ]; }
+
+abbrev two-2 : Shown
+two-2 = record { next = record-AG; proofs = [ proof-d ]; }
+
+abbrev two : List Shown
+two = [ two-1, two-2 ]
+
+-- ---- The world
+
+abbrev block-z : Block
+block-z = record { slot = 5; id = repeat 32 9; }
+
+-- Block e has parent z. Every other block in slot 864,000 has parent b. No other block has a parent.
+abbrev parent-of : Block → Option Block
+parent-of x = cond (eqb x.slot 864000) (cond (same x.id block-e.id) (some block-z) (some block-b)) none
+
+by-slot :
+    (x p : Block) (t u : Bool) → eqb x.slot 864000 ≡ t → cond t (cond u (some block-z) (some block-b)) none ≡ some p
+    → p.slot < x.slot
+by-slot x p true true e h =
+    let at : x.slot ≡ 864000 = (eqb-eq-true_iff x.slot 864000).0 e in
+    subst (λ q. q.slot < x.slot) (some-injective block-z p h) (subst (λ n. 5 < n) (sym at) ((ltb-eq-true_iff 5 864000).0 refl))
+by-slot x p true false e h =
+    let at : x.slot ≡ 864000 = (eqb-eq-true_iff x.slot 864000).0 e in
+    subst (λ q. q.slot < x.slot) (some-injective block-b p h)
+      (subst (λ n. 863999 < n) (sym at) ((ltb-eq-true_iff 863999 864000).0 refl))
+by-slot x p false u _ h = absurd (none_is_not_some h)
+
+older-of : (x p : Block) → parent-of x ≡ some p → p.slot < x.slot
+older-of x p h = by-slot x p (eqb x.slot 864000) (same x.id block-e.id) refl h
+
+abbrev world : World
+world = record {
+  parent = parent-of;
+  parent_is_older = older-of;
+  record_of = λ _ last. elim last [ none ↦ record-AG | some x ↦ cond (eqb x.slot 5) record-G record-AG ];
+  votes_of = λ address. cond (same address address-G) [ block-e ] [ block-b, block-d ];
+  faulty = λ _ _. false;
+}
+
+b-before-d : Ancestor world block-b block-d
+b-before-d = older {p = block-b} {b = block-d} refl (itself refl)
+
+honest-step : (E : ℕ) (g : Bool) → KeepsTheRule world (in_two_epochs E (cond g [ block-e ] [ block-b, block-d ]))
+honest-step E true = whole_life [ block-e ] tt E
+honest-step E false = whole_life [ block-b, block-d ] (b-before-d, tt) E
+
+honest : HonestRule world
+honest E address _ = honest-step E (same address address-G)
+
+-- ---- Each next record comes from a replay
+
+before-b : LastBefore world 1 block-b none
+before-b = nothing_before world 1 block-b refl omega
+
+before-d : LastBefore world 2 block-d (some block-b)
+before-d = parent_before world 2 block-d block-b refl refl omega omega
+
+before-e-1 : LastBefore world 1 block-e (some block-z)
+before-e-1 = parent_before world 1 block-e block-z refl refl omega omega
+
+before-e-2 : LastBefore world 2 block-e (some block-z)
+before-e-2 = parent_before world 2 block-e block-z refl refl omega omega
+
+records-one : InEveryEpoch (NextFromSomeChain world) 1 record-AG one
+records-one =
+    ( ((block-e, some block-z, before-e-1, refl), λ p ok. absurd ok.0)
+    , ( ( (block-e, some block-z, before-e-2, refl)
+        , λ p ok. (p, ok, some block-z, subst (λ y. LastBefore world 2 y (some block-z)) (sym (only_block p proof-e ok.0)) before-e-2, refl) )
+      , tt ) )
+
+records-two : InEveryEpoch (NextFromSomeChain world) 1 record-AG two
+records-two =
+    ( ( (block-b, none, before-b, refl)
+      , λ p ok. (p, ok, none, subst (λ y. LastBefore world 1 y none) (sym (only_block p proof-b ok.0)) before-b, refl) )
+    , ( ( (block-d, some block-b, before-d, refl)
+        , λ p ok. (p, ok, some block-b, subst (λ y. LastBefore world 2 y (some block-b)) (sym (only_block p proof-d ok.0)) before-d, refl) )
+      , tt ) )
+
+-- ---- The votes are real, and nobody is faulty
+
+voted : (b : Block) (x a : Account) → In b (world.votes_of x.address) → some x ≡ some a → In b (world.votes_of a.address)
+voted b x a h e = subst (λ y. In b (world.votes_of y.address)) (some-injective x a e) h
+
+real-one : InEveryEpoch (VotesAreReal world) 1 record-AG one
+real-one =
+    ( all_real world 1 record-AG one-1 tt
+    , (all_real world 2 record-G one-2 ((λ a e. voted block-e account-G a (inl refl) e, tt), tt), tt) )
+
+real-two : InEveryEpoch (VotesAreReal world) 1 record-AG two
+real-two =
+    ( all_real world 1 record-AG two-1 ((λ a e. voted block-b account-A a (inl refl) e, tt), tt)
+    , (all_real world 2 record-AG two-2 ((λ a e. voted block-d account-A a (inr (inl refl)) e, tt), tt), tt) )
+
+few-one : InEveryEpoch (FewFaulty world) 1 record-AG one
+few-one = ((ltb-eq-true_iff 0 10).0 refl, ((ltb-eq-true_iff 0 1).0 refl, tt))
+
+few-two : InEveryEpoch (FewFaulty world) 1 record-AG two
+few-two = ((ltb-eq-true_iff 0 10).0 refl, ((ltb-eq-true_iff 0 10).0 refl, tt))
+
+-- ---- What the clients report
+
+in-AG : (S : List ℕ → Bool) → S account-A.address ≡ true → S address-G ≡ false → stake record-AG S ≡ 9
+in-AG S hA hG = ap (λ t. cond t 9 0 + (cond (S address-G) 1 0 + 0)) hA ∙ ap (λ t. 9 + (cond t 1 0 + 0)) hG
+
+accepts-b : accepts record-AG record-AG block-b proof-b.votes ≡ true
+accepts-b =
+    let S = signers record-AG record-AG block-b proof-b.votes in
+    let e : stake record-AG S ≡ 9 = in-AG S (counts record-AG block-b vote-A-b [] account-A refl valid-A-b) refl in
+    tallies 30 30 9 9 e e
+
+accepts-d : accepts record-AG record-AG block-d proof-d.votes ≡ true
+accepts-d =
+    let S = signers record-AG record-AG block-d proof-d.votes in
+    let e : stake record-AG S ≡ 9 = in-AG S (counts record-AG block-d vote-A-d [] account-A refl valid-A-d) refl in
+    tallies 30 30 9 9 e e
+
+accepts-e : accepts record-G record-G block-e proof-e.votes ≡ true
+accepts-e =
+    let S = signers record-G record-G block-e proof-e.votes in
+    let e : stake record-G S ≡ 1 = ap (λ t. cond t 1 0 + 0) (counts record-G block-e vote-G-e [] account-G refl valid-F-e) in
+    tallies 3 3 1 1 e e
+
+first-reports : run_skipping 1 record-AG one ≡ [ block-e ]
+first-reports = ap (λ l. l ++ []) (one_proof 2 record-G record-G proof-e true refl accepts-e)
+
+second-reports : run_skipping 1 record-AG two ≡ [ block-b, block-d ]
+second-reports =
+    ap (λ l. l ++ (reported 2 record-AG record-AG [ proof-d ] ++ [])) (one_proof 1 record-AG record-AG proof-b true refl accepts-b)
+    ∙ ap (λ l. block-b ∷ (l ++ [])) (one_proof 2 record-AG record-AG proof-d true refl accepts-d)
+
+e-is-not-d : block-e ≢ block-d
+e-is-not-d h = false≢true (ap (λ x. same x.id block-d.id) h)
+
+pub skipping : skipping-claim
+skipping =
+    ( world, 1, record-AG, one, two, (λ _ _. refl), honest, records-one, records-two, real-one, real-two, few-one, few-two
+    , block-e, block-d
+    , subst (λ l. In block-e l) (sym first-reports) (inl refl), subst (λ l. In block-d l) (sym second-reports) (inr (inl refl))
+    , refl, e-is-not-d )

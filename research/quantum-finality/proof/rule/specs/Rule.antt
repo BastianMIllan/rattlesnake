@@ -1,0 +1,123 @@
+-- Copyright 2026 The rattlesnake Authors
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- The rule by which a client reports blocks as final after quantum computers (SIMD-0772, "Verifying a direct
+-- post-quantum proof" and "Reporting finality across epochs"). Definitions only.
+--
+-- The types are the structs of src/lib.rt. A number is a natural number, and an array or a Vec is a list. A record is
+-- the list of the accounts that are admitted for one epoch.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.fips204.specs.Fips204 use BytesToBits, ML_DSA_44, Verify
+from Rattle.rule.types use Account, Block, Proof, Shown, Vote
+
+-- ---- One vote
+
+-- An epoch has 432,000 slots, and epoch 0 begins with slot 0. There are no shorter warm-up epochs at the start, so this rule
+-- fits only a cluster without them.
+abbrev pub epoch_of : Block → ℕ
+epoch_of b = b.slot / 432000
+
+-- The message that a vote signs: the slot (8 bytes, the lowest first), then the block id.
+abbrev pub message : Block → List ℕ
+message b = little_endian 8 b.slot ++ b.id
+
+-- The context string of the signature: "ALPENGLOW_PQF" in ASCII.
+abbrev pub context : List ℕ
+context = [ 65, 76, 80, 69, 78, 71, 76, 79, 87, 95, 80, 81, 70 ]
+
+abbrev pub is_yes : Option Bool → Bool
+is_yes none = false
+is_yes (some answer) = answer
+
+-- The signature is a valid vote for block b under this key: ML-DSA.Verify of FIPS 204 (Algorithm 3), with ML-DSA-44, says yes.
+unfoldable pub valid : List ℕ → Block → List ℕ → Bool
+valid key b signature = is_yes (Verify ML_DSA_44 key (BytesToBits (message b)) signature context)
+
+-- ---- A direct post-quantum proof
+
+-- Two addresses are the same.
+abbrev pub same : List ℕ → List ℕ → Bool
+same = list_eq eqb
+
+-- The record has an account with this address.
+abbrev pub admitted : List Account → List ℕ → Bool
+admitted [] _ = false
+admitted (a ∷ rest) address = same a.address address || admitted rest address
+
+-- This account of the record has this address, and the signature is valid under its key.
+abbrev pub votes_for : Option Account → Block → List ℕ → List ℕ → Bool
+votes_for none _ _ _ = false
+votes_for (some a) b signature address = same a.address address && valid a.key b signature
+
+-- Among the votes is a valid one for block b from the account with this address. The key is that of record r.
+abbrev pub has_valid_vote : List Account → Block → List Vote → List ℕ → Bool
+has_valid_vote _ _ [] _ = false
+has_valid_vote r b (v ∷ votes) address =
+    votes_for (get_elem? r v.account) b v.signature address || has_valid_vote r b votes address
+
+-- The set S: the addresses that are admitted in both epochs and have a valid vote for block b. Each address is in it or not, so
+-- nobody counts twice.
+abbrev pub signers : List Account → List Account → Block → List Vote → List ℕ → Bool
+signers r r' b votes address = admitted r address && (admitted r' address && has_valid_vote r b votes address)
+
+-- stake(E, S): the sum of the stakes in the record of the accounts in the set S.
+abbrev pub stake : List Account → (List ℕ → Bool) → ℕ
+stake [] _ = 0
+stake (a ∷ rest) S = cond (S a.address) a.stake 0 + stake rest S
+
+-- total(E): all the stake in the record, also that of the accounts that did not vote.
+abbrev pub total : List Account → ℕ
+total [] = 0
+total (a ∷ rest) = a.stake + total rest
+
+-- A direct post-quantum proof of block b: the signers have at least 60% of the stake in the block's epoch (record r)
+-- and at least 60% in the next one (record r').
+abbrev pub direct : List Account → List Account → Block → List Vote → Bool
+direct r r' b votes =
+    leb (3 * total r) (5 * stake r (signers r r' b votes))
+    && leb (3 * total r') (5 * stake r' (signers r r' b votes))
+
+-- ---- What a record has to be
+
+-- No address stands twice in the record.
+abbrev pub distinct : List Account → Bool
+distinct [] = true
+distinct (a ∷ rest) = not (admitted rest a.address) && distinct rest
+
+-- A record is well formed if no address stands in it twice and if it has some stake. (Without stake, no vote at all would be 60%.)
+abbrev pub well_formed : List Account → Bool
+well_formed r = distinct r && ltb 0 (total r)
+
+-- What a client checks before it reports block b: both records are well formed, and the votes are a direct proof.
+abbrev pub accepts : List Account → List Account → Block → List Vote → Bool
+accepts r r' b votes = (well_formed r && well_formed r') && direct r r' b votes
+
+-- ---- The reporting rule
+
+-- The blocks that a client reports in epoch E, in the order in which they were shown: those of epoch E with a direct proof. All of
+-- them are checked against the same record r' of the next epoch.
+abbrev pub reported : ℕ → List Account → List Account → List Proof → List Block
+reported _ _ _ [] = []
+reported E r r' (p ∷ proofs) =
+    cond (eqb (epoch_of p.block) E && accepts r r' p.block p.votes) [ p.block ] [] ++ reported E r r' proofs
+
+abbrev pub is_empty : List Block → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+-- All blocks that a client reports as final. It begins in epoch E with a record that it trusts, and is shown one epoch after
+-- the other. It goes on to the next epoch only if it has reported a block in this one. An epoch without a direct proof ends the
+-- run: nothing after it is ever reported.
+abbrev pub run : ℕ → List Account → List Shown → List Block
+run _ _ [] = []
+run E r (s ∷ later) =
+    let here : List Block = reported E r s.next s.proofs in
+    here ++ cond (is_empty here) [] (run (suc E) s.next later)
