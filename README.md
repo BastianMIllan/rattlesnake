@@ -270,6 +270,7 @@ test does not show.
 | [`research/block-race/`](research/block-race) | Fang, the experimental engine, as it raced on 128 blocks on one core, without the checker |
 | [`research/one-hour/`](research/one-hour) | One hour of mainnet (59 minutes and 15 seconds), replayed with Agave 4.5.1, Fang and Emberdancer on several cores: the tools for the data, the replay program, the patch of the engine, every run of the race |
 | [`research/validator/`](research/validator) | Fang's crates inside the validator of Agave 4.5.1, in a private cluster on one PC: the patch, the scripts, the load, the results |
+| [`research/quantum-signatures/`](research/quantum-signatures) | ML-DSA-44 signature verification, proved in Rattle against FIPS 204 as the library rattle-mldsa writes it down, and compared with five libraries: the patch on that library, the cases, the scripts, the results |
 
 ## Building
 
