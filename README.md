@@ -272,6 +272,7 @@ test does not show.
 | [`research/validator/`](research/validator) | Fang's crates inside the validator of Agave 4.5.1, in a private cluster on one PC: the patch, the scripts, the load, the results |
 | [`research/quantum-signatures/`](research/quantum-signatures) | ML-DSA-44 signature verification, proved in Rattle against FIPS 204 as the library rattle-mldsa writes it down, and compared with five libraries: the patch on that library, the cases, the scripts, the results |
 | [`research/quantum-finality/`](research/quantum-finality) | The post-quantum finality rule of SIMD-0772, a draft, as a program with proofs in Rattle: what it prints is the rule's answer, for every input, and two complete runs from the same first record never print conflicting blocks if the four assumptions of the SIMD's argument hold. The statements, the proofs, the tests, the results |
+| [`research/durable-nonces/`](research/durable-nonces) | Who still needs durable nonces, which SIMD-0723 will remove: 17,834,227 transactions of recorded mainnet, the 1,648,136 that landed only because of a nonce, how old it was, two programs that count, the results |
 
 ## Building
 
