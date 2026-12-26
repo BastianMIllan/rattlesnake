@@ -275,6 +275,8 @@ test does not show.
 | [`research/durable-nonces/`](research/durable-nonces) | Who still needs durable nonces, which SIMD-0723 will remove: 17,834,227 transactions of recorded mainnet, the 1,648,136 that landed only because of a nonce, how old it was, two programs that count, the results |
 | [`research/old-formats/`](research/old-formats) | What breaks when Solana ends its two old transaction formats, as SIMD-0646 proposes: 8,275,365 transactions of recorded mainnet written again in the new format and run again, the 5,042,359 that stop working if only their own settings are carried over, the 32,915 that fail without their compute budget instructions, and why |
 | [`research/popcorn/`](research/popcorn) | A Solana program on [popcorn](https://github.com/sujayakar/popcorn), a microkernel that is proved in Rattle: the 202 bytes to paste, how they are made from Fang's machine code, and what is not proved about them |
+| [`research/defi-braid/`](research/defi-braid) | 64 made-up blocks of 61 million compute units in which nearly every transaction trades through the same 24 pools, as a window for the replay programs of the hour: four small on-chain programs in source, the generator, the checks, and rules for a race. No result of a race |
+| [`research/complected-defi-race/`](research/complected-defi-race) | Blocks of a made-up price crash, run by ten programs of which nine are the ones deployed on mainnet (Whirlpool, DLMM, Raydium CPMM, pump.fun, both token programs), as a window for the replay programs of the hour: the generator, the checks, and rules for a race on blocks that are made after the engines are frozen. No result of a race |
 
 ## Building
 
