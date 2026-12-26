@@ -1,0 +1,92 @@
+diff -ruN a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3023,6 +3023,7 @@
+  "agave-feature-set",
+  "agave-jemalloc",
+  "agave-snapshots",
++ "agave-transaction-view",
+  "agave-votor-messages",
+  "agave-worker-pool",
+  "bincode",
+@@ -3048,6 +3049,7 @@
+  "solana-sha256-hasher",
+  "solana-svm",
+  "solana-svm-timings",
++ "solana-svm-transaction",
+  "solana-transaction",
+  "solana-transaction-error",
+  "solana-unified-scheduler-logic",
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -36,6 +36,8 @@
+ solana-runtime = { version = "=4.5.1", features = ["agave-unstable-api", "dev-context-only-utils"] }
+ solana-runtime-transaction = { version = "=4.5.1", features = ["agave-unstable-api"] }
+ solana-svm = { version = "=4.5.1", features = ["agave-unstable-api"] }
++agave-transaction-view = "=10.1.0"
++solana-svm-transaction = "=8.0.0"
+ solana-svm-timings = { version = "=4.5.1", features = ["agave-unstable-api"] }
+ solana-unified-scheduler-logic = { version = "=4.5.1", features = ["agave-unstable-api"] }
+ solana-unified-scheduler-pool = { version = "=4.5.1", features = ["agave-unstable-api"] }
+diff -ruN a/src/engine.rs b/src/engine.rs
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -92,6 +92,7 @@
+ 
+ /// Executes and commits one transaction, as `execute_batch` of solana-runtime does, and hands the receipt to the judge.
+ pub fn execute(bank: &Bank, tx: &ReplayTransaction, index: usize, sink: &Sink, timings: &mut ExecuteTimings) -> TransactionResult<TrackedCost> {
++    let ran = crate::switch::before(bank, tx);
+     let batch = bank.prepare_unlocked_batch_from_single_tx(tx);
+     let (mut results, _) = bank.load_execute_and_commit_transactions_with_pre_commit_callback(
+         &batch,
+@@ -99,7 +100,10 @@
+         timings,
+         LOG_LIMIT,
+         // a transaction that cannot even be charged makes the block invalid
+-        |results| results.iter().find_map(|r| r.as_ref().err()).map_or(Ok(()), |e| Err(e.clone())),
++        |results| {
++            crate::switch::compare(bank.slot(), index, tx, &results[0], &ran);
++            results.iter().find_map(|r| r.as_ref().err()).map_or(Ok(()), |e| Err(e.clone()))
++        },
+     )?;
+     let result = results.pop().ok_or(TransactionError::CommitCancelled)?;
+     let done = result.as_ref().map_err(Clone::clone)?;
+diff -ruN a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -31,6 +31,7 @@
+ mod serial;
+ mod show;
+ mod start;
++mod switch;
+ mod threads;
+ mod warm;
+ mod window;
+@@ -90,6 +91,7 @@
+   --made-up-votes=N    for tests, needs the feature mistakes: N random footers for made-up vote accounts and no block
+   --seeds=N            --made-up-votes so many times, with other numbers
+   --refuse=SEED:N      for tests, needs the feature refuse: wrong versions of N blocks arrive before the right ones
++  --switch=DIR         write every legacy and v0 transaction again as v1 and run that version first, on the same state; the differences go to DIR
+   --plant=WHAT:SLOT:N  plant an error, to see that it is found. A field of the receipt of transaction N: error fee units payer log inner return
+                        addresses. In the block: signature transaction entry hashes order tick notick header certificate clock bankhash;
+                        or the first transaction from N on comes once more that lives by a blockhash (twice), that uses a nonce (nonce), that
+@@ -185,6 +187,9 @@
+     assert!(change.is_none(), "the account for the planted error is not there");
+ 
+     let recorded = !options.has("original");
++    if let Some(folder) = options.get("switch") {
++        switch::start(folder.into());
++    }
+     let (judge, sink) = Judge::start(
+         window.clone(),
+         judge::Settings {
+@@ -376,7 +381,7 @@
+     println!(
+         "RESULT {}",
+         json!({
+-            "refused": refused, "engine": name, "blocks": blocks, "transactions": transactions, "compute_units": window.blocks().map(|r| r.units).sum::<u64>(), "ms": ms(time), "ms_until_all_is_cleaned": ms(time_with_house),
++            "switch": switch::report(options.get("switch")), "refused": refused, "engine": name, "blocks": blocks, "transactions": transactions, "compute_units": window.blocks().map(|r| r.units).sum::<u64>(), "ms": ms(time), "ms_until_all_is_cleaned": ms(time_with_house),
+             "processor_ms": ms(processor_time), "ms_per_block": {"half": at(0.5), "of_100": at(0.99), "worst": at(1.0)},
+             "ms_of_quarters": [quarter(0), quarter(1), quarter(2), quarter(3)], "ms_of_blocks": per_block.iter().map(|ns| ms(*ns)).collect::<Vec<_>>(),
+             "steps_ms": steps.sums.iter().map(|(name, ns)| (name.to_string(), json!(ms(*ns)))).collect::<serde_json::Map<_, _>>(),
