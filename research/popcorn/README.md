@@ -23,6 +23,7 @@ These are the first 32 Fibonacci numbers, each of them doubled: popcorn's own wo
 | [`fib-flipped.hex`](fib-flipped.hex) | `fib.hex` with one flipped bit: `5b`, a `pop`, has become `53`, a `push` | All 32 numbers, and then that a process has ended on trap 14. The kernel carries on |
 
 We used popcorn at commit `ac889a3`, built with its proofs as its `run.sh` does it, in QEMU 11.2.0 with four processors.
+Commit `b6dfc57` of December 26 has a new memory layout. We ran the three files there too, and popcorn printed the same.
 
 ## What is in the 202 bytes
 
