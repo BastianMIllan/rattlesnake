@@ -1,0 +1,116 @@
+-- `FILE-SELLS` AND `FILE-MOVES` (F), PROVED. The machine's half: if `denP` goes through for a sale or a move, the machine with the meter gets to
+-- `exit` with r0 = 0 (`STRICT` of Ends.antt). The other half is finished: `sells-from` and `moves-from` in Ends.antt.
+-- The way: the prologue (`begins`), `denP` (`cpN-ok`: with the units of its system calls the runtime doesn't stop it, and it needs at most
+-- 8,661 steps), four instructions at the end; then the same run with the meter (`simN` of svm-antt). Together: fewer than 16,000
+-- instructions and 10,240 units for system calls at most, so 30,000 units are enough. (Works2.antt has the same two theorems with the units
+-- that a sale and the move can need at most, 8,672 with three accounts and 1,497 with four, and with the accounts of `denRun`.)
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from std.Bool use true, false
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from native.Bool use eqb
+from native.List use length
+from svm.Account use Db, Ix, nAccs, ok
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Machine use rtCfgM
+from svm.Runtime.CpiStep use liftC
+from svm.Runtime.sBPFHost use RtH
+from svm.sBPF.Isa use StH, run, step, halted, jne, imm, setR
+from svm.sBPF.Prog use PS, exec
+from svm.sBPF.Lift use up
+from svm.sBPF.MeterSim use sdn, sdn-zero, simN, rt-law, liftC-law, sysIn-of, A3, PC, RN
+from den.Program use denP
+from den.Pool use raydium, code
+from denproof.Spec use Solana, env, opcode
+from denproof.FileSpec use ctx, cfg, start, TAIL, FILE-SELLS, FILE-MOVES
+from denproof.Clk use Five
+from denproof.Steps use cpN-ok, PreI
+from denproof.Shape use den-okS, den-cost, den-insn, den-sys3
+from denproof.Tail use loaded, done, step-load, is-jne, test-is, fin-two, ray-short
+from denproof.Begin use begins, at-den, wf-in, no-call-den, the19
+from denproof.Ends use STRICT, sells-from, moves-from
+
+-- ---- THE END of the file for every instruction but number 6: load the number, jump over the block, `mov64 r0, 0`, `exit`
+pub tail-out : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (ro : List ℕ) (db : Db) (r : PS) (t : StH RtH) → t.pc ≡ TAIL
+  → svm.sBPF.Sim.Rep (ctx e cuse db) r.0 r.1 t → eqb (r.1 19) 6 ≡ false
+  → (u : StH RtH) × (run (cfg S ro) 4 t ≡ u) × (u.stat ≡ halted) × (u.regs 0 ≡ 0) × (u.mem ≡ t.mem) × (u.hs ≡ t.hs)
+unfolding run setR
+tail-out S e cuse ro db r t at rep eb =
+  let C = cfg S ro in
+  let t3 : StH RtH = record (loaded t) { pc = suc (suc t.pc) + length raydium } in
+  let s1 = step-load S e cuse ro db r t at rep in
+  let s2 : step C (loaded t) ≡ t3 = is-jne S e cuse ro db r t at rep
+    ∙ svm.sBPF.Hoare.exec-jmp-t C (loaded t) jne 1 (imm 6) (length raydium) (suc (suc t.pc) + length raydium) (test-is S e cuse ro db r t at rep ∙ rw eb refl)
+        (svm.sBPF.Hoare.jtgt-fwd (suc t.pc) (length raydium) ray-short) in
+  let j : run C 2 t ≡ t3 = rw (s1, s2) refl in
+  (done t3, svm.sBPF.Hoare.run-add C 2 2 t ∙ ap (run C 2) j ∙ fin-two S ro t3 (rw at omega) rep.0 rep.1, refl, refl, refl, refl)
+
+-- at most 6,897 steps for the prologue, with the 255 accounts that fit
+pub pro-short : (n : ℕ) → n < 256 → svm.sBPF.Prologue.prologueB n ≤ 6897
+unfolding native.List.length svm.sBPF.Prologue.body6
+pro-short n h = omega h
+
+-- THE SAME RUN WITH THE METER, which takes one unit for each instruction: enough units are left at the end, so it ends the same way, and
+-- with at most N units less (the last line, for Works2.antt)
+pub metered : (S : Sha) (e : Solana) (db : Db) (clock : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) (N : ℕ) (u : StH RtH)
+  → run (cfg S ro) N (start e clock units (svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack ro e.ix db) db) ≡ u
+  → u.stat ≡ halted → N ≤ u.hs.hs.cu
+  → (w : StH RtH) × (run (rtCfgM S code ro) N (start e clock units (svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack ro e.ix db) db) ≡ w)
+    × (w.stat ≡ u.stat) × (w.regs 0 ≡ u.regs 0) × (w.mem ≡ u.mem) × (w.hs.acc ≡ u.hs.acc) × (u.hs.hs.cu ≤ w.hs.hs.cu + N)
+unfolding svm.sBPF.Isa.startH
+metered S e db clock units cuse tx stack ro N u re hl cu =
+  let CP = svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack ro e.ix db in
+  let s0 = start e clock units CP db in
+  let M = rtCfgM S code ro in
+  let sm : RN S code ro N s0 0 = simN S code ro A3 (PC CP) (rt-law S ro (liftC cuse e.callee) tx stack e.ix db (liftC-law cuse e.callee)) (sysIn-of A3 code den-sys3) N s0 0 refl omega in
+  elim sm
+  [ inl q ↦ (sdn u (0 + q.0), ap (run M N) (sym (sdn-zero s0)) ∙ q.2 ∙ ap (λ x. sdn x (0 + q.0)) re, refl, refl, refl, refl, (let z = q.1 in omega z))
+  | inr f ↦ absurd (elim f.1
+      [ inl lt ↦ (let l2 : u.hs.hs.cu < N + 0 = rw re at lt in omega (l2, cu))
+      | inr fl ↦ svm.sBPF.CorrectI.halt-nf u hl (rw re at fl) ]) ]
+
+pub strict : STRICT
+unfolding svm.sBPF.Isa.startH
+strict S e db clock units cuse tx stack ro ck inp en op r ran =
+  let X = ctx e cuse db in
+  let fv : Five = record { start = ck.start; epoch = ck.epoch; leaders = ck.leaders } in
+  let CP = svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack ro e.ix db in
+  let h0 : RtH = (start e clock units CP db).hs in
+  let reg = svm.sBPF.RtLift.regions-inOk e.ix db inp.noCode in
+  let J : svm.sBPF.Sim.Ctx → Db → Db → Type 0 = λ Y A d. A ≡ db in
+  let jl : (Y : svm.sBPF.Sim.Ctx) (p : svm.sBPF.Prog.Prog) → svm.sBPF.CorrectI.noInv p ≡ true → (A d : Db) (L : svm.sBPF.Prog.Loc) (q : PS) → exec (svm.sBPF.Sim.envOf Y) p (d, L) ≡ ok q
+    → svm.sBPF.Sim.Same Y.db0 d → svm.sBPF.Sim.Same Y.db0 q.0 → J Y A d → J Y A q.0 = λ Y p n A d L q x s1 s2 j. j in
+  let b = begins S e cuse db ro h0 inp reg in
+  let u1 : StH RtH = up b.0 h0 in
+  let pre : PreI fv J jl true units X CP true db (λ m. 0) u1 = (b.5, (reg, ck.is), refl, (λ z. svm.sBPF.RtLift.agb-refl e.ix db), (λ z. omega), refl) in
+  let kb : svm.sBPF.CorrectI.costP denP ≤ units = rw den-cost (omega en) in
+  let body = cpN-ok fv J jl {K = units} S ro X code CP denP 38 true db (λ m. 0) (wf-in e cuse db inp) (no-call-den X db op) den-okS kb (at-den S ro) u1 b.4 pre in
+  let C = cfg S ro in
+  let s0 = start e clock units CP db in
+  elim body.4
+  [ inl p ↦
+      let q = p.1 in
+      let er : q.0 ≡ r = svm.sBPF.CpiDec.ok-inj _ _ (sym q.1 ∙ ran) in
+      let n19 : eqb (q.0.1 19) 6 ≡ false = not6 (q.0.1 19) (the19 (env e) db q.0 q.1) in
+      let t = tail-out S e cuse ro db q.0 body.0 p.0 q.2 n19 in
+      let N = b.1 + body.1 + 4 in
+      let re : run C N s0 ≡ t.0 = svm.sBPF.Hoare.run-add C (b.1 + body.1) 4 s0 ∙ ap (run C 4) (svm.sBPF.Hoare.run-add C b.1 body.1 s0 ∙ ap (run C body.1) b.3 ∙ body.3) ∙ t.1 in
+      let c1 : units - 10240 ≤ body.0.hs.hs.cu = rw den-cost at (q.6 refl) in
+      let c2 : body.1 ≤ 8661 = rw den-insn at body.2 in
+      let c3 = pro-short (nAccs e.ix) inp.few in
+      let c4 : b.1 ≤ svm.sBPF.Prologue.prologueB (nAccs e.ix) = b.2 in
+      let cu : N ≤ t.0.hs.hs.cu = rw t.5 (omega (c1, c2, c3, c4, en)) in
+      let m = metered S e db clock units cuse tx stack ro N t.0 re t.2 cu in
+      (N, m.0, m.1, m.2 ∙ t.2, m.3 ∙ t.3, ap (λ x. x.input) (m.4 ∙ t.4) ∙ q.2.3 ∙ ap (λ x. svm.Serial.image e.ix x.0) er, m.5 ∙ ap (λ h. h.acc) t.5 ∙ q.7, rw er at q.2.5)
+  | inr f ↦ absurd (elim f [ inl z ↦ svm.sBPF.CpiDec.err-ok _ r (sym z.1 ∙ ran) | inr z ↦ svm.sBPF.CpiDec.err-ok z.1.0 r (sym z.1.1 ∙ ran) ]) ]
+  where
+    not6 : (n : ℕ) → n ≡ opcode e → eqb n 6 ≡ false
+    not6 n h = elim op [ inl a ↦ rw (h, a) refl | inr a ↦ rw (h, a) refl ]
+
+-- ==== F: A SALE, AND THE MOVE OF A COIN THAT IS SOLD OUT, GO THROUGH ON THE FILE'S OWN MACHINE CODE ====
+pub file-sells : FILE-SELLS
+file-sells = sells-from strict
+
+pub file-moves : FILE-MOVES
+file-moves = moves-from strict

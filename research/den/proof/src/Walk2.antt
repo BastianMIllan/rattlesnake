@@ -1,0 +1,628 @@
+-- SOMEBODY BUYS, AND THE FILE'S OWN CODE REALLY CALLS THE TOKEN PROGRAM: a concrete run of `buy` on the machine with the meter, to the end.
+-- (FileExample.antt has a sale and the move of a coin that is sold out, which call nobody. Walk3.antt has the other call, in `open`.)
+--   `teller`      a Token program that can only transfer. It makes its tests, and it looks only at the accounts that it is given.
+--   `itself` …    it keeps the rules of `Obeys` in FileSpec.antt, line by line. (Seven.antt has the same purchase as a complete `FileRun`,
+--                 with everything that the theorems of File.antt ask for, and with other programs around the Den.)
+--   `purchase`    the state `before1` and the instruction `ix1` of Examples.antt: 10,000,000 tokens go from the vault to the buyer, who gets
+--                 the change back (`Bought`), and the file's run ends well with exactly these accounts, with 200,000 units, of which the Token
+--                 program uses 4,645. The Den signs for the vault with the pot's seeds: the address comes out of the hash. (Which is a
+--                 constant here, 104. In the theorems the hash can be any function; on Solana it is SHA-256.)
+-- What is in between is what `ends-calls` of Walk1.antt wants to know: that `denP` goes through (by computation), and at the call the facts about
+-- the accounts, the signer and the answer (`Fair`). These lemmas are for any instruction, so Walk3.antt uses them too.
+from Prim use Unit, tt
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff
+from native.List use length, replicate, take, drop
+from svm.Bytes use rd, wr, le
+from svm.Serial use image
+from svm.Account use Account, Db, Ix, Res, ok, err, bind, key, mem, put, fld, put-other, put-lamports, put-owner, put-length, nAccs, upd, setData, isWritable, isSigner, ixLen
+from svm.Cpi use CPI_VIOLATION, okAll, okAll-intro, okChange, okChange-same, restrict, invoke-ok, beqL-refl
+from svm.Trace use zeros
+from svm.sBPF.Prog use Prog, PS, Env, Loc, Val, KRef, DField, Seed, exec, ev, kref, accChk, wdata, canChange, withDb, setL, b2n, binop, metaKeys, evData, seedChk, cpiIx, pick, iterL
+from svm.sBPF.Examples use seqs
+from svm.sBPF.CpiDec use bind-inv, ok-inj, err-ok
+from svm.Runtime.Pda use Sha, create
+from svm.Runtime.Invoke use keysOf, wKeys
+from svm.Runtime.CpiStep use cixOf, liftC
+from svm.sBPF.CorrectI use noInv, pureP, BO, bo-trans, exec-bo, CallAt
+from svm.sBPF.CpiDec use expMetas
+from svm.sBPF.CorrectS use AccS, acc-sd, translate-same, accCost-same, datB-len
+from svm.sBPF.CpiEnc use datB
+from svm.sBPF.CpiRun use Keeps
+from svm.sBPF.Sim use Ctx
+from denproof.Walk1 use OkAtJ, Old, own, ends-calls
+from den.Program use denP, openP, buyP, sellP, creatorP, rewardsP, moveP, poolP, payP, potP, tokenP, isP, loadP, feesP, storeP, pointP, wsolP
+from denproof.Spec use U64, Solana, IsToken, together, checked, maySign, blank, bareRun, denRun, env, opcode, Fits, AllGood, Did, Bought
+from denproof.FileSpec use Loaded, Clock, Input, Derived, EndsWell
+from denproof.All use den-does
+from denproof.FileExample use the-file, clock-of
+from denproof.Ev use eq-or, pot-more
+from denproof.Examples use TOKEN, these, nobody, before1, ix1, potBytes, potData, tokens, these-fit, these-good, not-ours, pot-good
+from denproof.Begin use the19
+from svm.Runtime.Ixn use lsum
+
+-- ==== THE TOKEN PROGRAM OF THIS RUN ====
+-- the account is in the call and may be written to
+abbrev inCall : Ix → ℕ → Bool
+inCall c k = mem k c.accs && mem k c.writable
+
+-- What is tested before tokens move: this is the Token program, and the instruction is 3 (transfer); both accounts may be written to, belong to
+-- the Token program and have 165 bytes; they are of the same coin; the owner of the first has signed; and it has so many tokens.
+unfoldable pub mayMove : Ix → Db → Bool
+mayMove c d = eqb c.prog TOKEN && (eqb (rd 1 c.ixd 0) 3 && (inCall c (key c 0) && (inCall c (key c 1)
+  && (eqb (d (key c 0)).owner TOKEN && (eqb (d (key c 1)).owner TOKEN
+  && (eqb (length (d (key c 0)).bytes) 165 && (eqb (length (d (key c 1)).bytes) 165
+  && (eqb (fld 32 d (key c 0) 0) (fld 32 d (key c 1) 0)
+  && (eqb (fld 32 d (key c 0) 32) (key c 2) && (mem (key c 2) c.signers
+  && leb (rd 8 c.ixd 1) (fld 8 d (key c 0) 64)))))))))))
+
+-- the tokens move: the amount is at byte 64 of an account's data
+unfoldable pub moved : Ix → Db → Db
+moved c d = let d1 = put 8 d (key c 0) 64 (fld 8 d (key c 0) 64 - rd 8 c.ixd 1) in put 8 d1 (key c 1) 64 (fld 8 d1 (key c 1) 64 + rd 8 c.ixd 1)
+
+unfoldable pub teller : Ix → Db → Res Db
+teller c d = cond (mayMove c d) (ok (moved c d)) (err CPI_VIOLATION)
+
+-- if it says "ok", the tests have passed and the tokens have moved
+said-ok : (c : Ix) (d p : Db) → teller c d ≡ ok p → (mayMove c d ≡ true) × (moved c d ≡ p)
+unfolding teller
+said-ok c d p h = go (mayMove c d) refl
+  where
+    go : (b : Bool) → mayMove c d ≡ b → (mayMove c d ≡ true) × (moved c d ≡ p)
+    go true e = (e, svm.sBPF.CpiDec.ok-inj _ _ (rw e at h))
+    go false e = absurd (let h2 = rw e at h in cc)
+
+-- the tests, one by one, as far as they are needed here
+record Tests (c : Ix) (d : Db) : Type 0 where
+  prog : c.prog ≡ TOKEN
+  in0 : inCall c (key c 0) ≡ true
+  in1 : inCall c (key c 1) ≡ true
+  own0 : (d (key c 0)).owner ≡ TOKEN
+  own1 : (d (key c 1)).owner ≡ TOKEN
+
+tests : (c : Ix) (d : Db) → mayMove c d ≡ true → Tests c d
+unfolding mayMove
+tests c d h =
+  let a1 = svm.sBPF.CorrectS.and-r2 {a = eqb c.prog TOKEN} h in
+  let a2 = svm.sBPF.CorrectS.and-r2 {a = eqb (rd 1 c.ixd 0) 3} a1 in
+  let a3 = svm.sBPF.CorrectS.and-r2 {a = inCall c (key c 0)} a2 in
+  let a4 = svm.sBPF.CorrectS.and-r2 {a = inCall c (key c 1)} a3 in
+  let a5 = svm.sBPF.CorrectS.and-r2 {a = eqb (d (key c 0)).owner TOKEN} a4 in
+  record { prog = (eqb-eq-true_iff _ _).0 (svm.sBPF.CorrectS.and-l2 h); in0 = svm.sBPF.CorrectS.and-l2 a2; in1 = svm.sBPF.CorrectS.and-l2 a3
+         ; own0 = (eqb-eq-true_iff _ _).0 (svm.sBPF.CorrectS.and-l2 a4); own1 = (eqb-eq-true_iff _ _).0 (svm.sBPF.CorrectS.and-l2 a5) }
+
+-- what moving the tokens leaves alone: all accounts but the two; and of these the lamports, the owner, the flag and the length
+moved-other : (c : Ix) (d : Db) (k : ℕ) → (k ≡ key c 0 → ⊥) → (k ≡ key c 1 → ⊥) → moved c d k ≡ d k
+unfolding moved
+moved-other c d k n0 n1 = put-other 8 _ (key c 1) 64 _ k n1 ∙ put-other 8 d (key c 0) 64 _ k n0
+
+moved-lam : (c : Ix) (d : Db) (k : ℕ) → (moved c d k).lamports ≡ (d k).lamports
+unfolding moved
+moved-lam c d k = put-lamports 8 _ (key c 1) 64 _ k ∙ put-lamports 8 d (key c 0) 64 _ k
+
+moved-own : (c : Ix) (d : Db) (k : ℕ) → (moved c d k).owner ≡ (d k).owner
+unfolding moved
+moved-own c d k = put-owner 8 _ (key c 1) 64 _ k ∙ put-owner 8 d (key c 0) 64 _ k
+
+moved-len : (c : Ix) (d : Db) (k : ℕ) → length (moved c d k).bytes ≡ length (d k).bytes
+unfolding moved
+moved-len c d k = put-length 8 _ (key c 1) 64 _ k ∙ put-length 8 d (key c 0) 64 _ k
+
+put-flag : (n : ℕ) (d : Db) (k o v j : ℕ) → (put n d k o v j).executable ≡ (d j).executable
+unfolding put svm.Account.setData svm.Account.upd
+put-flag n d k o v j = svm.sBPF.Tail.by-cases (eqb j k) (λ q. rw (q, (eqb-eq-true_iff j k).0 q) refl) (λ q. rw q refl)
+
+moved-flag : (c : Ix) (d : Db) (k : ℕ) → (moved c d k).executable ≡ (d k).executable
+unfolding moved
+moved-flag c d k = put-flag 8 _ (key c 1) 64 _ k ∙ put-flag 8 d (key c 0) 64 _ k
+
+-- ---- THE RULES, in the order and in the words of `Obeys`; 7 is the Den
+pub itself : (c : Ix) (d : Db) → c.prog ≡ 7 → teller c d ≡ err CPI_VIOLATION
+unfolding teller mayMove
+itself c d h = rw h refl
+
+pub fails : (c : Ix) (d : Db) (n : ℕ) → teller c d ≡ err n → n ≡ 0 → ⊥
+unfolding teller
+fails c d n h z = go (mayMove c d) refl
+  where
+    go : (b : Bool) → mayMove c d ≡ b → ⊥
+    go true e = svm.sBPF.CpiDec.err-ok n (moved c d) (sym (rw e at h))
+    go false e = let q : CPI_VIOLATION ≡ n = ap (λ r. elim r [ ok a ↦ 0 | err m ↦ m ]) (rw e at h) in let w : CPI_VIOLATION ≡ 0 = q ∙ z in cc
+
+pub only : (c : Ix) (d p : Db) → teller c d ≡ ok p → (k : ℕ) → (mem k c.accs && mem k c.writable) ≡ false → p k ≡ d k
+only c d p h k n =
+  let s = said-ok c d p h in let t = tests c d s.0 in
+  ap (λ f. f k) (sym s.1) ∙ moved-other c d k (λ e. svm.sBPF.CorrectI.ff (sym n ∙ rw e t.in0)) (λ e. svm.sBPF.CorrectI.ff (sym n ∙ rw e t.in1))
+
+same-together : (a b : Db) → ((k : ℕ) → (a k).lamports ≡ (b k).lamports) → (ks : List ℕ) → together a ks ≡ together b ks
+unfolding together
+same-together a b h [] = refl
+same-together a b h (k ∷ ks) = rw (h k, same-together a b h ks) refl
+
+pub lams : (c : Ix) (d p : Db) → teller c d ≡ ok p → (k : ℕ) → (p k).lamports ≡ (d k).lamports
+lams c d p h k = ap (λ f. (f k).lamports) (sym (said-ok c d p h).1) ∙ moved-lam c d k
+
+owns : (c : Ix) (d p : Db) → teller c d ≡ ok p → (k : ℕ) → (p k).owner ≡ (d k).owner
+owns c d p h k = ap (λ f. (f k).owner) (sym (said-ok c d p h).1) ∙ moved-own c d k
+
+pub balance : (c : Ix) (d p : Db) → teller c d ≡ ok p → together p c.accs ≡ together d c.accs
+balance c d p h = same-together p d (lams c d p h) c.accs
+
+pub ours : (c : Ix) (d p : Db) → teller c d ≡ ok p → (k : ℕ) → (d k).owner ≡ 7
+  → ((p k).bytes ≡ (d k).bytes) × ((p k).owner ≡ 7) × ((d k).lamports ≤ (p k).lamports)
+ours c d p h k o =
+  let s = said-ok c d p h in let t = tests c d s.0 in
+  let e : p k ≡ d k = ap (λ f. f k) (sym s.1) ∙ moved-other c d k
+    (λ q. let z : 7 ≡ TOKEN = sym o ∙ ap (λ j. (d j).owner) q ∙ t.own0 in cc) (λ q. let z : 7 ≡ TOKEN = sym o ∙ ap (λ j. (d j).owner) q ∙ t.own1 in cc) in
+  rw e (refl, o, omega)
+
+pub given : (c : Ix) (d p : Db) → teller c d ≡ ok p → (k : ℕ) → ((d k).owner ≡ 7 → ⊥) → (p k).owner ≡ 7 → zeros (p k).bytes ≡ true
+given c d p h k n o = absurd (n (sym (owns c d p h k) ∙ o))
+
+pub fits : (c : Ix) (d p : Db) → teller c d ≡ ok p → (k : ℕ)
+  → ((d k).lamports < U64 → (p k).lamports < U64) × ((d k).owner < 2 ^ 256 → (p k).owner < 2 ^ 256)
+fits c d p h k = (λ l. rw (lams c d p h k) l, λ l. rw (owns c d p h k) l)
+
+pub token : (c : Ix) (d p : Db) → IsToken c.prog → rd 1 c.ixd 0 ≡ 3 → teller c d ≡ ok p → (k : ℕ)
+  → (length (p k).bytes ≡ length (d k).bytes) × ((p k).owner ≡ (d k).owner) × ((p k).executable ≡ (d k).executable)
+token c d p i three h k =
+  let s = said-ok c d p h in
+  (ap (λ f. length (f k).bytes) (sym s.1) ∙ moved-len c d k, owns c d p h k, ap (λ f. (f k).executable) (sym s.1) ∙ moved-flag c d k)
+
+-- ==== THE CALLED PROGRAM WITH AND WITHOUT THE RULES OF Spec.antt ====
+-- `denRun` runs the Den with `checked e` in place of the called program, the machine calls the program itself. If the first goes through, the
+-- second does too, with the same result.
+abbrev pub raw : Solana → Env
+raw e = record { ix = e.ix; ts = e.ts; callee = e.callee }
+
+kr-raw : (e : Solana) (db : Db) (r : KRef) → kref (env e) db r ≡ kref (raw e) db r
+unfolding kref
+kr-raw e db (svm.sBPF.Prog.kKey i) = refl
+kr-raw e db (svm.sBPF.Prog.kOwner i) = refl
+kr-raw e db svm.sBPF.Prog.kProg = refl
+kr-raw e db (svm.sBPF.Prog.kFld i o) = refl
+kr-raw e db (svm.sBPF.Prog.kIxd o) = refl
+
+ev-raw : (e : Solana) (db : Db) (L : Loc) (v : Val) → ev (env e) db L v ≡ ev (raw e) db L v
+unfolding ev
+ev-raw e db L (svm.sBPF.Prog.lit n) = refl
+ev-raw e db L (svm.sBPF.Prog.loc n) = refl
+ev-raw e db L svm.sBPF.Prog.nacc = refl
+ev-raw e db L svm.sBPF.Prog.ixlen = refl
+ev-raw e db L (svm.sBPF.Prog.ixd w o) = rw (ev-raw e db L o) refl
+ev-raw e db L (svm.sBPF.Prog.dat i w o) = rw (ev-raw e db L o) refl
+ev-raw e db L (svm.sBPF.Prog.dlen i) = refl
+ev-raw e db L (svm.sBPF.Prog.lam i) = refl
+ev-raw e db L (svm.sBPF.Prog.signer i) = refl
+ev-raw e db L (svm.sBPF.Prog.writable i) = refl
+ev-raw e db L (svm.sBPF.Prog.keq a b) = rw (kr-raw e db a, kr-raw e db b) refl
+ev-raw e db L (svm.sBPF.Prog.bin op a b) = rw (ev-raw e db L a, ev-raw e db L b) refl
+ev-raw e db L (svm.sBPF.Prog.kw i k) = refl
+
+dat-raw : (e : Solana) (db : Db) (L : Loc) (ds : List DField) → evData (env e) db L ds ≡ evData (raw e) db L ds
+unfolding evData
+dat-raw e db L [] = refl
+dat-raw e db L (svm.sBPF.Prog.dv w v ∷ ds) = rw (ev-raw e db L v, dat-raw e db L ds) refl
+dat-raw e db L (svm.sBPF.Prog.dk r ∷ ds) = rw (kr-raw e db r, dat-raw e db L ds) refl
+
+seed-raw : (e : Solana) (db : Db) (L : Loc) (sd : List Seed) → seedChk (env e) db L sd ≡ seedChk (raw e) db L sd
+unfolding seedChk
+seed-raw e db L [] = refl
+seed-raw e db L (svm.sBPF.Prog.sVal v ∷ sd) = rw (ev-raw e db L v, seed-raw e db L sd) refl
+seed-raw e db L (svm.sBPF.Prog.sKey a ∷ sd) = rw (seed-raw e db L sd) refl
+seed-raw e db L (svm.sBPF.Prog.sFld a o w ∷ sd) = rw (seed-raw e db L sd) refl
+seed-raw e db L (svm.sBPF.Prog.sIxd o w ∷ sd) = seed-raw e db L sd
+
+pub call-raw : (e : Solana) (me : ℕ) (c : Ix) (d p : Db) → svm.Cpi.invoke (checked e) me c d ≡ ok p → svm.Cpi.invoke e.callee me c d ≡ ok p
+unfolding svm.Cpi.invoke
+call-raw e me c d p h =
+  let a = bind-inv _ _ p h in rw (denproof.Calls.under e c d a.0 a.1) a.2
+
+iter-raw : (e : Solana) (b : Prog) → ((u u' : PS) → exec (env e) b u ≡ ok u' → exec (raw e) b u ≡ ok u') → (n k f : ℕ) (t r : PS)
+  → iterL (λ x. exec (env e) b x) n k f t ≡ ok r → iterL (λ x. exec (raw e) b x) n k f t ≡ ok r
+unfolding iterL
+iter-raw e b g n k zero t r h = h
+iter-raw e b g n k (suc f) t r h = svm.sBPF.Tail.by-cases (ltb (t.1 k) n)
+  (λ z. let h1 = rw z at h in let a = bind-inv _ _ r h1 in rw (z, g t a.0 a.1) (iter-raw e b g n k f _ r a.2))
+  (λ z. let h1 = rw z at h in rw z h1)
+
+pub exec-raw : (e : Solana) (p : Prog) (s r : PS) → exec (env e) p s ≡ ok r → exec (raw e) p s ≡ ok r
+unfolding exec
+exec-raw e svm.sBPF.Prog.skip s r h = h
+exec-raw e (svm.sBPF.Prog.seq p q) s r h = let a = bind-inv _ _ r h in rw (exec-raw e p s a.0 a.1) (exec-raw e q a.0 r a.2)
+exec-raw e (svm.sBPF.Prog.set n v) s r h = rw (ev-raw e s.0 s.1 v) at h
+exec-raw e (svm.sBPF.Prog.ite v p q) s r h =
+  let a = bind-inv _ _ r h in
+  rw (sym (ev-raw e s.0 s.1 v) ∙ a.1) (svm.sBPF.Tail.by-cases (eqb a.0 0)
+    (λ z. let b = a.2 in let g = rw z at b in rw z (exec-raw e q s r g))
+    (λ z. let b = a.2 in let g = rw z at b in rw z (exec-raw e p s r g)))
+exec-raw e (svm.sBPF.Prog.fail c) s r h = h
+exec-raw e (svm.sBPF.Prog.wfld i w o v) s r h = unfold wdata in unfold canChange in rw (ev-raw e s.0 s.1 o, ev-raw e s.0 s.1 v) at h
+exec-raw e (svm.sBPF.Prog.wkey i o k) s r h = unfold wdata in unfold canChange in rw (kr-raw e s.0 k) at h
+exec-raw e (svm.sBPF.Prog.wlam i v) s r h = rw (ev-raw e s.0 s.1 v) at h
+exec-raw e (svm.sBPF.Prog.loop n k b) s r h = iter-raw e b (λ u u' x. exec-raw e b u u' x) n k n (s.0, setL s.1 k 0) r h
+exec-raw e (svm.sBPF.Prog.clock a b) s r h = h
+exec-raw e (svm.sBPF.Prog.log5 a b c d f) s r h = h
+exec-raw e (svm.sBPF.Prog.invoke pid ms ds sd) s r h =
+  let E = env e in
+  let F4 : List ℕ → List ℕ → ℕ → Db → Res PS = λ ks bs pk d. ok (d, s.1) in
+  let F3 : List ℕ → List ℕ → ℕ → ℕ → Res PS = λ ks bs pk u. bind (svm.Cpi.invoke E.callee e.ix.prog (cpiIx e.ix pk ms ks bs) s.0) (F4 ks bs pk) in
+  let F2 : List ℕ → List ℕ → ℕ → Res PS = λ ks bs pk. bind (seedChk E s.0 s.1 sd) (F3 ks bs pk) in
+  let F1 : List ℕ → List ℕ → Res PS = λ ks bs. bind (accChk e.ix pid) (F2 ks bs) in
+  let F0 : List ℕ → Res PS = λ ks. bind (evData E s.0 s.1 ds) (F1 ks) in
+  let r1 = bind-inv (metaKeys e.ix ms) F0 r h in
+  let r2 = bind-inv (evData E s.0 s.1 ds) (F1 r1.0) r r1.2 in
+  let r3 = bind-inv (accChk e.ix pid) (F2 r1.0 r2.0) r r2.2 in
+  let r4 = bind-inv (seedChk E s.0 s.1 sd) (F3 r1.0 r2.0 r3.0) r r3.2 in
+  let r5 = bind-inv (svm.Cpi.invoke E.callee e.ix.prog (cpiIx e.ix r3.0 ms r1.0 r2.0) s.0) (F4 r1.0 r2.0 r3.0) r r4.2 in
+  rw (r1.1, sym (dat-raw e s.0 s.1 ds) ∙ r2.1, r3.1, sym (seed-raw e s.0 s.1 sd) ∙ r4.1, call-raw e e.ix.prog (cpiIx e.ix r3.0 ms r1.0 r2.0) s.0 r5.0 r5.1) r5.2
+
+-- ==== THE RUN OF `denP`, by computation ====
+-- somebody (102) has sent 0.4 SOL to the pot and buys 10,000,000 tokens: `ix1` and `before1` of Examples.antt. The clock says 29 December 2025,
+-- 09:20 UTC.
+abbrev pub with-teller : Ix → Solana
+with-teller ix = record { ix = ix; ts = 1767000000; callee = teller; derived = λ k. eqb k 104 }
+abbrev pub buyer : Solana
+buyer = with-teller ix1
+
+unfoldable pub wentOk : Res PS → Bool
+wentOk (ok s) = true
+wentOk (err c) = false
+unfoldable pub theEnd : Res PS → PS
+theEnd (ok s) = s
+theEnd (err c) = (nobody, λ j. 0)
+pub is-end : (r : Res PS) → wentOk r ≡ true → r ≡ ok (theEnd r)
+unfolding wentOk theEnd
+is-end (ok s) h = refl
+is-end (err c) h = absurd cc
+
+-- the accounts and the locals after `denP`
+abbrev pub at-end : PS
+at-end = theEnd (exec (env buyer) denP (before1, λ j. 0))
+
+pub goes : exec (env buyer) denP (before1, λ j. 0) ≡ ok at-end
+unfolding wentOk before1 checked maySign together blank zeros teller mayMove moved these nobody potBytes potData tokens denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange svm.sBPF.Prog.fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+goes = is-end (exec (env buyer) denP (before1, λ j. 0)) refl
+
+-- the numbers: 10,000,000 tokens go from the vault to the buyer, and 0.070784091 SOL of the 0.4 go back; everything else keeps its lamports
+abbrev pub bought : Db
+bought = at-end.0
+pub numbers : (denproof.Spec.amount (bought 101) ≡ 917000000000000) × (denproof.Spec.amount (bought 103) ≡ 10000000000000)
+  × ((bought 100).lamports ≡ 2634301721 - 70784091) × ((bought 102).lamports ≡ 1000000000 + 70784091)
+  × ((bought 101).lamports ≡ 2039280) × ((bought 103).lamports ≡ 2039280) × ((bought 104).lamports ≡ 0) × ((bought TOKEN).lamports ≡ 0)
+unfolding theEnd before1 checked maySign together blank zeros teller mayMove moved these nobody potBytes potData tokens denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange svm.sBPF.Prog.fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+numbers = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- ==== WHAT THE COMPILER THEOREM WANTS TO KNOW ON THE WAY (`OkAtJ` of Walk1.antt) ====
+-- the compute units of a call: the Token program always uses 4,645
+abbrev pub uses : Ix → Db → ℕ
+uses c d = 4645
+-- a hash whose value is always 104, the address of the vault's owner
+abbrev pub S1 : Sha
+S1 = record { h = λ a. 104; onCurve = λ k. false; lt = λ a. omega }
+-- the accounts of the transaction
+abbrev pub all6 : List ℕ
+all6 = ix1.accs
+
+-- For any instruction ix and any accounts db before it: the context, and what has to be true at every call that p comes to, from the accounts d
+-- and the locals L on.
+abbrev pub Xt : Ix → Db → Ctx
+Xt ix db = own (with-teller ix) uses db
+abbrev pub Fair : Ix → Db → Prog → Db → Loc → Type 0
+Fair ix db p d L = OkAtJ Old (Xt ix db) S1 ix.accs [] p d L
+
+take-one : (b : Bool) {P Q : Type 0} → P → Q → cond b P Q
+take-one true x y = x
+take-one false x y = y
+
+-- a piece without a call
+pub quiet : (ix : Ix) (db : Db) (p : Prog) → noInv p ≡ true → (d : Db) (L : Loc) → Fair ix db p d L
+unfolding noInv OkAtJ
+quiet ix db (svm.sBPF.Prog.seq a b) h d L = (quiet ix db a (svm.sBPF.Correct.and-l h) d L, λ r x. quiet ix db b (svm.sBPF.Correct.and-r {a = noInv a} h) r.0 r.1)
+quiet ix db (svm.sBPF.Prog.ite v a b) h d L = λ x q. take-one (eqb x 0) (quiet ix db b (svm.sBPF.Correct.and-r {a = noInv a} h) d L) (quiet ix db a (svm.sBPF.Correct.and-l h) d L)
+quiet ix db (svm.sBPF.Prog.invoke pid ms ds sd) h d L = svm.sBPF.CorrectI.ff h
+quiet ix db p h d L = svm.sBPF.Isa.u0
+
+-- n statements without a call that write no lamports, then q: what is true of q from such accounts on is true of all
+unfoldable pub Before : ℕ → Prog → Prog → Type 0
+Before zero p q = p ≡ q
+Before (suc n) (svm.sBPF.Prog.seq a b) q = (noInv a ≡ true) × (pureP a ≡ true) × Before n b q
+Before (suc n) p q = ⊥
+
+pub up-to : (ix : Ix) (db : Db) (n : ℕ) (p q : Prog) → Before n p q → ((d : Db) (L : Loc) → BO ix db d → Fair ix db q d L)
+  → (d : Db) (L : Loc) → BO ix db d → Fair ix db p d L
+unfolding Before OkAtJ
+up-to ix db zero p q e g d L bo = rw e (g d L bo)
+up-to ix db (suc n) (svm.sBPF.Prog.seq a b) q e g d L bo =
+  (quiet ix db a e.0 d L, λ r x. up-to ix db n b q e.2 g r.0 r.1 (bo-trans ix db d r.0 bo (exec-bo (raw (with-teller ix)) a (d, L) r e.1 x)))
+up-to ix db (suc n) p q e g d L bo = absurd e
+
+-- ---- at a call of the Token program: the instruction that it gets, and what the runtime does with its answer
+abbrev pub Metas : Type 0
+Metas = List (ℕ × ℕ × ℕ)
+abbrev pub theCall : Ix → Db → Metas → List DField → Db → Loc → Ix
+theCall ix db ms dfs d L = cixOf ix (key ix 4) (expMetas ix ms) (datB (Xt ix db) d L dfs)
+
+-- the runtime lets through what this Token program does (as `token-call` of Calls.antt, from the rules above)
+pub at-boundary : (ix : Ix) (db : Db) (ms : Metas) (dfs : List DField) (d : Db) (L : Loc) → ix.prog ≡ 7 → IsToken (key ix 4)
+  → rd 1 (theCall ix db ms dfs d L).ixd 0 ≡ 3 → CallAt (Xt ix db) S1 (liftC uses teller) ix.accs [] 4 ms dfs d L
+at-boundary ix db ms dfs d L den four three sm = (one, two)
+  where
+    c : Ix
+    c = theCall ix db ms dfs d L
+    one : (post : Db) → teller c d ≡ ok post → (okAll (key ix 4) ix.prog (keysOf (expMetas ix ms)) (wKeys (expMetas ix ms)) d post ≡ true) × (restrict (keysOf (expMetas ix ms)) d post ≡ post)
+    one post h =
+      (okAll-intro (key ix 4) ix.prog (keysOf (expMetas ix ms)) (wKeys (expMetas ix ms)) d post (λ j m. svm.sBPF.Tail.by-cases (mem j (wKeys (expMetas ix ms)))
+         (λ w. rw w (svm.sBPF.Tail.by-cases (eqb (d j).owner ix.prog)
+            (λ q. let o : (d j).owner ≡ 7 = (eqb-eq-true_iff _ _).0 q ∙ den in let u = ours c d post h j o in
+              unfold okChange in rw (u.0, u.1, o, den) (grind_qf (svm.Account.eqb-refl 7, beqL-refl (d j).bytes, (native.Bool.leb-eq-true_iff _ _).1 u.2)))
+            (λ q. unfold okChange in grind_qf q)))
+         (λ w. rw (only c d post h j (rw w (svm.sBPF.Tail.by-cases (mem j (keysOf (expMetas ix ms))) (λ z. rw z refl) (λ z. rw z refl)))) (okChange-same _ _ _ _))),
+       svm.sBPF.Proc.funext _ _ (λ j. unfold restrict in svm.sBPF.Tail.by-cases (mem j (keysOf (expMetas ix ms))) (λ z. rw z refl) (λ z. rw z (sym (only c d post h j (rw z refl))))))
+    two : (p : Db) → svm.Cpi.invoke teller ix.prog c d ≡ ok p → Keeps (Xt ix db) d p (expMetas ix ms)
+    two p h =
+      let r = invoke-ok teller ix.prog c d p h in
+      let same : r.0 ≡ p = sym (one r.0 r.1).1 ∙ r.3 in
+      let t = token c d r.0 four three r.1 in let f = fits c d r.0 r.1 in
+      std.Path.subst (λ z. Keeps (Xt ix db) d z (expMetas ix ms)) same
+        ((λ j m. ((t j).0, (t j).2)),
+         (λ j m1 m2. only c d r.0 r.1 j (rw m2 (svm.sBPF.Tail.by-cases (mem j (keysOf (expMetas ix ms))) (λ z. rw z refl) (λ z. rw z refl)))),
+         (λ j. ((t j).0 ∙ (sm j).0, (t j).1 ∙ (sm j).1, (t j).2 ∙ (sm j).2, (f j).0 (sm j).3)))
+
+pub le-by : (a b : ℕ) → leb a b ≡ true → a ≤ b
+le-by a b h = (native.Bool.leb-eq-true_iff a b).0 h
+pub lt-by : (a b : ℕ) → ltb a b ≡ true → a < b
+lt-by a b h = (native.Bool.ltb-eq-true_iff a b).0 h
+
+-- the seeds' bytes: the pot's address, which is 100 here, and one byte of the pot's data; the hash makes the vault's owner of them
+unfoldable pub the-seeds : Db → List (List ℕ)
+the-seeds d = [ le 32 100, take 1 (drop 80 (d 100).bytes) ]
+
+pub makes-104 : (d : Db) → create S1 (the-seeds d) 7 ≡ some 104
+unfolding create svm.Runtime.Pda.pda svm.Runtime.Pda.seedsOk the-seeds
+makes-104 d =
+  let a : leb (length (le 32 100)) 32 ≡ true = rw (svm.Bytes.length-le 32 100) refl in
+  let b : leb (length (take 1 (drop 80 (d 100).bytes))) 32 ≡ true = (native.Bool.leb-eq-true_iff _ _).1 (omega (native.List.length-take 1 (drop 80 (d 100).bytes))) in
+  rw (a, b) refl
+
+-- a call that goes through is a run of the called program, seen through the runtime's rules
+inv-call : (E : Env) (pid : ℕ) (ms : List (ℕ × ℕ × ℕ)) (ds : List DField) (sd : List Seed) (s r : PS) → exec E (svm.sBPF.Prog.invoke pid ms ds sd) s ≡ ok r
+  → (c : Ix) × (svm.Cpi.invoke E.callee E.ix.prog c s.0 ≡ ok r.0)
+unfolding exec
+inv-call E pid ms ds sd s r h =
+  let F4 : List ℕ → List ℕ → ℕ → Db → Res PS = λ ks bs pk d. ok (d, s.1) in
+  let F3 : List ℕ → List ℕ → ℕ → ℕ → Res PS = λ ks bs pk u. bind (svm.Cpi.invoke E.callee E.ix.prog (cpiIx E.ix pk ms ks bs) s.0) (F4 ks bs pk) in
+  let F2 : List ℕ → List ℕ → ℕ → Res PS = λ ks bs pk. bind (seedChk E s.0 s.1 sd) (F3 ks bs pk) in
+  let F1 : List ℕ → List ℕ → Res PS = λ ks bs. bind (accChk E.ix pid) (F2 ks bs) in
+  let F0 : List ℕ → Res PS = λ ks. bind (evData E s.0 s.1 ds) (F1 ks) in
+  let r1 = bind-inv (metaKeys E.ix ms) F0 r h in
+  let r2 = bind-inv (evData E s.0 s.1 ds) (F1 r1.0) r r1.2 in
+  let r3 = bind-inv (accChk E.ix pid) (F2 r1.0 r2.0) r r2.2 in
+  let r4 = bind-inv (seedChk E s.0 s.1 sd) (F3 r1.0 r2.0 r3.0) r r3.2 in
+  let r5 = bind-inv (svm.Cpi.invoke E.callee E.ix.prog (cpiIx E.ix r3.0 ms r1.0 r2.0) s.0) (F4 r1.0 r2.0 r3.0) r r4.2 in
+  (cpiIx E.ix r3.0 ms r1.0 r2.0, r5.1 ∙ ap (λ (z : PS). ok z.0) (ok-inj _ _ r5.2))
+
+-- and it leaves all lamports alone. So if nobody has moved any before it, after it they are still those of the beginning
+pub after-call : (ix : Ix) (db : Db) (pid : ℕ) (ms : Metas) (dfs : List DField) (sds : List Seed) (d : Db) (L : Loc) → BO ix db d
+  → (p : Db) → exec (raw (with-teller ix)) (svm.sBPF.Prog.invoke pid ms dfs sds) (d, L) ≡ ok (p, L) → Old (Xt ix db) p p
+after-call ix db pid ms dfs sds d L bo p h =
+  let i = inv-call (raw (with-teller ix)) pid ms dfs sds (d, L) (p, L) h in
+  let r = invoke-ok teller ix.prog i.0 d p i.1 in
+  ((λ k. (refl, refl, refl, λ m. refl)), λ k. ap (λ f. (f k).lamports) (sym r.3) ∙ kept i.0 r.0 r.1 k ∙ ap (λ a. a.lamports) (bo.0 k))
+  where
+    kept : (c : Ix) (q : Db) → teller c d ≡ ok q → (k : ℕ) → (restrict c.accs d q k).lamports ≡ (d k).lamports
+    kept c q t k = unfold restrict in svm.sBPF.Tail.by-cases (mem k c.accs) (λ z. rw z (lams c d q t k)) (λ z. rw z refl)
+
+-- ==== THE CALL OF THE PURCHASE ====
+-- the last three statements of `buyP`: the call, and the change goes from the pot to the buyer
+abbrev callP : Prog
+callP = svm.sBPF.Prog.invoke 4 [ (1, 1, 0), (2, 1, 0), (3, 0, 1) ] [ svm.sBPF.Prog.dv 1 (svm.sBPF.Prog.lit 3), svm.sBPF.Prog.dv 8 (svm.sBPF.Prog.loc 0) ] [ svm.sBPF.Prog.sKey 0, svm.sBPF.Prog.sFld 0 80 1 ]
+abbrev restP : Prog
+restP = svm.sBPF.Prog.seq (svm.sBPF.Prog.wlam 0 (den.Program.vsub (svm.sBPF.Prog.lam 0) (svm.sBPF.Prog.loc 15)))
+  (svm.sBPF.Prog.seq (svm.sBPF.Prog.wlam 5 (den.Program.vadd (svm.sBPF.Prog.lam 5) (svm.sBPF.Prog.loc 15))) svm.sBPF.Prog.skip)
+
+buy-before : Before 28 buyP (svm.sBPF.Prog.seq callP restP)
+unfolding Before noInv pureP denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF
+buy-before = (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, (refl, refl, refl))))))))))))))))))))))))))))
+
+abbrev mts : List svm.Runtime.Invoke.Meta
+mts = expMetas ix1 [ (1, 1, 0), (2, 1, 0), (3, 0, 1) ]
+abbrev dfs : List DField
+dfs = [ svm.sBPF.Prog.dv 1 (svm.sBPF.Prog.lit 3), svm.sBPF.Prog.dv 8 (svm.sBPF.Prog.loc 0) ]
+abbrev sds : List Seed
+sds = [ svm.sBPF.Prog.sKey 0, svm.sBPF.Prog.sFld 0 80 1 ]
+
+four-is : IsToken (key ix1 4)
+unfolding key
+four-is = (refl, refl, refl, refl)
+
+is-three : (d : Db) (L : Loc) → rd 1 (theCall ix1 before1 [ (1, 1, 0), (2, 1, 0), (3, 0, 1) ] dfs d L).ixd 0 ≡ 3
+unfolding svm.Bytes.byte wr replicate datB svm.sBPF.CpiEnc.svv svm.Bytes.le rd
+is-three d L = refl
+
+-- the runtime's tests for the call go through, and there are enough units: the accounts are in the transaction and in the instruction, the two
+-- that get written to are writable, the vault's owner signs through the seeds
+accepted : (d : Db) (L : Loc) → AccS (Xt ix1 before1) S1 all6 [] 4 [ (1, 1, 0), (2, 1, 0), (3, 0, 1) ] dfs sds d L
+unfolding svm.Runtime.Invoke.known svm.Runtime.Invoke.privAll svm.Runtime.Invoke.privOne svm.Runtime.Invoke.push svm.Runtime.Invoke.top svm.Runtime.Invoke.sKeys svm.Runtime.CpiStep.translate svm.Runtime.CpiStep.accCost svm.Runtime.CpiStep.uniq expMetas keysOf wKeys svm.sBPF.CpiSeeds.seedB svm.sBPF.Compile.dataLen before1 these nobody upd mem key potBytes potData tokens wr replicate length
+accepted d L sm cu kc =
+  acc-sd (Xt ix1 before1) S1 all6 [] 4 [ (1, 1, 0), (2, 1, 0), (3, 0, 1) ] dfs sds d L (the-seeds d) 104 (unfold the-seeds in refl) (unfold the-seeds in omega) (makes-104 d) refl refl refl refl
+    (0, translate-same before1 d (λ k. length (before1 k).bytes) (keysOf mts) (svm.Runtime.CpiStep.uniq [] (keysOf mts)) sm ∙ refl)
+    4645 (λ c x. omega) (rw (datB-len (Xt ix1 before1) d L dfs, accCost-same before1 d (svm.Runtime.CpiStep.uniq [] (keysOf mts)) sm) (le-by _ _ refl)) sm cu kc
+
+at-call : (d : Db) (L : Loc) → BO ix1 before1 d → Fair ix1 before1 (svm.sBPF.Prog.seq callP restP) d L
+unfolding OkAtJ
+at-call d L bo =
+  ( ( (unfold svm.sBPF.CpiSeeds.SdIn in (lt-by _ _ (unfold nAccs in refl), (lt-by _ _ (unfold nAccs in refl), long, omega, omega, svm.sBPF.Isa.u0)))
+    , (unfold svm.sBPF.CpiEnc.wfSdX in refl), at-boundary ix1 before1 [ (1, 1, 0), (2, 1, 0), (3, 0, 1) ] dfs d L refl four-is (is-three d L), accepted d L
+    , after-call ix1 before1 4 [ (1, 1, 0), (2, 1, 0), (3, 0, 1) ] dfs sds d L bo )
+  , λ r x. quiet ix1 before1 restP (unfold noInv in refl) r.0 r.1 )
+  where
+    long : 80 + 1 ≤ length (before1 (key ix1 0)).bytes
+    long = unfold before1 in unfold these in unfold upd in unfold key in unfold potBytes in unfold potData in unfold wr in unfold replicate in le-by _ _ refl
+
+-- ---- all of `denP`: the instruction's number is 1, so `buyP` runs
+take-buy : (b : Prog) (d : Db) (L : Loc) → L 19 ≡ 1 → Fair ix1 before1 buyP d L → Fair ix1 before1 (svm.sBPF.Prog.ite (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 1)) buyP b) d L
+unfolding OkAtJ ev binop b2n
+take-buy b d L e g x ex = let q : 1 ≡ x = ok-inj _ _ (rw e at ex) in rw (← q) g
+
+set19 : (d : Db) (L : Loc) (r : PS) → exec (raw buyer) (svm.sBPF.Prog.set 19 (svm.sBPF.Prog.ixd 1 (svm.sBPF.Prog.lit 0))) (d, L) ≡ ok r → r.1 19 ≡ 1
+unfolding exec ev svm.sBPF.Prog.fits setL ixLen rd le wr replicate svm.Bytes.byte
+set19 d L r h = ap (λ (z : PS). z.1 19) (sym (ok-inj _ _ h))
+
+-- the two statements before the choice
+abbrev reqP : Prog
+reqP = svm.sBPF.Examples.req (den.Program.vle (svm.sBPF.Prog.lit 1) svm.sBPF.Prog.ixlen) den.Program.E_DATA
+abbrev setP : Prog
+setP = svm.sBPF.Prog.set 19 (svm.sBPF.Prog.ixd 1 (svm.sBPF.Prog.lit 0))
+
+-- what runs if the number isn't 1
+abbrev isNo : ℕ → svm.sBPF.Prog.Val
+isNo k = den.Program.veq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit k)
+abbrev elseP : Prog
+elseP = svm.sBPF.Prog.ite (isNo 2) sellP (svm.sBPF.Prog.ite (isNo 0) openP (svm.sBPF.Prog.ite (isNo 3) creatorP (svm.sBPF.Prog.ite (isNo 4) rewardsP
+  (svm.sBPF.Prog.ite (isNo 5) moveP (svm.sBPF.Prog.ite (isNo 6) poolP (svm.sBPF.Prog.fail den.Program.E_OP))))))
+
+on-the-way : Fair ix1 before1 denP before1 (λ j. 0)
+unfolding denP seqs OkAtJ
+on-the-way =
+  ( quiet ix1 before1 reqP (unfold noInv in refl) before1 (λ j. 0)
+  , λ r x. (svm.sBPF.Isa.u0, λ s y.
+      ( take-buy elseP s.0 s.1 (set19 r.0 r.1 s y) (up-to ix1 before1 28 buyP (svm.sBPF.Prog.seq callP restP) buy-before at-call s.0 s.1
+          (bo-trans ix1 before1 r.0 s.0 (exec-bo (raw buyer) reqP (before1, λ j. 0) r (unfold pureP in refl) x) (exec-bo (raw buyer) setP (r.0, r.1) s (unfold pureP in refl) y)))
+      , λ t z. svm.sBPF.Isa.u0)) )
+
+-- ==== AROUND THE RUN ====
+-- what holds for every account of a list, and for the empty account, holds for all accounts (as in FileExample.antt)
+unfoldable pub Every : (Account → Type 0) → List (ℕ × Account) → Type 0
+Every P [] = Unit {0}
+Every P ((k, a) ∷ l) = P a × Every P l
+
+pub every : (P : Account → Type 0) → P svm.Account.empty → (l : List (ℕ × Account)) → Every P l → (k : ℕ) → P (these l k)
+unfolding these Every nobody
+every P e [] g k = e
+every P e ((j, a) ∷ l) g k = go (every P e l g.1 k) (eq-or k j)
+  where
+    go : P (these l k) → (k ≡ j) ⊎ (k ≡ j → ⊥) → P (upd (these l) j a k)
+    go i (inl z) = rw (z, svm.Account.upd-same (these l) j a) g.0
+    go i (inr n) = rw (svm.Account.upd-other (these l) j k a n) i
+
+-- the owner's address has 32 bytes, the lamports have 8, an account of the Den can't be run as a program, and there are at most 10 MiB of data
+abbrev pub Fine : Account → Type 0
+Fine a = (a.owner < 2 ^ 256) × (a.lamports < U64) × (a.owner ≡ 7 → a.executable ≡ false) × (length a.bytes ≤ 10485760)
+
+pub fine1 : (k : ℕ) → Fine (before1 k)
+unfolding before1 Every svm.Account.empty potBytes potData tokens wr replicate
+fine1 = every Fine (omega, omega, (λ o. refl), le-by _ _ refl) _
+  ( (omega, omega, (λ o. refl), le-by _ _ refl), ((lt-by _ _ refl, omega, (λ o. refl), le-by _ _ refl), ((omega, omega, (λ o. refl), le-by _ _ refl)
+  , ((lt-by _ _ refl, omega, (λ o. refl), le-by _ _ refl), tt))) )
+
+-- something that holds for each number in a list
+unfoldable pub AllOf : (ℕ → Type 0) → List ℕ → Type 0
+AllOf P [] = Unit {0}
+AllOf P (k ∷ ks) = P k × AllOf P ks
+
+pub all-of : (P : ℕ → Type 0) (ks : List ℕ) → AllOf P ks → (k : ℕ) → mem k ks ≡ true → P k
+unfolding AllOf mem
+all-of P [] g k m = absurd cc
+all-of P (j ∷ ks) g k m = svm.sBPF.Tail.by-cases (eqb k j)
+  (λ q. rw ((eqb-eq-true_iff k j).0 q) g.0) (λ q. all-of P ks g.1 k (let m2 = rw q at m in m2))
+
+keys1 : (i : ℕ) → i < 6 → key ix1 i < 2 ^ 256
+unfolding key
+keys1 zero h = omega
+keys1 (suc zero) h = omega
+keys1 (suc (suc zero)) h = omega
+keys1 (suc (suc (suc zero))) h = omega
+keys1 (suc (suc (suc (suc zero)))) h = lt-by _ _ refl
+keys1 (suc (suc (suc (suc (suc zero))))) h = omega
+keys1 (suc (suc (suc (suc (suc (suc n)))))) h = absurd (omega h)
+
+small1 : length (image ix1 before1) < 4294967296
+unfolding before1 these nobody upd potBytes potData tokens nAccs image svm.Serial.slots svm.Serial.slotAt svm.Serial.slotHdr svm.Serial.slotTail svm.Serial.fullSlot svm.Account.isDup isSigner isWritable key ixLen mem le wr svm.Serial.firstIdx replicate
+small1 = lt-by _ _ refl
+
+pub input : Input buyer before1
+unfolding nAccs
+input = record { few = lt-by _ _ refl; small = small1; keys = keys1; prog = omega; owners = λ k. (fine1 k).0; lams = λ k. (fine1 k).1; time = omega; noCode = λ k. (fine1 k).2 }
+
+pub now : Clock buyer (clock-of ix1)
+now = record { start = 1766900000; epoch = 700; leaders = 701; is = refl }
+
+pub loaded : Loaded the-file
+loaded = record { code = (svm.sBPF.ElfRt.elf-ok den.Pool.code den.Checks.den-enc).0; entry = svm.sBPF.ElfRt.elf-entry den.Pool.code }
+
+-- the vault's owner, and nothing else, is what the hash makes from the Den's address
+pub pdas : Derived S1 7 buyer.derived
+unfolding create svm.Runtime.Pda.pda svm.Runtime.Pda.seedsOk
+pdas = record { all = λ ss k h. ap (λ o. elim o [ some z ↦ eqb z 104 | none ↦ true ]) (sym h) ∙ which (svm.Runtime.Pda.seedsOk ss && true)
+              ; only = λ k h. ([], ap some (sym ((eqb-eq-true_iff k 104).0 h))) }
+  where
+    which : (b : Bool) → (elim (cond b (some 104) (let x : Option ℕ = none in x)) [ some z ↦ eqb z 104 | none ↦ true ]) ≡ true
+    which true = refl
+    which false = refl
+
+-- ==== THE PURCHASE ====
+six-no : rd 1 ix1.ixd 0 ≡ 6 → ⊥
+unfolding rd le wr replicate svm.Bytes.byte
+six-no h = let z : 1 ≡ 6 = h in cc
+
+its-19 : at-end.1 19 ≡ 1
+its-19 = the19 (env buyer) before1 at-end goes ∙ (unfold rd in unfold le in unfold wr in unfold replicate in unfold svm.Bytes.byte in refl)
+
+-- `denRun` of Spec.antt goes through too, with the same accounts
+pub after-den : (e : Solana) (db : Db) (r : PS) → exec (env e) denP (db, λ j. 0) ≡ ok r → eqb (r.1 19) 6 ≡ false → denRun e db ≡ ok r.0
+unfolding bareRun
+after-den e db r h n = rw (h, n) refl
+
+pub runs : denRun buyer before1 ≡ ok bought
+runs = after-den buyer before1 at-end goes (rw its-19 refl)
+
+bought-of : {e : Solana} {db d : Db} → opcode e ≡ 1 → Did e db d → Bought e db d
+bought-of o (denproof.Spec.opens p x) = absurd (let z : 0 ≡ 1 = sym p ∙ o in cc)
+bought-of o (denproof.Spec.buys p x) = x
+bought-of o (denproof.Spec.sells p x) = absurd (let z : 2 ≡ 1 = sym p ∙ o in cc)
+bought-of o (denproof.Spec.paysCreator p x) = absurd (let z : 3 ≡ 1 = sym p ∙ o in cc)
+bought-of o (denproof.Spec.paysRewards p x) = absurd (let z : 4 ≡ 1 = sym p ∙ o in cc)
+bought-of o (denproof.Spec.moves p x) = absurd (let z : 5 ≡ 1 = sym p ∙ o in cc)
+bought-of o (denproof.Spec.pools p x) = absurd (let z : 6 ≡ 1 = sym p ∙ o in cc)
+
+pub fits-all : Fits before1
+unfolding before1 denproof.Examples.sum
+fits-all = these-fit _ omega
+
+pub good-all : AllGood 7 before1
+unfolding before1 denproof.Examples.AllIn
+good-all = these-good _ ((λ o. inr (pot-more pot-good refl omega)), (not-ours refl, (not-ours refl, (not-ours refl, tt))))
+
+-- the runtime lets the Den do what it has done to the lamports: 0.07 SOL go from the pot, which is the Den's own, to the buyer; and there are
+-- as many as before
+abbrev Allowed : ℕ → Type 0
+Allowed k = ((before1 k).lamports ≡ (bought k).lamports) ⊎ ((mem k ix1.writable ≡ true) × (((before1 k).owner ≡ 7) ⊎ ((before1 k).lamports ≤ (bought k).lamports)))
+
+allowed : (k : ℕ) → mem k ix1.accs ≡ true → Allowed k
+unfolding AllOf
+allowed = all-of Allowed ix1.accs
+  ( inr ((unfold mem in refl), inl (unfold before1 in unfold these in unfold upd in refl))
+  , (inl ((unfold before1 in unfold these in unfold upd in refl) ∙ sym numbers.4)
+  , (inl ((unfold before1 in unfold these in unfold upd in refl) ∙ sym numbers.5)
+  , (inl ((unfold before1 in unfold these in unfold nobody in unfold upd in refl) ∙ sym numbers.6)
+  , (inl ((unfold before1 in unfold these in unfold nobody in unfold upd in refl) ∙ sym numbers.7)
+  , (inr ((unfold mem in refl), inr (let a : (before1 102).lamports ≡ 1000000000 = unfold before1 in unfold these in unfold upd in refl in omega (a, numbers.3))), tt))))) )
+
+as-many : lsum bought [] ix1.accs ≡ lsum before1 [] ix1.accs
+unfolding lsum theEnd before1 checked maySign together blank zeros teller mayMove moved these nobody potBytes potData tokens denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange svm.sBPF.Prog.fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+as-many = refl
+
+-- THE PURCHASE ON THE MACHINE: `Bought` says what has happened, and the run of the file's code ends well with exactly these accounts. Nobody has
+-- called the Den, the transaction has the six accounts of the instruction, and there are 200,000 units.
+pub purchase : Bought buyer before1 bought × EndsWell S1 buyer (clock-of ix1) the-file all6 [] 200000 uses before1 bought
+unfolding rd le wr replicate svm.Bytes.byte
+purchase =
+  ( bought-of refl (den-does buyer before1 bought fits-all good-all runs).0
+  , ends-calls S1 the-file loaded buyer before1 (clock-of ix1) now input (λ k. (fine1 k).3) all6 [] 200000 uses omega six-no on-the-way at-end
+      (exec-raw buyer denP (before1, λ j. 0) at-end goes) allowed as-many )

@@ -1,0 +1,195 @@
+-- WHY THE RULES OF A CALL IN Spec.antt ARE THERE, AND THAT NOTHING IS EXCLUDED THAT CAN HAPPEN.
+--   `why-no-mint`  Without the rule that nobody can make SOL, A would be false: a called program could raise an account until the change of
+--                  a purchase doesn't fit into 64 bits any more.
+--   `why-blank`    Without the rule that an account can be given to the Den only with zeros in it, B would be false: this account could look
+--                  like a pot and hold nothing.
+--   `no-self`      The rule that the Den doesn't call itself excludes nothing: the Den would refuse this instruction.
+--   `free`         The rules of `svm.Trace` about who can sign and about the Token program exclude nothing in DEN-TRACE.
+-- The first two run a purchase with a program in place of the Token program that breaks the one rule, and no other.
+from Prim use tt
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use replicate, length
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ◌≡◌, ◌∙◌
+from svm.Bytes use rd, wr, le
+from svm.Account use Account, Db, Ix, Res, ok, err, bind, bind-ok, upd, upd-same, key, mem, put, fld, setData, isWritable, isSigner, nAccs, ixLen
+from svm.Cpi use CPI_VIOLATION
+from svm.sBPF.Prog use Env, PS, exec, ev, kref, accChk, wdata, canChange, fits, withDb, setL, b2n, binop, metaKeys, evData, seedChk, cpiIx, pick
+from svm.sBPF.ProgSpec use evL
+from svm.sBPF.Examples use seqs
+from svm.Trace use World, zeros, signersOk, SplSpec, regPda, fAuth, authBy
+from den.Config use MAGIC
+from den.Program use denP, buyP, creatorP, potP, tokenP, isP, loadP, feesP, storeP, pointP
+from denproof.Spec use Solana, bareRun, denRun, checked, maySign, together, blank, Fits, AllGood, Good, Pot, magic, Out, rayIx
+from denproof.Ev use pot-more, i-eq
+from denproof.Examples use TOKEN, ofToken, ofDen, potBytes, potData, tokens, nobody, these, isOk, result, is-ok, sum, these-fit, AllIn, these-good, not-ours, pot-good
+from denproof.All use Ran, ran0, ran1, ran2, ran3, ran4, ran5, ran6, L0, den-ran
+
+-- ==== 1. THE TWO RULES ARE NEEDED ====
+
+-- `checked` with a switch for each of the two rules: m for "nobody makes SOL", z for "only zeros are given to the Den"
+unfoldable pub ruled : Bool → Bool → Solana → Ix → Db → Res Db
+ruled m z e c d = cond (maySign e c.signers && not (eqb c.prog e.ix.prog))
+  (bind (e.callee c d) (λ p. cond ((not m || eqb (together p c.accs) (together d c.accs)) && (not z || blank e.ix.prog c.accs d p)) (ok p) (err CPI_VIOLATION)))
+  (err CPI_VIOLATION)
+
+abbrev pub run : Bool → Bool → Solana → Db → Res Db
+run m z e db = bareRun (record { ix = e.ix; ts = e.ts; callee = ruled m z e }) db
+
+-- with both rules it is the run of Spec.antt
+pub both : (e : Solana) (db : Db) → run true true e db ≡ denRun e db
+unfolding ruled checked
+both e db = refl
+
+-- A and B, with these switches. (`A true true` is DEN-OUT, and `B true true` is DEN-KEEPS.)
+abbrev pub A : Bool → Bool → Type 0
+A m z = (e : Solana) (db db' : Db) → Fits db → AllGood e.ix.prog db → run m z e db ≡ ok db'
+  → (k : ℕ) → (db k).owner ≡ e.ix.prog → (db' k).lamports < (db k).lamports → (k ≡ key e.ix 0) × Out e db db'
+abbrev pub B : Bool → Bool → Type 0
+B m z = (e : Solana) (db db' : Db) → Fits db → AllGood e.ix.prog db → run m z e db ≡ ok db' → AllGood e.ix.prog db'
+
+-- ---- the purchase: 10,000,000 tokens for 0.329215909 SOL with the fees. The buyer has sent 0.4 SOL, so 0.070784091 SOL is change. The
+-- tokens (account 2) and the change (account 5) go to the same account, 103.
+abbrev pub buyIx : Ix
+buyIx = record { prog = 7; accs = [ 100, 101, 103, 104, TOKEN, 103 ]; signers = []; writable = [ 100, 101, 103 ]; ixd = 1 ∷ le 8 10000000000000; slot = 1000; slot_ok = omega }
+
+unfoldable pub state : Account → Db
+state a = these [ (103, a), (101, ofToken (tokens 105 104 927000000000000)), (100, ofDen 2634301721 potBytes) ]
+
+abbrev pub with : (Ix → Db → Res Db) → Solana
+with f = record { ix = buyIx; ts = 1767000000; callee = f; derived = λ k. eqb k 104 }
+
+state-fits : (a : Account) → a.lamports < 1000000000 → Fits (state a)
+unfolding state sum
+state-fits a l = these-fit _ (omega l)
+
+state-good : (a : Account) → Good 7 a → AllGood 7 (state a)
+unfolding state AllIn
+state-good a g = these-good _ (g, (not-ours refl, ((λ o. inr (pot-more pot-good refl omega)), tt)))
+
+-- ---- a called program that makes SOL. Account 103 belongs to the Den (it isn't a pot yet) and has 0.005 SOL.
+abbrev pub empty : Account
+empty = record { lamports = 5000000; owner = 7; executable = false; bytes = [] }
+
+abbrev raised : Db → Account
+raised d = record { lamports = 18446744073638767525; owner = (d 103).owner; executable = (d 103).executable; bytes = (d 103).bytes }
+unfoldable pub mint : Ix → Db → Res Db
+mint c d = ok (upd d 103 (raised d))
+
+abbrev pub after1 : Db
+after1 = result (run false true (with mint) (state empty))
+
+pub mint-ok : run false true (with mint) (state empty) ≡ ok after1
+unfolding isOk bareRun ruled maySign together blank zeros state mint these nobody potBytes potData tokens denP buyP potP tokenP isP loadP feesP storeP pointP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+mint-ok = is-ok (run false true (with mint) (state empty)) refl
+
+-- the change was added to 2^64 - 70784091 lamports, and that is 0 for a computer with 64 bits
+pub emptied : (after1 103).lamports ≡ 0
+unfolding result bareRun ruled maySign together blank zeros state mint these nobody potBytes potData tokens denP buyP potP tokenP isP loadP feesP storeP pointP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+emptied = refl
+
+at103 : (a : Account) → state a 103 ≡ a
+unfolding state these
+at103 a = upd-same _ 103 a
+
+empty-good : Good 7 empty
+unfolding rd svm.Bytes.byte
+empty-good o = inl refl
+
+-- A IS FALSE WITHOUT THIS RULE: account 103 belongs to the Den and isn't the pot of this purchase, and it loses all it has.
+pub why-no-mint : A false true → ⊥
+unfolding key
+why-no-mint a =
+  let k = a (with mint) (state empty) after1 (state-fits empty omega) (state-good empty empty-good) mint-ok 103 (rw (at103 empty) refl) (rw (at103 empty, emptied) omega) in
+  let z : 103 ≡ 100 = k.0 in absurd cc
+
+-- ---- a called program that gives the Den an account with something in it. Account 103 isn't the Den's before.
+abbrev pub stranger : Account
+stranger = record { lamports = 5000000; owner = 0; executable = false; bytes = [] }
+
+abbrev filled : Db → Account
+filled d = record { lamports = (d 103).lamports; owner = 7; executable = false; bytes = le 8 MAGIC }
+unfoldable pub give : Ix → Db → Res Db
+give c d = ok (upd d 103 (filled d))
+
+abbrev pub after2 : Db
+after2 = result (run true false (with give) (state stranger))
+
+pub give-ok : run true false (with give) (state stranger) ≡ ok after2
+unfolding isOk bareRun ruled maySign together blank zeros state give these nobody potBytes potData tokens denP buyP potP tokenP isP loadP feesP storeP pointP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+give-ok = is-ok (run true false (with give) (state stranger)) refl
+
+-- the Den's now, it begins like a pot, and it isn't one: it has 8 bytes
+pub given : ((after2 103).owner ≡ 7) × (magic (after2 103) ≡ MAGIC) × (length (after2 103).bytes ≡ 8)
+unfolding result bareRun ruled maySign together blank zeros state give these nobody potBytes potData tokens denP buyP potP tokenP isP loadP feesP storeP pointP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+given = (refl, refl, refl)
+
+-- B IS FALSE WITHOUT THIS RULE.
+pub why-blank : B true false → ⊥
+why-blank b = no (b (with give) (state stranger) after2 (state-fits stranger omega) (state-good stranger (λ o. absurd (let z : 0 ≡ 7 = o in cc))) give-ok 103 given.0)
+  where
+    no : (magic (after2 103) ≡ 0) ⊎ Pot (after2 103) → ⊥
+    no (inl z) = absurd (let y : MAGIC ≡ 0 = sym given.1 ∙ z in cc)
+    no (inr p) = absurd (let y : 8 ≡ 2304 = sym given.2 ∙ p.size in cc)
+
+-- ==== 2. THE DEN WOULD REFUSE TO BE CALLED BY ITSELF ====
+
+-- The data that the Den gives to a program that it calls is one of these two: a transfer (`transferIx` in Spec.antt), or what Raydium gets
+-- (`rayIx`). As an instruction of the Den the first would be number 3, the creator's fee: that has only one byte of data. The second
+-- would be number 175, and there is no such instruction.
+transfer-data : (d : List ℕ) (n : ℕ) → d ≡ le 1 3 ++ le 8 n → (rd 1 d 0 ≡ 3) × (length d ≡ 9)
+unfolding le rd svm.Bytes.byte length wr replicate
+transfer-data d n z = rw z (refl, refl)
+
+raydium-data : (d r : List ℕ) → d ≡ le 8 17121445590508351407 ++ r → rd 1 d 0 ≡ 175
+unfolding le rd svm.Bytes.byte wr replicate
+raydium-data d r z = rw z refl
+
+one-byte : {e : Env} {a s : PS} → exec e creatorP a ≡ ok s → ixLen e.ix ≡ 1
+unfolding creatorP seqs evL
+one-byte x = (i-eq x).0
+
+pub no-self : (e : Env) (db db' : Db) → ((n : ℕ) × (e.ix.ixd ≡ le 1 3 ++ le 8 n)) ⊎ ((r : List ℕ) × (e.ix.ixd ≡ le 8 17121445590508351407 ++ r))
+  → bareRun e db ≡ ok db' → ⊥
+unfolding bareRun ixLen
+no-self e db db' d h =
+  let a = bind-ok (exec e denP (db, λ j. 0)) (λ s. cond (eqb (s.1 19) 6) (svm.Cpi.invoke e.callee e.ix.prog (rayIx e.ix (s.1 0)) s.0) (ok s.0)) db' h in
+  go d (den-ran e db a.0 a.1)
+  where
+    go : {s : PS} → ((n : ℕ) × (e.ix.ixd ≡ le 1 3 ++ le 8 n)) ⊎ ((r : List ℕ) × (e.ix.ixd ≡ le 8 17121445590508351407 ++ r)) → Ran e db (L0 e) s → ⊥
+    go (inl t) (ran3 o x) = absurd (let y : 1 ≡ 9 = sym (one-byte x) ∙ (transfer-data e.ix.ixd t.0 t.1).1 in cc)
+    go (inl t) (ran0 o x) = absurd (let y : 0 ≡ 3 = sym o ∙ (transfer-data e.ix.ixd t.0 t.1).0 in cc)
+    go (inl t) (ran1 o x) = absurd (let y : 1 ≡ 3 = sym o ∙ (transfer-data e.ix.ixd t.0 t.1).0 in cc)
+    go (inl t) (ran2 o x) = absurd (let y : 2 ≡ 3 = sym o ∙ (transfer-data e.ix.ixd t.0 t.1).0 in cc)
+    go (inl t) (ran4 o x) = absurd (let y : 4 ≡ 3 = sym o ∙ (transfer-data e.ix.ixd t.0 t.1).0 in cc)
+    go (inl t) (ran5 o x) = absurd (let y : 5 ≡ 3 = sym o ∙ (transfer-data e.ix.ixd t.0 t.1).0 in cc)
+    go (inl t) (ran6 o x) = absurd (let y : 6 ≡ 3 = sym o ∙ (transfer-data e.ix.ixd t.0 t.1).0 in cc)
+    go (inr t) (ran0 o x) = absurd (let y : 0 ≡ 175 = sym o ∙ raydium-data e.ix.ixd t.0 t.1 in cc)
+    go (inr t) (ran1 o x) = absurd (let y : 1 ≡ 175 = sym o ∙ raydium-data e.ix.ixd t.0 t.1 in cc)
+    go (inr t) (ran2 o x) = absurd (let y : 2 ≡ 175 = sym o ∙ raydium-data e.ix.ixd t.0 t.1 in cc)
+    go (inr t) (ran3 o x) = absurd (let y : 3 ≡ 175 = sym o ∙ raydium-data e.ix.ixd t.0 t.1 in cc)
+    go (inr t) (ran4 o x) = absurd (let y : 4 ≡ 175 = sym o ∙ raydium-data e.ix.ixd t.0 t.1 in cc)
+    go (inr t) (ran5 o x) = absurd (let y : 5 ≡ 175 = sym o ∙ raydium-data e.ix.ixd t.0 t.1 in cc)
+    go (inr t) (ran6 o x) = absurd (let y : 6 ≡ 175 = sym o ∙ raydium-data e.ix.ixd t.0 t.1 in cc)
+
+-- ==== 3. THE RULES OF `svm.Trace` THAT EXCLUDE NOTHING ====
+
+-- In `svm.Trace` nobody signs a transaction for an address that is derived from the Den's (`signersOk`), and the Token program does what
+-- its description says (`SplSpec`). We don't need either: DEN-TRACE holds in every world, also in this one, in which every address is
+-- derived from that of some other program. And here both rules hold of any signers and of any instruction of any program.
+unfoldable pub anybody : ℕ → (ℕ → Ix → Db → Res Db) → World
+anybody q f = record { regIds = [ q ]; run = f; isPda = λ k. true; pdaOf = λ k. suc q }
+
+pub free : (q : ℕ) (f : ℕ → Ix → Db → Res Db)
+  → ((ss : List ℕ) → signersOk (anybody q f) ss ≡ true) × ((ix : Ix) (db db' : Db) → SplSpec (anybody q f) ix db db')
+unfolding anybody signersOk regPda fAuth authBy mem
+free q f = (signs, λ ix db db'. record { guard = λ k o l i s. inl (rw other grind_qf) })
+  where
+    other : eqb (suc q) q ≡ false
+    other = (eqb-eq-false_iff _ _).1 (λ z. absurd omega)
+    signs : (ss : List ℕ) → signersOk (anybody q f) ss ≡ true
+    signs [] = refl
+    signs (s ∷ ss) = rw (other, signs ss) refl

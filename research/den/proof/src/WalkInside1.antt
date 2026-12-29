@@ -1,0 +1,126 @@
+-- WHY A RUN STOPS WITHOUT AN ANSWER OF THE PROGRAM. Steps.antt says of every run of a compiled program that it ends as the program says, or
+-- "the runtime stops it", and leaves open where. This file is the same proof with the place: the machine then stands at a system call, and the
+-- runtime has refused it (`AtSys`). So it is never a load or a store that isn't allowed, a division by zero, a jump out of the code or a byte
+-- that is no instruction. For WalkInside.antt.
+--   `spec-v`   a block that the plain machine runs without a fault: on the machine with the runtime it can only stop at a system call
+--   `cpV-ok`   the compiler theorem with calls, `cpX-ok` the one without a call on the way (`cpI-ok` and `cpW-ok` of Steps.antt)
+-- (The proofs are those of Steps.antt, so in the end those of svm-antt's sBPF/Lift.antt and sBPF/CorrectI.antt, Apache-2.0,
+-- https://github.com/aeyakovenko/svm-antt.)
+from Prim.Native.Nat use suc, zero, ℕ
+from std.Bool use Bool, true, false
+from std.List use List
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.sBPF.Isa use Insn, Cfg, St, CfgH, StH, One, u0, Mem, SysRes, sysOk, sysErr, Stat, running, halted, faulted, step, run, fetch, exec, syscall
+from svm.sBPF.Hoare use NT, Spec
+from svm.sBPF.Lift use up, dn, IQ, HQ, Ok1s, isRunning
+from svm.Runtime.sBPFHost use RtH
+
+-- the machine stands at a system call
+abbrev pub AtSys : List Insn → StH RtH → Type 0
+AtSys code t = (k : ℕ) × (fetch code t.pc ≡ some (syscall k))
+
+unfoldable notSys : Insn → Bool
+notSys (syscall n) = false
+notSys i = true
+
+-- the machine with the runtime, but its system calls are answered as on the plain machine
+abbrev likeHost : Cfg → ℕ → (ℕ → ℕ) → Mem → RtH → SysRes RtH
+likeHost C1 n rs m h = elim (C1.host n rs m u0) [ sysOk r m' u ↦ sysOk r m' h | sysErr e ↦ sysErr e ]
+
+abbrev like : Cfg → CfgH RtH → CfgH RtH
+like C1 C2 = record { code = C2.code; ro = C2.ro; inOk = C2.inOk; host = likeHost C1; faultCode = C2.faultCode; tick = C2.tick }
+
+like-hq : (C1 : Cfg) (C2 : CfgH RtH) (I : RtH → Type 0) → HQ C1 (like C1 C2) I ⊥
+like-hq C1 C2 I h ih n rs m r m' e = inl (h, rw e refl, ih)
+
+-- an instruction that is no system call does the same on both
+exec-like : (C1 : Cfg) (C2 : CfgH RtH) (s : StH RtH) (i : Insn) → notSys i ≡ true → exec C2 s i ≡ exec (like C1 C2) s i
+unfolding notSys exec svm.sBPF.Isa.load svm.sBPF.Isa.store
+exec-like C1 C2 s (syscall n) h = svm.sBPF.CorrectI.ff h
+exec-like C1 C2 s (svm.sBPF.Isa.alu64 op d src) h = refl
+exec-like C1 C2 s (svm.sBPF.Isa.alu32 op d src) h = refl
+exec-like C1 C2 s (svm.sBPF.Isa.lddw d v) h = refl
+exec-like C1 C2 s (svm.sBPF.Isa.lddw2 v) h = refl
+exec-like C1 C2 s (svm.sBPF.Isa.ldx w d b off) h = refl
+exec-like C1 C2 s (svm.sBPF.Isa.stx w b r off) h = refl
+exec-like C1 C2 s (svm.sBPF.Isa.st w b off i) h = refl
+exec-like C1 C2 s (svm.sBPF.Isa.ja off) h = refl
+exec-like C1 C2 s (svm.sBPF.Isa.jmp k d src off) h = refl
+exec-like C1 C2 s (svm.sBPF.Isa.jmp32 k d src off) h = refl
+exec-like C1 C2 s (svm.sBPF.Isa.call i) h = refl
+exec-like C1 C2 s (svm.sBPF.Isa.callx d) h = refl
+exec-like C1 C2 s svm.sBPF.Isa.exit h = refl
+
+-- so it faults only if it faults on the plain machine
+not-other : (C1 : Cfg) (C2 : CfgH RtH) (I : RtH → Type 0) → C2.code ≡ C1.code → C2.ro ≡ C1.ro → IQ C1 C2 I → (s : St) (h : RtH) → I h → (i : Insn)
+  → notSys i ≡ true → ((exec C1 s i).stat ≡ faulted → ⊥) → (exec C2 (up s h) i).stat ≡ faulted → ⊥
+not-other C1 C2 I ec er iq s h ih i ns nf f =
+  elim (svm.sBPF.Lift.exec-u C1 (like C1 C2) I ⊥ ec er iq (like-hq C1 C2 I) s h ih i)
+  [ inl x ↦ nf x
+  | inr y ↦ elim y
+    [ inl z ↦ nf (ap (λ t. t.stat) (sym z.1) ∙ (ap (λ t. t.stat) (sym (exec-like C1 C2 (up s h) i ns)) ∙ f))
+    | inr z ↦ z.1 ] ]
+
+-- a system call that is refused leaves the machine where it is
+pub sys-pc : (s : StH RtH) (x : SysRes RtH) → s.stat ≡ running → (svm.sBPF.Isa.sysRet s x).stat ≡ faulted → (svm.sBPF.Isa.sysRet s x).pc ≡ s.pc
+unfolding svm.sBPF.Isa.sysRet isRunning
+sys-pc s (sysErr e) r f = refl
+sys-pc s (sysOk r0 m h) r f = svm.sBPF.CorrectI.ff (ap isRunning (sym f) ∙ ap isRunning r)
+
+exec-at : (C1 : Cfg) (C2 : CfgH RtH) (I : RtH → Type 0) → C2.code ≡ C1.code → C2.ro ≡ C1.ro → IQ C1 C2 I → (s : St) (h : RtH) → I h → (i : Insn)
+  → fetch C2.code s.pc ≡ some i → s.stat ≡ running → ((exec C1 s i).stat ≡ faulted → ⊥) → (exec C2 (up s h) i).stat ≡ faulted → AtSys C2.code (exec C2 (up s h) i)
+unfolding notSys
+exec-at C1 C2 I ec er iq s h ih (syscall n) fe r nf f =
+  let p = sys-pc (up s h) (C2.host n s.regs s.mem h) r (unfold exec in f) in
+  (n, ap (fetch C2.code) (unfold exec in p) ∙ fe)
+exec-at C1 C2 I ec er iq s h ih i fe r nf f = absurd (not-other C1 C2 I ec er iq s h ih i refl nf f)
+
+step-at : (C1 : Cfg) (C2 : CfgH RtH) (I : RtH → Type 0) → C2.code ≡ C1.code → C2.ro ≡ C1.ro → NT C1 → NT C2 → IQ C1 C2 I → (s : St) (h : RtH) → I h
+  → ((step C1 s).stat ≡ faulted → ⊥) → (step C2 (up s h)).stat ≡ faulted → AtSys C2.code (step C2 (up s h))
+unfolding step
+step-at C1 C2 I ec er n1 n2 iq s h ih nf f = go s.stat refl (fetch C1.code s.pc) refl
+  where
+    go : (st : Stat) → s.stat ≡ st → (o : Option Insn) → fetch C1.code s.pc ≡ o → AtSys C2.code (step C2 (up s h))
+    go running es (some i) eo =
+      let e2 : fetch C2.code s.pc ≡ some i = ap (λ c. fetch c s.pc) ec ∙ eo in
+      let a1 = svm.sBPF.Hoare.step-exec C1 s i n1 es eo in
+      let a2 = svm.sBPF.Hoare.step-exec C2 (up s h) i n2 es e2 in
+      std.Path.subst (AtSys C2.code) (sym a2)
+        (exec-at C1 C2 I ec er iq s h ih i e2 es (λ x. nf (ap (λ t. t.stat) a1 ∙ x)) (ap (λ t. t.stat) (sym a2) ∙ f))
+    go running es none eo = absurd (nf (rw (es, eo) refl))
+    go halted es o eo = absurd (svm.sBPF.CorrectI.halt-nf (step C2 (up s h)) (rw es refl) f)
+    go faulted es o eo = absurd (nf (rw es refl))
+
+-- a run that faults, although the plain machine's run doesn't, has come to a refused system call
+run-at : (C1 : Cfg) (C2 : CfgH RtH) (I : RtH → Type 0) → C2.code ≡ C1.code → C2.ro ≡ C1.ro → NT C1 → NT C2 → IQ C1 C2 I → HQ C1 C2 I One
+  → (n : ℕ) (s : St) (h : RtH) → I h → ((run C1 n s).stat ≡ faulted → ⊥) → (run C2 n (up s h)).stat ≡ faulted → AtSys C2.code (run C2 n (up s h))
+unfolding run
+run-at C1 C2 I ec er n1 n2 iq hq zero s h ih nf f = absurd (nf f)
+run-at C1 C2 I ec er n1 n2 iq hq (suc n) s h ih nf f = go (svm.sBPF.Lift.step-u C1 C2 I One ec er n1 n2 iq hq s h ih) (run-at C1 C2 I ec er n1 n2 iq hq n (step C1 s))
+  where
+    go : Ok1s C1 C2 I One s h → ((h1 : RtH) → I h1 → ((run C1 n (step C1 s)).stat ≡ faulted → ⊥) → (run C2 n (up (step C1 s) h1)).stat ≡ faulted
+        → AtSys C2.code (run C2 n (up (step C1 s) h1))) → AtSys C2.code (run C2 n (step C2 (up s h)))
+    go (inl g) rec = absurd (nf (svm.sBPF.Lift.run-fst C1 n (step C1 s) g))
+    go (inr (inl z)) rec = std.Path.subst (λ t. AtSys C2.code (run C2 n t)) (sym z.1)
+      (rec z.0 z.2 nf (ap (λ t. (run C2 n t).stat) (sym z.1) ∙ f))
+    go (inr (inr g)) rec = std.Path.subst (AtSys C2.code) (sym (svm.sBPF.Lift.run-stop C2 n (step C2 (up s h)) (ap isRunning g.0 ∙ (unfold isRunning in refl))))
+      (step-at C1 C2 I ec er n1 n2 iq s h ih (λ x. nf (svm.sBPF.Lift.run-fst C1 n (step C1 s) x)) g.0)
+
+-- `spec-u` of svm-antt's sBPF/Lift.antt with the place
+pub spec-v : (C1 : Cfg) (C2 : CfgH RtH) (I : RtH → Type 0) → C2.code ≡ C1.code → C2.ro ≡ C1.ro → NT C1 → NT C2 → IQ C1 C2 I → HQ C1 C2 I One
+  → (o : ℕ) (c : List Insn) (P Q R : St → Type 0)
+  → ((t : St) → Q t → t.stat ≡ faulted → ⊥) → ((t : St) → R t → t.stat ≡ faulted → ⊥)
+  → Spec C1 o c P Q R
+  → Spec C2 o c (λ s. P (dn s) × I s.hs) (λ t. Q (dn t) × I t.hs) (λ t. (R (dn t) × I t.hs) ⊎ ((t.stat ≡ faulted) × AtSys C2.code t))
+spec-v C1 C2 I ec er n1 n2 iq hq o c P Q R nq nr sp s pc p =
+  let z = sp (dn s) pc p.0 in
+  let nf : (run C1 z.1.0 (dn s)).stat ≡ faulted → ⊥ = λ f. svm.sBPF.Lift.out-nf {H = RtH} C1 o c Q R z.0 nq nr z.2 (ap (λ x. x.stat) (sym z.1.1) ∙ f) in
+  let r = svm.sBPF.Lift.out-fin C1 C2 I One o c Q R z.1.0 (dn s) s.hs z.0 z.1.1 z.2 (svm.sBPF.Lift.run-u C1 C2 I One ec er n1 n2 iq hq z.1.0 (dn s) s.hs p.1 nf) in
+  (r.0, (z.1.0, r.1), elim r.2
+    [ inl q ↦ inl q
+    | inr y ↦ inr (elim y
+      [ inl m ↦ inl m
+      | inr f ↦ inr (f.0, std.Path.subst (AtSys C2.code) r.1
+          (run-at C1 C2 I ec er n1 n2 iq hq z.1.0 (dn s) s.hs p.1 nf (ap (λ t. t.stat) r.1 ∙ f.0))) ]) ])

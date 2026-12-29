@@ -1,0 +1,364 @@
+-- SEVEN CONCRETE RUNS, by computation, so that nobody can say that the theorems are about nothing: for each of the seven instructions there
+-- is a state in which everything is true that A and B ask for, and in which it goes through (`seven`). The programs that the Den calls are
+-- small ones here: a Token program that can only transfer, and in place of Raydium a program that only takes what it is given. But they really
+-- move the tokens and the SOL, so one also sees that the rules of a call in Spec.antt let through what has to get through (`buy-moves`,
+-- `pool-takes`). D isn't about nothing either (`selling`, `moving`), and there is a chain on which the Den exists (`chain`), for DEN-TRACE.
+from Prim use Unit, tt
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, eqb-eq-false_iff
+from native.List use replicate, length
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌
+from svm.Bytes use rd, wr, le
+from svm.Account use Account, Db, Ix, Res, ok, err, upd, upd-same, upd-other, key, mem, put, fld, setData, isWritable, isSigner, nAccs, ixLen
+from svm.sBPF.Prog use exec, ev, kref, accChk, wdata, canChange, fits, withDb, setL, b2n, binop, metaKeys, evData, seedChk, cpiIx, pick
+from svm.sBPF.Examples use seqs
+from svm.Trace use World, nodupL, zeros
+from den.Config use MAGIC, SUPPLY, V, T, YMIN, POOLT
+from den.Program use denP, openP, buyP, sellP, creatorP, rewardsP, moveP, poolP, payP, potP, tokenP, isP, loadP, feesP, storeP, pointP, wsolP
+from denproof.Spec use Solana, denRun, bareRun, checked, maySign, together, blank, rayIx, rayMetas, rayKeys, opcode, lamps, Fits, Good, AllGood, Pot, opened, soldOut, onTheWay, magic, X, Y, phase, amount, WSOL, DenAt, Selling, Moving
+from denproof.Ev use eq-or, mem-no, pot-more
+
+-- ==== WHO IS WHO ==== The Den is 7. The pot is 100, its vault 101, the vault's owner 104 (an address that is derived from the Den's), the coin
+-- 105, its creator 106. 102 buys and sells, 103 is the account with this one's tokens. 107 is the wrapped SOL of 104.
+abbrev pub TOKEN : ℕ
+TOKEN = 76442634766951278574851011470472957949510043171089429576505158730255542181126
+abbrev pub RAYDIUM : ℕ
+RAYDIUM = 52433174684851218346863173488782096733381917884769599978850688669082044738217
+abbrev pub CONFIG : ℕ
+CONFIG = 110348018015980470734187211400224639842512995056741462467650233747580024463795
+abbrev pub REWARDS : ℕ
+REWARDS = 20186331282508282985701022482707570586296850951949572863932648480723507755330
+
+abbrev pub wallet : ℕ → Account
+wallet n = record { lamports = n; owner = 0; executable = false; bytes = [] }
+abbrev pub ofToken : List ℕ → Account
+ofToken b = record { lamports = 2039280; owner = TOKEN; executable = false; bytes = b }
+abbrev pub ofDen : ℕ → List ℕ → Account
+ofDen n b = record { lamports = n; owner = 7; executable = false; bytes = b }
+
+-- the coin: its supply, 6 decimals, nobody can print or freeze
+unfoldable pub coinBytes : List ℕ
+coinBytes = wr 1 (wr 1 (wr 8 (replicate 82 0) 36 SUPPLY) 44 6) 45 1
+-- n tokens of a coin that belong to somebody
+unfoldable pub tokens : ℕ → ℕ → ℕ → List ℕ
+tokens coin who n = wr 1 (wr 8 (wr 32 (wr 32 (replicate 165 0) 0 coin) 32 who) 64 n) 108 1
+unfoldable pub wrapped : ℕ → ℕ → List ℕ
+wrapped who n = wr 4 (tokens WSOL who n) 109 1
+
+-- a pot's data: X, Y, the fees for the rewards and for the creator, the phase, the SOL for the pool. The deposit is 0.01692672 SOL.
+unfoldable pub potData : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+potData x y r c p s = wr 8 (wr 8 (wr 8 (wr 8 (wr 8 (wr 8 (wr 8 (wr 8 (wr 32 (wr 32 (wr 32 (replicate 2304 0) 96 105) 128 101) 160 106) 0 MAGIC) 8 x) 16 y)
+  24 s) 64 r) 72 c) 88 p) 216 16926720
+
+-- while the coin is open: 73,000,000 tokens (of 6 decimals) have been bought for 2.190000001 SOL and the fees
+unfoldable pub potBytes : List ℕ
+potBytes = potData 32190000001 1000000000000000 21900000 5475000 1 0
+abbrev pub pot : Account
+pot = ofDen 2234301721 potBytes
+-- sold out: all 793,100,000 tokens have been bought, for 85.005359057 SOL and the fees
+abbrev pub potSold : Account
+potSold = ofDen 86084852764 (potData 115005359057 YMIN 850053590 212513397 2 0)
+-- on its way to Raydium: only the deposit and the fees are left
+abbrev pub potMoved : Account
+potMoved = ofDen 1079493707 (potData V YMIN 850053590 212513397 3 84805359057)
+
+unfoldable pub nobody : Db
+nobody = λ k. svm.Account.empty
+-- the state in which these accounts exist, and no others
+unfoldable pub these : List (ℕ × Account) → Db
+these [] = nobody
+these ((k, a) ∷ l) = upd (these l) k a
+
+-- ==== THE PROGRAMS THAT THE DEN CALLS ====
+
+-- what the Token program does for a transfer: the accounts are from, to and the owner, who must have signed
+unfoldable pub transfers : Ix → Db → Res Db
+transfers c d =
+  let from = key c 0 in let to = key c 1 in let n = rd 8 c.ixd 1 in let d1 = put 8 d from 64 (fld 8 d from 64 - n) in
+  cond (eqb (rd 1 c.ixd 0) 3 && eqb (d from).owner c.prog && eqb (fld 32 d from 32) (key c 2) && mem (key c 2) c.signers && leb n (fld 8 d from 64))
+    (ok (put 8 d1 to 64 (fld 8 d1 to 64 + n))) (err 1)
+
+-- n lamports go from a to b
+unfoldable pub pays : Db → ℕ → ℕ → ℕ → Db
+pays d a b n = let d1 = upd d a (record (d a) { lamports = (d a).lamports - n }) in upd d1 b (record (d1 b) { lamports = (d1 b).lamports + n })
+
+-- in place of Raydium's `initialize`: account 0 must have signed; its fee of 0.15 SOL goes to account 12, the SOL from account 7 to 10, the tokens
+-- from account 8 to 11, and account 3, the new pool, becomes its own
+unfoldable pub makesPool : Ix → Db → Res Db
+makesPool c d =
+  let from = key c 8 in let to = key c 11 in let pool = key c 3 in let n = rd 8 c.ixd 16 in
+  let d1 = pays (pays d (key c 0) (key c 12) 150000000) (key c 7) (key c 10) (rd 8 c.ixd 8) in
+  let d2 = put 8 d1 from 64 (fld 8 d1 from 64 - n) in let d3 = put 8 d2 to 64 (fld 8 d2 to 64 + n) in
+  cond (mem (key c 0) c.signers && leb n (fld 8 d from 64)) (ok (upd d3 pool (record (d3 pool) { owner = c.prog; bytes = [ 1 ] }))) (err 1)
+
+unfoldable pub others : Ix → Db → Res Db
+others c d = cond (eqb c.prog TOKEN) (transfers c d) (cond (eqb c.prog RAYDIUM) (makesPool c d) (err 1))
+
+-- the clock says 2025-12-29, 09:20 UTC
+abbrev pub on : Ix → Solana
+on ix = record { ix = ix; ts = 1767000000; callee = others; derived = λ k. eqb k 104 }
+
+-- ==== THE SEVEN ====
+
+-- an instruction for the Den: the accounts, who has signed, which accounts may be written to, the data
+abbrev pub ask : List ℕ → List ℕ → List ℕ → List ℕ → Ix
+ask ks ss ws b = record { prog = 7; accs = ks; signers = ss; writable = ws; ixd = b; slot = 1000; slot_ok = omega }
+
+-- 0. a coin is new, and all of it is in the vault
+unfoldable pub before0 : Db
+before0 = these [ (100, ofDen 16926720 (replicate 2304 0)), (101, ofToken (tokens 105 104 SUPPLY)), (105, ofToken coinBytes), (106, wallet 1000000000) ]
+abbrev pub ix0 : Ix
+ix0 = ask [ 100, 101, 105, 104, TOKEN, 106 ] [ 100, 106 ] [ 100, 101, 106 ] (0 ∷ le 8 254)
+
+-- 1. somebody has sent 0.4 SOL and buys 10,000,000 tokens
+unfoldable pub before1 : Db
+before1 = these [ (100, ofDen 2634301721 potBytes), (101, ofToken (tokens 105 104 927000000000000)), (102, wallet 1000000000), (103, ofToken (tokens 105 102 0)) ]
+abbrev pub ix1 : Ix
+ix1 = ask [ 100, 101, 103, 104, TOKEN, 102 ] [] [ 100, 101, 102, 103 ] (1 ∷ le 8 10000000000000)
+
+-- 2. somebody has sent 10,000,000 tokens to the vault and sells them, for at least 0.3 SOL
+unfoldable pub before2 : Db
+before2 = these [ (100, pot), (101, ofToken (tokens 105 104 937000000000000)), (102, wallet 1000000) ]
+abbrev pub ix2 : Ix
+ix2 = ask [ 100, 101, 102 ] [] [ 100, 102 ] (2 ∷ le 8 300000000)
+
+-- 3. the creator's fee is paid
+unfoldable pub before3 : Db
+before3 = these [ (100, pot), (106, wallet 1000000000) ]
+abbrev pub ix3 : Ix
+ix3 = ask [ 100, 106 ] [] [ 100, 106 ] [ 3 ]
+
+-- 4. the rewards' fee is paid
+unfoldable pub before4 : Db
+before4 = these [ (100, pot), (REWARDS, wallet 1000000) ]
+abbrev pub ix4 : Ix
+ix4 = ask [ 100, REWARDS ] [] [ 100, REWARDS ] [ 4 ]
+
+-- 5. a coin that is sold out moves, and making the pool may cost 0.2 SOL
+unfoldable pub before5 : Db
+before5 = these [ (100, potSold), (101, ofToken (tokens 105 104 POOLT)), (107, ofToken (wrapped 104 0)) ]
+abbrev pub ix5 : Ix
+ix5 = ask [ 100, 104, 107, 101 ] [] [ 100, 104, 107 ] (5 ∷ le 8 200000000)
+
+-- 6. the pool is made. 108 is Raydium's own address, 109 the new pool, 110 and 111 its shares, 112 and 113 its SOL and its tokens, 114 gets
+-- Raydium's fee, 115 is for its prices; 116, 0 and 117 are other programs and the chain's rules about deposits.
+unfoldable pub before6 : Db
+before6 = these [ (100, potMoved), (101, ofToken (tokens 105 104 POOLT)), (104, wallet 200000000)
+  , (107, record { lamports = 84807398337; owner = TOKEN; executable = false; bytes = wrapped 104 84805359057 })
+  , (112, ofToken (wrapped 108 0)), (113, ofToken (tokens 105 108 0)), (114, wallet 1000000000) ]
+abbrev pub ix6 : Ix
+ix6 = ask [ 100, RAYDIUM, 104, CONFIG, 108, 109, WSOL, 105, 110, 107, 101, 111, 112, 113, 114, 115, TOKEN, TOKEN, TOKEN, 116, 0, 117 ] []
+  [ 100, 104, 109, 110, 107, 101, 111, 112, 113, 114, 115 ] [ 6 ]
+
+-- ---- the runs
+unfoldable pub isOk : Res Db → Bool
+isOk (ok d) = true
+isOk (err c) = false
+unfoldable pub result : Res Db → Db
+result (ok d) = d
+result (err c) = nobody
+
+pub is-ok : (r : Res Db) → isOk r ≡ true → r ≡ ok (result r)
+unfolding isOk result
+is-ok (ok d) h = refl
+is-ok (err c) h = absurd cc
+
+abbrev pub after0 : Db
+after0 = result (denRun (on ix0) before0)
+pub runs0 : denRun (on ix0) before0 ≡ ok after0
+unfolding isOk before0 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+runs0 = is-ok (denRun (on ix0) before0) refl
+
+abbrev pub after1 : Db
+after1 = result (denRun (on ix1) before1)
+pub runs1 : denRun (on ix1) before1 ≡ ok after1
+unfolding isOk before1 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+runs1 = is-ok (denRun (on ix1) before1) refl
+
+abbrev pub after2 : Db
+after2 = result (denRun (on ix2) before2)
+pub runs2 : denRun (on ix2) before2 ≡ ok after2
+unfolding isOk before2 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+runs2 = is-ok (denRun (on ix2) before2) refl
+
+abbrev pub after3 : Db
+after3 = result (denRun (on ix3) before3)
+pub runs3 : denRun (on ix3) before3 ≡ ok after3
+unfolding isOk before3 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+runs3 = is-ok (denRun (on ix3) before3) refl
+
+abbrev pub after4 : Db
+after4 = result (denRun (on ix4) before4)
+pub runs4 : denRun (on ix4) before4 ≡ ok after4
+unfolding isOk before4 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+runs4 = is-ok (denRun (on ix4) before4) refl
+
+abbrev pub after5 : Db
+after5 = result (denRun (on ix5) before5)
+pub runs5 : denRun (on ix5) before5 ≡ ok after5
+unfolding isOk before5 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+runs5 = is-ok (denRun (on ix5) before5) refl
+
+abbrev pub after6 : Db
+after6 = result (denRun (on ix6) before6)
+pub runs6 : denRun (on ix6) before6 ≡ ok after6
+unfolding isOk before6 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+runs6 = is-ok (denRun (on ix6) before6) refl
+
+-- ---- what has happened: numbers that everybody can compare with what they expect, and with the records of Spec.antt
+-- the coin has a pot: the price of the beginning, and nothing bought yet
+pub open-makes : (magic (after0 100) ≡ MAGIC) × (X (after0 100) ≡ V) × (Y (after0 100) ≡ T) × (phase (after0 100) ≡ 1) × ((after0 100).lamports ≡ 16926720)
+unfolding result before0 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+open-makes = (refl, refl, refl, refl, refl)
+
+-- 10,000,000 tokens go from the vault to the buyer. They cost 0.325151516 SOL, with the fees 0.329215909; the rest of the 0.4 goes back.
+pub buy-moves : (amount (after1 101) ≡ 917000000000000) × (amount (after1 103) ≡ 10000000000000) × ((after1 100).lamports + 70784091 ≡ 2634301721)
+  × ((after1 102).lamports ≡ 1000000000 + 70784091) × (X (after1 100) ≡ 32190000001 + 325151516) × (Y (after1 100) ≡ 990000000000000)
+unfolding result before1 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+buy-moves = (refl, refl, refl, refl, refl, refl)
+
+-- 10,000,000 tokens are worth 0.318712871 SOL; 0.003187128 and 0.000796782 stay in the pot as fees, and the seller gets the rest
+pub sale-pays : ((after2 100).lamports + 314728961 ≡ 2234301721) × ((after2 102).lamports ≡ 1000000 + 314728961)
+unfolding result before2 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+sale-pays = (refl, refl)
+
+-- the two fees
+pub fees-go : ((after3 100).lamports + 5475000 ≡ 2234301721) × ((after3 106).lamports ≡ 1000000000 + 5475000)
+  × ((after4 100).lamports + 21900000 ≡ 2234301721) × ((after4 REWARDS).lamports ≡ 1000000 + 21900000)
+unfolding result before3 before4 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+fees-go = (refl, refl, refl, refl)
+
+-- the 85.005359057 SOL of a coin that is sold out: 0.2 to the vault's owner, the rest to its wrapped SOL
+pub move-gives : ((after5 100).lamports ≡ 1079493707) × ((after5 104).lamports ≡ 200000000) × ((after5 107).lamports ≡ 2039280 + 84805359057)
+  × (phase (after5 100) ≡ 3)
+unfolding result before5 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+move-gives = (refl, refl, refl, refl)
+
+-- the pool gets this SOL and the 206,900,000 tokens, and the pot loses nothing
+pub pool-takes : ((after6 112).lamports ≡ 2039280 + 84805359057) × (amount (after6 113) ≡ POOLT) × (amount (after6 101) ≡ 0)
+  × ((after6 109).owner ≡ RAYDIUM) × ((after6 100).lamports ≡ 1079493707) × (phase (after6 100) ≡ 4)
+unfolding result before6 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+pool-takes = (refl, refl, refl, refl, refl, refl)
+
+-- ==== THE STATES ARE IN ORDER ====
+
+-- one more account in a list of different accounts adds at most its lamports
+upd-out : (d : Db) (k : ℕ) (a : Account) (ks : List ℕ) → mem k ks ≡ false → lamps (upd d k a) ks ≡ lamps d ks
+unfolding lamps
+upd-out d k a [] m = refl
+upd-out d k a (j ∷ ks) m =
+  let n = mem-no m in rw (upd-other d k j a (λ z. n.0 (sym z)), upd-out d k a ks n.1) refl
+
+upd-adds : (d : Db) (k : ℕ) (a : Account) (ks : List ℕ) → nodupL ks ≡ true → lamps (upd d k a) ks ≤ lamps d ks + a.lamports
+unfolding lamps nodupL
+upd-adds d k a [] h = omega
+upd-adds d k a (j ∷ ks) h = go (eq-or j k) (upd-adds d k a ks nd.1)
+  where
+    nd : (mem j ks ≡ false) × (nodupL ks ≡ true)
+    nd = grind_qf h
+    go : (j ≡ k) ⊎ (j ≡ k → ⊥) → lamps (upd d k a) ks ≤ lamps d ks + a.lamports
+      → (upd d k a j).lamports + lamps (upd d k a) ks ≤ (d j).lamports + lamps d ks + a.lamports
+    go (inl z) ih =
+      let e : lamps (upd d k a) ks ≡ lamps d ks = upd-out d k a ks (rw (← z) nd.0) in
+      let f : (upd d k a j).lamports ≡ a.lamports = rw z (ap (λ x. x.lamports) (upd-same d k a)) in omega (e, f)
+    go (inr n) ih = let f : (upd d k a j).lamports ≡ (d j).lamports = ap (λ x. x.lamports) (upd-other d k j a n) in omega (f, ih)
+
+nobody-has : (ks : List ℕ) → lamps nobody ks ≡ 0
+unfolding lamps nobody
+nobody-has [] = refl
+nobody-has (k ∷ ks) = rw (nobody-has ks) refl
+
+unfoldable pub sum : List (ℕ × Account) → ℕ
+sum [] = 0
+sum ((k, a) ∷ l) = a.lamports + sum l
+
+these-have : (l : List (ℕ × Account)) (ks : List ℕ) → nodupL ks ≡ true → lamps (these l) ks ≤ sum l
+unfolding these sum
+these-have [] ks h = omega (nobody-has ks)
+these-have ((k, a) ∷ l) ks h = omega (upd-adds (these l) k a ks h, these-have l ks h)
+
+-- `Fits`, when the accounts in the list have less than 2^62 lamports
+pub these-fit : (l : List (ℕ × Account)) → sum l < 4611686018427387904 → Fits (these l)
+these-fit l s ks h = omega (s, these-have l ks h)
+
+unfoldable pub AllIn : List (ℕ × Account) → Type 0
+AllIn [] = Unit {0}
+AllIn ((k, a) ∷ l) = Good 7 a × AllIn l
+
+-- `AllGood`, when all accounts in the list are good
+pub these-good : (l : List (ℕ × Account)) → AllIn l → AllGood 7 (these l)
+unfolding these AllIn nobody
+these-good [] g k = λ o. absurd (let z : 0 ≡ 7 = o in cc)
+these-good ((j, a) ∷ l) g k = go (these-good l g.1 k) (eq-or k j)
+  where
+    go : Good 7 (these l k) → (k ≡ j) ⊎ (k ≡ j → ⊥) → Good 7 (upd (these l) j a k)
+    go i (inl z) = rw (z, upd-same (these l) j a) g.0
+    go i (inr n) = rw (upd-other (these l) j k a n) i
+
+-- an account that isn't the Den's
+pub not-ours : {a : Account} → eqb a.owner 7 ≡ false → Good 7 a
+not-ours h o = absurd ((eqb-eq-false_iff _ _).0 h o)
+
+pub pot-good : Pot pot
+unfolding potBytes potData rd wr replicate length svm.Bytes.byte
+pot-good = record { isPot = refl; size = refl; holds = omega; deposit = omega; least = omega; inPhase = opened refl omega omega omega }
+
+pub sold-good : Pot potSold
+unfolding potData rd wr replicate length svm.Bytes.byte
+sold-good = record { isPot = refl; size = refl; holds = omega; deposit = omega; least = omega; inPhase = soldOut refl refl omega }
+
+pub moved-good : Pot potMoved
+unfolding potData rd wr replicate length svm.Bytes.byte
+moved-good = record { isPot = refl; size = refl; holds = omega; deposit = omega; least = omega; inPhase = onTheWay refl refl }
+
+new-good : Good 7 (ofDen 16926720 (replicate 2304 0))
+unfolding rd replicate svm.Bytes.byte
+new-good o = inl refl
+
+-- ==== ALL SEVEN ====
+
+-- the Den's instruction number n goes through in a state in which everything is true that A and B ask for. (So by DEN-DOES it has done what its
+-- record in Spec.antt says, by DEN-KEEPS all pots are still in order.)
+pub record Runs (n : ℕ) : Type 0 where
+  pub e : Solana
+  pub db : Db
+  pub db' : Db
+  pub number : opcode e ≡ n
+  pub fits : Fits db
+  pub good : AllGood e.ix.prog db
+  pub goes : denRun e db ≡ ok db'
+
+pub seven : Runs 0 × Runs 1 × Runs 2 × Runs 3 × Runs 4 × Runs 5 × Runs 6
+unfolding before0 before1 before2 before3 before4 before5 before6 sum AllIn rd le svm.Bytes.byte
+seven =
+  ( record { e = on ix0; db = before0; db' = after0; number = refl; fits = these-fit _ omega; good = these-good _ (new-good, (not-ours refl, (not-ours refl, (not-ours refl, tt)))); goes = runs0 }
+  , record { e = on ix1; db = before1; db' = after1; number = refl; fits = these-fit _ omega; good = these-good _ ((λ o. inr (pot-more pot-good refl omega)), (not-ours refl, (not-ours refl, (not-ours refl, tt)))); goes = runs1 }
+  , record { e = on ix2; db = before2; db' = after2; number = refl; fits = these-fit _ omega; good = these-good _ ((λ o. inr pot-good), (not-ours refl, (not-ours refl, tt))); goes = runs2 }
+  , record { e = on ix3; db = before3; db' = after3; number = refl; fits = these-fit _ omega; good = these-good _ ((λ o. inr pot-good), (not-ours refl, tt)); goes = runs3 }
+  , record { e = on ix4; db = before4; db' = after4; number = refl; fits = these-fit _ omega; good = these-good _ ((λ o. inr pot-good), (not-ours refl, tt)); goes = runs4 }
+  , record { e = on ix5; db = before5; db' = after5; number = refl; fits = these-fit _ omega; good = these-good _ ((λ o. inr sold-good), (not-ours refl, (not-ours refl, tt))); goes = runs5 }
+  , record { e = on ix6; db = before6; db' = after6; number = refl; fits = these-fit _ omega
+           ; good = these-good _ ((λ o. inr moved-good), (not-ours refl, (not-ours refl, (not-ours refl, (not-ours refl, (not-ours refl, (not-ours refl, tt))))))); goes = runs6 } )
+
+-- the sale and the move are done right, as D asks for it
+pub selling : Selling (on ix2) before2 10000000000000
+unfolding before2 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+selling = record { mine = refl; pot = pot-good; isOpen = refl; noCode = refl; writes0 = refl; vault = refl; long = omega; sent = refl; some = omega; out = omega
+  ; count = omega; other = λ z. absurd cc; writes2 = refl; data9 = refl; two = refl; asks = omega }
+
+pub moving : Moving (on ix5) before5
+unfolding before5 bareRun checked maySign together blank zeros others transfers makesPool pays these nobody potBytes potData tokens wrapped coinBytes denP openP buyP sellP creatorP rewardsP moveP poolP payP potP tokenP isP loadP feesP storeP pointP wsolP seqs svm.sBPF.MulDivF.mulDivF exec ev kref accChk wdata canChange fits withDb setL b2n binop metaKeys evData seedChk cpiIx pick rayIx rayMetas rayKeys svm.Cpi.invoke svm.Cpi.okAll svm.Cpi.okChange svm.Cpi.restrict svm.Cpi.beqL upd key mem put fld setData isWritable isSigner nAccs ixLen rd wr le replicate length svm.sBPF.Isa.wadd svm.sBPF.Isa.wsub svm.sBPF.Isa.wmul svm.Bytes.byte
+moving = record { mine = refl; pot = sold-good; isSoldOut = refl; noCode = refl; writes0 = refl; vault = refl; long = omega; authority = refl
+  ; wrapped = record { owner = refl; size = refl; coin = refl; whose = refl; noDelegate = refl; ready = refl; kind = refl; noCloser = refl }
+  ; count = omega; other = λ z. absurd cc; writes1 = refl; writes2 = refl; data9 = refl; five = refl; least = omega; most = omega }
+
+-- a chain on which the Den exists: its address is 7, and nothing else is known about it
+unfoldable pub world : World
+world = record { regIds = [ 7 ]; run = λ q ix db. denRun (on ix) db; isPda = λ k. false; pdaOf = λ k. 0 }
+
+pub chain : DenAt 7 world
+unfolding world
+chain = record { only = refl; derived = λ k. eqb k 104; runs = λ ix db db' p h. (on ix, refl, refl, h) }

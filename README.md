@@ -287,6 +287,7 @@ test does not show.
 | [`research/popcorn/`](research/popcorn) | A Solana program on [popcorn](https://github.com/sujayakar/popcorn), a microkernel that is proved in Rattle: the 202 bytes to paste, how they are made from Fang's machine code, and what is not proved about them |
 | [`research/solana-in-solana/`](research/solana-in-solana) | Our VM as a Solana program: it runs other Solana programs on the chain, among them Solana's token program and itself. How the file is made from the proved source, three transactions on a node of Agave 4.5.1, 345,261 runs compared with Agave, and what is not proved |
 | [`research/doom/`](research/doom) | DOOM as a Solana program: the real game, compiled with Solana's own compiler, running in our VM. [Play it](https://rattlesnake.codes/doom). With the sources, the program, and the comparison with Solana's engine over 10,000 pictures. This folder has its own license, the GPL-2.0 |
+| [`research/den/`](research/den) | [The Den](https://rattlesnake.codes/den), our launchpad on Solana: the whole program, the file that is on the chain, and a proof about that file, all 85,632 bytes of it: the five ways in which SOL can leave a coin, and that there's no sixth. With a script that checks everything again |
 
 ## Building
 

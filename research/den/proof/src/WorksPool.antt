@@ -1,0 +1,291 @@
+-- A POOL INSTRUCTION GOES THROUGH ON THE FILE'S OWN MACHINE CODE, when the Den's rules are met (`denRun` of Spec.antt says "ok"), the runtime lets the Den
+-- call Raydium's program, and that program does its work: `FILE-POOLS`, proved as `file-pools`. The machine then ends well with exactly the accounts
+-- that `denRun` gives. (FILE-RUNS in FileSpec.antt is the other direction: if the machine ends well, then `denRun` says "ok" with the same accounts.)
+-- At the end `file-makes-pool`, the same for an instruction that is sent right: then the Den's rules are met. Both statements are in WorksSpec.antt.
+-- The way: the prologue and `denP` as in Works.antt, the 650 instructions before the call (`lay-gets`, Ray4.antt), the system call (`sys-well`,
+-- RaySys.antt), `mov64 r0, 0`, `exit`, then the same run with the meter (`metered`, Works.antt).
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Account use Db, Ix, Res, ok, key, nAccs, mem, bind-ok, eqb-refl
+from svm.Serial use image
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Ixn use lsum
+from svm.Runtime.Budget use charge, INVOKE_UNITS
+from svm.Runtime.Machine use runCodeM, endM, rtCfgM
+from svm.Runtime.Invoke use Meta, keysOf, wKeys, cpiChecks, push
+from svm.Runtime.CpiDecode use Info
+from svm.Runtime.CpiGlue use lensBack, infoOf, infoKeys
+from svm.Runtime.CpiStep use View, cpiDb, translate, accCost, uniq, liftC, cixOf, syncOut-ok, syncOut-live
+from svm.Runtime.CpiImage use cpiDb-call, mem-uniq0
+from svm.Runtime.sBPFHost use RtH, isaMem, wrV
+from svm.sBPF.Isa use StH, Mem, halted, step, run, setR, fetch, jne, imm
+from svm.sBPF.Hoare use run-add
+from svm.sBPF.Prog use PS, exec
+from svm.sBPF.Lift use up
+from svm.sBPF.CpiDec use ok-inj, err-ok
+from svm.sBPF.RtLift use agb-refl
+from svm.sBPF.StepB use fwdC, fetch-fwdC, fetch-len, FA, run-pc
+from den.Program use denP
+from den.Pool use raydium, WS
+from denproof.Spec use Solana, env, checked, opcode, rayIx, rayMetas, bareRun, Did, Pooled, opens, buys, sells, paysCreator, paysRewards, moves, pools
+from denproof.All use den-does
+from denproof.Live2 use pool-live
+from denproof.FileSpec use Clock, Input, AtTail, TAIL, ctx, cfg, hook, start
+from denproof.Clk use Five
+from denproof.Steps use cpN-ok, PreI
+from denproof.Shape use den-okS, den-cost, den-insn
+from denproof.Begin use begins, at-den, wf-in, no-call-six, the19
+from denproof.Back use Shown, reads-ok
+from denproof.Join use the-code, same-hook
+from denproof.Tail use FIN, at-ray, loaded, done, step-load, is-jne, test-is, fin-two
+from denproof.RaySys use Laid, rayDat, ray-ix, ray-metaKeys, Asks, sys-well
+from denproof.RayMem use raymem
+from denproof.Ray use rayread
+from denproof.Ray3 use rayReq, raySeeds, ray-goes
+from denproof.Ray4 use lay-gets, den-asked, six-table
+from denproof.Works use metered, pro-short
+from denproof.WorksSpec use rayMs, callCost, Short, FILE-POOLS, FILE-MAKES-POOL
+
+-- ==== the lengths that have changed go into the frame ====
+wr-goes : (inOk : ℕ → ℕ → Bool → Bool) (fc : ℕ → ℕ → Bool → ℕ) (m : Mem) (a : ℕ) (bs : List ℕ) → length bs ≡ 8 → a / 4294967296 ≡ 2 → a % 4294967296 + 8 ≤ length m.stack
+  → (m2 : Mem) × (wrV inOk fc m a bs ≡ ok m2) × (length m2.stack ≡ length m.stack)
+unfolding wrV
+wr-goes inOk fc m a bs lb h le =
+  (record m { stack = svm.Bytes.wr 8 m.stack (a % 4294967296) (svm.Bytes.rd 8 bs 0) },
+   rw (h, lb, (native.Bool.leb-eq-true_iff _ _).1 le) refl, svm.Bytes.length-wr 8 m.stack (a % 4294967296) (svm.Bytes.rd 8 bs 0))
+
+lens-goes : (ro : List ℕ) (inOk : ℕ → ℕ → Bool → Bool) (infs : List Info) (v : View) (il0 : ℕ → ℕ) (ws : List ℕ) (m : Mem)
+  → ((k : ℕ) → mem k ws ≡ true → ((infoOf infs k).lenAddr / 4294967296 ≡ 2) × ((infoOf infs k).lenAddr % 4294967296 + 8 ≤ length m.stack))
+  → (m2 : Mem) × (lensBack (isaMem ro inOk) infs v il0 ws m ≡ ok m2)
+unfolding lensBack mem
+lens-goes ro inOk infs v il0 [] m h = (m, refl)
+lens-goes ro inOk infs v il0 (k ∷ ks) m h = svm.sBPF.Tail.by-cases (eqb (v.ilen k) (il0 k))
+  (λ q. let i = lens-goes ro inOk infs v il0 ks m (λ j n. h j (rw n (std.Bool.or-true (eqb j k)))) in (i.0, rw q i.1))
+  (λ q. let g = h k (rw (eqb-refl k) refl) in
+    let w = wr-goes inOk (λ a n s. 0) m (infoOf infs k).lenAddr (svm.Bytes.le 8 (v.ilen k)) (svm.Bytes.length-le 8 (v.ilen k)) g.0 g.1 in
+    let i = lens-goes ro inOk infs v il0 ks w.0 (λ j n. let z = h j (rw n (std.Bool.or-true (eqb j k))) in (z.0, rw w.2 z.1)) in
+    (i.0, rw (q, w.1) i.1))
+
+-- ==== the call, at the level of accounts ====
+pub charge-goes : (m c : ℕ) → c ≤ m → charge m c ≡ ok (m - c)
+unfolding charge
+charge-goes m c h = rw ((native.Bool.ltb-eq-false_iff m c).1 h) refl
+
+pub trans-goes : (live : Db) (n0 : ℕ → ℕ) (infos : List ℕ) (ks : List ℕ) → ((k : ℕ) → mem k ks ≡ true → mem k infos ≡ true)
+  → ((k : ℕ) → length (live k).bytes ≤ n0 k + 10240) → translate live n0 infos (λ k. length (live k).bytes) (λ k. false) ks ≡ ok 0
+unfolding translate mem
+trans-goes live n0 infos [] h l = refl
+trans-goes live n0 infos (k ∷ ks) h l =
+  let i = trans-goes live n0 infos ks (λ j m. h j (rw m (std.Bool.or-true (eqb j k)))) l in
+  let le : leb (length (live k).bytes) (n0 k + svm.Runtime.Ixn.MAX_INCREASE) ≡ true = (native.Bool.leb-eq-true_iff _ _).1 (l k) in
+  svm.sBPF.Tail.by-cases (live k).executable (λ q. rw q i) (λ q. rw (q, h k (rw (eqb-refl k) refl), le) i)
+
+-- when the runtime's checks pass, the units are enough and the called program says "ok d", the call gives d, and what is left of the units is known
+call-goes : (S : Sha) (f : Ix → Db → Res Db) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (ix : Ix) (n0 : ℕ → ℕ) (cu rp : ℕ) (ret0 : List ℕ) (db d : Db)
+  (cid : ℕ) (ms : List Meta) (dat : List ℕ) (seeds : List (List (List ℕ))) (ps : List ℕ)
+  → cpiChecks S tx ix cid ms seeds ≡ ok ps → push stack cid true ≡ ok 0 → f (cixOf ix cid ms dat) db ≡ ok d
+  → ((k : ℕ) → length (db k).bytes ≤ n0 k + 10240) → ((k : ℕ) → mem k (wKeys ms) ≡ true → length (d k).bytes ≤ n0 k + 10240)
+  → (T : ℕ) → T ≡ INVOKE_UNITS + (length dat / 250 + 34 * length ms / 250) + (80 * length (keysOf ms) / 250 + accCost db (λ k. length (db k).bytes) (uniq [] (keysOf ms)))
+  → T + cuse (cixOf ix cid ms dat) db ≤ cu
+  → (V : View) × (cpiDb S (liftC cuse f) tx stack ix n0 cu rp ret0 db cid ms dat seeds ≡ ok V) × (V.live ≡ d) × (V.cu ≡ cu - T - cuse (cixOf ix cid ms dat) db)
+call-goes S f cuse tx stack ix n0 cu rp ret0 db d cid ms dat seeds ps hc hp hf l0 l1 T eT le =
+  let ks = uniq [] (keysOf ms) in
+  let A = length dat / 250 + 34 * length ms / 250 in
+  let B = 80 * length (keysOf ms) / 250 + accCost db (λ k. length (db k).bytes) ks in
+  let U = cuse (cixOf ix cid ms dat) db in
+  let c1 = cu - INVOKE_UNITS in let c2 = c1 - A in let c3 = c2 - B in
+  let le2 : 946 + A + B + U ≤ cu = rw (← eT) le in
+  let st : svm.Runtime.CpiImage.Stages S tx stack ix n0 cu db cid ms dat seeds c3 =
+    (c1, charge-goes cu INVOKE_UNITS (omega le2), c2, charge-goes c1 A (omega le2), ps, hc, charge-goes c2 B (omega le2),
+     0, trans-goes db n0 (keysOf ms) ks (λ k m. sym (mem-uniq0 (keysOf ms) k) ∙ m) l0, 0, rw (eqb-refl (lsum db [] ks)) hp) in
+  let g : liftC cuse f (cid ∷ stack) c3 (cixOf ix cid ms dat) db ≡ ok (d, 0, [], c3 - U) = rw (charge-goes c3 U (omega le2), hf) refl in
+  let s = syncOut-ok n0 (wKeys ms) d (record (svm.Runtime.CpiStep.viewOf db cu rp ret0) { cu = c3 - U; live = d; retProg = 0; ret = [] }) ks l1 in
+  (s.0, cpiDb-call S (liftC cuse f) tx stack ix n0 cu rp ret0 db cid ms dat seeds c3 st ∙ (rw g s.1),
+   syncOut-live n0 (wKeys ms) d _ s.0 ks s.1, s.2 ∙ (let z : c3 - U ≡ cu - T - U = rw eT omega in z))
+
+-- ==== how many steps the block needs: from its first instruction on, every step goes forward in the code ====
+ray-forward : fwdC (raydium ++ FIN) ≡ true
+unfolding fwdC svm.sBPF.StepB.fwdI den.Pool.raydium den.Pool.metas svm.sBPF.Compile.ldi svm.sBPF.Compile.accAddr svm.sBPF.Compile.faddr
+ray-forward = refl
+
+code-length : length den.Pool.code ≡ TAIL + 2 + length (raydium ++ FIN)
+unfolding den.Pool.code svm.sBPF.Compile.cv
+code-length = native.List.length-append svm.sBPF.Compile.prologue _ ∙ ap (λ n. 38 + n) (native.List.length-append (svm.sBPF.Compile.cp denP) _) ∙ omega
+
+forward-from : (S : Sha) (ro : List ℕ) → FA (cfg S ro).code (TAIL + 2)
+forward-from S ro p i le f =
+  let lt : p < length den.Pool.code = fetch-len den.Pool.code p i f in
+  let j = p - (TAIL + 2) in
+  let jl : j < length (raydium ++ FIN) = (let z = rw code-length at lt in omega (z, le)) in
+  fetch-fwdC (raydium ++ FIN) j i ray-forward (sym ((at-ray S ro).0 j jl) ∙ ap (fetch den.Pool.code) (let z : TAIL + 2 + j ≡ p = omega le in z) ∙ f)
+
+-- ==== from the first instruction of the file to the system call ====
+pub laid6 : (S : Sha) (e : Solana) (db : Db) (clock : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) → Clock e clock → Input e db → 10240 ≤ units
+  → opcode e ≡ 6 → (r : PS) → exec (env e) denP (db, λ j. 0) ≡ ok r
+  → (v : StH RtH) × (n : ℕ) × (run (cfg S ro) n (start e clock units (hook S e cuse tx stack ro db) db) ≡ v) × (n ≤ 16210)
+    × Laid S e cuse tx stack ro db r v × Asks ro v (rayReq (ctx e cuse db) r.0 (r.1 0)) × (units - 10240 ≤ v.hs.hs.cu) × (length v.mem.stack ≡ 262144)
+    × svm.sBPF.Sim.Same db r.0
+unfolding svm.sBPF.Isa.startH run
+laid6 S e db clock units cuse tx stack ro ck inp en six r ran =
+  let X = ctx e cuse db in
+  let fv : Five = record { start = ck.start; epoch = ck.epoch; leaders = ck.leaders } in
+  let CP = hook S e cuse tx stack ro db in
+  let s0 = start e clock units CP db in
+  let h0 : RtH = s0.hs in
+  let reg = svm.sBPF.RtLift.regions-inOk e.ix db inp.noCode in
+  let J : svm.sBPF.Sim.Ctx → Db → Db → Type 0 = λ Y A d. A ≡ db in
+  let jl : (Y : svm.sBPF.Sim.Ctx) (p : svm.sBPF.Prog.Prog) → svm.sBPF.CorrectI.noInv p ≡ true → (A d : Db) (L : svm.sBPF.Prog.Loc) (q : PS) → exec (svm.sBPF.Sim.envOf Y) p (d, L) ≡ ok q
+    → svm.sBPF.Sim.Same Y.db0 d → svm.sBPF.Sim.Same Y.db0 q.0 → J Y A d → J Y A q.0 = λ Y p n A d L q x s1 s2 j. j in
+  let wx = wf-in e cuse db inp in
+  let b = begins S e cuse db ro h0 inp reg in
+  let u1 : StH RtH = up b.0 h0 in
+  let pre : PreI fv J jl true units X CP true db (λ m. 0) u1 = (b.5, (reg, ck.is), refl, (λ z. agb-refl e.ix db), (λ z. omega), refl) in
+  let kb : svm.sBPF.CorrectI.costP denP ≤ units = rw den-cost en in
+  let body = cpN-ok fv J jl {K = units} S ro X den.Pool.code CP denP 38 true db (λ m. 0) wx (no-call-six X db six) den-okS kb (at-den S ro) u1 b.4 pre in
+  let C = cfg S ro in
+  elim body.4
+  [ inl p ↦
+      let q0 = p.1 in
+      let er : q0.0 ≡ r = ok-inj _ _ (sym q0.1 ∙ ran) in
+      let t = body.0 in
+      let k = six-table e db q0.0 q0.2.5 q0.1 six in
+      let a0 : AtTail S e cuse tx stack ro db TAIL q0.0 t =
+        record { ran = q0.1; at = p.0; rep = q0.2; regions = q0.3.0; calls = q0.4; table = rw q0.7 k.0; clean = λ z. rw q0.7 k.1 } in
+      let a : AtTail S e cuse tx stack ro db TAIL r t = rw er at a0 in
+      let s6 : r.1 19 ≡ 6 = the19 (env e) db r ran ∙ six in
+      let q = den-asked (env e) db r ran s6 in
+      let t2 : StH RtH = record (loaded t) { pc = suc (loaded t).pc } in
+      let s1 = step-load S e cuse ro db r t a.at a.rep in
+      let s2 : step C (loaded t) ≡ t2 = is-jne S e cuse ro db r t a.at a.rep
+        ∙ svm.sBPF.Hoare.exec-jmp-f C (loaded t) jne 1 (imm 6) (length raydium) (test-is S e cuse ro db r t a.at a.rep ∙ rw s6 refl) in
+      let a2 : AtTail S e cuse tx stack ro db (TAIL + 2) r t2 = record
+        { ran = a.ran; at = ap (λ x. suc (suc x)) a.at ∙ omega
+        ; rep = (a.rep.0, a.rep.1, unfold setR in a.rep.2, a.rep.3, a.rep.4, a.rep.5, a.rep.6)
+        ; regions = a.regions; calls = a.calls; table = a.table; clean = a.clean } in
+      let w = lay-gets S e db cuse tx stack ro inp q.0 r t2 a2 in
+      let v = w.0 in
+      let pcs = run-pc C (TAIL + 2) w.1.0 t2 (at-ray S ro).1 a.rep.0 a.rep.1 (rw a2.at omega) (forward-from S ro)
+        (std.Path.subst (λ x. svm.sBPF.StepB.isRunS x.stat ≡ true) (sym w.1.1) (rw w.4.0 (unfold svm.sBPF.StepB.isRunS in refl))) in
+      let few : w.1.0 ≤ 650 = (let z : t2.pc + w.1.0 ≤ v.pc = (let y = pcs.0 in rw w.1.1 at y) in let y1 = a2.at in let y2 = w.2 in omega (z, y1, y2)) in
+      let io : denproof.Ray3.Rules X v.hs.inOk = λ o n b. ap (λ h. h.inOk o n b) w.3 ∙ a.regions o n b in
+      let ls : length v.mem.stack ≡ 262144 = ap length w.5 ∙ denproof.Ray1.len-lay X r.0 (r.1 0) t.mem.stack ∙ a.rep.4.0 in
+      let asks : Asks ro v (rayReq X r.0 (r.1 0)) = rw (w.6.0, w.6.1, w.6.2, w.6.3, w.6.4)
+        (ray-goes X r.0 (r.1 0) t.mem.stack ro v.hs.inOk v.mem wx q.0 a.rep.5 a.rep.4.0 w.5 w.4.3 io (rw q.1 omega)) in
+      let laid : Laid S e cuse tx stack ro db r v = record
+        { at = w.2; runs = w.4.0; frames = w.4.1; many = q.0; input = w.4.3; calls = ap (λ h. h.cpi) w.3 ∙ a.calls; table = rw w.3 (a.clean s6)
+        ; reads = λ y h. rayread X r.0 (r.1 0) t.mem.stack ro v.hs.inOk v.mem wx q.0 (a.rep.6 0) a.rep.5 (svm.sBPF.CpiRun.fits-ix X r.0 wx a.rep.5) a.rep.4.0 w.5 w.4.3 y
+            (let h2 = rw (w.6.0, w.6.1, w.6.2, w.6.3, w.6.4) at h in h2) } in
+      let cu : units - 10240 ≤ v.hs.hs.cu = rw w.3 (let z = q0.6 refl in rw den-cost at z) in
+      let c2 : body.1 ≤ 8661 = rw den-insn at body.2 in
+      let c3 = pro-short (nAccs e.ix) inp.few in
+      let c4 : b.1 ≤ svm.sBPF.Prologue.prologueB (nAccs e.ix) = b.2 in
+      let go : run C (b.1 + (body.1 + (2 + w.1.0))) s0 ≡ v =
+        run-add C b.1 (body.1 + (2 + w.1.0)) s0 ∙ ap (run C (body.1 + (2 + w.1.0))) b.3
+          ∙ run-add C body.1 (2 + w.1.0) u1 ∙ ap (run C (2 + w.1.0)) body.3
+          ∙ run-add C 2 w.1.0 t ∙ ap (run C w.1.0) (let z : run C 2 t ≡ t2 = rw (s1, s2) refl in z) ∙ w.1.1 in
+      (v, b.1 + (body.1 + (2 + w.1.0)), go, omega (c2, c3, c4, few), laid, asks, cu, ls, a.rep.5)
+  | inr f ↦ absurd (elim f [ inl z ↦ err-ok _ r (sym z.1 ∙ ran) | inr z ↦ err-ok z.1.0 r (sym z.1.1 ∙ ran) ]) ]
+
+-- ==== the infos in the frame, the places that the runtime writes lengths to ====
+len-at : (X : svm.sBPF.Sim.Ctx) (db : Db) (j : ℕ) (ms : List (ℕ × ℕ × ℕ)) → j + length ms ≤ 20
+  → (k : ℕ) → mem k (infoKeys (denproof.RayRead.expInfos20 X db j ms)) ≡ true → (infoOf (denproof.RayRead.expInfos20 X db j ms) k).lenAddr % 4294967296 + 8 ≤ 262144
+unfolding infoKeys infoOf denproof.RayRead.expInfos20 mem
+len-at X db j [] hl k h = absurd cc
+len-at X db j ((i, w, g) ∷ ms) hl k h = svm.sBPF.Tail.by-cases (eqb (key X.ix i) k)
+  (λ e. rw e (let z : (8589934592 + (den.Pool.IB + 56 * j) + 16) % 4294967296 + 8 ≤ 262144 = omega hl in z))
+  (λ e. rw e (len-at X db (suc j) ms (omega hl) k (svm.Runtime.CpiImage.mem-tail k (key X.ix i) _ h (λ z. (native.Bool.eqb-eq-false_iff (key X.ix i) k).0 e (sym z)))))
+
+twenty : (e : Solana) → length (rayMetas e.ix 0 WS) ≡ 20
+unfolding rayMetas
+twenty e = refl
+
+w-in-k : (ms : List Meta) (k : ℕ) → mem k (wKeys ms) ≡ true → mem k (keysOf ms) ≡ true
+w-in-k = svm.Runtime.Invoke.wKeys-keys
+
+-- the machine has ended with r0 = 0, and its memory shows `want`: then the runtime accepts it
+final : (ix : Ix) (db want w1 : Db) (u f : StH RtH) → Shown ix db w1 u → w1 ≡ want → f.mem ≡ u.mem → f.hs.acc ≡ u.hs.acc → u.hs.acc ≡ w1
+  → Short ix db want → f.stat ≡ halted → f.regs 0 ≡ 0
+  → endM ix db f ≡ ok (want, f.hs.hs.retProg, f.hs.hs.ret, f.hs.hs.cu)
+final ix db want w1 u f sh e1 em ea ew sz st r0 =
+  let acc : f.hs.acc ≡ want = ea ∙ ew ∙ e1 in
+  let s2 : Shown ix db want u = std.Path.subst (λ d. Shown ix db d u) e1 sh in
+  reads-ok ix db want f (rw em s2.0, (λ j n. rw ea (s2.1 j n)), (λ j n. rw ea (s2.2 j n)))
+    (λ j n. rw acc (record { grown = (sz j n).0; small = (sz j n).1; owner = refl; lam = inl refl })) (rw acc refl) st r0
+
+-- ==== THE THEOREM ====
+pub file-pools : FILE-POOLS
+unfolding runCodeM svm.sBPF.Isa.startH bareRun svm.sBPF.Lift.isRunning
+file-pools S c l e db db' clock ck inp ob dv six ran sz tx stack units cuse al =
+  let co = the-code c l in
+  let ro = c.ro in
+  let X = ctx e cuse db in
+  -- the Den's own half, and what Raydium's program has said
+  let g = bind-ok (exec (env e) denP (db, λ j. 0)) (λ (s : PS). cond (eqb (s.1 19) 6) (svm.Cpi.invoke (checked e) e.ix.prog (rayIx e.ix (s.1 0)) s.0) (ok s.0)) db' ran in
+  let r = g.0 in
+  let s6 : r.1 19 ≡ 6 = the19 (env e) db r g.1 ∙ six in
+  let iv : svm.Cpi.invoke (checked e) e.ix.prog (rayIx e.ix (r.1 0)) r.0 ≡ ok db' = (let z = g.2 in rw s6 at z) in
+  let a = al r g.1 in
+  let ri = ray-ix e.ix (r.1 0) in
+  let iv2 : svm.Cpi.invoke (checked e) e.ix.prog (cixOf e.ix (key e.ix 1) (rayMs e) (rayDat (r.1 0))) r.0 ≡ ok db' = rw ri at iv in
+  let i = svm.Cpi.invoke-ok (checked e) e.ix.prog _ r.0 db' iv2 in
+  let said : checked e (cixOf e.ix (key e.ix 1) (rayMs e) (rayDat (r.1 0))) r.0 ≡ ok db' =
+    i.1 ∙ ap (λ d. ok d) (sym (denproof.Calls.rules e ob (key e.ix 1) (rayMs e) (rayDat (r.1 0)) r.0 i.0 i.1).1 ∙ i.3) in
+  let en : 30000 + callCost e r + cuse (cixOf e.ix (key e.ix 1) (rayMs e) (rayDat (r.1 0))) r.0 ≤ units = (let z = a.enough in rw ri at z) in
+  -- to the system call
+  let m = laid6 S e db clock units cuse tx stack ro ck inp (omega en) six r g.1 in
+  let v = m.0 in
+  let same = m.8 in
+  let q = rayReq X r.0 (r.1 0) in
+  -- the call
+  let k = call-goes S (checked e) cuse tx stack e.ix (λ j. length (db j).bytes) v.hs.hs.cu v.hs.hs.retProg v.hs.hs.ret r.0 db' (key e.ix 1) (rayMs e) (rayDat (r.1 0)) (raySeeds e.ix r.0)
+    a.signs a.checks a.room said (λ j. let z = (same j).0 in omega z)
+    (λ j n. (sz j (svm.sBPF.CpiRun.wk-in e.ix (rayMetas e.ix 0 WS) (svm.sBPF.CpiEnc.keysM e.ix (rayMetas e.ix 0 WS)) j (ray-metaKeys e.ix 0 WS m.4.many) n)).0) (callCost e r) refl (let z = m.6 in omega (z, en)) in
+  let V = k.0 in
+  let small : length (image e.ix r.0) < 4294967296 = rw (svm.sBPF.Correct.len-image-eq X r.0 same) inp.small in
+  let wx = wf-in e cuse db inp in
+  let R = m.4.reads q m.5 in
+  let lb = lens-goes ro v.hs.inOk q.infos V (svm.Runtime.CpiGlue.ilenOf r.0 q.infos) (uniq [] (wKeys q.metas))
+    (record v.mem { input = svm.Runtime.CpiGlue.backAll e.ix db V (uniq [] (wKeys q.metas)) v.mem.input })
+    (λ j n. let mk : mem j (infoKeys q.infos) ≡ true = rw R.5 (w-in-k q.metas j (sym (mem-uniq0 (wKeys q.metas) j) ∙ n)) in
+       (R.6 j mk, rw m.7 (len-at X r.0 0 (rayMetas e.ix 0 WS) (rw (twenty e) omega) j mk))) in
+  let w = sys-well raymem S e cuse tx stack ro db inp ob r (same, small, svm.sBPF.CpiRun.fits-ix X r.0 wx same) v m.4 q m.5 V k.1 lb.0 lb.1 in
+  let u = w.0 in
+  -- the last two instructions, and the whole run without the meter
+  let C = cfg S ro in
+  let N = m.1 + (1 + 2) in
+  let s0 = start e clock units (hook S e cuse tx stack ro db) db in
+  let run6 : run C N s0 ≡ done u =
+    run-add C m.1 (1 + 2) s0 ∙ ap (run C (1 + 2)) m.2 ∙ run-add C 1 2 v ∙ ap (run C 2) w.1 ∙ fin-two S ro u w.2.0 w.2.1 w.2.2 in
+  let CP = svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack ro e.ix db in
+  let s1 = start e clock units CP db in
+  let run7 : run C N s1 ≡ done u = std.Path.subst (λ h. run C N (start e clock units h db) ≡ done u) (sym (same-hook S e cuse tx stack ro db ob dv)) run6 in
+  let left : N ≤ u.hs.hs.cu = rw (w.6, k.3) (let z = m.6 in let y = m.3 in omega (z, y, en)) in
+  -- the same run with the meter
+  let t = metered S e db clock units cuse tx stack ro N (done u) run7 refl left in
+  let f = t.0 in
+  let ok1 : endM e.ix db f ≡ ok (db', f.hs.hs.retProg, f.hs.hs.ret, f.hs.hs.cu) = final e.ix db db' V.live u f w.4 k.2 t.4 t.5 w.5 sz t.2 (unfold setR in t.3) in
+  let stops : svm.sBPF.Lift.isRunning (run (rtCfgM S den.Pool.code ro) N s1).stat ≡ false = rw (t.1, t.2) refl in
+  (N, λ j. (f.hs.hs.retProg, f.hs.hs.ret, f.hs.hs.cu, rw (co.0, co.1, svm.sBPF.Lift.run-past (rtCfgM S den.Pool.code ro) N j s1 stops, t.1) ok1))
+
+-- ==== THE SAME, FOR A COIN THAT IS ON ITS WAY ====
+
+pub file-makes-pool : FILE-MAKES-POOL
+file-makes-pool S c l e db clock ck inp ob der f a P sz tx stack units cuse al =
+  let live = pool-live e db P in
+  (live.0, of (den-does e db live.0 f a live.1).0, file-pools S c l e db live.0 clock ck inp ob der P.six live.1 (sz live.0 live.1) tx stack units cuse al)
+  where
+    other : {k : ℕ} → opcode e ≡ k → (6 ≡ k → ⊥) → ⊥
+    other o h = h (sym P.six ∙ o)
+    of : {d : Db} → Did e db d → Pooled e db d
+    of (pools o y) = y
+    of (opens o y) = absurd (other o (λ z. absurd cc))
+    of (buys o y) = absurd (other o (λ z. absurd cc))
+    of (sells o y) = absurd (other o (λ z. absurd cc))
+    of (paysCreator o y) = absurd (other o (λ z. absurd cc))
+    of (paysRewards o y) = absurd (other o (λ z. absurd cc))
+    of (moves o y) = absurd (other o (λ z. absurd cc))

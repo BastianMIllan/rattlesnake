@@ -1,0 +1,119 @@
+-- WHOLE HISTORIES, whatever anybody does with any programs: B forever (`den-trace`), A for every single instruction (`no-other-way`), and that
+-- SOL leaves a pot in five ways only (`no-sixth`).
+from Prim use tt
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Account use Db, Ix, key, mem, ok, commit
+from svm.Trace use World, St, Tx, Step, Reach, tnil, tours, tforeign, step, here, next, ForeignOk
+from denproof.Spec use Solana, AllGood, Pot, magic, Fits, Leaves, Out, OneOfFive, DenAt, Each, stranger, ours, txAll, stepAll, reachAll, txEach, stepEach, reachEach, DEN-TRACE, NO-OTHER-WAY, NO-SIXTH
+from denproof.Ev use eq-or, mem-non, mem-nil
+from denproof.All use den-does, pot-after, left-good, ways-out
+
+-- the list of the registered programs has the Den's address and nothing else
+in-one : (k q : ℕ) (ks : List ℕ) → ks ≡ [ q ] → mem k ks ≡ true → k ≡ q
+in-one k q ks z m = go (eq-or k q)
+  where
+    go : (k ≡ q) ⊎ (k ≡ q → ⊥) → k ≡ q
+    go (inl x) = x
+    go (inr n) = absurd (let f : false ≡ true = sym (mem-non n (mem-nil k)) ∙ (rw z at m) in cc)
+
+is-in : (k q : ℕ) (ks : List ℕ) → ks ≡ [ q ] → k ≡ q → mem k ks ≡ true
+unfolding mem
+is-in k q ks z x = rw (z, x, svm.Account.eqb-refl q) refl
+
+not-in : (k q : ℕ) (ks : List ℕ) → ks ≡ [ q ] → (k ≡ q → ⊥) → mem k ks ≡ false
+not-in k q ks z n = rw z (mem-non n (mem-nil k))
+
+-- an instruction of another program: the runtime lets it do nothing to the accounts of the Den but give them lamports
+pub strangers-leave : (q : ℕ) (w : World) → DenAt q w → (db p : Db) → ForeignOk w db p → Leaves q [] db p
+strangers-leave q w W db p f = record
+  { kept = λ k m o. let t = f.others k (is-in _ q _ W.only o) in (t.0, t.1 ∙ o, t.2)
+  ; new = λ k n o. f.assign k (not-in _ q _ W.only n) (is-in _ q _ W.only o) }
+
+-- after an instruction of either kind all pots are in order, if they were before
+pub each-good : {q : ℕ} {f : ℕ → Bool} {ix : Ix} {db p : Db} → AllGood q db → Each q f ix db p → AllGood q p
+each-good {q} {f} {ix} {db} {p} G (stranger n l) k own = left-good G l k (mem-nil k) own
+each-good {q} {f} {ix} {db} {p} G (ours e same who mine d l) k own = go (eq-or k (key ix 0))
+  where
+    go : (k ≡ key ix 0) ⊎ (k ≡ key ix 0 → ⊥) → (magic (p k) ≡ 0) ⊎ Pot (p k)
+    go (inl z) = inr (rw z (let a : Pot (p (key e.ix 0)) = pot-after d in rw same at a))
+    go (inr n) = left-good G l k (mem-non n (mem-nil k)) own
+
+-- one of the Den
+pub ours-does : (q : ℕ) (w : World) (W : DenAt q w) → (ix : Ix) (db p : Db) → ix.prog ≡ q → w.run ix.prog ix db ≡ ok p → Fits db → AllGood q db → Each q W.derived ix db p
+unfolding key
+ours-does q w W ix db p z h F G =
+  let r = W.runs ix db p z (ap (λ n. w.run n ix db) (sym z) ∙ h) in
+  let e = r.0 in let same : e.ix ≡ ix = r.1 in
+  let me : e.ix.prog ≡ q = ap (λ i. i.prog) same ∙ z in
+  let d = den-does e db p F (rw me G) r.3 in
+  ours e same r.2 z d.0 (let l : Leaves e.ix.prog [ key e.ix 0 ] db p = d.1 in rw (me, same) at l)
+
+-- all instructions of a transaction
+pub tx-good : (q : ℕ) (w : World) (W : DenAt q w) → {slot : ℕ} {db post : Db} {ws : List ℕ} → (t : Tx w slot db post ws) → txAll t Fits → AllGood q db
+  → AllGood q post × txEach t (Each q W.derived)
+unfolding txAll txEach
+tx-good q w W (tnil) f G = (G, tt)
+tx-good q w W (tours {db = db} ix p e m s h fr t) f G =
+  let one = ours-does q w W ix db p (in-one _ q _ W.only m) h f.0 G in
+  let rest = tx-good q w W t f.1 (each-good G one) in (rest.0, (one, rest.1))
+tx-good q w W (tforeign {db = db} ix p e m s o sp fr t) f G =
+  let one : Each q W.derived ix db p = stranger (λ z. absurd (let y : false ≡ true = sym m ∙ is-in _ q _ W.only z in cc)) (strangers-leave q w W db p o) in
+  let rest = tx-good q w W t f.1 (each-good G one) in (rest.0, (one, rest.1))
+
+-- at the end of a transaction accounts without lamports are deleted
+pub commit-good : (q : ℕ) (ws : List ℕ) (db post : Db) → AllGood q db → AllGood q post → AllGood q (commit ws db post)
+unfolding commit svm.Account.reap svm.Trace.zeros
+commit-good q ws db post G H k = go (mem k ws) (native.Bool.eqb (post k).lamports 0)
+  where
+    go : (a b : Bool) → denproof.Spec.Good q (cond a (cond b svm.Account.empty (post k)) (db k))
+    go true true = λ o. inl (svm.Trace.rd-zeros-of 8 _ 0 refl)
+    go true false = H k
+    go false b = G k
+
+pub step-good : (q : ℕ) (w : World) (W : DenAt q w) → {s s' : St} → (st : Step w s s') → stepAll st Fits → AllGood q s.db → AllGood q s'.db × stepEach st (Each q W.derived)
+unfolding stepAll stepEach
+step-good q w W {s} (step {post = post} {ws = ws} le t) f G = let r = tx-good q w W t f G in (commit-good q ws s.db post G r.0, r.1)
+
+pub history : (q : ℕ) (w : World) (W : DenAt q w) → {g d : St} → AllGood q g.db → (r : Reach w g d) → reachAll r Fits → AllGood q d.db × reachEach r (Each q W.derived)
+unfolding reachAll reachEach
+history q w W G (here) f = (G, tt)
+history q w W G (next r st) f = let a = history q w W G r f.0 in let b = step-good q w W st f.1 a.0 in (b.0, (a.1, b.1))
+
+pub den-trace : DEN-TRACE
+den-trace q w W g d G r f = (history q w W G r f).0
+
+pub no-other-way : NO-OTHER-WAY
+no-other-way q w W g d G r f = (history q w W G r f).1
+
+-- what is true of every instruction of a history stays so when something follows from it
+pub tx-map : {A B : Ix → Db → Db → Type 0} → ((ix : Ix) (db db' : Db) → A ix db db' → B ix db db') → {w : World} {slot : ℕ} {db post : Db} {ws : List ℕ}
+  → (t : Tx w slot db post ws) → txEach t A → txEach t B
+unfolding txEach
+tx-map f (tnil) a = tt
+tx-map f (tours {db = d} ix p e m s h fr t) a = (f ix d p a.0, tx-map f t a.1)
+tx-map f (tforeign {db = d} ix p e m s o sp fr t) a = (f ix d p a.0, tx-map f t a.1)
+
+pub step-map : {A B : Ix → Db → Db → Type 0} → ((ix : Ix) (db db' : Db) → A ix db db' → B ix db db') → {w : World} {s s' : St} → (t : Step w s s') → stepEach t A → stepEach t B
+unfolding stepEach
+step-map f (step le t) a = tx-map f t a
+
+pub reach-map : {A B : Ix → Db → Db → Type 0} → ((ix : Ix) (db db' : Db) → A ix db db' → B ix db db') → {w : World} {g d : St} → (r : Reach w g d) → reachEach r A → reachEach r B
+unfolding reachEach
+reach-map f (here) a = tt
+reach-map f (next r s) a = (reach-map f r a.0, step-map f s a.1)
+
+-- an instruction of another program takes nothing, and one of the Den takes something only from its account 0, in one of the five ways
+one-of-five : (q : ℕ) (derived : ℕ → Bool) (ix : Ix) (db db' : Db) → Each q derived ix db db' → OneOfFive q derived ix db db'
+one-of-five q derived ix db db' (stranger n l) k own less = absurd (let m = (l.kept k (mem-nil k) own).2 in omega (m, less))
+one-of-five q derived ix db db' (ours e s u z d l) k own less = go (eq-or k (key ix 0))
+  where
+    go : (k ≡ key ix 0) ⊎ (k ≡ key ix 0 → ⊥) → (ix.prog ≡ q) × (k ≡ key ix 0) × ((f : Solana) × (f.ix ≡ ix) × (f.derived ≡ derived) × Out f db db')
+    go (inl x) = (z, x, (e, s, u, ways-out d (rw (s, ← x) less)))
+    go (inr n) = absurd (let m = (l.kept k (mem-non n (mem-nil k)) own).2 in omega (m, less))
+
+pub no-sixth : NO-SIXTH
+no-sixth q w W g d G r f = reach-map (one-of-five q W.derived) r (no-other-way q w W g d G r f)

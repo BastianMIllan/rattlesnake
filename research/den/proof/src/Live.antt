@@ -1,0 +1,312 @@
+-- WHAT THE PROGRAM CAN'T REFUSE: a sale of an open coin (`sell-live`), and the move of a coin that is sold out (`move-live`).
+-- Here a run is built from its beginning to its end. `Goes e P db L` says that P goes through from these accounts and locals. `g-do` does one
+-- statement: it takes the tests that this statement makes, each of them passed, and the rest of the run from the state behind it.
+-- (`svm.sBPF.ProgSpec.ex` computes these tests and this state from the program itself.)
+from Prim use Unit, tt
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, bit_and
+from native.Bool use leb, ltb, eqb, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-true_iff, leb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, true, false, not
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, sym, ◌≡◌, ◌∙◌
+from svm.Bytes use rd
+from svm.Account use Db, Res, bind, key, fld, put, nAccs, ixLen, ok
+from svm.sBPF.Isa use wadd, wsub
+from svm.sBPF.Prog use Prog, Val, Env, Loc, PS, exec, skip, seq, wfld, setL, b2n, binop, ev, fits, canChange
+from svm.sBPF.ProgSpec use evL, kL, ex, exec-ex, gthen, wdataL, failOf
+from svm.sBPF.Examples use seqs
+from svm.sBPF.MulDivF use mulDivF
+from svm.sBPF.CorrectP use assigns, exec-keeps
+from den.Config use V, D, DEPOSIT
+from den.Program use denP, sellP, potL, potP, loadL, loadP, feesL, feesP, storeL, storeP, pointL, pointP, moveP, wsolL, wsolP
+from denproof.Spec use Solana, env, acc, amount, X, Y, feesR, feesC, WSOL, bareRun, denRun, opcode, Fits, AllGood, Gets, Did, opens, buys, sells, paysCreator, paysRewards, moves, pools, Selling, SELL-LIVE, Moving, MOVE-LIVE
+from denproof.Curve use AfterMd, md-seq-live, sent64, sell64, out-eq
+from denproof.Ev use into, into-eq, when-open, rd8-lt
+from denproof.All use L0, at19, k2, k5, den-does
+
+-- ---- tests
+unfoldable pub Tests : List (Bool × ℕ) → Type 0
+Tests [] = Unit {0}
+Tests ((b, c) ∷ cs) = (b ≡ true) × Tests cs
+
+tested : {A : Type 0} (cs : List (Bool × ℕ)) (x : Res A) → Tests cs → gthen cs x ≡ x
+unfolding Tests gthen
+tested [] x t = refl
+tested ((b, c) ∷ cs) x t = rw t.0 (tested cs x t.1)
+
+tests-app : (cs ds : List (Bool × ℕ)) → Tests cs → Tests ds → Tests (cs ++ ds)
+unfolding Tests
+tests-app [] ds a b = b
+tests-app ((t, c) ∷ cs) ds a b = (a.0, tests-app cs ds a.1 b)
+
+abbrev pub Goes : Env → Prog → Db → Loc → Type 0
+Goes e P db L = (s : PS) × (exec e P (db, L) ≡ ok s)
+
+pub g-do : {e : Env} {p R : Prog} {db : Db} {L : Loc} → Tests (ex e p (db, L)).0 → Goes e R (ex e p (db, L)).1.0 (ex e p (db, L)).1.1 → Goes e (seq p R) db L
+unfolding exec
+g-do {e} {p} {R} {db} {L} t r = (r.0, rw (exec-ex e p (db, L) ∙ tested _ _ t) r.1)
+
+pub g-end : {e : Env} {db : Db} {L : Loc} → Goes e skip db L
+unfolding exec
+g-end {e} {db} {L} = ((db, L), refl)
+
+-- a block of statements
+pub g-in : {e : Env} (ps : List Prog) {R : Prog} {db : Db} {L : Loc} → Goes e (into ps R) db L → Goes e (seq (seqs ps) R) db L
+g-in {e} ps {R} {db} {L} r = (r.0, into-eq e ps R (db, L) ∙ r.1)
+
+-- what `req` tests, for the comparisons of the program
+pub yes-is : {t : Bool} → t ≡ true → not (eqb (b2n t) 0) ≡ true
+unfolding b2n
+yes-is h = rw h refl
+pub yes-eq : {a b : ℕ} → a ≡ b → not (eqb (b2n (eqb a b)) 0) ≡ true
+yes-eq h = yes-is ((eqb-eq-true_iff _ _).1 h)
+pub yes-le : {a b : ℕ} → a ≤ b → not (eqb (b2n (leb a b)) 0) ≡ true
+yes-le h = yes-is ((leb-eq-true_iff _ _).1 h)
+pub yes-lt : {a b : ℕ} → a < b → not (eqb (b2n (ltb a b)) 0) ≡ true
+yes-lt h = yes-is ((ltb-eq-true_iff _ _).1 h)
+pub yes-ne : {a b : ℕ} → (a ≡ b → ⊥) → not (eqb (b2n (eqb (b2n (eqb a b)) 0)) 0) ≡ true
+unfolding b2n
+yes-ne h = rw ((eqb-eq-false_iff _ _).1 h) refl
+
+-- ---- writes to the pot: they need only that it may be written to and that it has its size
+pub record Can (e : Env) (d : Db) : Type 0 where
+  pub count : ltb 0 (nAccs e.ix) ≡ true
+  pub may : canChange e d 0 (key e.ix 0) ≡ true
+  pub size : length (d (key e.ix 0)).bytes ≡ 2304
+
+pub put-can : {e : Env} {d : Db} (w o v : ℕ) → Can e d → Can e (put w d (key e.ix 0) o v)
+unfolding canChange put svm.Account.setData
+put-can {e} {d} w o v c = record { count = c.count; may = rw (svm.Account.upd-same d (key e.ix 0) _) c.may; size = svm.Account.put-length w d (key e.ix 0) o v (key e.ix 0) ∙ c.size }
+
+pub g-wpot : {e : Env} {o v : Val} {R : Prog} {db : Db} {L : Loc} → Can e db → Tests (evL e db L o).0 → Tests (evL e db L v).0 → (evL e db L o).1 + 8 ≤ 2304
+  → ((d : Db) → Can e d → Goes e R d L) → Goes e (seq (wfld 0 8 o v) R) db L
+unfolding ex wdataL fits Tests
+g-wpot {e} {o} {v} {R} {db} {L} c a b h r =
+  g-do (tests-app (evL e db L o).0 _ a (tests-app (evL e db L v).0 _ b (c.count, (c.may, ((leb-eq-true_iff _ _).1 (omega (h, c.size)), tt)))))
+    (r (put 8 db (key e.ix 0) (evL e db L o).1 (evL e db L v).1) (put-can 8 _ _ c))
+
+-- one point of the chart: its place is always inside the pot
+pub g-point : {e : Env} {at step : ℕ} {R : Prog} {db : Db} {L : Loc} → Can e db → at ≤ 1280 → ((d : Db) (L' : Loc) → Can e d → Goes e R d L')
+  → Goes e (seq (pointP at step) R) db L
+unfolding pointP into ex evL binop setL Tests
+g-point {e} {at} {step} {R} {db} {L} c l r =
+  let n = binop svm.sBPF.Prog.odiv (L 2) step in
+  let big : bit_and n 127 ≤ 127 = native.Bits.bit_and-le_right n 127 in
+  g-in (pointL at step) (g-do tt (g-wpot c tt tt (unfold svm.sBPF.Isa.wadd svm.sBPF.Isa.wmul in omega (big, l)) (λ d k. r d _ k)))
+
+-- the new numbers of the pot
+pub g-store : {e : Env} {R : Prog} {db : Db} {L : Loc} → Can e db → ((d : Db) (L' : Loc) → Can e d → Goes e R d L') → Goes e (seq storeP R) db L
+unfolding storeP into ex evL binop fits Tests
+g-store {e} {R} {db} {L} c r =
+  let has : (d : Db) → Can e d → (o : ℕ) → o + 8 ≤ 2304 → leb (o + 8) (length (d (key e.ix 0)).bytes) ≡ true =
+    λ d k o h. (leb-eq-true_iff _ _).1 (omega (h, k.size)) in
+  g-in storeL (
+  g-wpot c tt tt omega (λ d1 c1.
+  g-wpot c1 tt tt omega (λ d2 c2.
+  g-wpot c2 tt tt omega (λ d3 c3.
+  g-wpot c3 tt tt omega (λ d4 c4.
+  g-wpot c4 tt (c.count, (has d4 c4 200 omega, tt)) omega (λ d5 c5.
+  g-wpot c5 tt (c.count, (has d5 c5 208 omega, tt)) omega (λ d6 c6.
+  g-do tt (g-do tt (
+  g-point c6 omega (λ d7 L7 c7.
+  g-point c7 omega (λ d8 L8 c8.
+  r d8 L8 c8)))))))))))
+
+-- the price: local 9 becomes X * t / z, and that fits
+pub g-muldiv : {e : Env} {ec : ℕ} {R : Prog} {db : Db} {L : Loc} (x t z : ℕ) → L 3 ≡ x → L 0 ≡ t → L 17 ≡ z → x < 18446744073709551616 → t < 18446744073709551616 → z < 18446744073709551616
+  → 0 < z → x * t / z < 18446744073709551616 → ((L' : Loc) → AfterMd L L' x t z → Goes e R db L') → Goes e (seq (mulDivF 3 0 17 9 ec) R) db L
+g-muldiv {e} {ec} {R} {db} {L} x t z a b c hx ht hz p f r =
+  let m = md-seq-live e db L ec x t z R a b c hx ht hz p f in let g = r m.0 m.1 in (g.0, m.2 ∙ g.1)
+
+-- ---- THE SALE
+pub sell-goes : (e : Solana) (db : Db) (t : ℕ) → Selling e db t → (L : Loc) → Goes (env e) sellP db L
+unfolding sellP seqs potP loadP feesP into ex failOf evL kL fld fits binop setL Tests
+sell-goes e db t S L =
+  let a = acc e db 0 in let x = X a in let y = Y a in
+  let o = when-open S.pot.inPhase S.isOpen in
+  -- the accounts are there, and what is read of their data is inside of it
+  let n0 : ltb 0 (nAccs e.ix) ≡ true = (ltb-eq-true_iff _ _).1 (omega S.count) in
+  let n1 : ltb 1 (nAccs e.ix) ≡ true = (ltb-eq-true_iff _ _).1 (omega S.count) in
+  let n2 : ltb 2 (nAccs e.ix) ≡ true = (ltb-eq-true_iff _ _).1 (omega S.count) in
+  let has : (o w : ℕ) → o + w ≤ 2304 → leb (o + w) (length a.bytes) ≡ true = λ o w h. (leb-eq-true_iff _ _).1 (omega (h, S.pot.size)) in
+  let hasV : leb 72 (length (acc e db 1).bytes) ≡ true = (leb-eq-true_iff _ _).1 S.long in
+  -- the numbers: nothing wraps
+  let s : (wsub y D ≤ y - D + t) × (wsub (y - D + t) (wsub y D) ≡ t) = sent64 y t (omega o.0) o.1 S.out in
+  let k = denproof.Curve.known64 y (omega o.0) o.1 in
+  let w = sell64 0 x y 0 0 (x - V) t o.2 (omega o.0) o.1 S.out (rd8-lt a.bytes 8) omega (omega (rd8-lt a.bytes 8)) in
+  let l0 : wsub (amount (acc e db 1)) (wsub y D) ≡ t = rw S.sent s.1 in
+  let h1 : leb 9 (ixLen e.ix) ≡ true = (leb-eq-true_iff _ _).1 (omega S.data9) in
+  let can : Can (env e) db = record { count = n0; may = unfold canChange in rw (S.writes0, (eqb-eq-true_iff _ _).1 S.mine, S.noCode) refl; size = S.pot.size } in
+  g-do (yes-eq S.data9, tt) (
+  g-do (yes-le S.count, tt) (
+  g-in potL (
+  g-do (n0, (yes-eq S.mine, tt)) (
+  g-do (n0, (yes-eq S.pot.size, tt)) (
+  g-do (n0, (has 0 8 omega, (yes-eq S.pot.isPot, tt))) (
+  g-do (n0, (yes-is S.writes0, tt)) (
+  g-do (n0, (has 88 8 omega, (yes-eq S.isOpen, tt))) (
+  g-do (n1, (n0, (has 128 32 omega, (yes-eq S.vault, tt)))) (
+  g-do (n2, (n0, (yes-ne S.other, tt))) (
+  g-do (n2, (yes-is S.writes2, tt)) (
+  g-in loadL (
+  g-do (n0, (has 8 8 omega, tt)) (
+  g-do (n0, (has 16 8 omega, tt)) (
+  g-do (n0, (has 64 8 omega, tt)) (
+  g-do (n0, (has 72 8 omega, tt)) (
+  g-do tt (
+  g-do (n1, (hasV, (yes-le (rw S.sent s.0), tt))) (
+  g-do (n1, (hasV, tt)) (
+  g-do (yes-lt (rw l0 S.some), tt) (
+  g-do (yes-le (rw (l0, k.2) S.out), tt) (
+  g-do tt (
+  g-muldiv x t (y + t) refl l0 (rw l0 w.z) (rd8-lt a.bytes 8) (omega (S.out, o.1)) w.z_64 w.z_pos w.fits (λ M m.
+  g-in feesL (
+  g-do tt (
+  g-do tt (
+  g-do tt (
+  g-do (h1, (yes-le (rw (m.l9, w.fee, w.get, out-eq (x * t / (y + t))) S.asks), tt)) (
+  g-do tt (
+  g-do tt (
+  g-store can (λ d N c.
+  g-do tt (
+  g-do (n0, (n0, tt)) (
+  g-do (n2, (n2, tt)) (
+  g-end))))))))))))))))))))))))))))))))))
+
+-- ---- the program around a handler
+abbrev pub Else : ℕ → Prog → Prog → Prog
+Else n p q = svm.sBPF.Prog.ite (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit n)) p q
+
+last : {A : Type 0} (r : Res A) → bind r (λ t. ok t) ≡ r
+last (ok a) = refl
+last (svm.Account.err c) = refl
+
+-- this handler, or one of the others
+pub is-this : (e : Env) (n : ℕ) (p q : Prog) (a : PS) → a.1 19 ≡ n → exec e (seq (Else n p q) skip) a ≡ exec e p a
+unfolding exec ev binop b2n
+is-this e n p q a h = rw ((eqb-eq-true_iff _ _).1 h) (last (exec e p a))
+pub is-other : (e : Env) (n : ℕ) (p q : Prog) (a : PS) → (a.1 19 ≡ n → ⊥) → exec e (seq (Else n p q) skip) a ≡ exec e (seq q skip) a
+unfolding exec ev binop b2n
+is-other e n p q a h = rw ((eqb-eq-false_iff _ _).1 h) refl
+
+-- the beginning of the program: it reads the number of the instruction into local 19
+pub begins : (e : Env) (db : Db) (P : Prog) → 1 ≤ ixLen e.ix
+  → exec e (seq (svm.sBPF.Examples.req (svm.sBPF.Prog.bin svm.sBPF.Prog.cle (svm.sBPF.Prog.lit 1) svm.sBPF.Prog.ixlen) den.Program.E_DATA)
+      (seq (svm.sBPF.Prog.set 19 (svm.sBPF.Prog.ixd 1 (svm.sBPF.Prog.lit 0))) (seq P skip))) (db, λ j. 0) ≡ exec e (seq P skip) (db, L0 e)
+unfolding exec ev binop b2n fits L0
+begins e db P h = rw ((leb-eq-true_iff _ _).1 h) refl
+
+pub den-sells : (e : Env) (db : Db) → 1 ≤ ixLen e.ix → rd 1 e.ix.ixd 0 ≡ 2 → exec e denP (db, λ j. 0) ≡ exec e sellP (db, L0 e)
+unfolding denP seqs
+den-sells e db l two = begins e db _ l ∙ is-other e 1 _ _ (db, L0 e) (λ z. absurd (let y : 2 ≡ 1 = sym two ∙ sym (at19 e) ∙ z in cc)) ∙ is-this e 2 _ _ (db, L0 e) (at19 e ∙ two)
+
+-- a handler with another number than 6 that goes through: then the program goes through
+pub den-goes : (e : Solana) (db : Db) (p : Prog) (n : ℕ) → rd 1 e.ix.ixd 0 ≡ n → (n ≡ 6 → ⊥) → assigns p 19 ≡ false
+  → exec (env e) denP (db, λ j. 0) ≡ exec (env e) p (db, L0 (env e)) → Goes (env e) p db (L0 (env e)) → (db' : Db) × (denRun e db ≡ ok db')
+unfolding bareRun
+den-goes e db p n o ne k z g =
+  let s = g.0 in
+  let l : s.1 19 ≡ n = exec-keeps (env e) p 19 k (db, L0 (env e)) s g.1 ∙ at19 (env e) ∙ o in
+  (s.0, rw (z ∙ g.1, l, (eqb-eq-false_iff n 6).1 ne) refl)
+
+pub sell-live : SELL-LIVE
+sell-live e db t S = den-goes e db sellP 2 S.two (λ z. absurd cc) k2 (den-sells (env e) db (omega S.data9) S.two) (sell-goes e db t S (L0 (env e)))
+
+-- together with A: the seller gets exactly what comes out
+pub sell-gets : (e : Solana) (db : Db) (t : ℕ) → Selling e db t → Fits db → AllGood e.ix.prog db
+  → (db' : Db) × (denRun e db ≡ ok db')
+    × Gets db db' (key e.ix 2) (let g = X (acc e db 0) * t / (Y (acc e db 0) + t) in g - g / 100 - g / 400)
+sell-gets e db t S f a =
+  let r = sell-live e db t S in (r.0, r.1, paid (den-does e db r.0 f a r.1).0)
+  where
+    other : {n : ℕ} → opcode e ≡ n → (2 ≡ n → ⊥) → ⊥
+    other o h = h (sym S.two ∙ o)
+    paid : {db' : Db} → Did e db db' → Gets db db' (key e.ix 2) (let g = X (acc e db 0) * t / (Y (acc e db 0) + t) in g - g / 100 - g / 400)
+    paid (sells o d) = let same : d.t ≡ t = omega (d.sent, S.sent) in rw (← same) (rw (← d.worth) (rw (← d.less) d.seller))
+    paid (opens o d) = absurd (other o (λ z. absurd cc))
+    paid (buys o d) = absurd (other o (λ z. absurd cc))
+    paid (paysCreator o d) = absurd (other o (λ z. absurd cc))
+    paid (paysRewards o d) = absurd (other o (λ z. absurd cc))
+    paid (moves o d) = absurd (other o (λ z. absurd cc))
+    paid (pools o d) = absurd (other o (λ z. absurd cc))
+
+-- ---- THE MOVE
+-- the address of wrapped SOL as one number, and as the four words that the program compares
+pub wsol-words : (b : List ℕ) → rd 32 b 0 ≡ WSOL
+  → (rd 8 b 0 ≡ 9548101793880775430) × (rd 8 b 8 ≡ 3873122370134698235) × (rd 8 b 16 ≡ 6141761017446253786) × (rd 8 b 24 ≡ 72057594053697688)
+wsol-words b h = svm.sBPF.Words.radix4 _ _ _ _ 9548101793880775430 3873122370134698235 6141761017446253786 72057594053697688
+  (rd8-lt b 0) (rd8-lt b 8) (rd8-lt b 16) (rd8-lt b 24) omega omega omega omega (sym (svm.sBPF.Words.rd32-words b 0) ∙ h)
+
+-- a sum of the program is never more than the real one
+wadd-most : (a b : ℕ) → wadd a b ≤ a + b
+unfolding wadd
+wadd-most a b = omega
+
+pub move-goes : (e : Solana) (db : Db) → Moving e db → (L : Loc) → Goes (env e) moveP db L
+unfolding moveP seqs potP wsolP into ex failOf wdataL evL kL fld fits binop setL Tests
+move-goes e db S L =
+  let a = acc e db 0 in let x = X a in
+  let n0 : ltb 0 (nAccs e.ix) ≡ true = (ltb-eq-true_iff _ _).1 (omega S.count) in
+  let n1 : ltb 1 (nAccs e.ix) ≡ true = (ltb-eq-true_iff _ _).1 (omega S.count) in
+  let n2 : ltb 2 (nAccs e.ix) ≡ true = (ltb-eq-true_iff _ _).1 (omega S.count) in
+  let n3 : ltb 3 (nAccs e.ix) ≡ true = (ltb-eq-true_iff _ _).1 (omega S.count) in
+  let has : (o w : ℕ) → o + w ≤ 2304 → leb (o + w) (length a.bytes) ≡ true = λ o w h. (leb-eq-true_iff _ _).1 (omega (h, S.pot.size)) in
+  let hasV : leb 64 (length (acc e db 3).bytes) ≡ true = (leb-eq-true_iff _ _).1 S.long in
+  let hasW : (o w : ℕ) → o + w ≤ 165 → leb (o + w) (length (acc e db 2).bytes) ≡ true = λ o w h. (leb-eq-true_iff _ _).1 (omega (h, S.wrapped.size)) in
+  let h1 : leb 9 (ixLen e.ix) ≡ true = (leb-eq-true_iff _ _).1 (omega S.data9) in
+  let can : Can (env e) db = record { count = n0; may = unfold canChange in rw (S.writes0, (eqb-eq-true_iff _ _).1 S.mine, S.noCode) refl; size = S.pot.size } in
+  let w = wsol-words (acc e db 2).bytes S.wrapped.coin in
+  -- the deposit and all the fees are there besides the SOL that leaves
+  let v : wsub x V ≡ x - V = denproof.Curve.sub64 x V S.pot.least (rd8-lt a.bytes 8) in
+  let enough : wadd (wadd (wadd (wsub x V) (feesR a)) (feesC a)) DEPOSIT ≤ a.lamports =
+    omega (v, S.pot.holds, S.pot.deposit, wadd-most (wsub x V) (feesR a), wadd-most (wadd (wsub x V) (feesR a)) (feesC a), wadd-most (wadd (wadd (wsub x V) (feesR a)) (feesC a)) DEPOSIT) in
+  g-do (yes-eq S.data9, tt) (
+  g-do (yes-le S.count, tt) (
+  g-in potL (
+  g-do (n0, (yes-eq S.mine, tt)) (
+  g-do (n0, (yes-eq S.pot.size, tt)) (
+  g-do (n0, (has 0 8 omega, (yes-eq S.pot.isPot, tt))) (
+  g-do (n0, (yes-is S.writes0, tt)) (
+  g-do (n0, (has 88 8 omega, (yes-eq S.isSoldOut, tt))) (
+  g-do (n3, (n0, (has 128 32 omega, (yes-eq S.vault, tt)))) (
+  g-do (n1, (n3, (hasV, (yes-eq S.authority, tt)))) (
+  g-do (n1, (n0, (yes-ne S.other, tt))) (
+  g-do (n1, (yes-is S.writes1, tt)) (
+  g-do (n2, (yes-is S.writes2, tt)) (
+  g-do (n2, (n3, (yes-eq S.wrapped.owner, tt))) (
+  g-do (n2, (yes-eq S.wrapped.size, tt)) (
+  g-in (wsolL 2) (
+  g-do (n2, (hasW 0 8 omega, (yes-eq w.0, tt))) (
+  g-do (n2, (hasW 8 8 omega, (yes-eq w.1, tt))) (
+  g-do (n2, (hasW 16 8 omega, (yes-eq w.2, tt))) (
+  g-do (n2, (hasW 24 8 omega, (yes-eq w.3, tt))) (
+  g-do (n2, (hasW 32 32 omega, (n1, (yes-eq S.wrapped.whose, tt)))) (
+  g-do (n2, (hasW 72 4 omega, (yes-eq S.wrapped.noDelegate, tt))) (
+  g-do (n2, (hasW 108 1 omega, (yes-eq S.wrapped.ready, tt))) (
+  g-do (n2, (hasW 109 4 omega, (yes-eq S.wrapped.kind, tt))) (
+  g-do (n2, (hasW 129 4 omega, (yes-eq S.wrapped.noCloser, tt))) (
+  g-do (h1, tt) (
+  g-do (yes-le S.most, tt) (
+  g-do (yes-le S.least, tt) (
+  g-do (n0, (has 8 8 omega, tt)) (
+  g-do (n0, (has 64 8 omega, (n0, (has 72 8 omega, (n0, (yes-le enough, tt)))))) (
+  g-do tt (
+  g-wpot can tt tt omega (λ d1 c1.
+  g-wpot c1 tt tt omega (λ d2 c2.
+  g-wpot c2 tt tt omega (λ d3 c3.
+  g-do (n2, (n0, (c3.may, ((leb-eq-true_iff _ _).1 (omega c3.size), tt)))) (
+  g-do tt (
+  g-do (n0, (n0, tt)) (
+  g-do (n1, (n1, tt)) (
+  g-do (n2, (n2, tt)) (
+  g-end)))))))))))))))))))))))))))))))))))))))
+
+pub den-moves : (e : Env) (db : Db) → 1 ≤ ixLen e.ix → rd 1 e.ix.ixd 0 ≡ 5 → exec e denP (db, λ j. 0) ≡ exec e moveP (db, L0 e)
+unfolding denP seqs
+den-moves e db l five =
+  let no : (n : ℕ) → (5 ≡ n → ⊥) → L0 e 19 ≡ n → ⊥ = λ n h z. h (sym five ∙ sym (at19 e) ∙ z) in
+  begins e db _ l ∙ is-other e 1 _ _ (db, L0 e) (no 1 (λ z. absurd cc)) ∙ is-other e 2 _ _ (db, L0 e) (no 2 (λ z. absurd cc)) ∙ is-other e 0 _ _ (db, L0 e) (no 0 (λ z. absurd cc))
+    ∙ is-other e 3 _ _ (db, L0 e) (no 3 (λ z. absurd cc)) ∙ is-other e 4 _ _ (db, L0 e) (no 4 (λ z. absurd cc)) ∙ is-this e 5 _ _ (db, L0 e) (at19 e ∙ five)
+
+pub move-live : MOVE-LIVE
+move-live e db S = den-goes e db moveP 5 S.five (λ z. absurd cc) k5 (den-moves (env e) db (omega S.data9) S.five) (move-goes e db S (L0 (env e)))

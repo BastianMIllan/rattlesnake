@@ -1,0 +1,114 @@
+-- WHOLE HISTORIES OF A CHAIN ON WHICH THE FILE IS THE DEN: FILE-RUNS gives FILE-TRACE (`trace-from`), FILE-NO-OTHER-WAY (`no-other-way-from`),
+-- FILE-NO-SIXTH (`no-sixth-from`), FILE-ALWAYS-PAYS (`always-pays-from`) and all of them together (`from-the-start`). The same way as in Trace.antt,
+-- which does it for `denRun`; here with `FileRun` and in states that are `Sane`.
+from Prim use tt
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Account use Db, Ix, key, mem, ok
+from svm.Runtime.Pda use Sha
+from svm.Trace use World, St, Tx, Step, Reach, tnil, tours, tforeign, step, here, next, ForeignOk, rd-zeros-of
+from den.Config use V, T
+from denproof.Spec use Solana, AllGood, Pot, magic, X, Y, total, EachFinds, Leaves, Out, txAll, stepAll, reachAll, txEach, stepEach, reachEach
+from denproof.FileSpec use Sane, FileAt, FileRun, FileEach, FileOneOfFive, stranger, ours, FILE-RUNS, FILE-TRACE, FILE-NO-OTHER-WAY, FILE-NO-SIXTH, FILE-ALWAYS-PAYS, FILE-FROM-THE-START
+from denproof.Ev use eq-or, mem-non, mem-nil
+from denproof.Trace use commit-good, reach-map
+from denproof.All use den-does, den-keeps, left-good, ways-out, all-paid
+
+-- the list of the programs that are described has the Den's address and nothing else
+in-one : (k q : ℕ) (ks : List ℕ) → ks ≡ [ q ] → mem k ks ≡ true → k ≡ q
+in-one k q ks z m = go (eq-or k q)
+  where
+    go : (k ≡ q) ⊎ (k ≡ q → ⊥) → k ≡ q
+    go (inl x) = x
+    go (inr n) = absurd (let f : false ≡ true = sym (mem-non n (mem-nil k)) ∙ (rw z at m) in cc)
+
+is-in : (k q : ℕ) (ks : List ℕ) → ks ≡ [ q ] → k ≡ q → mem k ks ≡ true
+unfolding mem
+is-in k q ks z x = rw (z, x, svm.Account.eqb-refl q) refl
+
+not-in : (k q : ℕ) (ks : List ℕ) → ks ≡ [ q ] → (k ≡ q → ⊥) → mem k ks ≡ false
+not-in k q ks z n = rw z (mem-non n (mem-nil k))
+
+-- an instruction of another program: the runtime lets it do nothing to the accounts of the Den but give them lamports
+strangers-leave : (S : Sha) (q : ℕ) (w : World) → FileAt S q w → (db p : Db) → ForeignOk w db p → Leaves q [] db p
+strangers-leave S q w W db p f = record
+  { kept = λ k m o. let t = f.others k (is-in _ q _ W.only o) in (t.0, t.1 ∙ o, t.2)
+  ; new = λ k n o. f.assign k (not-in _ q _ W.only n) (is-in _ q _ W.only o) }
+
+-- so all pots stay in order
+strangers-good : {q : ℕ} {db p : Db} → AllGood q db → Leaves q [] db p → AllGood q p
+strangers-good G l k own = left-good G l k (mem-nil k) own
+
+-- one of the Den: it is what `FileEach` says, and all pots are in order afterwards
+ours-does : FILE-RUNS → (S : Sha) (q : ℕ) (w : World) → FileAt S q w → (ix : Ix) (db p : Db) → ix.prog ≡ q → w.run ix.prog ix db ≡ ok p
+  → Sane q db → AllGood q db → FileEach S q ix db p × AllGood q p
+unfolding key
+ours-does f S q w W ix db p z h R G =
+  let r = W.runs ix db p z R (ap (λ n. w.run n ix db) (sym z) ∙ h) in
+  let e = r.0 in let same : e.ix ≡ ix = r.1 in
+  let me : e.ix.prog ≡ q = ap (λ i. i.prog) same ∙ z in
+  let ran = f S e db p r.2 in
+  let d = den-does e db p R.fits (rw me G) ran in
+  let l : Leaves q [ key ix 0 ] db p = (let l1 : Leaves e.ix.prog [ key e.ix 0 ] db p = d.1 in rw (me, same) at l1) in
+  ( ours z e same r.2 (λ e2 s2 r2. (den-does e2 db p R.fits (rw (ap (λ i. i.prog) s2 ∙ z) G) (f S e2 db p r2)).0) l
+  , (let g : AllGood e.ix.prog p = den-keeps e db p R.fits (rw me G) ran in rw me at g))
+
+-- all instructions of a transaction
+tx-each : FILE-RUNS → (S : Sha) (q : ℕ) (w : World) → FileAt S q w → {slot : ℕ} {db post : Db} {ws : List ℕ} → (t : Tx w slot db post ws)
+  → txAll t (Sane q) → AllGood q db → AllGood q post × txEach t (FileEach S q)
+unfolding txAll txEach
+tx-each f S q w W (tnil) R G = (G, tt)
+tx-each f S q w W (tours {db = db} ix p e m s h fr t) R G =
+  let one = ours-does f S q w W ix db p (in-one _ q _ W.only m) h R.0 G in
+  let rest = tx-each f S q w W t R.1 one.1 in (rest.0, (one.0, rest.1))
+tx-each f S q w W (tforeign {db = db} ix p e m s o sp fr t) R G =
+  let n : ix.prog ≡ q → ⊥ = λ z. absurd (let y : false ≡ true = sym m ∙ is-in _ q _ W.only z in cc) in
+  let l : Leaves q [] db p = strangers-leave S q w W db p o in
+  let rest = tx-each f S q w W t R.1 (strangers-good G l) in (rest.0, (stranger n l, rest.1))
+
+step-each : FILE-RUNS → (S : Sha) (q : ℕ) (w : World) → FileAt S q w → {s s' : St} → (st : Step w s s') → stepAll st (Sane q) → AllGood q s.db
+  → AllGood q s'.db × stepEach st (FileEach S q)
+unfolding stepAll stepEach
+step-each f S q w W {s} (step {post = post} {ws = ws} le t) R G = let r = tx-each f S q w W t R G in (commit-good q ws s.db post G r.0, r.1)
+
+reach-each : FILE-RUNS → (S : Sha) (q : ℕ) (w : World) → FileAt S q w → {g d : St} → AllGood q g.db → (r : Reach w g d) → reachAll r (Sane q)
+  → AllGood q d.db × reachEach r (FileEach S q)
+unfolding reachAll reachEach
+reach-each f S q w W G (here) R = (G, tt)
+reach-each f S q w W G (next r st) R =
+  let a = reach-each f S q w W G r R.0 in let b = step-each f S q w W st R.1 a.0 in (b.0, (a.1, b.1))
+
+pub trace-from : FILE-RUNS → FILE-TRACE
+trace-from f S q w W g d G r R = (reach-each f S q w W G r R).0
+
+pub no-other-way-from : FILE-RUNS → FILE-NO-OTHER-WAY
+no-other-way-from f S q w W g d G r R = (reach-each f S q w W G r R).1
+
+-- an instruction of another program takes nothing, and one of the Den takes something only from its account 0, in one of the five ways
+one-of-five : (S : Sha) (q : ℕ) (ix : Ix) (db db' : Db) → FileEach S q ix db db' → FileOneOfFive S q ix db db'
+one-of-five S q ix db db' (stranger n l) k own less = absurd (let m = (l.kept k (mem-nil k) own).2 in omega (m, less))
+one-of-five S q ix db db' (ours z e s r d l) k own less = go (eq-or k (key ix 0))
+  where
+    go : (k ≡ key ix 0) ⊎ (k ≡ key ix 0 → ⊥) → (ix.prog ≡ q) × (k ≡ key ix 0) × ((f : Solana) × (f.ix ≡ ix) × FileRun S f db db' × Out f db db')
+    go (inl x) = (z, x, (e, s, r, ways-out (d e s r) (rw (s, ← x) less)))
+    go (inr n) = absurd (let m = (l.kept k (mem-non n (mem-nil k)) own).2 in omega (m, less))
+
+pub no-sixth-from : FILE-RUNS → FILE-NO-SIXTH
+no-sixth-from f S q w W g d G r R = reach-map (one-of-five S q) r (no-other-way-from f S q w W g d G r R)
+
+-- every state has only pots in order, so C of Spec.antt holds in it
+pub always-pays-from : FILE-RUNS → FILE-ALWAYS-PAYS
+always-pays-from f S q w W g d G r R k own m o = go (trace-from f S q w W g d G r R k own)
+  where
+    go : (magic (d.db k) ≡ 0) ⊎ Pot (d.db k) → (X (d.db k) - V ≤ (d.db k).lamports) × ((ts : List ℕ) → total ts ≤ T - Y (d.db k) → EachFinds (X (d.db k)) (Y (d.db k)) ts)
+    go (inl z) = absurd (omega (m, z))
+    go (inr p) = ((let h = p.holds in omega h), all-paid (d.db k) p o)
+
+-- an account with only zeros is no pot yet, so at the beginning all is in order
+pub from-the-start : FILE-RUNS → FILE-FROM-THE-START
+from-the-start f S q w W g d Z r R =
+  let G : AllGood q g.db = λ k own. inl (rd-zeros-of 8 _ 0 (Z k own)) in
+  (trace-from f S q w W g d G r R, no-other-way-from f S q w W g d G r R, no-sixth-from f S q w W g d G r R, always-pays-from f S q w W g d G r R)

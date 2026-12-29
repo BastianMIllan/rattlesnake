@@ -1,0 +1,150 @@
+-- THE FILE STAYS INSIDE WITH ANY NUMBERS IN THE REGISTERS r2 TO r5, TOO: `real-inside`. (`FILE-STAYS-INSIDE` is about a start with zeros there. Solana
+-- can put something into them, see WalkRegs.antt.)
+-- Two runs that differ only in these registers at the start are `Twins`: after any number of instructions they stand at the same place, in the same
+-- condition, with the same units and the same state of the runtime. The file writes the four registers in its first seven instructions, before it
+-- reads them.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌%◌
+from std.Bool use true, false
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Serial use image
+from svm.Account use Db, Ix, nAccs
+from svm.sBPF.Isa use StH, CfgH, Mem, Insn, Src, Alu, Cnd, running, faulted, ldx, stx, alu64, jmp, reg, imm, amov, aadd, jge, step, run, exec, fetch, load, store, setR, setOpt, setOptE, memOptE, branch, operand, alu, cnd
+from svm.sBPF.Isa use wadd, sext16, regs0, startH, syscall
+from svm.sBPF.Compile use fo, NACCB
+from svm.Runtime.CpiStep use liftC
+from svm.Runtime.Pda use Sha
+from svm.Runtime.sBPFHost use RtH
+from svm.Runtime.Machine use Code, rtCfgM
+from denproof.Spec use Solana
+from denproof.FileSpec use Loaded, Clock, Input, Obeys, Derived, MachineAfter
+from denproof.Join use the-code
+from denproof.WalkRegs use At, Same, stays, tick-or, step-none, step-some, all-written, written, first, is-first, not-zero, count-read
+from denproof.WalkInside use file-stays-inside
+
+abbrev Twin : StH RtH → StH RtH → Type 0
+Twin s t = (s.pc ≡ t.pc) × (s.stat ≡ t.stat) × (s.hs ≡ t.hs)
+
+abbrev Twins : CfgH RtH → ℕ → StH RtH → StH RtH → Type 0
+Twins C n s t = Twin (run C n s) (run C n t)
+
+broke2 : (C : CfgH RtH) (n : ℕ) (s t : StH RtH) → s.stat ≡ faulted → t.stat ≡ faulted → s.pc ≡ t.pc → s.hs ≡ t.hs → Twins C n s t
+broke2 C n s t a b p h = rw (stays C n s a, stays C n t b) (p, a ∙ sym b, h)
+
+-- no instruction more, or at least one
+cut : (n : ℕ) (C : CfgH RtH) (s t : StH RtH) → Twin s t → ((n1 : ℕ) → Twins C (suc n1) s t) → Twins C n s t
+unfolding run
+cut zero C s t z f = z
+cut (suc n1) C s t z f = f n1
+
+both2 : (C : CfgH RtH) (n k : ℕ) (i : Insn) (r r' : ℕ → ℕ) (m : Mem) (h : RtH) → fetch C.code k ≡ some i
+  → ((g : RtH) → Twins C n (exec C (At k r' m g) i) (exec C (At k r m g) i)) → Twins C (suc n) (At k r' m h) (At k r m h)
+unfolding run
+both2 C n k i r r' m h f x = elim (tick-or (C.tick h))
+  [ inl q ↦ rw (step-none C k r' m h i f q, step-none C k r m h i f q) (broke2 C n _ _ refl refl refl refl)
+  | inr g ↦ rw (step-some C k r' m h g.0 i f g.1, step-some C k r m h g.0 i f g.1) (x g.0) ]
+
+-- ---- the four kinds of instructions
+ldx2 : (C : CfgH RtH) (n k w d b off : ℕ) (r r' : ℕ → ℕ) (m : Mem) (g : RtH) → r' b ≡ r b
+  → ((v : ℕ) → load C g m w (wadd (r b) (sext16 off)) ≡ some v → Twins C n (At (suc k) (setR r' d v) m g) (At (suc k) (setR r d v) m g))
+  → Twins C n (exec C (At k r' m g) (ldx w d b off)) (exec C (At k r m g) (ldx w d b off))
+unfolding exec setOptE
+ldx2 C n k w d b off r r' m g e x = rw e (by (load C g m w (wadd (r b) (sext16 off))) refl)
+  where
+    by : (o : Option ℕ) → load C g m w (wadd (r b) (sext16 off)) ≡ o
+      → Twins C n (setOptE (At k r' m g) d (C.faultCode g (wadd (r b) (sext16 off)) w false) o) (setOptE (At k r m g) d (C.faultCode g (wadd (r b) (sext16 off)) w false) o)
+    by none q = broke2 C n _ _ refl refl refl refl
+    by (some v) q = x v q
+
+stx2 : (C : CfgH RtH) (n k w b a off : ℕ) (r r' : ℕ → ℕ) (m : Mem) (g : RtH) → r' b ≡ r b → r' a ≡ r a
+  → ((m1 : Mem) → Twins C n (At (suc k) r' m1 g) (At (suc k) r m1 g))
+  → Twins C n (exec C (At k r' m g) (stx w b a off)) (exec C (At k r m g) (stx w b a off))
+unfolding exec memOptE
+stx2 C n k w b a off r r' m g e f x = rw (e, f) (by (store C g m w (wadd (r b) (sext16 off)) (r a)))
+  where
+    by : (o : Option Mem)
+      → Twins C n (memOptE (At k r' m g) (C.faultCode g (wadd (r b) (sext16 off)) w true) o) (memOptE (At k r m g) (C.faultCode g (wadd (r b) (sext16 off)) w true) o)
+    by none = broke2 C n _ _ refl refl refl refl
+    by (some m1) = x m1
+
+alu2 : (C : CfgH RtH) (n k d v : ℕ) (op : Alu) (src : Src) (r r' : ℕ → ℕ) (m : Mem) (g : RtH)
+  → alu op (r' d) (operand r' src) ≡ some v → alu op (r d) (operand r src) ≡ some v
+  → Twins C n (At (suc k) (setR r' d v) m g) (At (suc k) (setR r d v) m g)
+  → Twins C n (exec C (At k r' m g) (alu64 op d src)) (exec C (At k r m g) (alu64 op d src))
+unfolding exec setOpt
+alu2 C n k d v op src r r' m g e f x = rw (e, f) x
+
+jmp2 : (C : CfgH RtH) (n k d off : ℕ) (c : Cnd) (src : Src) (r r' : ℕ → ℕ) (m : Mem) (g : RtH)
+  → cnd c (r' d) (operand r' src) ≡ false → cnd c (r d) (operand r src) ≡ false
+  → Twins C n (At (suc k) r' m g) (At (suc k) r m g)
+  → Twins C n (exec C (At k r' m g) (jmp c d src off)) (exec C (At k r m g) (jmp c d src off))
+unfolding exec branch
+jmp2 C n k d off c src r r' m g e f x = rw (e, f) x
+
+-- ==== THE FIRST SEVEN INSTRUCTIONS, after them the registers are the same ====
+twins : (C : CfgH RtH) → C.code ≡ den.Pool.code → (n : ℕ) (r rs : ℕ → ℕ) (m : Mem) (h : RtH) → Same rs r
+  → ((g : RtH) (v : ℕ) → load C g m 8 (wadd (r 1) (sext16 0)) ≡ some v → v ≡ 0 → ⊥)
+  → Twins C n (At 0 rs m h) (At 0 r m h)
+unfolding setR alu operand cnd svm.sBPF.Isa.sext32 first fetch
+twins C c n r rs m h s nz =
+  let f = λ (k : ℕ) (l : k < 7). ap (λ l1. fetch l1 k) c ∙ is-first k l in
+  cut n C (At 0 rs m h) (At 0 r m h) (refl, refl, refl) (λ n0.
+  both2 C n0 0 _ r rs m h (f 0 omega) (λ g0. ldx2 C n0 0 8 2 1 0 r rs m g0 (s 1 (inl omega)) (λ v lv.
+  cut n0 C (At 1 (setR rs 2 v) m g0) (At 1 (setR r 2 v) m g0) (refl, refl, refl) (λ n1.
+  both2 C n1 1 _ (setR r 2 v) (setR rs 2 v) m g0 (f 1 omega) (λ g1. stx2 C n1 1 8 10 2 (fo NACCB) (setR r 2 v) (setR rs 2 v) m g1 (s 10 (inr omega)) refl (λ m1.
+  let a = r 1 % svm.sBPF.Isa.U64 in let b = wadd a 8 in
+  cut n1 C (At 2 (setR rs 2 v) m1 g1) (At 2 (setR r 2 v) m1 g1) (refl, refl, refl) (λ n2.
+  both2 C n2 2 _ (setR r 2 v) (setR rs 2 v) m1 g1 (f 2 omega) (λ g2. alu2 C n2 2 3 a amov (reg 1) (setR r 2 v) (setR rs 2 v) m1 g2 (rw (s 1 (inl omega)) refl) refl
+  (let p = setR (setR r 2 v) 3 a in let q = setR (setR rs 2 v) 3 a in
+  cut n2 C (At 3 q m1 g2) (At 3 p m1 g2) (refl, refl, refl) (λ n3.
+  both2 C n3 3 _ p q m1 g2 (f 3 omega) (λ g3. alu2 C n3 3 3 b aadd (imm 8) p q m1 g3 refl refl
+  (cut n3 C (At 4 (setR q 3 b) m1 g3) (At 4 (setR p 3 b) m1 g3) (refl, refl, refl) (λ n4.
+  both2 C n4 4 _ (setR p 3 b) (setR q 3 b) m1 g3 (f 4 omega) (λ g4. alu2 C n4 4 4 0 amov (imm 0) (setR p 3 b) (setR q 3 b) m1 g4 refl refl
+  (let p1 = setR (setR p 3 b) 4 0 in let q1 = setR (setR q 3 b) 4 0 in
+  cut n4 C (At 5 q1 m1 g4) (At 5 p1 m1 g4) (refl, refl, refl) (λ n5.
+  both2 C n5 5 _ p1 q1 m1 g4 (f 5 omega) (λ g5. jmp2 C n5 5 4 26 jge (reg 2) p1 q1 m1 g5 (not-zero v (nz g0 v lv)) (not-zero v (nz g0 v lv))
+  (cut n5 C (At 6 q1 m1 g5) (At 6 p1 m1 g5) (refl, refl, refl) (λ n6.
+  both2 C n6 6 _ p1 q1 m1 g5 (f 6 omega) (λ g6. ldx2 C n6 6 1 5 3 0 p1 q1 m1 g6 refl (λ w lw.
+    std.Path.subst (λ z. Twins C n6 (At 7 z m1 g6) (At 7 (written r v a b w) m1 g6)) (sym (all-written rs r s v a b w)) (refl, refl, refl))))))))))))))))))))))
+
+-- ==== G WITH ANY NUMBERS IN r2 TO r5 ====
+-- `MachineAfter` of FileSpec.antt, but with rs in the registers at the start
+abbrev pub MachineFrom : (ℕ → ℕ) → Sha → Solana → List ℕ → Code → List ℕ → List ℕ → ℕ → (Ix → Db → ℕ) → Db → ℕ → StH RtH
+MachineFrom rs S e clock c tx stack units cuse db n = run (rtCfgM S c.code c.ro) n (record (startH (record
+    { hs = record { cu = units; prog = e.ix.prog; retProg = e.ix.prog; ret = []; clock = clock; logs = [] }
+    ; inOk = svm.Runtime.CpiGlue.regions e.ix db db; acc = db; cpi = svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack c.ro e.ix db
+    ; fault = svm.Runtime.CpiGlue.rtFaultCode e.ix db }) (image e.ix db)) { pc = c.entry; regs = rs })
+
+twin-runs : (rs : ℕ → ℕ) → Same rs regs0 → (S : Sha) (e : Solana) (clock : List ℕ) (c : Code) → Loaded c → (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) (db : Db)
+  → 0 < nAccs e.ix → nAccs e.ix < 256 → (n : ℕ) → Twin (MachineFrom rs S e clock c tx stack units cuse db n) (MachineAfter S e clock c tx stack units cuse db n)
+unfolding startH
+twin-runs rs s S e clock c l tx stack units cuse db pos few n =
+  let k = the-code c l in
+  let C = rtCfgM S c.code c.ro in
+  let h0 : RtH = record
+    { hs = record { cu = units; prog = e.ix.prog; retProg = e.ix.prog; ret = []; clock = clock; logs = [] }
+    ; inOk = svm.Runtime.CpiGlue.regions e.ix db db; acc = db; cpi = svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack c.ro e.ix db
+    ; fault = svm.Runtime.CpiGlue.rtFaultCode e.ix db } in
+  let m0 : Mem = (startH h0 (image e.ix db)).mem in
+  let z : Twins C n (At 0 rs m0 h0) (At 0 regs0 m0 h0) = twins C k.0 n regs0 rs m0 h0 s (λ g. count-read C g m0 e.ix db refl pos (omega few)) in
+  rw k.1 z
+
+next : (C : CfgH RtH) (n : ℕ) (s : StH RtH) → run C (n + 1) s ≡ step C (run C n s)
+unfolding run
+next C n s = svm.sBPF.Hoare.run-add C n 1 s
+
+pub real-inside : (rs : ℕ → ℕ) → Same rs regs0 → (S : Sha) (c : Code) → Loaded c → (e : Solana) (db : Db) (clock : List ℕ) → Clock e clock → Input e db → 0 < nAccs e.ix
+  → Obeys e.ix.prog e.callee → Derived S e.ix.prog e.derived → (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) (n : ℕ)
+  → (MachineFrom rs S e clock c tx stack units cuse db n).stat ≡ running → 0 < (MachineFrom rs S e clock c tx stack units cuse db n).hs.hs.cu
+  → (step (rtCfgM S c.code c.ro) (MachineFrom rs S e clock c tx stack units cuse db n)).stat ≡ faulted
+  → (k : ℕ) × (fetch c.code (MachineFrom rs S e clock c tx stack units cuse db n).pc ≡ some (syscall k))
+real-inside rs s S c l e db clock ck inp pos ob dv tx stack units cuse n r cu f =
+  let C = rtCfgM S c.code c.ro in
+  let w = twin-runs rs s S e clock c l tx stack units cuse db pos inp.few n in
+  let w1 = twin-runs rs s S e clock c l tx stack units cuse db pos inp.few (n + 1) in
+  let g : (step C (MachineAfter S e clock c tx stack units cuse db n)).stat ≡ faulted
+        = ap (λ t. t.stat) (sym (next C n _)) ∙ sym w1.1 ∙ ap (λ t. t.stat) (next C n _) ∙ f in
+  let a = file-stays-inside S c l e db clock ck inp ob dv tx stack units cuse n (sym w.1 ∙ r) (std.Path.subst (λ h. 0 < h.hs.cu) w.2 cu) g in
+  (a.0, ap (fetch c.code) w.0 ∙ a.1)

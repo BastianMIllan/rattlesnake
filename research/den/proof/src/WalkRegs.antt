@@ -1,0 +1,279 @@
+-- WHAT IS IN THE REGISTERS r2 TO r5 WHEN THE PROGRAM STARTS DOESN'T MATTER. In the model they are 0. Solana can put something there, for example the
+-- address and the length of the instruction's data. The file writes each of them before it reads it: all four in its first seven steps, if the
+-- instruction has at least one account. (One without accounts can't change any account.)
+--   `any-regs`    So after seven steps the machine is in the same state as in the model, or it has stopped with the same error, and it ends in the
+--                 same way.
+--   `real-run`    A run that ends well with any numbers in these registers is a run in the sense of `FileRun`: E of FileSpec.antt holds for it.
+--   `real-ends`   And what ends well in the sense of `EndsWell` (F of FileSpec.antt) ends well with any numbers in these registers.
+-- (For G of FileSpec.antt: WalkInside4.antt.)
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌%◌
+from native.Bool use eqb, leb, eqb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd
+from svm.Serial use image
+from svm.Account use Db, Ix, Res, ok, nAccs
+from svm.sBPF.Proc use funext
+from svm.sBPF.Isa use StH, CfgH, Mem, Insn, Src, Alu, Cnd, running, faulted, ldx, stx, alu64, jmp, reg, imm, amov, aadd, jge, step, run, exec, fetch, load, store, setR, setOpt, setOptE, memOptE, branch, operand, alu, cnd, sext16, wadd, regs0, startH
+from svm.sBPF.Compile use fo, NACCB
+from svm.sBPF.Lift use run-past
+from svm.Runtime.CpiStep use liftC
+from svm.Runtime.Pda use Sha
+from svm.Runtime.sBPFHost use RtH
+from svm.Runtime.Machine use Code, runCodeM, endM, rtCfgM
+from denproof.Spec use Solana
+from denproof.FileSpec use Loaded, Clock, Input, Obeys, Derived, FileRun, EndsWell
+from denproof.Join use the-code, end-stops
+
+-- a machine that runs, at instruction k, with r in its registers
+abbrev pub At : ℕ → (ℕ → ℕ) → Mem → RtH → StH RtH
+At k r m h = record { pc = k; regs = r; mem = m; frames = []; stat = running; hs = h; ecode = 0 }
+
+-- after n more steps both end in the same way
+abbrev Alike : CfgH RtH → ℕ → StH RtH → StH RtH → Type 0
+Alike C n s t = (ix : Ix) (db : Db) → endM ix db (run C n s) ≡ endM ix db (run C n t)
+
+still : (C : CfgH RtH) (s : StH RtH) → s.stat ≡ faulted → step C s ≡ s
+unfolding step
+still C s h = rw h refl
+
+pub stays : (C : CfgH RtH) (n : ℕ) (s : StH RtH) → s.stat ≡ faulted → run C n s ≡ s
+unfolding run
+stays C zero s h = refl
+stays C (suc n) s h = ap (run C n) (still C s h) ∙ stays C n s h
+
+broke-end : (ix : Ix) (db : Db) (s t : StH RtH) → s.stat ≡ faulted → t.stat ≡ faulted → s.ecode ≡ t.ecode → endM ix db s ≡ endM ix db t
+unfolding endM
+broke-end ix db s t a b e = rw (a, b, e) refl
+
+broke : (C : CfgH RtH) (n : ℕ) (s t : StH RtH) → s.stat ≡ faulted → t.stat ≡ faulted → s.ecode ≡ t.ecode → Alike C n s t
+broke C n s t a b e ix db = ap (endM ix db) (stays C n s a) ∙ broke-end ix db s t a b e ∙ sym (ap (endM ix db) (stays C n t b))
+
+pub tick-or : (o : Option RtH) → (o ≡ none) ⊎ ((g : RtH) × (o ≡ some g))
+tick-or none = inl refl
+tick-or (some g) = inr (g, refl)
+
+pub step-none : (C : CfgH RtH) (k : ℕ) (r : ℕ → ℕ) (m : Mem) (h : RtH) (i : Insn) → fetch C.code k ≡ some i → C.tick h ≡ none
+  → step C (At k r m h) ≡ record (At k r m h) { stat = faulted }
+unfolding step
+step-none C k r m h i f q = rw (f, q) refl
+
+pub step-some : (C : CfgH RtH) (k : ℕ) (r : ℕ → ℕ) (m : Mem) (h g : RtH) (i : Insn) → fetch C.code k ≡ some i → C.tick h ≡ some g
+  → step C (At k r m h) ≡ exec C (At k r m g) i
+unfolding step
+step-some C k r m h g i f q = rw (f, q) refl
+
+-- one step of both
+both : (C : CfgH RtH) (n k : ℕ) (i : Insn) (r r' : ℕ → ℕ) (m : Mem) (h : RtH) → fetch C.code k ≡ some i
+  → ((g : RtH) → Alike C n (exec C (At k r' m g) i) (exec C (At k r m g) i)) → Alike C (suc n) (At k r' m h) (At k r m h)
+unfolding run
+both C n k i r r' m h f x ix db = elim (tick-or (C.tick h))
+  [ inl q ↦ ap (λ z. endM ix db (run C n z)) (step-none C k r' m h i f q) ∙ broke C n _ _ refl refl refl ix db ∙ sym (ap (λ z. endM ix db (run C n z)) (step-none C k r m h i f q))
+  | inr g ↦ ap (λ z. endM ix db (run C n z)) (step-some C k r' m h g.0 i f g.1) ∙ x g.0 ix db ∙ sym (ap (λ z. endM ix db (run C n z)) (step-some C k r m h g.0 i f g.1)) ]
+
+-- ---- the four kinds of instructions
+ldx-both : (C : CfgH RtH) (n k w d b off : ℕ) (r r' : ℕ → ℕ) (m : Mem) (g : RtH) → r' b ≡ r b
+  → ((v : ℕ) → load C g m w (wadd (r b) (sext16 off)) ≡ some v → Alike C n (At (suc k) (setR r' d v) m g) (At (suc k) (setR r d v) m g))
+  → Alike C n (exec C (At k r' m g) (ldx w d b off)) (exec C (At k r m g) (ldx w d b off))
+unfolding exec setOptE
+ldx-both C n k w d b off r r' m g e x = rw e (by (load C g m w (wadd (r b) (sext16 off))) refl)
+  where
+    by : (o : Option ℕ) → load C g m w (wadd (r b) (sext16 off)) ≡ o
+      → Alike C n (setOptE (At k r' m g) d (C.faultCode g (wadd (r b) (sext16 off)) w false) o) (setOptE (At k r m g) d (C.faultCode g (wadd (r b) (sext16 off)) w false) o)
+    by none q = broke C n _ _ refl refl refl
+    by (some v) q = x v q
+
+stx-both : (C : CfgH RtH) (n k w b a off : ℕ) (r r' : ℕ → ℕ) (m : Mem) (g : RtH) → r' b ≡ r b → r' a ≡ r a
+  → ((m1 : Mem) → Alike C n (At (suc k) r' m1 g) (At (suc k) r m1 g))
+  → Alike C n (exec C (At k r' m g) (stx w b a off)) (exec C (At k r m g) (stx w b a off))
+unfolding exec memOptE
+stx-both C n k w b a off r r' m g e f x = rw (e, f) (by (store C g m w (wadd (r b) (sext16 off)) (r a)))
+  where
+    by : (o : Option Mem)
+      → Alike C n (memOptE (At k r' m g) (C.faultCode g (wadd (r b) (sext16 off)) w true) o) (memOptE (At k r m g) (C.faultCode g (wadd (r b) (sext16 off)) w true) o)
+    by none = broke C n _ _ refl refl refl
+    by (some m1) = x m1
+
+alu-both : (C : CfgH RtH) (n k d v : ℕ) (op : Alu) (src : Src) (r r' : ℕ → ℕ) (m : Mem) (g : RtH)
+  → alu op (r' d) (operand r' src) ≡ some v → alu op (r d) (operand r src) ≡ some v
+  → Alike C n (At (suc k) (setR r' d v) m g) (At (suc k) (setR r d v) m g)
+  → Alike C n (exec C (At k r' m g) (alu64 op d src)) (exec C (At k r m g) (alu64 op d src))
+unfolding exec setOpt
+alu-both C n k d v op src r r' m g e f x = rw (e, f) x
+
+jmp-both : (C : CfgH RtH) (n k d off : ℕ) (c : Cnd) (src : Src) (r r' : ℕ → ℕ) (m : Mem) (g : RtH)
+  → cnd c (r' d) (operand r' src) ≡ false → cnd c (r d) (operand r src) ≡ false
+  → Alike C n (At (suc k) r' m g) (At (suc k) r m g)
+  → Alike C n (exec C (At k r' m g) (jmp c d src off)) (exec C (At k r m g) (jmp c d src off))
+unfolding exec branch
+jmp-both C n k d off c src r r' m g e f x = rw (e, f) x
+
+-- ==== THE FIRST SEVEN INSTRUCTIONS ====
+-- rs and r0 are the same but for r2 to r5
+abbrev pub Same : (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+Same rs r = (j : ℕ) → (j < 2) ⊎ (5 < j) → rs j ≡ r j
+
+abbrev pub written : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+written r v a b w = setR (setR (setR (setR (setR r 2 v) 3 a) 3 b) 4 0) 5 w
+
+pub all-written : (rs r : ℕ → ℕ) → Same rs r → (v a b w : ℕ) → written rs v a b w ≡ written r v a b w
+unfolding setR
+all-written rs r h v a b w = funext _ _ (λ j. go j (eqb j 5) refl (eqb j 4) refl (eqb j 3) refl (eqb j 2) refl)
+  where
+    go : (j : ℕ) → (x5 : Bool) → eqb j 5 ≡ x5 → (x4 : Bool) → eqb j 4 ≡ x4 → (x3 : Bool) → eqb j 3 ≡ x3 → (x2 : Bool) → eqb j 2 ≡ x2
+      → written rs v a b w j ≡ written r v a b w j
+    go j true e5 x4 e4 x3 e3 x2 e2 = rw e5 refl
+    go j false e5 true e4 x3 e3 x2 e2 = rw (e5, e4) refl
+    go j false e5 false e4 true e3 x2 e2 = rw (e5, e4, e3) refl
+    go j false e5 false e4 false e3 true e2 = rw (e5, e4, e3, e2) refl
+    go j false e5 false e4 false e3 false e2 = rw (e5, e4, e3, e2) (h j (out ((eqb-eq-false_iff j 5).0 e5) ((eqb-eq-false_iff j 4).0 e4) ((eqb-eq-false_iff j 3).0 e3) ((eqb-eq-false_iff j 2).0 e2)))
+      where
+        out : (j ≡ 5 → ⊥) → (j ≡ 4 → ⊥) → (j ≡ 3 → ⊥) → (j ≡ 2 → ⊥) → (j < 2) ⊎ (5 < j)
+        out n5 n4 n3 n2 = side (leb 2 j) refl
+          where
+            side : (b : Bool) → leb 2 j ≡ b → (j < 2) ⊎ (5 < j)
+            side true q = inr (let l : 2 ≤ j = (leb-eq-true_iff 2 j).0 q in omega (l, n5, n4, n3, n2))
+            side false q = inl (let l = (leb-eq-false_iff 2 j).0 q in omega l)
+
+-- the file begins with these seven
+unfoldable pub first : (k : ℕ) → Option Insn
+first k = fetch [ ldx 8 2 1 0, stx 8 10 2 (fo NACCB), alu64 amov 3 (reg 1), alu64 aadd 3 (imm 8), alu64 amov 4 (imm 0), jmp jge 4 (reg 2) 26, ldx 1 5 3 0 ] k
+
+pub is-first : (k : ℕ) → k < 7 → fetch den.Pool.code k ≡ first k
+unfolding first fetch den.Pool.code
+is-first zero h = refl
+is-first (suc zero) h = refl
+is-first (suc (suc zero)) h = refl
+is-first (suc (suc (suc zero))) h = refl
+is-first (suc (suc (suc (suc zero)))) h = refl
+is-first (suc (suc (suc (suc (suc zero))))) h = refl
+is-first (suc (suc (suc (suc (suc (suc zero)))))) h = refl
+is-first (suc (suc (suc (suc (suc (suc (suc k))))))) h = absurd (omega h)
+
+pub not-zero : (v : ℕ) → (v ≡ 0 → ⊥) → leb v 0 ≡ false
+not-zero v h = (leb-eq-false_iff v 0).1 (omega h)
+
+seven : (C : CfgH RtH) → C.code ≡ den.Pool.code → (n : ℕ) (r rs : ℕ → ℕ) (m : Mem) (h : RtH) → Same rs r
+  → ((g : RtH) (v : ℕ) → load C g m 8 (wadd (r 1) (sext16 0)) ≡ some v → v ≡ 0 → ⊥)
+  → Alike C (suc (suc (suc (suc (suc (suc (suc n))))))) (At 0 rs m h) (At 0 r m h)
+unfolding setR alu operand cnd svm.sBPF.Isa.sext32 first fetch
+seven C c n r rs m h s nz =
+  let f = λ (k : ℕ) (l : k < 7). ap (λ l1. fetch l1 k) c ∙ is-first k l in
+  both C _ 0 _ r rs m h (f 0 omega) (λ g0. ldx-both C _ 0 8 2 1 0 r rs m g0 (s 1 (inl omega)) (λ v lv.
+  both C _ 1 _ (setR r 2 v) (setR rs 2 v) m g0 (f 1 omega) (λ g1. stx-both C _ 1 8 10 2 (fo NACCB) (setR r 2 v) (setR rs 2 v) m g1 (s 10 (inr omega)) refl (λ m1.
+  let a = r 1 % svm.sBPF.Isa.U64 in let b = wadd a 8 in
+  both C _ 2 _ (setR r 2 v) (setR rs 2 v) m1 g1 (f 2 omega) (λ g2. alu-both C _ 2 3 a amov (reg 1) (setR r 2 v) (setR rs 2 v) m1 g2 (rw (s 1 (inl omega)) refl) refl
+  (let p = setR (setR r 2 v) 3 a in let q = setR (setR rs 2 v) 3 a in
+  both C _ 3 _ p q m1 g2 (f 3 omega) (λ g3. alu-both C _ 3 3 b aadd (imm 8) p q m1 g3 refl refl
+  (both C _ 4 _ (setR p 3 b) (setR q 3 b) m1 g3 (f 4 omega) (λ g4. alu-both C _ 4 4 0 amov (imm 0) (setR p 3 b) (setR q 3 b) m1 g4 refl refl
+  (let p1 = setR (setR p 3 b) 4 0 in let q1 = setR (setR q 3 b) 4 0 in
+  both C _ 5 _ p1 q1 m1 g4 (f 5 omega) (λ g5. jmp-both C _ 5 4 26 jge (reg 2) p1 q1 m1 g5 (not-zero v (nz g0 v lv)) (not-zero v (nz g0 v lv))
+  (both C _ 6 _ p1 q1 m1 g5 (f 6 omega) (λ g6. ldx-both C _ 6 1 5 3 0 p1 q1 m1 g6 refl (λ w lw ix db.
+    ap (λ z. endM ix db (run C n (At 7 z m1 g6))) (all-written rs r s v a b w)))))))))))))))
+
+-- ==== THE MACHINE WITH ANY NUMBERS IN r2 TO r5 ====
+-- `runCodeM` of svm.Runtime.Machine, but with rs in the registers at the start (there it is `regs0`: r1 is the address of the input, r10 the end
+-- of the first stack frame, and all others are 0)
+unfoldable pub runCodeR : (ℕ → ℕ) → Sha → List ℕ → Code → ℕ → (List ℕ → ℕ → Ix → Db → Res (Db × ℕ × List ℕ × ℕ)) → List ℕ → List ℕ → ℕ → Ix → Db
+  → Res (Db × ℕ × List ℕ × ℕ)
+runCodeR rs S clock c fuel call tx stack cu ix db =
+  let rt0 : RtH = record
+    { hs = record { cu = cu; prog = ix.prog; retProg = ix.prog; ret = []; clock = clock; logs = [] }
+    ; inOk = svm.Runtime.CpiGlue.regions ix db db; acc = db
+    ; cpi = svm.Runtime.CpiGlue.rtCpi S call tx stack c.ro ix db
+    ; fault = svm.Runtime.CpiGlue.rtFaultCode ix db } in
+  endM ix db (run (rtCfgM S c.code c.ro) fuel (record (startH rt0 (image ix db)) { pc = c.entry; regs = rs }))
+
+-- (so it is the same machine)
+pub same-machine : (S : Sha) (clock : List ℕ) (c : Code) (fuel : ℕ) (call : List ℕ → ℕ → Ix → Db → Res (Db × ℕ × List ℕ × ℕ)) (tx stack : List ℕ) (cu : ℕ) (ix : Ix) (db : Db)
+  → runCodeR regs0 S clock c fuel call tx stack cu ix db ≡ runCodeM S clock c fuel call tx stack cu ix db
+unfolding runCodeR runCodeM startH
+same-machine S clock c fuel call tx stack cu ix db = refl
+
+got : (b : Bool) (x v : ℕ) → cond b (some x) none ≡ some v → x ≡ v
+got true x v h = ap (λ o. elim o [ some y ↦ y | none ↦ 0 ]) h
+got false x v h = absurd cc
+
+-- the first thing that the file reads is the number of accounts
+pub count-read : (C : CfgH RtH) (g : RtH) (m : Mem) (ix : Ix) (db : Db) → m.input ≡ image ix db → 0 < nAccs ix → nAccs ix < 18446744073709551616
+  → (v : ℕ) → load C g m 8 (wadd (regs0 1) (sext16 0)) ≡ some v → v ≡ 0 → ⊥
+unfolding load regs0 wadd sext16
+count-read C g m ix db q pos lt v h z =
+  let a : rd 8 m.input 0 ≡ v = got _ _ _ h in
+  let b : rd 8 m.input 0 ≡ nAccs ix = ap (λ l. rd 8 l 0) q ∙ svm.sBPF.Prologue.rd-count ix db lt in
+  let e : nAccs ix ≡ 0 = sym b ∙ a ∙ z in omega (e, pos)
+
+pub any-regs : (S : Sha) (c : Code) → Loaded c → (ix : Ix) (db : Db) → 0 < nAccs ix → nAccs ix < 256 → (rs : ℕ → ℕ) → Same rs regs0
+  → (clock : List ℕ) (call : List ℕ → ℕ → Ix → Db → Res (Db × ℕ × List ℕ × ℕ)) (tx stack : List ℕ) (cu n : ℕ)
+  → runCodeR rs S clock c (7 + n) call tx stack cu ix db ≡ runCodeM S clock c (7 + n) call tx stack cu ix db
+unfolding runCodeR runCodeM startH
+any-regs S c l ix db pos few rs s clock call tx stack cu n =
+  let k = the-code c l in
+  let C = rtCfgM S c.code c.ro in
+  let h0 : RtH = record
+    { hs = record { cu = cu; prog = ix.prog; retProg = ix.prog; ret = []; clock = clock; logs = [] }
+    ; inOk = svm.Runtime.CpiGlue.regions ix db db; acc = db
+    ; cpi = svm.Runtime.CpiGlue.rtCpi S call tx stack c.ro ix db
+    ; fault = svm.Runtime.CpiGlue.rtFaultCode ix db } in
+  let m0 : Mem = (startH h0 (image ix db)).mem in
+  let z : endM ix db (run C (suc (suc (suc (suc (suc (suc (suc n))))))) (At 0 rs m0 h0)) ≡ endM ix db (run C (suc (suc (suc (suc (suc (suc (suc n))))))) (At 0 regs0 m0 h0))
+        = seven C k.0 n regs0 rs m0 h0 s (λ g. count-read C g m0 ix db refl pos (omega few)) ix db in
+  let e : 7 + n ≡ suc (suc (suc (suc (suc (suc (suc n)))))) = omega in
+  rw (k.1, e) z
+
+-- a run that ends well ends well with seven steps more, too
+longer : (rs : ℕ → ℕ) (S : Sha) (clock : List ℕ) (c : Code) (fuel : ℕ) (call : List ℕ → ℕ → Ix → Db → Res (Db × ℕ × List ℕ × ℕ)) (tx stack : List ℕ) (cu : ℕ) (ix : Ix) (db : Db)
+  → (z : Db × ℕ × List ℕ × ℕ) → runCodeR rs S clock c fuel call tx stack cu ix db ≡ ok z → runCodeR rs S clock c (7 + fuel) call tx stack cu ix db ≡ ok z
+unfolding runCodeR
+longer rs S clock c fuel call tx stack cu ix db z h =
+  let C = rtCfgM S c.code c.ro in
+  let h0 : RtH = record
+    { hs = record { cu = cu; prog = ix.prog; retProg = ix.prog; ret = []; clock = clock; logs = [] }
+    ; inOk = svm.Runtime.CpiGlue.regions ix db db; acc = db
+    ; cpi = svm.Runtime.CpiGlue.rtCpi S call tx stack c.ro ix db
+    ; fault = svm.Runtime.CpiGlue.rtFaultCode ix db } in
+  let s0 : StH RtH = record (startH h0 (image ix db)) { pc = c.entry; regs = rs } in
+  let past = run-past C fuel 7 s0 (end-stops ix db (run C fuel s0) z h) in
+  ap (λ k. endM ix db (run C k s0)) (let e : 7 + fuel ≡ fuel + 7 = omega in e) ∙ ap (endM ix db) past ∙ h
+
+-- ==== WHAT THIS MEANS FOR E AND F OF FileSpec.antt ====
+-- As `FileRun`, but with any numbers in r2 to r5 at the start, and with at least one account.
+pub record RealRun (S : Sha) (e : Solana) (db db' : Db) : Type 0 where
+  pub prog : Code
+  pub loaded : Loaded prog
+  pub clock : List ℕ
+  pub now : Clock e clock
+  pub input : Input e db
+  pub some-account : 0 < nAccs e.ix
+  pub obeys : Obeys e.ix.prog e.callee
+  pub pdas : Derived S e.ix.prog e.derived
+  pub regs : ℕ → ℕ
+  pub same : Same regs regs0
+  pub fuel : ℕ
+  pub tx : List ℕ
+  pub stack : List ℕ
+  pub units : ℕ
+  pub cuse : Ix → Db → ℕ
+  pub by : ℕ
+  pub ret : List ℕ
+  pub left : ℕ
+  pub ends : runCodeR regs S clock prog fuel (liftC cuse e.callee) tx stack units e.ix db ≡ ok (db', by, ret, left)
+
+pub real-run : (S : Sha) (e : Solana) (db db' : Db) → RealRun S e db db' → FileRun S e db db'
+real-run S e db db' r = record
+  { prog = r.prog; loaded = r.loaded; clock = r.clock; now = r.now; input = r.input; obeys = r.obeys; pdas = r.pdas; fuel = 7 + r.fuel; tx = r.tx; stack = r.stack
+  ; units = r.units; cuse = r.cuse; by = r.by; ret = r.ret; left = r.left
+  ; ends = sym (any-regs S r.prog r.loaded e.ix db r.some-account r.input.few r.regs r.same r.clock (liftC r.cuse e.callee) r.tx r.stack r.units r.fuel)
+      ∙ longer r.regs S r.clock r.prog r.fuel (liftC r.cuse e.callee) r.tx r.stack r.units e.ix db (db', r.by, r.ret, r.left) r.ends }
+
+pub real-ends : (S : Sha) (e : Solana) (clock : List ℕ) (c : Code) (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) (db db' : Db)
+  → Loaded c → 0 < nAccs e.ix → nAccs e.ix < 256 → EndsWell S e clock c tx stack units cuse db db' → (rs : ℕ → ℕ) → Same rs regs0
+  → (N : ℕ) × ((m : ℕ) → (by : ℕ) × (ret : List ℕ) × (left : ℕ) × (runCodeR rs S clock c (N + m) (liftC cuse e.callee) tx stack units e.ix db ≡ ok (db', by, ret, left)))
+real-ends S e clock c tx stack units cuse db db' l pos few E rs s =
+  (7 + E.0, λ m. let r = E.1 (7 + m) in (r.0, r.1, r.2,
+    ap (λ k. runCodeR rs S clock c k (liftC cuse e.callee) tx stack units e.ix db) (let a : 7 + E.0 + m ≡ 7 + (E.0 + m) = omega in a)
+    ∙ any-regs S c l e.ix db pos few rs s clock (liftC cuse e.callee) tx stack units (E.0 + m)
+    ∙ ap (λ k. runCodeM S clock c k (liftC cuse e.callee) tx stack units e.ix db) (let b : 7 + (E.0 + m) ≡ E.0 + (7 + m) = omega in b) ∙ r.3))

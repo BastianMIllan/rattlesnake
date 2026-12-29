@@ -1,0 +1,260 @@
+-- HOW MANY COMPUTE UNITS A SALE AND A MOVE NEED, AS A NUMBER, AND THAT THEY LEAVE THE ACCOUNTS OF `denRun`.
+-- `FILE-SELLS` and `FILE-MOVES` (FileSpec.antt, proved in Works.antt) say that 30,000 compute units are enough. That number is rough: it is
+-- good for the longest way through the program, with a call of another program that a sale and a move don't make. Here the same two
+-- theorems with the units that these two instructions can need at most, for an instruction with n accounts:
+--     a sale       8,591 + 27 n    (three accounts:  8,672)
+--     the move     1,389 + 27 n    (four accounts:   1,497)
+-- They say two things more: the accounts at the end are those of `denRun`, and of `units` at the beginning all but this many are left.
+-- The 27 for each account is the prologue of the file's code, which looks at every account once. (More accounts than are needed do no harm.)
+-- These are upper bounds: one unit for each instruction on the longest way through a sale or the move, and the units of the system calls
+-- there, 140 for the clock and 100 for the log. 5,978 of the 8,591 are a loop that runs only if a quick division fails its check
+-- (`loop-insn` in Works1.antt), so a sale should need far less. The hypotheses are those of `FILE-SELLS` and `FILE-MOVES`, but for the units.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd
+from svm.Account use Db, Ix, ok, mem, key, nAccs
+from svm.Serial use image
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Machine use Code, runCodeM, endM, rtCfgM
+from svm.Runtime.CpiStep use liftC
+from svm.Runtime.sBPFHost use RtH
+from svm.sBPF.Isa use StH, Stat, halted, running, faulted, run, startH
+from svm.sBPF.Lift use up
+from svm.sBPF.Prog use PS, Prog, exec
+from svm.sBPF.Sim use Same
+from svm.sBPF.StepB use SpecB
+from svm.sBPF.Compile use cp
+from den.Program use denP, sellP, moveP
+from denproof.Spec use Solana, env, bareRun, denRun, opcode, Fits, AllGood, Selling, Moving, Sold, Moved, Did, opens, buys, sells, paysCreator, paysRewards, moves, pools
+from denproof.FileSpec use Loaded, Clock, Input, Sizes, EndsWell, start, ctx, cfg
+from denproof.All use L0, at19, k2, k5, den-does
+from denproof.Live use den-sells, sell-goes, den-moves, move-goes
+from denproof.Clk use Five
+from denproof.Steps use PreI
+from denproof.Join use the-code, same-stop
+from denproof.Back use Shown, reads
+from denproof.Begin use begins, at-den, wf-in
+from denproof.Works use tail-out, metered, file-sells, file-moves
+from denproof.Works1 use sell-way, move-way
+
+-- ==== THE STATEMENTS ====
+abbrev pub sellUnits : ℕ → ℕ
+sellUnits n = 8591 + 27 * n
+abbrev pub moveUnits : ℕ → ℕ
+moveUnits n = 1389 + 27 * n
+
+-- the numbers of the first lines, and the most that these two can need: an instruction has at most 255 accounts (`Input`)
+pub sell-three : sellUnits 3 ≡ 8672
+sell-three = refl
+pub move-four : moveUnits 4 ≡ 1497
+move-four = refl
+pub sell-most : (n : ℕ) → n < 256 → sellUnits n ≤ 15476
+sell-most n h = omega h
+pub move-most : (n : ℕ) → n < 256 → moveUnits n ≤ 8274
+move-most n h = omega h
+
+-- `EndsWell` of FileSpec.antt, and in addition: the instruction uses at most `most` units
+abbrev pub EndsFor : ℕ → Sha → Solana → List ℕ → Code → List ℕ → List ℕ → ℕ → (Ix → Db → ℕ) → Db → Db → Type 0
+EndsFor most S e clock c tx stack units cuse db db' =
+  (N : ℕ) × ((m : ℕ) → (by : ℕ) × (ret : List ℕ) × (left : ℕ) × (units ≤ left + most)
+    × (runCodeM S clock c (N + m) (liftC cuse e.callee) tx stack units e.ix db ≡ ok (db', by, ret, left)))
+
+abbrev pub SELL-UNITS : Type 0
+SELL-UNITS = (S : Sha) (c : Code) → Loaded c → (e : Solana) (db : Db) (t : ℕ) (clock : List ℕ) → Clock e clock → Input e db → Sizes db → Fits db → AllGood e.ix.prog db
+  → Selling e db t → (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) → sellUnits (nAccs e.ix) ≤ units
+  → (db' : Db) × (denRun e db ≡ ok db') × Sold e db db' × EndsFor (sellUnits (nAccs e.ix)) S e clock c tx stack units cuse db db'
+
+abbrev pub MOVE-UNITS : Type 0
+MOVE-UNITS = (S : Sha) (c : Code) → Loaded c → (e : Solana) (db : Db) (clock : List ℕ) → Clock e clock → Input e db → Sizes db → Fits db → AllGood e.ix.prog db
+  → Moving e db → (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) → moveUnits (nAccs e.ix) ≤ units
+  → (db' : Db) × (denRun e db ≡ ok db') × Moved e db db' × EndsFor (moveUnits (nAccs e.ix)) S e clock c tx stack units cuse db db'
+
+-- ==== THE PROOFS ====
+-- The way: `sell-way` and `move-way` (Works1.antt) count the instructions of `denP` on these two ways. With the prologue before and four
+-- instructions behind, the machine with the meter gets to `exit` with `units`, and with 30,000 more in the same way (`half`). For the latter
+-- the finished theorems of Works.antt say that the runtime accepts what it finds, and the units play no part in that (`same-end`).
+abbrev five : (e : Solana) (clock : List ℕ) → Clock e clock → Five
+five e clock ck = record { start = ck.start; epoch = ck.epoch; leaders = ck.leaders }
+
+-- the call that nobody makes on these two ways
+abbrev CP : Sha → Solana → (Ix → Db → ℕ) → List ℕ → List ℕ → List ℕ → Db → svm.sBPF.CorrectI.CPT
+CP S e cuse tx stack ro db = svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack ro e.ix db
+
+-- THE MACHINE'S HALF with `units`: it gets to `exit` with r0 = 0, the memory shows the accounts d, and at most `most` units are gone
+abbrev Half : ℕ → Sha → Solana → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → (Ix → Db → ℕ) → Db → Db → Type 0
+Half most S e clock tx stack ro units cuse db d = (N : ℕ) × (u : StH RtH)
+  × (run (rtCfgM S den.Pool.code ro) N (start e clock units (CP S e cuse tx stack ro db) db) ≡ u)
+  × (u.stat ≡ halted) × (u.regs 0 ≡ 0) × (u.mem.input ≡ image e.ix d) × (u.hs.acc ≡ db) × Same db d × (units ≤ u.hs.hs.cu + most)
+
+pro-units : (n : ℕ) → svm.sBPF.Prologue.prologueB n ≤ 12 + 27 * n
+unfolding native.List.length svm.sBPF.Prologue.body6
+pro-units n = omega
+
+-- the prologue, `denP` in n steps, four instructions at the end; and then the same run with the meter
+half : (S : Sha) (e : Solana) (db : Db) (clock : List ℕ) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) (ck : Clock e clock) → Input e db → (r : PS) → eqb (r.1 19) 6 ≡ false
+  → (n sys : ℕ)
+  → ((K K2 : ℕ) → sys + K2 ≤ K → SpecB (cfg S ro) 38 (cp denP) n
+       (PreI (five e clock ck) (λ Y A d. A ≡ db) (λ Y p n A d L q x s1 s2 j. j) true K (ctx e cuse db) (CP S e cuse tx stack ro db) false db (λ m. 0))
+       (PreI (five e clock ck) (λ Y A d. A ≡ db) (λ Y p n A d L q x s1 s2 j. j) true K2 (ctx e cuse db) (CP S e cuse tx stack ro db) false r.0 r.1) (λ t. ⊥))
+  → (most : ℕ) → 16 + 27 * nAccs e.ix + n + sys ≤ most → (units : ℕ) → most ≤ units → Half most S e clock tx stack ro units cuse db r.0
+unfolding startH
+half S e db clock cuse tx stack ro ck inp r n19 n sys way most hm units hu =
+  let h0 : RtH = (start e clock units (CP S e cuse tx stack ro db) db).hs in
+  let s0 = start e clock units (CP S e cuse tx stack ro db) db in
+  let C = cfg S ro in
+  let reg = svm.sBPF.RtLift.regions-inOk e.ix db inp.noCode in
+  let b = begins S e cuse db ro h0 inp reg in
+  let u1 : StH RtH = up b.0 h0 in
+  let pre : PreI (five e clock ck) (λ Y A d. A ≡ db) (λ Y p n A d L q x s1 s2 j. j) true units (ctx e cuse db) (CP S e cuse tx stack ro db) false db (λ m. 0) u1 =
+    (b.5, (reg, ck.is), refl, (λ z. svm.sBPF.CorrectI.ff z), (λ z. omega), refl) in
+  let body = way units (units - sys) (omega (hm, hu)) u1 b.4 pre in
+  elim body.4
+  [ inl p ↦
+      let q = p.1 in
+      let t = tail-out S e cuse ro db r body.0 p.0 q.0 n19 in
+      let N = b.1 + body.1 + 4 in
+      let re : run C N s0 ≡ t.0 = svm.sBPF.Hoare.run-add C (b.1 + body.1) 4 s0 ∙ ap (run C 4) (svm.sBPF.Hoare.run-add C b.1 body.1 s0 ∙ ap (run C body.1) b.3 ∙ body.3) ∙ t.1 in
+      let c1 : units - sys ≤ body.0.hs.hs.cu = q.4 refl in
+      let c2 : body.1 ≤ n = body.2 in
+      let c3 = pro-units (nAccs e.ix) in
+      let c4 : b.1 ≤ svm.sBPF.Prologue.prologueB (nAccs e.ix) = b.2 in
+      let cu : N ≤ t.0.hs.hs.cu = rw t.5 (omega (c1, c2, c3, c4, hm, hu)) in
+      let c5 : units - sys ≤ t.0.hs.hs.cu = rw t.5 c1 in
+      let m = metered S e db clock units cuse tx stack ro N t.0 re t.2 cu in
+      (N, m.0, m.1, m.2 ∙ t.2, m.3 ∙ t.3, ap (λ x. x.input) (m.4 ∙ t.4) ∙ q.0.3, m.5 ∙ ap (λ h. h.acc) t.5 ∙ q.5, q.0.5, (let c6 = m.6 in omega (c2, c3, c4, c5, c6, hm, hu)))
+  | inr f ↦ absurd f ]
+
+-- what the runtime says about the end of a run doesn't depend on the units, only what is left does
+same-end : (ix : Ix) (db : Db) (t u : StH RtH) → t.stat ≡ u.stat → t.regs 0 ≡ u.regs 0 → t.mem.input ≡ u.mem.input → t.hs.acc ≡ u.hs.acc
+  → (z : Db × ℕ × List ℕ × ℕ) → endM ix db t ≡ ok z → endM ix db u ≡ ok (z.0, u.hs.hs.retProg, u.hs.hs.ret, u.hs.hs.cu)
+unfolding endM
+same-end ix db t u e1 e2 e3 e4 z h = go u.stat refl (eqb (u.regs 0) 0) refl
+  where
+    go : (s : Stat) → u.stat ≡ s → (b : Bool) → eqb (u.regs 0) 0 ≡ b → endM ix db u ≡ ok (z.0, u.hs.hs.retProg, u.hs.hs.ret, u.hs.hs.cu)
+    go running e b eb = absurd (let h2 = rw (e1, e) at h in cc)
+    go faulted e b eb = absurd (let h2 = rw (e1, e) at h in cc)
+    go halted e false eb = absurd (let h2 = rw (e1, e, e2, eb) at h in cc)
+    go halted e true eb =
+      let b1 = svm.Account.bind-ok (denproof.Join.back ix db t) (λ d. ok (d, t.hs.hs.retProg, t.hs.hs.ret, t.hs.hs.cu)) z (rw (e1, e, e2, eb) at h) in
+      let q : denproof.Join.back ix db u ≡ ok b1.0 = (rw (e3, e4) refl) ∙ b1.1 in
+      rw (e, eb, q) (ap (λ (w : Db × ℕ × List ℕ × ℕ). ok (w.0, u.hs.hs.retProg, u.hs.hs.ret, u.hs.hs.cu)) (svm.Runtime.Budget.ok-inj b1.2))
+
+-- a run that ends well has stopped
+ended : (ix : Ix) (db : Db) (t : StH RtH) (z : Db × ℕ × List ℕ × ℕ) → endM ix db t ≡ ok z → svm.sBPF.Lift.isRunning t.stat ≡ false
+unfolding endM svm.sBPF.Lift.isRunning
+ended ix db t z h = go t.stat refl
+  where
+    go : (s : Stat) → t.stat ≡ s → svm.sBPF.Lift.isRunning t.stat ≡ false
+    go running e = absurd (let h2 = rw e at h in cc)
+    go faulted e = rw e refl
+    go halted e = rw e refl
+
+-- from 30,000 units more to `units`: r is what `denP` gives, and it touches no account that isn't in the instruction
+fewer : (S : Sha) (c : Code) → Loaded c → (e : Solana) (db : Db) (clock : List ℕ) → Input e db → Sizes db → (tx stack : List ℕ) (units more most : ℕ) (cuse : Ix → Db → ℕ)
+  → (d : Db) → ((k : ℕ) → mem k e.ix.accs ≡ false → db k ≡ d k)
+  → Half most S e clock tx stack c.ro units cuse db d → Half most S e clock tx stack c.ro more cuse db d
+  → (d1 : Db) → EndsWell S e clock c tx stack more cuse db d1 → EndsFor most S e clock c tx stack units cuse db d
+unfolding runCodeM startH
+fewer S c l e db clock inp sz tx stack units more most cuse d out h1 h2 d1 en =
+  let co = the-code c l in
+  let C = rtCfgM S den.Pool.code c.ro in
+  let s1 = start e clock units (CP S e cuse tx stack c.ro db) db in
+  let s2 = start e clock more (CP S e cuse tx stack c.ro db) db in
+  let u = h1.1 in
+  let w = h2.1 in
+  let z = en.1 0 in
+  let e0 : endM e.ix db (run C (en.0 + 0) s2) ≡ ok (d1, z.0, z.1, z.2) = rw (co.0, co.1) at z.3 in
+  let stopU : svm.sBPF.Lift.isRunning (run C h1.0 s1).stat ≡ false = rw (h1.2, h1.3) (unfold svm.sBPF.Lift.isRunning in refl) in
+  let stopW : svm.sBPF.Lift.isRunning w.stat ≡ false = rw h2.3 (unfold svm.sBPF.Lift.isRunning in refl) in
+  let ew : run C (en.0 + 0) s2 ≡ w = same-stop C s2 w h2.0 (en.0 + 0) h2.2 stopW (ended e.ix db (run C (en.0 + 0) s2) _ e0) in
+  let e1 : endM e.ix db w ≡ ok (d1, z.0, z.1, z.2) = rw ew at e0 in
+  let e2 : endM e.ix db u ≡ ok (d1, u.hs.hs.retProg, u.hs.hs.ret, u.hs.hs.cu) =
+    same-end e.ix db w u (h2.3 ∙ sym h1.3) (h2.4 ∙ sym h1.4) (h2.5 ∙ sym h1.5) (h2.6 ∙ sym h1.6) (d1, z.0, z.1, z.2) e1 in
+  let shown : Shown e.ix db d u =
+    ( rw h1.5 (svm.Runtime.CpiImage.imgOk-image e.ix db d (λ k. (h1.7 k).0)
+        (λ k h. ((h1.7 k).3, rw (h1.7 k).1 (inp.owners k), let a = (h1.7 k).0 in let b = sz k in omega (a, b))))
+    , (λ k h. rw h1.6 (sym (h1.7 k).0, sym (h1.7 k).2))
+    , (λ k h. rw h1.6 (out k h)) ) in
+  let same : d1 ≡ d = reads e.ix db d u shown (d1, u.hs.hs.retProg, u.hs.hs.ret, u.hs.hs.cu) e2 in
+  let e3 : endM e.ix db u ≡ ok (d, u.hs.hs.retProg, u.hs.hs.ret, u.hs.hs.cu) = rw same at e2 in
+  (h1.0, λ k. (u.hs.hs.retProg, u.hs.hs.ret, u.hs.hs.cu, h1.8, rw (co.0, co.1, svm.sBPF.Lift.run-past C h1.0 k s1 stopU, h1.2) e3))
+
+-- ---- what `Sold` and `Moved` say about the accounts that aren't in the instruction
+runs-den : (e : Solana) (db : Db) (p : Prog) (n : ℕ) → rd 1 e.ix.ixd 0 ≡ n → eqb n 6 ≡ false → svm.sBPF.CorrectP.assigns p 19 ≡ false
+  → (s : PS) → exec (env e) denP (db, λ j. 0) ≡ exec (env e) p (db, L0 (env e)) → exec (env e) p (db, L0 (env e)) ≡ ok s
+  → (denRun e db ≡ ok s.0) × (eqb (s.1 19) 6 ≡ false)
+unfolding bareRun
+runs-den e db p n o ne k s z g =
+  let l : s.1 19 ≡ n = svm.sBPF.CorrectP.exec-keeps (env e) p 19 k (db, L0 (env e)) s g ∙ at19 (env e) ∙ o in
+  (rw (z ∙ g, l, ne) refl, rw l ne)
+
+not-key : (ix : Ix) (k i : ℕ) → mem k ix.accs ≡ false → i < nAccs ix → k ≡ key ix i → ⊥
+unfolding key
+not-key ix k i h l q = let z = rw q at h in let y = svm.Serial.mem-get ix.accs i l in absurd (let x = sym y ∙ z in cc)
+
+not-there : (k a b : ℕ) → (k ≡ a → ⊥) → (k ≡ b → ⊥) → mem k [ a, b ] ≡ false
+unfolding mem
+not-there k a b h1 h2 = rw ((eqb-eq-false_iff k a).1 h1, (eqb-eq-false_iff k b).1 h2) refl
+
+-- ==== A SALE NEEDS AT MOST 8,591 + 27 n UNITS
+pub sell-units : SELL-UNITS
+sell-units S c l e db t clock ck inp sz f a sl tx stack units cuse hu =
+  let g = sell-goes e db t sl (L0 (env e)) in
+  let r = g.0 in
+  let one : 1 ≤ svm.Account.ixLen e.ix = let z = sl.data9 in omega z in
+  let dr = runs-den e db sellP 2 sl.two refl k2 r (den-sells (env e) db one sl.two) g.1 in
+  let so : Sold e db r.0 = sold-of (den-does e db r.0 f a dr.0).0 in
+  let H = half S e db clock cuse tx stack c.ro ck inp r dr.1 8335 240
+    (λ K K2 h. sell-way (five e clock ck) (λ Y A d. A ≡ db) (λ Y p n A d L q x s1 s2 j. j) S c.ro (ctx e cuse db) den.Pool.code (CP S e cuse tx stack c.ro db) 38 db r (λ t. ⊥)
+      (wf-in e cuse db inp) one sl.two h (at-den S c.ro) g.1) (sellUnits (nAccs e.ix)) omega in
+  let big = file-sells S c l e db t clock ck inp sz f a sl tx stack (30000 + units) cuse omega in
+  (r.0, dr.0, so, fewer S c l e db clock inp sz tx stack units (30000 + units) (sellUnits (nAccs e.ix)) cuse r.0
+    (λ k h. sym (so.others k (not-there k (key e.ix 0) (key e.ix 2) (not-key e.ix k 0 h (let z = sl.count in omega z)) (not-key e.ix k 2 h (let z = sl.count in omega z)))))
+    (H units hu) (H (30000 + units) (omega hu)) big.0 big.2)
+  where
+    other : {n : ℕ} → opcode e ≡ n → (2 ≡ n → ⊥) → ⊥
+    other o h = h (sym sl.two ∙ o)
+    sold-of : {db' : Db} → Did e db db' → Sold e db db'
+    sold-of (sells o d) = d
+    sold-of (opens o d) = absurd (other o (λ z. absurd cc))
+    sold-of (buys o d) = absurd (other o (λ z. absurd cc))
+    sold-of (paysCreator o d) = absurd (other o (λ z. absurd cc))
+    sold-of (paysRewards o d) = absurd (other o (λ z. absurd cc))
+    sold-of (moves o d) = absurd (other o (λ z. absurd cc))
+    sold-of (pools o d) = absurd (other o (λ z. absurd cc))
+
+-- ==== THE MOVE OF A SOLD-OUT COIN NEEDS AT MOST 1,389 + 27 n UNITS
+pub move-units : MOVE-UNITS
+move-units S c l e db clock ck inp sz f a sl tx stack units cuse hu =
+  let g = move-goes e db sl (L0 (env e)) in
+  let r = g.0 in
+  let one : 1 ≤ svm.Account.ixLen e.ix = let z = sl.data9 in omega z in
+  let dr = runs-den e db moveP 5 sl.five refl k5 r (den-moves (env e) db one sl.five) g.1 in
+  let so : Moved e db r.0 = moved-of (den-does e db r.0 f a dr.0).0 in
+  let H = half S e db clock cuse tx stack c.ro ck inp r dr.1 1273 100
+    (λ K K2 h. move-way (five e clock ck) (λ Y A d. A ≡ db) (λ Y p n A d L q x s1 s2 j. j) S c.ro (ctx e cuse db) den.Pool.code (CP S e cuse tx stack c.ro db) 38 db r (λ t. ⊥)
+      (wf-in e cuse db inp) one sl.five h (at-den S c.ro) g.1) (moveUnits (nAccs e.ix)) omega in
+  let big = file-moves S c l e db clock ck inp sz f a sl tx stack (30000 + units) cuse omega in
+  (r.0, dr.0, so, fewer S c l e db clock inp sz tx stack units (30000 + units) (moveUnits (nAccs e.ix)) cuse r.0
+    (λ k h. sym (untouched r.0 so k h)) (H units hu) (H (30000 + units) (omega hu)) big.0 big.2)
+  where
+    other : {n : ℕ} → opcode e ≡ n → (5 ≡ n → ⊥) → ⊥
+    other o h = h (sym sl.five ∙ o)
+    moved-of : {db' : Db} → Did e db db' → Moved e db db'
+    moved-of (moves o d) = d
+    moved-of (opens o d) = absurd (other o (λ z. absurd cc))
+    moved-of (buys o d) = absurd (other o (λ z. absurd cc))
+    moved-of (paysCreator o d) = absurd (other o (λ z. absurd cc))
+    moved-of (paysRewards o d) = absurd (other o (λ z. absurd cc))
+    moved-of (sells o d) = absurd (other o (λ z. absurd cc))
+    moved-of (pools o d) = absurd (other o (λ z. absurd cc))
+    untouched : (d : Db) → Moved e db d → (k : ℕ) → mem k e.ix.accs ≡ false → d k ≡ db k
+    untouched d so k h =
+      so.gets k (not-key e.ix k 0 h (let z = sl.count in omega z))
+        ∙ rw ((eqb-eq-false_iff k (key e.ix 1)).1 (not-key e.ix k 1 h (let z = sl.count in omega z)), (eqb-eq-false_iff k (key e.ix 2)).1 (not-key e.ix k 2 h (let z = sl.count in omega z)))
+            (denproof.Back.acc-eq _ (db k) omega refl refl refl)

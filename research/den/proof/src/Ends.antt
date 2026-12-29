@@ -1,0 +1,248 @@
+-- FROM THE LAST INSTRUCTION TO THE THEOREMS `FILE-SELLS` AND `FILE-MOVES` of FileSpec.antt, from one statement about the machine.
+--   `STRICT`                    the machine's half: if `denP` goes through for a sale or a move, the machine with the meter gets to `exit`.
+--                               (Proved in Works.antt: `strict`.)
+--   `sells-from`, `moves-from`  the rest: the runtime accepts the memory at the end (Back.antt), and what is in it is `Sold` and `Moved`
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ◌≡◌, ◌∙◌
+from svm.Bytes use rd
+from svm.Account use Db, Ix, ok, mem, key, isWritable, nAccs, eqb-refl
+from svm.Serial use image
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Ixn use lsum
+from svm.Runtime.Machine use Code, runCodeM, endM, rtCfgM
+from svm.Runtime.CpiStep use liftC
+from svm.Runtime.sBPFHost use RtH
+from svm.sBPF.Isa use StH, halted, run, startH
+from svm.sBPF.Prog use PS, exec
+from svm.sBPF.Sim use Same
+from den.Program use denP, sellP, moveP
+from denproof.Spec use Solana, env, bareRun, denRun, opcode, Selling, Moving, Sold, Moved, Did, opens, buys, sells, paysCreator, paysRewards, moves, pools
+from denproof.FileSpec use Loaded, Clock, Input, Sizes, EndsWell, FILE-SELLS, FILE-MOVES, start
+from denproof.All use L0, at19, k2, k5, den-does
+from denproof.Live use den-sells, sell-goes, den-moves, move-goes
+from denproof.Join use the-code
+from denproof.Back use Shown, reads-ok
+
+-- ---- THE MACHINE'S HALF: if `denP` goes through for a sale or a move, the machine with the meter gets to `exit` with r0 = 0, the memory
+-- is the image of the accounts of `denP`, and the host's table is still the old one (these two instructions call no other program)
+abbrev pub STRICT : Type 0
+STRICT = (S : Sha) (e : Solana) (db : Db) (clock : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ)
+  → Clock e clock → Input e db → 30000 ≤ units → ((opcode e ≡ 2) ⊎ (opcode e ≡ 5))
+  → (r : PS) → exec (env e) denP (db, λ j. 0) ≡ ok r
+  → (N : ℕ) × (u : StH RtH)
+    × (run (rtCfgM S den.Pool.code ro) N (start e clock units (svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack ro e.ix db) db) ≡ u)
+    × (u.stat ≡ halted) × (u.regs 0 ≡ 0) × (u.mem.input ≡ image e.ix r.0) × (u.hs.acc ≡ db) × Same db r.0
+
+-- ---- WHAT SOME LOSE AND OTHERS GET: the lamports of the instruction's accounts together
+abbrev Of : (ℕ → ℕ) → Db
+Of f = λ k. record { lamports = f k; owner = 0; executable = false; bytes = [] }
+
+lsum-move : (d c a b : Db) → ((k : ℕ) → (d k).lamports + (a k).lamports ≡ (c k).lamports + (b k).lamports)
+  → (seen ks : List ℕ) → lsum d seen ks + lsum a seen ks ≡ lsum c seen ks + lsum b seen ks
+unfolding lsum
+lsum-move d c a b h seen [] = refl
+lsum-move d c a b h seen (x ∷ ks) = go (mem x seen) refl (lsum-move d c a b h seen ks) (lsum-move d c a b h (x ∷ seen) ks)
+  where
+    go : (t : Bool) → mem x seen ≡ t → lsum d seen ks + lsum a seen ks ≡ lsum c seen ks + lsum b seen ks
+      → lsum d (x ∷ seen) ks + lsum a (x ∷ seen) ks ≡ lsum c (x ∷ seen) ks + lsum b (x ∷ seen) ks
+      → lsum d seen (x ∷ ks) + lsum a seen (x ∷ ks) ≡ lsum c seen (x ∷ ks) + lsum b seen (x ∷ ks)
+    go true e i1 i2 = rw e i1
+    go false e i1 i2 = rw e (omega (h x, i2))
+
+lsum-plus : (f g : ℕ → ℕ) (seen ks : List ℕ) → lsum (Of (λ k. f k + g k)) seen ks ≡ lsum (Of f) seen ks + lsum (Of g) seen ks
+unfolding lsum
+lsum-plus f g seen [] = refl
+lsum-plus f g seen (x ∷ ks) = go (mem x seen) refl (lsum-plus f g seen ks) (lsum-plus f g (x ∷ seen) ks)
+  where
+    go : (t : Bool) → mem x seen ≡ t → lsum (Of (λ k. f k + g k)) seen ks ≡ lsum (Of f) seen ks + lsum (Of g) seen ks
+      → lsum (Of (λ k. f k + g k)) (x ∷ seen) ks ≡ lsum (Of f) (x ∷ seen) ks + lsum (Of g) (x ∷ seen) ks
+      → lsum (Of (λ k. f k + g k)) seen (x ∷ ks) ≡ lsum (Of f) seen (x ∷ ks) + lsum (Of g) seen (x ∷ ks)
+    go true e i1 i2 = rw e i1
+    go false e i1 i2 = rw e (omega i2)
+
+-- p lamports for account j alone
+lsum-one : (j p : ℕ) (seen ks : List ℕ) → lsum (Of (λ k. cond (eqb k j) p 0)) seen ks ≡ cond (mem j ks && not (mem j seen)) p 0
+unfolding lsum mem
+lsum-one j p seen [] = refl
+lsum-one j p seen (x ∷ ks) = go (mem x seen) refl (eqb j x) refl (lsum-one j p seen ks) (lsum-one j p (x ∷ seen) ks)
+  where
+    go : (t : Bool) → mem x seen ≡ t → (u : Bool) → eqb j x ≡ u → lsum (Of (λ k. cond (eqb k j) p 0)) seen ks ≡ cond (mem j ks && not (mem j seen)) p 0
+      → lsum (Of (λ k. cond (eqb k j) p 0)) (x ∷ seen) ks ≡ cond (mem j ks && not (eqb j x || mem j seen)) p 0
+      → lsum (Of (λ k. cond (eqb k j) p 0)) seen (x ∷ ks) ≡ cond ((eqb j x || mem j ks) && not (mem j seen)) p 0
+    go true e true eu i1 i2 = let q = (eqb-eq-true_iff j x).0 eu in let z : mem j seen ≡ true = rw (← q) at e in
+      rw (e, eu, z) (i1 ∙ rw (z, std.Bool.and-false (mem j ks)) refl)
+    go true e false eu i1 i2 = rw (e, eu) i1
+    go false e true eu i1 i2 = let q = (eqb-eq-true_iff j x).0 eu in let z : mem j seen ≡ false = rw (← q) at e in
+      let w : eqb x j ≡ true = rw q (eqb-refl x) in
+      let i3 : lsum (Of (λ k. cond (eqb k j) p 0)) (x ∷ seen) ks ≡ 0 = i2 ∙ rw (eu, std.Bool.and-false (mem j ks)) refl in
+      rw (e, eu, z, w, i3) (let g : p + 0 ≡ p = omega in g)
+    go false e false eu i1 i2 =
+      let w : eqb x j ≡ false = (eqb-eq-false_iff x j).1 (λ z. (eqb-eq-false_iff j x).0 eu (sym z)) in
+      let i3 : lsum (Of (λ k. cond (eqb k j) p 0)) (x ∷ seen) ks ≡ cond (mem j ks && not (mem j seen)) p 0 = rw eu at i2 in
+      rw (e, eu, w) (let g : 0 + lsum (Of (λ k. cond (eqb k j) p 0)) (x ∷ seen) ks ≡ cond (mem j ks && not (mem j seen)) p 0 = omega i3 in g)
+
+-- ---- THE END: the machine stands at `exit`, and the runtime accepts what it finds in the memory
+ends-from : STRICT → (S : Sha) (c : Code) → Loaded c → (e : Solana) (db : Db) (clock : List ℕ) → Clock e clock → Input e db → Sizes db
+  → (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) → 30000 ≤ units → ((opcode e ≡ 2) ⊎ (opcode e ≡ 5))
+  → (r : PS) → exec (env e) denP (db, λ j. 0) ≡ ok r
+  → ((k : ℕ) → mem k e.ix.accs ≡ true
+      → ((db k).lamports ≡ (r.0 k).lamports) ⊎ ((mem k e.ix.writable ≡ true) × (((db k).owner ≡ e.ix.prog) ⊎ ((db k).lamports ≤ (r.0 k).lamports))))
+  → ((k : ℕ) → mem k e.ix.accs ≡ false → db k ≡ r.0 k)
+  → lsum r.0 [] e.ix.accs ≡ lsum db [] e.ix.accs
+  → EndsWell S e clock c tx stack units cuse db r.0
+unfolding runCodeM startH
+ends-from st S c l e db clock ck inp sz tx stack units cuse hu op r x allow out bal =
+  let co = the-code c l in
+  let m = st S e db clock units cuse tx stack c.ro ck inp hu op r x in
+  let u = m.1 in
+  let C = rtCfgM S den.Pool.code c.ro in
+  let s0 = start e clock units (svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack c.ro e.ix db) db in
+  let shown : Shown e.ix db r.0 u =
+    ( rw m.5 (svm.Runtime.CpiImage.imgOk-image e.ix db r.0 (λ k. (m.7 k).0)
+        (λ k h. ((m.7 k).3, rw (m.7 k).1 (inp.owners k), let a = (m.7 k).0 in let b = sz k in omega (a, b))))
+    , (λ k h. rw m.6 (sym (m.7 k).0, sym (m.7 k).2))
+    , (λ k h. rw m.6 (out k h)) ) in
+  let ok1 : endM e.ix db u ≡ ok (r.0, u.hs.hs.retProg, u.hs.hs.ret, u.hs.hs.cu) =
+    reads-ok e.ix db r.0 u shown
+      (λ k h. rw m.6 (record { grown = let a = (m.7 k).0 in omega a; small = let a = (m.7 k).0 in let b = sz k in omega (a, b); owner = sym (m.7 k).1; lam = allow k h }))
+      (rw m.6 bal) m.3 m.4 in
+  let stops : svm.sBPF.Lift.isRunning (run C m.0 s0).stat ≡ false = rw (m.2, m.3) (unfold svm.sBPF.Lift.isRunning in refl) in
+  (m.0, λ k. (u.hs.hs.retProg, u.hs.hs.ret, u.hs.hs.cu, rw (co.0, co.1, svm.sBPF.Lift.run-past C m.0 k s0 stops, m.2) ok1))
+
+-- ---- the accounts of `denP` are those of `denRun`, for every instruction but number 6
+runs-den : (e : Solana) (db : Db) (p : svm.sBPF.Prog.Prog) (n : ℕ) → rd 1 e.ix.ixd 0 ≡ n → (n ≡ 6 → ⊥) → svm.sBPF.CorrectP.assigns p 19 ≡ false
+  → (s : PS) → exec (env e) denP (db, λ j. 0) ≡ exec (env e) p (db, L0 (env e)) → exec (env e) p (db, L0 (env e)) ≡ ok s → denRun e db ≡ ok s.0
+unfolding bareRun
+runs-den e db p n o ne k s z g =
+  let l : s.1 19 ≡ n = svm.sBPF.CorrectP.exec-keeps (env e) p 19 k (db, L0 (env e)) s g ∙ at19 (env e) ∙ o in
+  rw (z ∙ g, l, (eqb-eq-false_iff n 6).1 ne) refl
+
+-- account number i of the instruction is one of its accounts
+is-there : (ix : Ix) (i : ℕ) → i < nAccs ix → mem (key ix i) ix.accs ≡ true
+unfolding key
+is-there ix i h = svm.Serial.mem-get ix.accs i h
+
+writes : (ix : Ix) (i : ℕ) → isWritable ix i ≡ true → mem (key ix i) ix.writable ≡ true
+unfolding isWritable
+writes ix i h = h
+
+not-there : (k a b : ℕ) → (k ≡ a → ⊥) → (k ≡ b → ⊥) → mem k [ a, b ] ≡ false
+unfolding mem
+not-there k a b h1 h2 = rw ((eqb-eq-false_iff k a).1 h1, (eqb-eq-false_iff k b).1 h2) refl
+
+out-of : (ks : List ℕ) (k a : ℕ) → mem k ks ≡ false → mem a ks ≡ true → k ≡ a → ⊥
+out-of ks k a h1 h2 q = let z = rw q at h1 in absurd (let y = sym h2 ∙ z in cc)
+
+one-there : (j p : ℕ) (ks : List ℕ) → mem j ks ≡ true → lsum (Of (λ k. cond (eqb k j) p 0)) [] ks ≡ p
+unfolding mem
+one-there j p ks h = let z = lsum-one j p [] ks in rw h at z
+
+-- ---- THE REST
+-- a sale: the pot loses exactly what the seller gets, and nothing else changes
+sum-sold : (e : Solana) (db d : Db) (t : ℕ) → Selling e db t → Sold e db d → lsum d [] e.ix.accs ≡ lsum db [] e.ix.accs
+unfolding mem
+sum-sold e db d t sl so =
+  let K0 = key e.ix 0 in let K2 = key e.ix 2 in let c = sl.count in
+  let m = lsum-move d db (Of (λ k. cond (eqb k K0) so.pay 0)) (Of (λ k. cond (eqb k K2) so.pay 0)) (λ k. at-k k (eqb k K0) refl (eqb k K2) refl) [] e.ix.accs in
+  let a0 = one-there K0 so.pay e.ix.accs (is-there e.ix 0 (omega c)) in
+  let a2 = one-there K2 so.pay e.ix.accs (is-there e.ix 2 (omega c)) in
+  omega (m, a0, a2)
+  where
+    at-k : (k : ℕ) (a : Bool) → eqb k (key e.ix 0) ≡ a → (b : Bool) → eqb k (key e.ix 2) ≡ b
+      → (d k).lamports + cond (eqb k (key e.ix 0)) so.pay 0 ≡ (db k).lamports + cond (eqb k (key e.ix 2)) so.pay 0
+    at-k k true ea true eb = absurd (so.another (sym ((eqb-eq-true_iff k (key e.ix 2)).0 eb) ∙ (eqb-eq-true_iff k (key e.ix 0)).0 ea))
+    at-k k true ea false eb = rw (ea, eb, (eqb-eq-true_iff k (key e.ix 0)).0 ea) (let z = so.loses in omega z)
+    at-k k false ea true eb = rw (ea, eb, (eqb-eq-true_iff k (key e.ix 2)).0 eb, so.seller) (let z : (db (key e.ix 2)).lamports + so.pay + 0 ≡ (db (key e.ix 2)).lamports + so.pay = omega in z)
+    at-k k false ea false eb = rw (ea, eb, so.others k (not-there k (key e.ix 0) (key e.ix 2) ((eqb-eq-false_iff k (key e.ix 0)).0 ea) ((eqb-eq-false_iff k (key e.ix 2)).0 eb))) refl
+
+pub sells-from : STRICT → FILE-SELLS
+sells-from st S c l e db t clock ck inp sz f a sl tx stack units cuse hu =
+  let g = sell-goes e db t sl (L0 (env e)) in
+  let s = g.0 in
+  let q = den-sells (env e) db (let z = sl.data9 in omega z) sl.two in
+  let so : Sold e db s.0 = sold-of (den-does e db s.0 f a (runs-den e db sellP 2 sl.two (λ z. absurd cc) k2 s q g.1)).0 in
+  (s.0, so, ends-from st S c l e db clock ck inp sz tx stack units cuse hu (inl sl.two) s (q ∙ g.1) (λ k h. allow s.0 so k (eqb k (key e.ix 0)) refl (eqb k (key e.ix 2)) refl)
+    (λ k h. sym (so.others k (not-there k (key e.ix 0) (key e.ix 2) (out-of e.ix.accs k (key e.ix 0) h (is-there e.ix 0 (let z = sl.count in omega z)))
+      (out-of e.ix.accs k (key e.ix 2) h (is-there e.ix 2 (let z = sl.count in omega z))))))
+    (sum-sold e db s.0 t sl so))
+  where
+    other : {n : ℕ} → opcode e ≡ n → (2 ≡ n → ⊥) → ⊥
+    other o h = h (sym sl.two ∙ o)
+    sold-of : {db' : Db} → Did e db db' → Sold e db db'
+    sold-of (sells o d) = d
+    sold-of (opens o d) = absurd (other o (λ z. absurd cc))
+    sold-of (buys o d) = absurd (other o (λ z. absurd cc))
+    sold-of (paysCreator o d) = absurd (other o (λ z. absurd cc))
+    sold-of (paysRewards o d) = absurd (other o (λ z. absurd cc))
+    sold-of (moves o d) = absurd (other o (λ z. absurd cc))
+    sold-of (pools o d) = absurd (other o (λ z. absurd cc))
+    allow : (d : Db) → Sold e db d → (k : ℕ) (a : Bool) → eqb k (key e.ix 0) ≡ a → (b : Bool) → eqb k (key e.ix 2) ≡ b
+      → ((db k).lamports ≡ (d k).lamports) ⊎ ((mem k e.ix.writable ≡ true) × (((db k).owner ≡ e.ix.prog) ⊎ ((db k).lamports ≤ (d k).lamports)))
+    allow d so k true ea b eb = rw ((eqb-eq-true_iff k (key e.ix 0)).0 ea) (inr (writes e.ix 0 sl.writes0, inl sl.mine))
+    allow d so k false ea true eb = rw ((eqb-eq-true_iff k (key e.ix 2)).0 eb) (inr (writes e.ix 2 sl.writes2, inr (rw so.seller omega)))
+    allow d so k false ea false eb =
+      inl (rw (so.others k (not-there k (key e.ix 0) (key e.ix 2) ((eqb-eq-false_iff k (key e.ix 0)).0 ea) ((eqb-eq-false_iff k (key e.ix 2)).0 eb))) refl)
+
+-- the move: the pot loses exactly what accounts 1 and 2 get, and nothing else changes
+sum-moved : (e : Solana) (db d : Db) → Moving e db → Moved e db d → lsum d [] e.ix.accs ≡ lsum db [] e.ix.accs
+sum-moved e db d sl so =
+  let K0 = key e.ix 0 in let K1 = key e.ix 1 in let K2 = key e.ix 2 in let c = sl.count in
+  let f : ℕ → ℕ = λ k. cond (eqb k K1) so.cost 0 in let g : ℕ → ℕ = λ k. cond (eqb k K2) so.pool 0 in
+  let m = lsum-move d db (Of (λ k. cond (eqb k K0) (so.cost + so.pool) 0)) (Of (λ k. f k + g k)) (λ k. at-k k (eqb k K0) refl) [] e.ix.accs in
+  let a0 = one-there K0 (so.cost + so.pool) e.ix.accs (is-there e.ix 0 (omega c)) in
+  let a1 = one-there K1 so.cost e.ix.accs (is-there e.ix 1 (omega c)) in
+  let a2 = one-there K2 so.pool e.ix.accs (is-there e.ix 2 (omega c)) in
+  let p = lsum-plus f g [] e.ix.accs in
+  omega (m, a0, a1, a2, p)
+  where
+    at-k : (k : ℕ) (a : Bool) → eqb k (key e.ix 0) ≡ a
+      → (d k).lamports + cond (eqb k (key e.ix 0)) (so.cost + so.pool) 0 ≡ (db k).lamports + (cond (eqb k (key e.ix 1)) so.cost 0 + cond (eqb k (key e.ix 2)) so.pool 0)
+    at-k k true ea = let q = (eqb-eq-true_iff k (key e.ix 0)).0 ea in
+      rw (ea, q, (eqb-eq-false_iff (key e.ix 0) (key e.ix 1)).1 (λ z. so.another.0 (sym z)), (eqb-eq-false_iff (key e.ix 0) (key e.ix 2)).1 (λ z. so.another.1 (sym z)))
+        (let z = so.loses in let y = so.all in omega (z, y))
+    at-k k false ea = rw (ea, so.gets k ((eqb-eq-false_iff k (key e.ix 0)).0 ea))
+      (let z : (db k).lamports + (cond (eqb k (key e.ix 1)) so.cost 0 + cond (eqb k (key e.ix 2)) so.pool 0) + 0
+             ≡ (db k).lamports + (cond (eqb k (key e.ix 1)) so.cost 0 + cond (eqb k (key e.ix 2)) so.pool 0) = omega in z)
+
+pub moves-from : STRICT → FILE-MOVES
+moves-from st S c l e db clock ck inp sz f a sl tx stack units cuse hu =
+  let g = move-goes e db sl (L0 (env e)) in
+  let s = g.0 in
+  let q = den-moves (env e) db (let z = sl.data9 in omega z) sl.five in
+  let so : Moved e db s.0 = moved-of (den-does e db s.0 f a (runs-den e db moveP 5 sl.five (λ z. absurd cc) k5 s q g.1)).0 in
+  (s.0, so, ends-from st S c l e db clock ck inp sz tx stack units cuse hu (inr sl.five) s (q ∙ g.1) (λ k h. allow s.0 so k (eqb k (key e.ix 0)) refl)
+    (λ k h. sym (untouched s.0 so k h))
+    (sum-moved e db s.0 sl so))
+  where
+    other : {n : ℕ} → opcode e ≡ n → (5 ≡ n → ⊥) → ⊥
+    other o h = h (sym sl.five ∙ o)
+    moved-of : {db' : Db} → Did e db db' → Moved e db db'
+    moved-of (moves o d) = d
+    moved-of (opens o d) = absurd (other o (λ z. absurd cc))
+    moved-of (buys o d) = absurd (other o (λ z. absurd cc))
+    moved-of (paysCreator o d) = absurd (other o (λ z. absurd cc))
+    moved-of (paysRewards o d) = absurd (other o (λ z. absurd cc))
+    moved-of (sells o d) = absurd (other o (λ z. absurd cc))
+    moved-of (pools o d) = absurd (other o (λ z. absurd cc))
+    untouched : (d : Db) → Moved e db d → (k : ℕ) → mem k e.ix.accs ≡ false → d k ≡ db k
+    untouched d so k h =
+      so.gets k (out-of e.ix.accs k (key e.ix 0) h (is-there e.ix 0 (let z = sl.count in omega z)))
+        ∙ rw ((eqb-eq-false_iff k (key e.ix 1)).1 (out-of e.ix.accs k (key e.ix 1) h (is-there e.ix 1 (let z = sl.count in omega z))),
+              (eqb-eq-false_iff k (key e.ix 2)).1 (out-of e.ix.accs k (key e.ix 2) h (is-there e.ix 2 (let z = sl.count in omega z))))
+            (denproof.Back.acc-eq _ (db k) omega refl refl refl)
+    allow : (d : Db) → Moved e db d → (k : ℕ) (a : Bool) → eqb k (key e.ix 0) ≡ a
+      → ((db k).lamports ≡ (d k).lamports) ⊎ ((mem k e.ix.writable ≡ true) × (((db k).owner ≡ e.ix.prog) ⊎ ((db k).lamports ≤ (d k).lamports)))
+    allow d so k true ea = rw ((eqb-eq-true_iff k (key e.ix 0)).0 ea) (inr (writes e.ix 0 sl.writes0, inl sl.mine))
+    allow d so k false ea = got (eqb k (key e.ix 1)) refl (eqb k (key e.ix 2)) refl
+      where
+        w : d k ≡ record (db k) { lamports = (db k).lamports + (cond (eqb k (key e.ix 1)) so.cost 0 + cond (eqb k (key e.ix 2)) so.pool 0) }
+        w = so.gets k ((eqb-eq-false_iff k (key e.ix 0)).0 ea)
+        got : (b : Bool) → eqb k (key e.ix 1) ≡ b → (c : Bool) → eqb k (key e.ix 2) ≡ c
+          → ((db k).lamports ≡ (d k).lamports) ⊎ ((mem k e.ix.writable ≡ true) × (((db k).owner ≡ e.ix.prog) ⊎ ((db k).lamports ≤ (d k).lamports)))
+        got true eb c ec = inr (rw ((eqb-eq-true_iff k (key e.ix 1)).0 eb) (writes e.ix 1 sl.writes1), inr (rw w omega))
+        got false eb true ec = inr (rw ((eqb-eq-true_iff k (key e.ix 2)).0 ec) (writes e.ix 2 sl.writes2), inr (rw w omega))
+        got false eb false ec = inl (rw w (rw (eb, ec) omega))

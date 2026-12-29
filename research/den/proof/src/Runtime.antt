@@ -1,0 +1,199 @@
+-- WHAT A CALLED PROGRAM CAN'T DO, from the rules in Spec.antt (`checked`) and in svm.Cpi (`invoke`): `called` says all of it in one record.
+-- The only part that takes some work: when the accounts of the call together have as many lamports afterwards as before, then any other
+-- accounts together still have less than 2^62 (`fits-after`).
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Account use Db, Ix, Res, ok, err, bind-ok, mem
+from svm.Trace use zeros, nodupL
+from denproof.Spec use Solana, together, maySign, blank, checked, Called, lamps, Fits
+
+-- ---- small things about lists
+mem-here : (a : ℕ) (A : List ℕ) → mem a (a ∷ A) ≡ true
+unfolding mem
+mem-here a A = rw (svm.Account.eqb-refl a) refl
+
+mem-more : (k a : ℕ) (A : List ℕ) → mem k A ≡ true → mem k (a ∷ A) ≡ true
+unfolding mem
+mem-more k a A h = go (eqb k a)
+  where
+    go : (t : Bool) → (t || mem k A) ≡ true
+    go true = refl
+    go false = h
+
+-- ---- `outs d ks A`: the lamports of those of ks that aren't in A
+unfoldable outs : Db → List ℕ → List ℕ → ℕ
+outs d [] A = 0
+outs d (k ∷ ks) A = cond (mem k A) 0 (d k).lamports + outs d ks A
+
+outs-nil : (d : Db) (ks : List ℕ) → outs d ks [] ≡ lamps d ks
+unfolding outs mem lamps
+outs-nil d [] = refl
+outs-nil d (k ∷ ks) = rw (outs-nil d ks) refl
+
+-- one more account in A: what is outside gets less, by at most that account's lamports
+outs-less : (d : Db) (a : ℕ) (A ks : List ℕ) → outs d ks (a ∷ A) ≤ outs d ks A
+unfolding outs mem
+outs-less d a A [] = omega
+outs-less d a A (k ∷ ks) = go (eqb k a) (mem k A) (outs-less d a A ks)
+  where
+    go : (s t : Bool) → outs d ks (a ∷ A) ≤ outs d ks A → cond (s || t) 0 (d k).lamports + outs d ks (a ∷ A) ≤ cond t 0 (d k).lamports + outs d ks A
+    go true true h = omega h
+    go true false h = omega h
+    go false true h = omega h
+    go false false h = omega h
+
+-- nothing changes if it was in A already
+outs-in : (d : Db) (a : ℕ) (A ks : List ℕ) → mem a A ≡ true → outs d ks A ≤ outs d ks (a ∷ A)
+unfolding outs mem
+outs-in d a A [] m = omega
+outs-in d a A (k ∷ ks) m = go (eqb k a) refl (mem k A) refl (outs-in d a A ks m)
+  where
+    go : (s : Bool) → eqb k a ≡ s → (t : Bool) → mem k A ≡ t → outs d ks A ≤ outs d ks (a ∷ A)
+      → cond t 0 (d k).lamports + outs d ks A ≤ cond (s || t) 0 (d k).lamports + outs d ks (a ∷ A)
+    go true p true q h = omega h
+    go true p false q h = absurd (let z : true ≡ false = sym m ∙ (rw (← (eqb-eq-true_iff k a).0 p) q) in cc)
+    go false p true q h = omega h
+    go false p false q h = omega h
+
+-- nor if it isn't one of ks
+outs-none : (d : Db) (a : ℕ) (A ks : List ℕ) → mem a ks ≡ false → outs d ks A ≤ outs d ks (a ∷ A)
+unfolding outs mem
+outs-none d a A [] m = omega
+outs-none d a A (k ∷ ks) m = go (λ q. outs-none d a A ks q) (eqb a k) refl m
+  where
+    go : (mem a ks ≡ false → outs d ks A ≤ outs d ks (a ∷ A)) → (s : Bool) → eqb a k ≡ s → (s || mem a ks) ≡ false → cond (mem k A) 0 (d k).lamports + outs d ks A ≤ cond (eqb k a || mem k A) 0 (d k).lamports + outs d ks (a ∷ A)
+    go ih true p q = absurd cc
+    go ih false p q = let n : eqb k a ≡ false = (eqb-eq-false_iff k a).1 (λ z. (eqb-eq-false_iff a k).0 p (sym z)) in rw n (omega (ih q))
+
+nodup-cons : {k : ℕ} {ks : List ℕ} → nodupL (k ∷ ks) ≡ true → (mem k ks ≡ false) × (nodupL ks ≡ true)
+unfolding nodupL
+nodup-cons h = grind_qf h
+
+outs-one : (d : Db) (a : ℕ) (A ks : List ℕ) → nodupL ks ≡ true → outs d ks A ≤ outs d ks (a ∷ A) + (d a).lamports
+unfolding outs mem
+outs-one d a A [] n = omega
+outs-one d a A (k ∷ ks) n = go (outs-one d a A ks (nodup-cons {k = k} {ks = ks} n).1) (eqb k a) refl (mem k A)
+  where
+    go : outs d ks A ≤ outs d ks (a ∷ A) + (d a).lamports → (s : Bool) → eqb k a ≡ s → (t : Bool) → cond t 0 (d k).lamports + outs d ks A ≤ cond (s || t) 0 (d k).lamports + outs d ks (a ∷ A) + (d a).lamports
+    go ih true p t = let z : k ≡ a = (eqb-eq-true_iff k a).0 p in
+      let l : outs d ks A ≤ outs d ks (a ∷ A) = outs-none d a A ks (rw (← z) (nodup-cons {k = k} {ks = ks} n).0) in
+      let c : cond t 0 (d k).lamports ≤ (d a).lamports = rw z (most t) in omega (l, c)
+      where
+        most : (t : Bool) → cond t 0 (d a).lamports ≤ (d a).lamports
+        most true = omega
+        most false = omega
+    go ih false p t = omega ih
+
+-- if it is one of ks and wasn't in A, then all of its lamports are gone from what is outside
+outs-gone : (d : Db) (a : ℕ) (A ks : List ℕ) → mem a ks ≡ true → mem a A ≡ false → outs d ks (a ∷ A) + (d a).lamports ≤ outs d ks A
+unfolding outs mem
+outs-gone d a A [] m n = absurd cc
+outs-gone d a A (k ∷ ks) m n = go (λ q. outs-gone d a A ks q n) (eqb a k) refl m
+  where
+    go : (mem a ks ≡ true → outs d ks (a ∷ A) + (d a).lamports ≤ outs d ks A) → (s : Bool) → eqb a k ≡ s → (s || mem a ks) ≡ true
+      → cond (eqb k a || mem k A) 0 (d k).lamports + outs d ks (a ∷ A) + (d a).lamports ≤ cond (mem k A) 0 (d k).lamports + outs d ks A
+    go ih true p q = let z : a ≡ k = (eqb-eq-true_iff a k).0 p in
+      rw (← z) (rw (svm.Account.eqb-refl a, n) (omega (outs-less d a A ks)))
+    go ih false p q = let c : eqb k a ≡ false = (eqb-eq-false_iff k a).1 (λ z. (eqb-eq-false_iff a k).0 p (sym z)) in rw c (omega (ih q))
+
+-- ---- all different accounts of ks and A together
+all-of : {d : Db} → Fits d → (A ks : List ℕ) → nodupL ks ≡ true → outs d ks A + together d A < 4611686018427387904
+unfolding together
+all-of {d} f [] ks n = rw (outs-nil d ks) (omega (f ks n))
+all-of {d} f (a ∷ A) ks n = go (all-of {d = d} f A ks n) (λ m. all-of {d = d} f A (a ∷ ks) m) (mem a A) refl (mem a ks) refl
+  where
+    go : outs d ks A + together d A < 4611686018427387904 → (nodupL (a ∷ ks) ≡ true → outs d (a ∷ ks) A + together d A < 4611686018427387904) → (s : Bool) → mem a A ≡ s → (t : Bool) → mem a ks ≡ t → outs d ks (a ∷ A) + (cond s 0 (d a).lamports + together d A) < 4611686018427387904
+    go i j true p t q = omega (i, outs-less d a A ks)
+    go i j false p true q = omega (i, outs-gone d a A ks q p)
+    go i j false p false q =
+      let m : nodupL (a ∷ ks) ≡ true = unfold nodupL in rw (q, n) refl in
+      let l : cond (mem a A) 0 (d a).lamports + outs d ks A + together d A < 4611686018427387904 = unfold outs in j m in
+      omega (rw p at l, outs-less d a A ks)
+
+lamps-parts : (d : Db) (A ks : List ℕ) → nodupL ks ≡ true → lamps d ks ≤ outs d ks A + together d A
+unfolding together
+lamps-parts d [] ks n = rw (outs-nil d ks) omega
+lamps-parts d (a ∷ A) ks n = go (lamps-parts d A ks n) (mem a A) refl
+  where
+    go : lamps d ks ≤ outs d ks A + together d A → (s : Bool) → mem a A ≡ s → lamps d ks ≤ outs d ks (a ∷ A) + (cond s 0 (d a).lamports + together d A)
+    go i true p = omega (i, outs-in d a A ks p)
+    go i false p = omega (i, outs-one d a A ks n)
+
+outs-same : {d d' : Db} (A : List ℕ) → ((k : ℕ) → mem k A ≡ false → d' k ≡ d k) → (ks : List ℕ) → outs d' ks A ≡ outs d ks A
+unfolding outs
+outs-same {d} {d'} A s [] = refl
+outs-same {d} {d'} A s (k ∷ ks) = go (outs-same {d = d} {d' = d'} A s ks) (mem k A) refl
+  where
+    go : outs d' ks A ≡ outs d ks A → (t : Bool) → mem k A ≡ t → cond t 0 (d' k).lamports + outs d' ks A ≡ cond t 0 (d k).lamports + outs d ks A
+    go i true p = omega i
+    go i false p = rw (s k p, i) refl
+
+pub together-same : {f g : Db} (A : List ℕ) → ((k : ℕ) → mem k A ≡ true → f k ≡ g k) → together f A ≡ together g A
+unfolding together
+together-same [] s = refl
+together-same {f} {g} (a ∷ A) s = rw (s a (mem-here a A), together-same {f = f} {g = g} A (λ k m. s k (mem-more k a A m))) refl
+
+-- WHEN NO SOL IS MADE, all sums stay as small as they were
+pub fits-after : {d d' : Db} (A : List ℕ) → ((k : ℕ) → mem k A ≡ false → d' k ≡ d k) → together d' A ≡ together d A → Fits d → Fits d'
+fits-after {d} {d'} A s t f ks n =
+  omega (lamps-parts d' A ks n, outs-same {d = d} {d' = d'} A s ks, t, all-of {d = d} f A ks n)
+
+-- ---- what the checks around a call have seen
+pub blank-mem : {q : ℕ} {d p : Db} (ks : List ℕ) → blank q ks d p ≡ true → (k : ℕ) → mem k ks ≡ true
+  → (eqb (d k).owner q || not (eqb (p k).owner q) || zeros (p k).bytes) ≡ true
+unfolding blank mem
+blank-mem [] h k m = absurd cc
+blank-mem {q} {d} {p} (j ∷ ks) h k m = go (λ x y. blank-mem {q = q} {d = d} {p = p} ks x k y) (eqb k j) refl m
+  where
+    b : ((eqb (d j).owner q || not (eqb (p j).owner q) || zeros (p j).bytes) ≡ true) × (blank q ks d p ≡ true)
+    b = grind_qf h
+    go : (blank q ks d p ≡ true → mem k ks ≡ true → (eqb (d k).owner q || not (eqb (p k).owner q) || zeros (p k).bytes) ≡ true)
+      → (t : Bool) → eqb k j ≡ t → (t || mem k ks) ≡ true → (eqb (d k).owner q || not (eqb (p k).owner q) || zeros (p k).bytes) ≡ true
+    go ih true e m = rw ((eqb-eq-true_iff k j).0 e) b.0
+    go ih false e m = ih b.1 m
+
+gate : {A : Type 0} (t : Bool) (x : Res A) (c : ℕ) (a : A) → cond t x (err c) ≡ ok a → (t ≡ true) × (x ≡ ok a)
+gate true x c a h = (refl, h)
+gate false x c a h = absurd cc
+
+-- ==== WHAT A CALL LEAVES ALONE ==== q is the Den, ks are the accounts that the called program got.
+pub record Kept (q : ℕ) (ks : List ℕ) (d d' : Db) : Type 0 where
+  -- the Den's accounts keep their data and their owner and have no fewer lamports
+  pub mine : (k : ℕ) → (d k).owner ≡ q → ((d' k).bytes ≡ (d k).bytes) × ((d' k).owner ≡ (d k).owner) × ((d k).lamports ≤ (d' k).lamports)
+  -- accounts that it didn't get are exactly as before
+  pub rest : (k : ℕ) → mem k ks ≡ false → d' k ≡ d k
+  -- what becomes the Den's comes with zeros
+  pub new : (k : ℕ) → ((d k).owner ≡ q → ⊥) → (d' k).owner ≡ q → zeros (d' k).bytes ≡ true
+  pub fits : Fits d → Fits d'
+
+pub called : {e : Solana} {c : Ix} {d d' : Db} → Called e c d d' → Kept e.ix.prog c.accs d d' × (maySign e c.signers ≡ true) × (c.prog ≡ e.ix.prog → ⊥)
+unfolding checked
+called {e} {c} {d} {d'} h =
+  let q = e.ix.prog in
+  let r = svm.Cpi.invoke-ok (checked e) q c d d' h in
+  let g = gate (maySign e c.signers && not (eqb c.prog q)) _ svm.Cpi.CPI_VIOLATION r.0 r.1 in
+  let b = bind-ok (e.callee c d) (λ p. cond (eqb (together p c.accs) (together d c.accs) && blank q c.accs d p) (ok p) (err svm.Cpi.CPI_VIOLATION)) r.0 g.1 in
+  let k = gate (eqb (together b.0 c.accs) (together d c.accs) && blank q c.accs d b.0) (ok b.0) svm.Cpi.CPI_VIOLATION r.0 b.2 in
+  let post : b.0 ≡ r.0 = cc in
+  let signs : (maySign e c.signers ≡ true) × (eqb c.prog q ≡ false) = grind_qf g.0 in
+  let other : c.prog ≡ q → ⊥ = (eqb-eq-false_iff _ _).0 signs.1 in
+  let sums : (eqb (together b.0 c.accs) (together d c.accs) ≡ true) × (blank q c.accs d b.0 ≡ true) = grind_qf k.0 in
+  let got : (j : ℕ) → mem j c.accs ≡ true → d' j ≡ b.0 j = λ j m. rw (← r.3) (svm.Cpi.restrict-in c.accs d r.0 j m ∙ ap (λ f. f j) (sym post)) in
+  let off : (j : ℕ) → mem j c.accs ≡ false → d' j ≡ d j = λ j m. svm.Cpi.invoke-unpassed (checked e) q c d d' j h m in
+  (record { mine = λ j o. svm.Cpi.invoke-caller-owned (checked e) q c d d' j h o other
+          ; rest = off
+          ; new = λ j n o. fresh b.0 got off sums.1 j n o (mem j c.accs) refl
+          ; fits = fits-after {d = d} {d' = d'} c.accs off (together-same {f = d'} {g = b.0} c.accs got ∙ (eqb-eq-true_iff _ _).0 sums.0) },
+   signs.0, other)
+  where
+    fresh : (p : Db) → ((j : ℕ) → mem j c.accs ≡ true → d' j ≡ p j) → ((j : ℕ) → mem j c.accs ≡ false → d' j ≡ d j) → blank e.ix.prog c.accs d p ≡ true
+      → (j : ℕ) → ((d j).owner ≡ e.ix.prog → ⊥) → (d' j).owner ≡ e.ix.prog → (t : Bool) → mem j c.accs ≡ t → zeros (d' j).bytes ≡ true
+    fresh p got off b j n o true m =
+      let z = blank-mem {q = e.ix.prog} {d = d} {p = p} c.accs b j m in
+      let a : eqb (d j).owner e.ix.prog ≡ false = (eqb-eq-false_iff _ _).1 n in
+      let c : eqb (p j).owner e.ix.prog ≡ true = (eqb-eq-true_iff _ _).1 (rw (got j m) at o) in
+      rw (got j m) (grind_qf (z, a, c))
+    fresh p got off b j n o false m = absurd (n (rw (off j m) at o))

@@ -1,0 +1,341 @@
+-- WHAT THE PROGRAM CAN'T REFUSE, for the other five: opening (`open-live`), buying (`buy-live`), both fees (`creator-live`, `rewards-live`) and making
+-- the pool (`pool-live`). Each goes through when it is sent right and the program that it calls accepts. Method and names as in Live.antt.
+from Prim use tt
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_and
+from native.Bool use leb, ltb, eqb, eqb-eq-true_iff, ltb-eq-true_iff, leb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, true, false, not
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd, le
+from svm.Account use Db, key, nAccs, ixLen, ok, isWritable, isSigner, fld, put
+from svm.sBPF.Prog use Prog, Val, Env, Loc, PS, exec, setL, b2n, binop, bin, ceq, lit, loc, kKey, fits, canChange, seq, skip, ite, wfld, wkey, invoke, dv, sKey, sFld, metaKeys, evData, seedChk, accChk, cpiIx, pick, ev
+from svm.sBPF.ProgSpec use evL, kL, ex, failOf, wdataL
+from svm.sBPF.Examples use seqs
+from svm.sBPF.CorrectP use exec-keeps
+from den.Config use SUPPLY, SIZE, DEPOSIT, YMIN, R0, R1, R2, R3
+from den.Program use denP, openP, buyP, creatorP, rewardsP, poolP, payL, payP, potL, potP, isL, isP, tokenP, loadL, loadP, feesL, feesP, storeL, storeP, pointL, pointP, wpot
+from denproof.Spec use Solana, env, acc, denRun, bareRun, opcode, Pot, magic, phase, amount, mintOf, vaultOf, creatorOf, poolSol, need, X, Y, rent, feesR, feesC, Address, IsToken, IsRaydium, IsConfig, IsWsol, Coin, Tokens, Fits, Called, transferIx, rayIx, Wrote, addr
+from denproof.Curve use known64, buy64
+from denproof.Ev use into, when-open, rd8-lt, fits1, puts, puts-wrote, wrote-none, wrote-trans, i-eq, i-le, i-keq, i-is, i-set, i-wkey, i-wfld, i-log, i-pot, i-skip
+from denproof.All use L0, at19, k0, k1, k3, k4, k6
+from denproof.Live use Tests, Goes, g-do, g-end, g-in, g-muldiv, Can, put-can, yes-is, yes-eq, yes-le, yes-lt, yes-ne, begins, is-this, is-other, den-goes
+
+-- ==== THE STATEMENTS ====
+-- account 0 is a pot in order, and the instruction may write to it
+pub record Ours (e : Solana) (db : Db) : Type 0 where
+  pub mine : (acc e db 0).owner ≡ e.ix.prog
+  pub pot : Pot (acc e db 0)
+  pub noCode : (acc e db 0).executable ≡ false
+  pub writes0 : isWritable e.ix 0 ≡ true
+
+-- 0: all that `Opened` asks for, and account 3 doesn't sign from outside
+pub record Opening (e : Solana) (db : Db) : Type 0 where
+  pub mine : (acc e db 0).owner ≡ e.ix.prog
+  pub size : length (acc e db 0).bytes ≡ SIZE
+  pub fresh : magic (acc e db 0) ≡ 0
+  pub noCode : (acc e db 0).executable ≡ false
+  pub writes0 : isWritable e.ix 0 ≡ true
+  pub deposit : DEPOSIT ≤ (acc e db 0).lamports
+  pub signs0 : isSigner e.ix 0 ≡ true
+  pub signs5 : isSigner e.ix 5 ≡ true
+  pub token : IsToken (key e.ix 4)
+  pub coin : Coin (acc e db 2) (key e.ix 4)
+  pub order : 7 ≤ key e.ix 2 % 256
+  pub vault : Tokens (acc e db 1) (key e.ix 4) (key e.ix 2) (key e.ix 3) 0
+  pub full : amount (acc e db 1) ≡ SUPPLY
+  pub quiet : isSigner e.ix 3 ≡ false
+  pub count : 6 ≤ nAccs e.ix
+  pub data9 : ixLen e.ix ≡ 9
+  pub zero : opcode e ≡ 0
+  -- the Token program accepts the call, when nothing but the pot's data has changed before it
+  pub accepts : (d : Db) → Wrote db d (key e.ix 0) → (d' : Db) × Called e (transferIx e.ix 1 0) d d'
+
+-- 1: n tokens of an open coin, up to the last one that is for sale; the price and the fees lie in the pot, on top of what it has to hold
+pub record Buying (e : Solana) (db : Db) (n : ℕ) : Type 0 where
+  pub ours : Ours e db
+  pub isOpen : phase (acc e db 0) ≡ 1
+  pub vault : key e.ix 1 ≡ vaultOf (acc e db 0)
+  pub token : IsToken (key e.ix 4)
+  pub count : 6 ≤ nAccs e.ix
+  pub other : key e.ix 5 ≡ key e.ix 0 → ⊥
+  pub writes5 : isWritable e.ix 5 ≡ true
+  pub data9 : ixLen e.ix ≡ 9
+  pub one : opcode e ≡ 1
+  pub asks : rd 8 e.ix.ixd 1 ≡ n
+  pub some : 0 < n
+  pub left : n + YMIN ≤ Y (acc e db 0)
+  pub paid : let q = X (acc e db 0) * n / (Y (acc e db 0) - n) + 1 in need (acc e db 0) + (q + (q / 100 + q / 400)) ≤ (acc e db 0).lamports
+  pub accepts : (d : Db) → Wrote db d (key e.ix 0) → (d' : Db) × Called e (transferIx e.ix 2 n) d d'
+
+-- 3 and 4: in every phase of a coin, and anybody can send it
+pub record Collecting (e : Solana) (db : Db) : Type 0 where
+  pub ours : Ours e db
+  pub count : 2 ≤ nAccs e.ix
+  pub other : key e.ix 1 ≡ key e.ix 0 → ⊥
+  pub writes1 : isWritable e.ix 1 ≡ true
+  pub data1 : ixLen e.ix ≡ 1
+
+-- 6: a coin that is on its way; anybody can send it, no signature is asked for
+pub record Pooling (e : Solana) (db : Db) : Type 0 where
+  pub ours : Ours e db
+  pub onItsWay : phase (acc e db 0) ≡ 3
+  pub count : 22 ≤ nAccs e.ix
+  pub raydium : IsRaydium (key e.ix 1)
+  pub config : IsConfig (key e.ix 3)
+  pub wsol : IsWsol (key e.ix 6)
+  pub coin : key e.ix 7 ≡ mintOf (acc e db 0)
+  pub vault : key e.ix 10 ≡ vaultOf (acc e db 0)
+  pub long : 64 ≤ length (acc e db 10).bytes
+  pub authority : key e.ix 2 ≡ rd 32 (acc e db 10).bytes 32
+  pub data1 : ixLen e.ix ≡ 1
+  pub six : opcode e ≡ 6
+  -- Raydium accepts the call
+  pub accepts : (d : Db) → Wrote db d (key e.ix 0) → (d' : Db) × Called e (rayIx e.ix (poolSol (acc e db 0))) d d'
+
+abbrev pub OPEN-LIVE : Type 0
+OPEN-LIVE = (e : Solana) (db : Db) → Opening e db → (db' : Db) × (denRun e db ≡ ok db')
+abbrev pub BUY-LIVE : Type 0
+BUY-LIVE = (e : Solana) (db : Db) (n : ℕ) → Fits db → Buying e db n → (db' : Db) × (denRun e db ≡ ok db')
+abbrev pub CREATOR-LIVE : Type 0
+CREATOR-LIVE = (e : Solana) (db : Db) → Collecting e db → opcode e ≡ 3 → key e.ix 1 ≡ creatorOf (acc e db 0) → (db' : Db) × (denRun e db ≡ ok db')
+abbrev pub REWARDS-LIVE : Type 0
+REWARDS-LIVE = (e : Solana) (db : Db) → Collecting e db → opcode e ≡ 4 → Address (key e.ix 1) R0 R1 R2 R3 → (db' : Db) × (denRun e db ≡ ok db')
+abbrev pub POOL-LIVE : Type 0
+POOL-LIVE = (e : Solana) (db : Db) → Pooling e db → (db' : Db) × (denRun e db ≡ ok db')
+
+-- ==== THE STEPS ====
+is-acc : {e : Env} {m : ℕ} (i : ℕ) → m ≤ nAccs e.ix → i < m → ltb i (nAccs e.ix) ≡ true
+is-acc i h l = (ltb-eq-true_iff _ _).1 (omega (l, h))
+is-in : {b : List ℕ} {n : ℕ} (o w : ℕ) → length b ≡ n → o + w ≤ n → leb (o + w) (length b) ≡ true
+is-in o w h l = (leb-eq-true_iff _ _).1 (omega (h, l))
+tests-app : (cs ds : List (Bool × ℕ)) → Tests cs → Tests ds → Tests (cs ++ ds)
+unfolding Tests
+tests-app [] ds a b = b
+tests-app ((t, c) ∷ cs) ds a b = (a.0, tests-app cs ds a.1 b)
+
+-- the pot may be written to, and only its data has changed since c
+pub record Now (e : Env) (c d : Db) : Type 0 where
+  pub can : Can e d
+  pub wrote : Wrote c d (key e.ix 0)
+
+now : {e : Solana} {db : Db} → 1 ≤ nAccs e.ix → Ours e db → Now (env e) db db
+unfolding canChange
+now c S = record { can = record { count = (ltb-eq-true_iff _ _).1 (omega c); may = rw (S.writes0, (eqb-eq-true_iff _ _).1 S.mine, S.noCode) refl; size = S.pot.size }; wrote = wrote-none _ _ }
+
+s-num : {e : Env} {o v : Val} {R : Prog} {c db : Db} {L : Loc} → Now e c db → Tests (evL e db L o).0 → Tests (evL e db L v).0 → (evL e db L o).1 + 8 ≤ 2304
+  → ((d : Db) → Now e c d → Goes e R d L) → Goes e (seq (wfld 0 8 o v) R) db L
+unfolding ex wdataL fits Tests puts
+s-num {e} {o} {v} {R} {c} {db} {L} k a b h r = let j = k.can in
+  g-do (tests-app (evL e db L o).0 _ a (tests-app (evL e db L v).0 _ b (j.count, (j.may, ((leb-eq-true_iff _ _).1 (omega (h, j.size)), tt)))))
+    (r (put 8 db (key e.ix 0) (evL e db L o).1 (evL e db L v).1)
+      (record { can = put-can 8 _ _ j; wrote = wrote-trans k.wrote (puts-wrote [ (8, (evL e db L o).1, (evL e db L v).1) ] db (key e.ix 0)) }))
+s-key : {e : Env} {i o : ℕ} {R : Prog} {c db : Db} {L : Loc} → Now e c db → ltb i (nAccs e.ix) ≡ true → o + 32 ≤ 2304
+  → ((d : Db) → Now e c d → Goes e R d L) → Goes e (seq (wkey 0 o (kKey i)) R) db L
+unfolding ex wdataL kL fits Tests puts
+s-key {e} {i} {o} {R} {c} {db} {L} k n h r = let j = k.can in
+  g-do (n, (j.count, (j.may, ((leb-eq-true_iff _ _).1 (omega (h, j.size)), tt))))
+    (r (put 32 db (key e.ix 0) o (key e.ix i)) (record { can = put-can 32 _ _ j; wrote = wrote-trans k.wrote (puts-wrote [ (32, o, key e.ix i) ] db (key e.ix 0)) }))
+
+-- `potP`
+s-pot : {e : Solana} {R : Prog} {db : Db} {L : Loc} → 1 ≤ nAccs e.ix → Ours e db → Goes (env e) R db L → Goes (env e) (seq potP R) db L
+unfolding potP into ex failOf evL kL fld fits binop Tests
+s-pot {e} {R} {db} {L} c S r = let n0 = is-acc {e = env e} 0 c omega in
+  g-in potL (g-do (n0, (yes-eq S.mine, tt)) (g-do (n0, (yes-eq S.pot.size, tt)) (
+  g-do (n0, (is-in 0 8 S.pot.size omega, (yes-eq S.pot.isPot, tt))) (g-do (n0, (yes-is S.writes0, tt)) r))))
+
+-- account i has this address
+s-is : {e : Env} {i c a0 a1 a2 a3 : ℕ} {R : Prog} {db : Db} {L : Loc} → ltb i (nAccs e.ix) ≡ true → Address (key e.ix i) a0 a1 a2 a3 → Goes e R db L
+  → Goes e (seq (isP i c a0 a1 a2 a3) R) db L
+unfolding isP into ex failOf evL binop Tests
+s-is {e} {i} {c} {a0} {a1} {a2} {a3} n h r =
+  g-in (isL i c a0 a1 a2 a3) (g-do (n, (yes-eq h.0, tt)) (g-do (n, (yes-eq h.1, tt)) (g-do (n, (yes-eq h.2, tt)) (g-do (n, (yes-eq h.3, tt)) r))))
+
+no-more : (xs : List ℕ) → xs ++ [] ≡ xs
+no-more [] = refl
+no-more (x ∷ xs) = ap (λ r. x ∷ r) (no-more xs)
+
+-- the call of `open` and `buy`: n tokens from the vault to account j
+s-send : {e : Solana} {j n : ℕ} {v : Val} {R : Prog} {db d : Db} {L : Loc} → 6 ≤ nAccs e.ix → j < 6 → ev (env e) db L v ≡ ok n → Called e (transferIx e.ix j n) db d → Goes (env e) R d L
+  → Goes (env e) (seq (invoke 4 [ (1, 1, 0), (j, 1, 0), (3, 0, 1) ] [ dv 1 (lit 3), dv 8 v ] [ sKey 0, sFld 0 80 1 ]) R) db L
+unfolding exec metaKeys evData seedChk accChk cpiIx pick ev
+s-send {e} {j} {n} c l z h r = let i = λ (k : ℕ) (m : k < 6). is-acc {e = env e} k c m in
+  (r.0, rw (i 0 omega, i 1 omega, i j l, i 3 omega, i 4 omega, z, no-more (le 8 n), h) r.1)
+
+-- one point of the chart, and `storeP`: the locals 0, 4 and 15 stay
+s-point : {e : Env} {at step : ℕ} {R : Prog} {c db : Db} {L : Loc} → Now e c db → at ≤ 1280
+  → ((d : Db) (M : Loc) → Now e c d → (M 0 ≡ L 0) × (M 2 ≡ L 2) × (M 4 ≡ L 4) × (M 15 ≡ L 15) → Goes e R d M) → Goes e (seq (pointP at step) R) db L
+unfolding pointP into ex evL binop setL Tests
+s-point {e} {at} {step} {R} {c} {db} {L} k l r =
+  let n = binop svm.sBPF.Prog.odiv (L 2) step in
+  let big : bit_and n 127 ≤ 127 = native.Bits.bit_and-le_right n 127 in
+  g-in (pointL at step) (g-do tt (s-num k tt tt (unfold svm.sBPF.Isa.wadd svm.sBPF.Isa.wmul in omega (big, l)) (λ d j. r d _ j (refl, refl, refl, refl))))
+s-store : {e : Env} {R : Prog} {db : Db} {L : Loc} → Now e db db
+  → ((d : Db) (M : Loc) → Now e db d → (M 0 ≡ L 0) × (M 4 ≡ L 4) × (M 15 ≡ L 15) → Goes e R d M) → Goes e (seq storeP R) db L
+unfolding storeP into ex evL binop setL fits Tests
+s-store {e} {R} {db} {L} k r =
+  g-in storeL (s-num k tt tt omega (λ d1 k1. s-num k1 tt tt omega (λ d2 k2. s-num k2 tt tt omega (λ d3 k3. s-num k3 tt tt omega (λ d4 k4.
+  s-num k4 tt (k4.can.count, (is-in 200 8 k4.can.size omega, tt)) omega (λ d5 k5. s-num k5 tt (k5.can.count, (is-in 208 8 k5.can.size omega, tt)) omega (λ d6 k6.
+  g-do tt (g-do tt (s-point k6 omega (λ d7 M7 k7 s7. s-point k7 omega (λ d8 M8 k8 s8. r d8 M8 k8 (s8.0 ∙ s7.0, s8.2 ∙ s7.2, s8.3 ∙ s7.3))))))))))))
+
+-- phase 2 if these were the last tokens
+s-last : {e : Env} {R : Prog} {c db : Db} {L : Loc} → Now e c db → ((d : Db) → Now e c d → Goes e R d L) → Goes e (seq (ite (bin ceq (loc 4) (lit YMIN)) (wpot 88 (lit 2)) skip) R) db L
+unfolding exec ev binop b2n
+s-last {e} {R} {c} {db} {L} k r = go (eqb (L 4) YMIN) refl
+  where
+    go : (t : Bool) → eqb (L 4) YMIN ≡ t → Goes e (seq (ite (bin ceq (loc 4) (lit YMIN)) (wpot 88 (lit 2)) skip) R) db L
+    go true h = let g : Goes e (seq (wpot 88 (lit 2)) R) db L = s-num {o = lit 88} {v = lit 2} {R = R} {L = L} k (unfold evL Tests in tt) (unfold evL Tests in tt) (unfold evL in omega) r in (g.0, rw h g.1)
+    go false h = let g = r db k in (g.0, rw h g.1)
+
+-- ==== 3 AND 4: THE FEES ====
+pay-goes : (e : Solana) (db : Db) (off : ℕ) → Collecting e db → off + 8 ≤ 2304 → (L : Loc) → Goes (env e) (seq (payP off) skip) db L
+unfolding payP into ex failOf evL kL fld fits binop setL Tests
+pay-goes e db off S h L =
+  let n0 = is-acc {e = env e} 0 S.count omega in let n1 = is-acc {e = env e} 1 S.count omega in
+  g-in (payL off) (g-do (n1, (n0, (yes-ne S.other, tt))) (g-do (n1, (yes-is S.writes1, tt)) (g-do (n0, (is-in off 8 S.ours.pot.size h, tt)) (
+  s-num (now (omega S.count) S.ours) tt tt h (λ d k. g-do tt (g-do (n0, (n0, tt)) (g-do (n1, (n1, tt)) g-end)))))))
+creator-goes : (e : Solana) (db : Db) → Collecting e db → key e.ix 1 ≡ creatorOf (acc e db 0) → (L : Loc) → Goes (env e) creatorP db L
+unfolding creatorP seqs ex failOf evL kL fld fits binop Tests
+creator-goes e db S who L = let n0 = is-acc {e = env e} 0 S.count omega in let n1 = is-acc {e = env e} 1 S.count omega in
+  g-do (yes-eq S.data1, tt) (g-do (yes-le S.count, tt) (s-pot (omega S.count) S.ours (
+  g-do (n1, (n0, (is-in 160 32 S.ours.pot.size omega, (yes-eq who, tt)))) (pay-goes e db 72 S omega L))))
+rewards-goes : (e : Solana) (db : Db) → Collecting e db → Address (key e.ix 1) R0 R1 R2 R3 → (L : Loc) → Goes (env e) rewardsP db L
+unfolding rewardsP seqs ex failOf evL kL fld fits binop Tests
+rewards-goes e db S who L = let n1 = is-acc {e = env e} 1 S.count omega in
+  g-do (yes-eq S.data1, tt) (g-do (yes-le S.count, tt) (s-pot (omega S.count) S.ours (
+  g-do (n1, (yes-eq who.0, tt)) (g-do (n1, (yes-eq who.1, tt)) (g-do (n1, (yes-eq who.2, tt)) (g-do (n1, (yes-eq who.3, tt)) (pay-goes e db 64 S omega L)))))))
+
+-- ==== 1: A PURCHASE ====
+buy-goes : (e : Solana) (db : Db) (n : ℕ) → Fits db → Buying e db n → (L : Loc) → Goes (env e) buyP db L
+unfolding buyP seqs tokenP loadP feesP into ex failOf evL kL fld fits binop setL Tests ev
+buy-goes e db n F S L =
+  let P = S.ours.pot in let a = acc e db 0 in let x = X a in let y = Y a in
+  let o = when-open P.inPhase S.isOpen in
+  let i = λ (k : ℕ) (m : k < 6). is-acc {e = env e} k S.count m in
+  let n0 = i 0 omega in let n1 = i 1 omega in let n4 = i 4 omega in let n5 = i 5 omega in
+  let has : (o w : ℕ) → o + w ≤ 2304 → leb (o + w) (length a.bytes) ≡ true = λ o w h. is-in o w P.size h in
+  let h1 : leb 9 (ixLen e.ix) ≡ true = (leb-eq-true_iff _ _).1 (omega S.data9) in
+  let k = known64 y (omega o.0) o.1 in
+  let w = buy64 (rent a) x y (feesR a) (feesC a) a.lamports n P.least (omega o.0) o.1 (omega S.left) P.holds (fits1 F (key e.ix 0)) in
+  g-do (yes-eq S.data9, tt) (g-do (yes-le S.count, tt) (s-pot (omega S.count) S.ours (
+  g-do (n0, (has 88 8 omega, (yes-eq S.isOpen, tt))) (g-do (n1, (n0, (has 128 32 omega, (yes-eq S.vault, tt)))) (
+  s-is n4 S.token (
+  g-do (n5, (n0, (yes-ne S.other, tt))) (g-do (n5, (yes-is S.writes5, tt)) (g-do (h1, tt) (g-do (yes-lt (rw S.asks S.some), tt) (
+  g-in loadL (g-do (n0, (has 8 8 omega, tt)) (g-do (n0, (has 16 8 omega, tt)) (g-do (n0, (has 64 8 omega, tt)) (g-do (n0, (has 72 8 omega, tt)) (
+  g-do (yes-le (omega o.0), tt) (g-do (yes-le (rw (S.asks, k.0) (omega S.left)), tt) (
+  g-do tt (
+  g-muldiv x n (y - n) refl S.asks (rw S.asks w.z) (rd8-lt a.bytes 8) (rw (← S.asks) (rd8-lt e.ix.ixd 1)) w.z_64 w.z_pos w.fits (λ M m.
+  g-do tt (g-in feesL (g-do tt (g-do tt (
+  g-do (n0, (has 216 8 omega, tt)) (g-do (n0, (yes-le (rw (m.l3, m.l12, m.l13, w.need) P.holds), tt)) (
+  g-do (n0, tt) (g-do tt (
+  g-do (yes-le (rw (m.l9, m.l3, m.l12, m.l13, w.need, w.q, w.over, w.pay) (omega S.paid)), tt) (
+  g-do tt (g-do tt (g-do tt (
+  s-store (now (omega S.count) S.ours) (λ d1 M1 k1 s1.
+  s-last k1 (λ d2 k2.
+  g-do tt (
+  let t = S.accepts d2 k2.wrote in
+  s-send {n = n} S.count omega (ap (λ z. ok z) (s1.0 ∙ m.l0)) t.1 (
+  g-do (n0, (n0, tt)) (g-do (n5, (n5, tt)) g-end))))))))))))))))))))))))))))))))))))
+
+-- ==== 0: AN OPENING ====
+byte-first : (k : ℕ) → 7 ≤ k % 256 → 7 ≤ binop svm.sBPF.Prog.oand (k / 2 ^ (64 * 0) % 18446744073709551616) 255
+unfolding binop
+byte-first k h = let m : bit_and (k / 2 ^ (64 * 0) % 18446744073709551616) 255 ≡ k / 2 ^ (64 * 0) % 18446744073709551616 % 256
+  = native.Bits.bit_and-two-pow-sub-one 8 (k / 2 ^ (64 * 0) % 18446744073709551616) in omega (h, m)
+yes-no : {t : Bool} → t ≡ false → not (eqb (b2n (eqb (b2n t) 0)) 0) ≡ true
+unfolding b2n
+yes-no h = rw h refl
+
+open-goes : (e : Solana) (db : Db) → Opening e db → (L : Loc) → Goes (env e) openP db L
+unfolding openP seqs tokenP into ex failOf evL kL fld fits binop setL Tests ev
+open-goes e db S L =
+  let C = S.coin in let W = S.vault in
+  let i = λ (k : ℕ) (m : k < 6). is-acc {e = env e} k S.count m in
+  let n0 = i 0 omega in let n1 = i 1 omega in let n2 = i 2 omega in let n3 = i 3 omega in let n4 = i 4 omega in let n5 = i 5 omega in
+  let h1 : leb 9 (ixLen e.ix) ≡ true = (leb-eq-true_iff _ _).1 (omega S.data9) in
+  let k : Now (env e) db db = record { can = record { count = n0; may = unfold canChange in rw (S.writes0, (eqb-eq-true_iff _ _).1 S.mine, S.noCode) refl; size = S.size }; wrote = wrote-none _ _ } in
+  g-do (yes-eq S.data9, tt) (g-do (yes-le S.count, tt) (g-do (n0, (yes-eq S.mine, tt)) (g-do (n0, (yes-eq S.size, tt)) (
+  g-do (n0, (is-in 0 8 S.size omega, (yes-eq S.fresh, tt))) (g-do (n0, (yes-is S.writes0, tt)) (g-do (n0, (yes-le S.deposit, tt)) (
+  g-do (n0, (yes-is S.signs0, tt)) (g-do (n5, (yes-is S.signs5, tt)) (
+  s-is n4 S.token (
+  g-do (n2, (n4, (yes-eq C.owner, tt))) (g-do (n2, (yes-eq C.size, tt)) (
+  g-do (n2, (is-in 0 4 C.size omega, (yes-eq C.noPrinter, tt))) (g-do (n2, (is-in 36 8 C.size omega, (yes-eq C.supply, tt))) (
+  g-do (n2, (is-in 44 1 C.size omega, (yes-eq C.decimals, tt))) (g-do (n2, (is-in 45 1 C.size omega, (yes-eq C.ready, tt))) (
+  g-do (n2, (is-in 46 4 C.size omega, (yes-eq C.noFreezer, tt))) (g-do (n2, (yes-le (byte-first (key e.ix 2) S.order), tt)) (
+  g-do (n1, (n4, (yes-eq W.owner, tt))) (g-do (n1, (yes-eq W.size, tt)) (
+  g-do (n1, (is-in 0 32 W.size omega, (n2, (yes-eq W.coin, tt)))) (g-do (n1, (is-in 32 32 W.size omega, (n3, (yes-eq W.whose, tt)))) (
+  g-do (n1, (is-in 64 8 W.size omega, (yes-eq S.full, tt))) (g-do (n1, (is-in 72 4 W.size omega, (yes-eq W.noDelegate, tt))) (
+  g-do (n1, (is-in 108 1 W.size omega, (yes-eq W.ready, tt))) (g-do (n1, (is-in 109 4 W.size omega, (yes-eq W.kind, tt))) (
+  g-do (n1, (is-in 129 4 W.size omega, (yes-eq W.noCloser, tt))) (g-do (n3, (yes-no S.quiet, tt)) (
+  g-do tt (
+  s-num k tt tt omega (λ d k. s-num k tt tt omega (λ d k. s-num k tt tt omega (λ d k. s-num k tt tt omega (λ d k. s-num k tt tt omega (λ d k.
+  s-num k tt (h1, tt) omega (λ d k. s-num k tt tt omega (λ d k.
+  s-key k n2 omega (λ d k. s-key k n1 omega (λ d k. s-key k n5 omega (λ d k.
+  s-num k tt tt omega (λ d k. s-num k tt tt omega (λ d k. s-num k tt tt omega (λ d k. s-num k tt (n0, tt) omega (λ d k.
+  s-send {n = 0} S.count omega refl (S.accepts d k.wrote).1 g-end)))))))))))))))))))))))))))))))))))))))))))
+
+-- ==== 6: THE POOL ====
+pool-goes : (e : Solana) (db : Db) → Pooling e db → (L : Loc) → Goes (env e) poolP db L
+unfolding poolP seqs into ex failOf evL kL fld fits binop setL Tests
+pool-goes e db S L =
+  let P = S.ours.pot in let i = λ (k : ℕ) (m : k < 22). is-acc {e = env e} k S.count m in
+  let n0 = i 0 omega in let n10 = i 10 omega in
+  g-do (yes-eq S.data1, tt) (g-do (yes-le S.count, tt) (s-pot (omega S.count) S.ours (
+  g-do (n0, (is-in 88 8 P.size omega, (yes-eq S.onItsWay, tt))) (
+  s-is (i 1 omega) S.raydium (s-is (i 3 omega) S.config (s-is (i 6 omega) S.wsol (
+  g-do (i 7 omega, (n0, (is-in 96 32 P.size omega, (yes-eq S.coin, tt)))) (
+  g-do (n10, (n0, (is-in 128 32 P.size omega, (yes-eq S.vault, tt)))) (
+  g-do (i 2 omega, (n10, ((leb-eq-true_iff _ _).1 S.long, (yes-eq S.authority, tt)))) (
+  g-do (n0, (is-in 24 8 P.size omega, tt)) (
+  s-key (now (omega S.count) S.ours) (i 5 omega) omega (λ d k. s-num k tt tt omega (λ d k. g-do tt g-end)))))))))))))
+
+-- where this handler ends: only the pot's data has changed, and local 0 is the SOL for the pool
+pool-left : (e : Solana) (db : Db) (L : Loc) (s : PS) → exec (env e) poolP (db, L) ≡ ok s → Wrote db s.0 (key e.ix 0) × (poolSol (acc e db 0) ≡ s.1 0)
+unfolding poolP seqs evL kL fld setL puts
+pool-left e db L s h =
+  let p = key e.ix 0 in
+  let h7 = i-is (i-is (i-is (i-eq (i-pot (i-le (i-eq h).1).1).1).1).1).1 in
+  let w1 = i-wkey (i-set (i-keq (i-keq (i-keq h7.1).1).1).1) in let w2 = i-wfld w1.3 in let last = i-skip (i-log w2.3) in
+  let W : List (ℕ × ℕ × ℕ) = [ (32, 32, addr (key e.ix 5)), (8, 88, 4) ] in
+  let end : puts W db p ≡ s.0 = ap (λ t. t.0) last in (rw (← end) (puts-wrote W db p), ap (λ t. t.1 0) last)
+
+-- ==== THE PROGRAM AROUND THEM ====
+-- the handler for number n comes behind those for 1, 2, 0, 3, ...
+abbrev Picks : Env → Db → ℕ → Prog → Type 0
+Picks e db n P = 1 ≤ ixLen e.ix → rd 1 e.ix.ixd 0 ≡ n → exec e denP (db, λ j. 0) ≡ exec e P (db, L0 e)
+not-it : {e : Env} {n : ℕ} → rd 1 e.ix.ixd 0 ≡ n → (m : ℕ) → (n ≡ m → ⊥) → L0 e 19 ≡ m → ⊥
+not-it {e} o m h z = h (sym o ∙ sym (at19 e) ∙ z)
+picks1 : (e : Env) (db : Db) → Picks e db 1 buyP
+unfolding denP seqs
+picks1 e db l o = begins e db _ l ∙ is-this e 1 _ _ (db, L0 e) (at19 e ∙ o)
+picks0 : (e : Env) (db : Db) → Picks e db 0 openP
+unfolding denP seqs
+picks0 e db l o = let no = not-it {e = e} o in begins e db _ l ∙ is-other e 1 _ _ (db, L0 e) (no 1 (λ z. absurd cc)) ∙ is-other e 2 _ _ (db, L0 e) (no 2 (λ z. absurd cc)) ∙ is-this e 0 _ _ (db, L0 e) (at19 e ∙ o)
+picks3 : (e : Env) (db : Db) → Picks e db 3 creatorP
+unfolding denP seqs
+picks3 e db l o = let no = not-it {e = e} o in begins e db _ l ∙ is-other e 1 _ _ (db, L0 e) (no 1 (λ z. absurd cc)) ∙ is-other e 2 _ _ (db, L0 e) (no 2 (λ z. absurd cc)) ∙ is-other e 0 _ _ (db, L0 e) (no 0 (λ z. absurd cc))
+  ∙ is-this e 3 _ _ (db, L0 e) (at19 e ∙ o)
+picks4 : (e : Env) (db : Db) → Picks e db 4 rewardsP
+unfolding denP seqs
+picks4 e db l o = let no = not-it {e = e} o in begins e db _ l ∙ is-other e 1 _ _ (db, L0 e) (no 1 (λ z. absurd cc)) ∙ is-other e 2 _ _ (db, L0 e) (no 2 (λ z. absurd cc)) ∙ is-other e 0 _ _ (db, L0 e) (no 0 (λ z. absurd cc))
+  ∙ is-other e 3 _ _ (db, L0 e) (no 3 (λ z. absurd cc)) ∙ is-this e 4 _ _ (db, L0 e) (at19 e ∙ o)
+picks6 : (e : Env) (db : Db) → Picks e db 6 poolP
+unfolding denP seqs
+picks6 e db l o = let no = not-it {e = e} o in begins e db _ l ∙ is-other e 1 _ _ (db, L0 e) (no 1 (λ z. absurd cc)) ∙ is-other e 2 _ _ (db, L0 e) (no 2 (λ z. absurd cc)) ∙ is-other e 0 _ _ (db, L0 e) (no 0 (λ z. absurd cc))
+  ∙ is-other e 3 _ _ (db, L0 e) (no 3 (λ z. absurd cc)) ∙ is-other e 4 _ _ (db, L0 e) (no 4 (λ z. absurd cc)) ∙ is-other e 5 _ _ (db, L0 e) (no 5 (λ z. absurd cc)) ∙ is-this e 6 _ _ (db, L0 e) (at19 e ∙ o)
+
+pub open-live : OPEN-LIVE
+open-live e db S = den-goes e db openP 0 S.zero (λ z. absurd cc) k0 (picks0 (env e) db (omega S.data9) S.zero) (open-goes e db S (L0 (env e)))
+pub buy-live : BUY-LIVE
+buy-live e db n F S = den-goes e db buyP 1 S.one (λ z. absurd cc) k1 (picks1 (env e) db (omega S.data9) S.one) (buy-goes e db n F S (L0 (env e)))
+pub creator-live : CREATOR-LIVE
+creator-live e db S o who = den-goes e db creatorP 3 o (λ z. absurd cc) k3 (picks3 (env e) db (omega S.data1) o) (creator-goes e db S who (L0 (env e)))
+pub rewards-live : REWARDS-LIVE
+rewards-live e db S o who = den-goes e db rewardsP 4 o (λ z. absurd cc) k4 (picks4 (env e) db (omega S.data1) o) (rewards-goes e db S who (L0 (env e)))
+pub pool-live : POOL-LIVE
+unfolding bareRun
+pool-live e db S =
+  let g = pool-goes e db S (L0 (env e)) in let s = g.0 in
+  let a = pool-left e db (L0 (env e)) s g.1 in let c = S.accepts s.0 a.0 in
+  let l : s.1 19 ≡ 6 = exec-keeps (env e) poolP 19 k6 (db, L0 (env e)) s g.1 ∙ at19 (env e) ∙ S.six in
+  (c.0, rw (picks6 (env e) db (omega S.data1) S.six ∙ g.1, l, ← a.1) c.1)

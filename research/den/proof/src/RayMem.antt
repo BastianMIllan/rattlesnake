@@ -1,0 +1,177 @@
+-- WHAT THE RUNTIME WRITES BACK AFTER A CALL CAN BE READ AGAIN, also if accounts have grown or have another owner: `RAYMEM` of RaySys.antt.
+-- (svm-antt has this for calls that keep all lengths: backAll-image in Runtime/CpiImage.antt. Raydium makes new accounts, so it isn't enough.)
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length, take, drop, length-append, take_left, drop_left
+from svm.Bytes use rd, le, length-le, drop-app, rd-le
+from svm.Account use Account, Db, Ix, mem, key, nAccs, ixLen
+from svm.Serial use image, slots, slotAddr, firstIdx, firstIdx-key
+from svm.Runtime.CpiGlue use putL, back1, backAll, slotOf
+from svm.Runtime.CpiStep use View
+from svm.sBPF.CpiDec use win-take, rd-td
+from denproof.Spec use U64
+from denproof.RaySys use RAYMEM
+
+-- ==== ONE WRITE
+len-put : (m : List ℕ) (a : ℕ) (bs : List ℕ) → a + length bs ≤ length m → length (putL m a bs) ≡ length m
+len-put m a bs h =
+  rw (length-append (take a m) (bs ++ drop (a + length bs) m), length-append bs (drop (a + length bs) m), native.List.length-take_of_le a m (omega h),
+      native.List.length-drop (a + length bs) m) (omega h)
+
+-- a window of `n` bytes from `o` on that the write doesn't touch
+win-out : (m : List ℕ) (a : ℕ) (bs : List ℕ) (o n : ℕ) → a + length bs ≤ length m → (o + n ≤ a) ⊎ (a + length bs ≤ o)
+  → take n (drop o (putL m a bs)) ≡ take n (drop o m)
+win-out m a bs o n h (inl q) = sym (win-take n o a (putL m a bs) q) ∙ ap (λ x. take n (drop o x)) front ∙ win-take n o a m q
+  where
+    la : length (take a m) ≡ a
+    la = native.List.length-take_of_le a m (omega h)
+    front : take a (putL m a bs) ≡ take a m
+    front = native.List.take-append_of_le a (take a m) (bs ++ drop (a + length bs) m) (rw la omega) ∙ native.List.take_of_length-le (take a m) {i = a} (rw la omega)
+win-out m a bs o n h (inr q) = ap (take n) (ap (λ x. drop x (putL m a bs)) e ∙ drop-app (take a m) (bs ++ drop (a + length bs) m) (length bs + p) ∙ drop-app bs (drop (a + length bs) m) p
+    ∙ native.List.drop-drop p (a + length bs) m ∙ ap (λ x. drop x m) (let z : a + length bs + p ≡ o = omega q in z))
+  where
+    p : ℕ
+    p = o - (a + length bs)
+    la : length (take a m) ≡ a
+    la = native.List.length-take_of_le a m (omega h)
+    e : o ≡ length (take a m) + (length bs + p)
+    e = rw la (omega q)
+
+-- the window that is written
+win-in : (m : List ℕ) (a : ℕ) (bs : List ℕ) → a + length bs ≤ length m → take (length bs) (drop a (putL m a bs)) ≡ bs
+win-in m a bs h =
+  let la : length (take a m) ≡ a = native.List.length-take_of_le a m (omega h) in
+  ap (take (length bs)) (ap (λ x. drop x (putL m a bs)) (sym la) ∙ drop_left (take a m) (bs ++ drop (a + length bs) m)) ∙ take_left bs (drop (a + length bs) m)
+
+rd-win : (w o : ℕ) (l : List ℕ) → rd w l o ≡ rd w (take w (drop o l)) 0
+rd-win w o l = ap (rd w l) (let z : o ≡ o + 0 = omega in z) ∙ sym (rd-td w w o 0 l omega)
+
+rd-out : (m : List ℕ) (a : ℕ) (bs : List ℕ) (w o : ℕ) → a + length bs ≤ length m → (o + w ≤ a) ⊎ (a + length bs ≤ o) → rd w (putL m a bs) o ≡ rd w m o
+rd-out m a bs w o h q = rd-win w o (putL m a bs) ∙ ap (λ x. rd w x 0) (win-out m a bs o w h q) ∙ sym (rd-win w o m)
+
+rd-in : (m : List ℕ) (a w x : ℕ) → a + w ≤ length m → x < 256 ^ w → rd w (putL m a (le w x)) a ≡ x
+rd-in m a w x h b = rd-win w a (putL m a (le w x))
+  ∙ ap (λ y. rd w y 0) (ap (λ n. take n (drop a (putL m a (le w x)))) (sym (length-le w x)) ∙ win-in m a (le w x) (rw (length-le w x) h))
+  ∙ rd-le w x b
+
+-- ==== ONE ACCOUNT: what stands at its place `s`
+abbrev Reads : List ℕ → ℕ → Account → Type 0
+Reads im s a = (rd 8 im (s + 72) ≡ a.lamports) × (rd 8 im (s + 80) ≡ length a.bytes) × (rd 32 im (s + 40) ≡ a.owner) × (take (length a.bytes) (drop (s + 88) im) ≡ a.bytes)
+
+put-other : (m : List ℕ) (a : ℕ) (bs : List ℕ) (s : ℕ) (c : Account) → a + length bs ≤ length m → (s + 88 + length c.bytes ≤ a) ⊎ (a + length bs ≤ s + 40)
+  → Reads m s c → Reads (putL m a bs) s c
+put-other m a bs s c h q r =
+  (rd-out m a bs 8 (s + 72) h (f (s + 72) 8 omega omega) ∙ r.0, rd-out m a bs 8 (s + 80) h (f (s + 80) 8 omega omega) ∙ r.1,
+   rd-out m a bs 32 (s + 40) h (f (s + 40) 32 omega omega) ∙ r.2, win-out m a bs (s + 88) (length c.bytes) h (f (s + 88) (length c.bytes) omega omega) ∙ r.3)
+  where
+    f : (o w : ℕ) → s + 40 ≤ o → o + w ≤ s + 88 + length c.bytes → (o + w ≤ a) ⊎ (a + length bs ≤ o)
+    f o w l1 l2 = elim q [ inl x ↦ inl (omega (x, l2)) | inr x ↦ inr (omega (x, l1)) ]
+
+-- the four writes of the runtime for one account
+abbrev Four : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+Four m s own lam len bs = putL (putL (putL (putL m (s + 40) (le 32 own)) (s + 72) (le 8 lam)) (s + 80) (le 8 len)) (s + 88) bs
+
+len-four : (m : List ℕ) (s own lam len : ℕ) (bs : List ℕ) → s + 88 + length bs ≤ length m
+  → (length (putL m (s + 40) (le 32 own)) ≡ length m) × (length (putL (putL m (s + 40) (le 32 own)) (s + 72) (le 8 lam)) ≡ length m)
+    × (length (putL (putL (putL m (s + 40) (le 32 own)) (s + 72) (le 8 lam)) (s + 80) (le 8 len)) ≡ length m) × (length (Four m s own lam len bs) ≡ length m)
+len-four m s own lam len bs h =
+  let l1 = len-put m (s + 40) (le 32 own) (rw (length-le 32 own) (omega h)) in
+  let l2 = len-put _ (s + 72) (le 8 lam) (rw (length-le 8 lam, l1) (omega h)) ∙ l1 in
+  let l3 = len-put _ (s + 80) (le 8 len) (rw (length-le 8 len, l2) (omega h)) ∙ l2 in
+  (l1, l2, l3, len-put _ (s + 88) bs (rw l3 (omega h)) ∙ l3)
+
+four-other : (m : List ℕ) (s own lam len : ℕ) (bs : List ℕ) (s2 : ℕ) (c : Account) → s + 88 + length bs ≤ length m
+  → (s2 + 88 + length c.bytes ≤ s + 40) ⊎ (s + 88 + length bs ≤ s2 + 40) → Reads m s2 c → Reads (Four m s own lam len bs) s2 c
+four-other m s own lam len bs s2 c h q r =
+  let L = len-four m s own lam len bs h in
+  put-other _ (s + 88) bs s2 c (rw L.2 (omega h)) (elim q [ inl x ↦ inl (omega x) | inr x ↦ inr (omega x) ])
+    (put-other _ (s + 80) (le 8 len) s2 c (rw (length-le 8 len, L.1) (omega h)) (rw (length-le 8 len) (elim q [ inl x ↦ inl (omega x) | inr x ↦ inr (omega x) ]))
+      (put-other _ (s + 72) (le 8 lam) s2 c (rw (length-le 8 lam, L.0) (omega h)) (rw (length-le 8 lam) (elim q [ inl x ↦ inl (omega x) | inr x ↦ inr (omega x) ]))
+        (put-other m (s + 40) (le 32 own) s2 c (rw (length-le 32 own) (omega h)) (rw (length-le 32 own) (elim q [ inl x ↦ inl (omega x) | inr x ↦ inr (omega x) ])) r)))
+
+four-same : (m : List ℕ) (s : ℕ) (c : Account) → s + 88 + length c.bytes ≤ length m → c.owner < 2 ^ 256 → c.lamports < U64 → length c.bytes < U64
+  → Reads (Four m s c.owner c.lamports (length c.bytes) c.bytes) s c
+four-same m s c h ho hl hn =
+  let len = length c.bytes in
+  let L = len-four m s c.owner c.lamports len c.bytes h in
+  let b3 : s + 88 + length c.bytes ≤ length (putL (putL (putL m (s + 40) (le 32 c.owner)) (s + 72) (le 8 c.lamports)) (s + 80) (le 8 len)) = rw L.2 (omega h) in
+  let b2 : s + 80 + length (le 8 len) ≤ length (putL (putL m (s + 40) (le 32 c.owner)) (s + 72) (le 8 c.lamports)) = rw (length-le 8 len, L.1) (omega h) in
+  let b1 : s + 72 + length (le 8 c.lamports) ≤ length (putL m (s + 40) (le 32 c.owner)) = rw (length-le 8 c.lamports, L.0) (omega h) in
+  ( rd-out _ (s + 88) c.bytes 8 (s + 72) b3 (inl omega) ∙ rd-out _ (s + 80) (le 8 len) 8 (s + 72) b2 (inl omega) ∙ rd-in _ (s + 72) 8 c.lamports (rw L.0 (omega h)) hl
+  , rd-out _ (s + 88) c.bytes 8 (s + 80) b3 (inl omega) ∙ rd-in _ (s + 80) 8 len (rw L.1 (omega h)) hn
+  , rd-out _ (s + 88) c.bytes 32 (s + 40) b3 (inl omega) ∙ rd-out _ (s + 80) (le 8 len) 32 (s + 40) b2 (inl omega) ∙ rd-out _ (s + 72) (le 8 c.lamports) 32 (s + 40) b1 (inl omega)
+      ∙ rd-in m (s + 40) 32 c.owner (omega h) ho
+  , win-in _ (s + 88) c.bytes b3 )
+
+-- ==== THE PLACES of the accounts in the input: each has room for 10,240 more bytes before the next one begins
+later : (ix : Ix) (db : Db) (i n : ℕ) → slotAddr ix db i ≤ slotAddr ix db (i + n)
+unfolding slotAddr
+later ix db i n = rw (svm.Serial.slots-split ix db 0 i n, length-append (slots ix db 0 i) (slots ix db (0 + i) n)) omega
+
+place : (ix : Ix) (db : Db) (k j : ℕ) → mem k ix.accs ≡ true → firstIdx k ix.accs < j → slotOf ix db k + 10336 + length (db k).bytes ≤ slotAddr ix db j
+place ix db k j mk h =
+  let f = firstIdx-key ix k mk in let i = firstIdx k ix.accs in
+  let a : slotAddr ix db (suc i) ≡ slotAddr ix db i + (10336 + (length (db k).bytes + 7) / 8 * 8) =
+    svm.sBPF.Prologue.slotAddr-suc ix db i ∙ ap (λ z. slotAddr ix db i + z) (svm.sBPF.Prologue.len-full ix db i f.2 ∙ ap (λ x. 10336 + (length (db x).bytes + 7) / 8 * 8) f.1) in
+  let b : slotAddr ix db (suc i) ≤ slotAddr ix db j = std.Path.subst (λ x. slotAddr ix db (suc i) ≤ slotAddr ix db x) (let z : suc i + (j - suc i) ≡ j = omega h in z) (later ix db (suc i) (j - suc i)) in
+  omega (a, b)
+
+all-in : (ix : Ix) (db : Db) → slotAddr ix db (nAccs ix) ≤ length (image ix db)
+unfolding slotAddr image
+all-in ix db = rw (length-append (le 8 (nAccs ix)) (slots ix db 0 (nAccs ix) ++ (le 8 (ixLen ix) ++ (ix.ixd ++ le 32 ix.prog))),
+  length-append (slots ix db 0 (nAccs ix)) (le 8 (ixLen ix) ++ (ix.ixd ++ le 32 ix.prog)), length-le 8 (nAccs ix)) omega
+
+-- ==== ALL WRITES
+abbrev Head : Db → View → ℕ → Type 0
+Head d v k = (v.live k ≡ d k) × (((v.hdr k).lam ≡ (d k).lamports) × ((v.hdr k).own ≡ (d k).owner) × ((v.hdr k).len ≡ length (d k).bytes))
+
+go-back : (ix : Ix) (db d : Db) (v : View) (ws im : List ℕ) → slotAddr ix db (nAccs ix) ≤ length im
+  → ((k : ℕ) → mem k ix.accs ≡ true → length (d k).bytes ≤ length (db k).bytes + 10240)
+  → ((k : ℕ) → mem k ws ≡ true → (mem k ix.accs ≡ true) × Head d v k × svm.Serial.Fits (d k))
+  → ((k : ℕ) → mem k ix.accs ≡ true → mem k ws ≡ false → Reads im (slotOf ix db k) (d k))
+  → (k : ℕ) → mem k ix.accs ≡ true → Reads (backAll ix db v ws im) (slotOf ix db k) (d k)
+unfolding backAll mem
+go-back ix db d v [] im big gr h inv k mk = inv k mk refl
+go-back ix db d v (k0 ∷ ks) im big gr h inv k mk =
+  go-back ix db d v ks (back1 ix db v im k0) (rw big1 big) gr (λ j m. h j (rw m (std.Bool.or-true (eqb j k0)))) inv1 k mk
+  where
+    H : (mem k0 ix.accs ≡ true) × Head d v k0 × svm.Serial.Fits (d k0)
+    H = h k0 (rw (svm.Account.eqb-refl k0) refl)
+    s0 : ℕ
+    s0 = slotOf ix db k0
+    is4 : back1 ix db v im k0 ≡ Four im s0 (d k0).owner (d k0).lamports (length (d k0).bytes) (d k0).bytes
+    is4 = rw (H.1.0, H.1.1.0, H.1.1.1, H.1.1.2) refl
+    fit : s0 + 88 + length (d k0).bytes ≤ length im
+    fit = omega (place ix db k0 (nAccs ix) H.0 (firstIdx-key ix k0 H.0).0, gr k0 H.0, big)
+    big1 : length (back1 ix db v im k0) ≡ length im
+    big1 = ap length is4 ∙ (len-four im s0 (d k0).owner (d k0).lamports (length (d k0).bytes) (d k0).bytes fit).3
+    inv1 : (j : ℕ) → mem j ix.accs ≡ true → mem j ks ≡ false → Reads (back1 ix db v im k0) (slotOf ix db j) (d j)
+    inv1 j mj nj = std.Path.subst (λ x. Reads x (slotOf ix db j) (d j)) (sym is4) (svm.sBPF.Tail.by-cases (eqb j k0)
+      (λ q. std.Path.subst (λ x. Reads (Four im s0 (d k0).owner (d k0).lamports (length (d k0).bytes) (d k0).bytes) (slotOf ix db x) (d x)) (sym ((eqb-eq-true_iff j k0).0 q))
+         (four-same im s0 (d k0) fit H.2.1 H.2.0 H.2.2))
+      (λ q. four-other im s0 (d k0).owner (d k0).lamports (length (d k0).bytes) (d k0).bytes (slotOf ix db j) (d j) fit (apart j mj q) (inv j mj (rw (q, nj) refl))))
+      where
+        apart : (j : ℕ) → mem j ix.accs ≡ true → eqb j k0 ≡ false → (slotOf ix db j + 88 + length (d j).bytes ≤ s0 + 40) ⊎ (s0 + 88 + length (d k0).bytes ≤ slotOf ix db j + 40)
+        apart j mj q = svm.sBPF.Tail.by-cases (native.Bool.ltb (firstIdx j ix.accs) (firstIdx k0 ix.accs))
+          (λ l. inl (omega (place ix db j (firstIdx k0 ix.accs) mj ((native.Bool.ltb-eq-true_iff _ _).0 l), gr j mj)))
+          (λ l. svm.sBPF.Tail.by-cases (native.Bool.ltb (firstIdx k0 ix.accs) (firstIdx j ix.accs))
+            (λ l2. inr (omega (place ix db k0 (firstIdx j ix.accs) H.0 ((native.Bool.ltb-eq-true_iff _ _).0 l2), gr k0 H.0)))
+            (λ l2. absurd (same-no j mj q (omega ((native.Bool.ltb-eq-false_iff _ _).0 l, (native.Bool.ltb-eq-false_iff _ _).0 l2)))))
+          where
+            same-no : (j : ℕ) → mem j ix.accs ≡ true → eqb j k0 ≡ false → firstIdx j ix.accs ≡ firstIdx k0 ix.accs → ⊥
+            same-no j mj q e = (eqb-eq-false_iff j k0).0 q (sym (firstIdx-key ix j mj).1 ∙ ap (key ix) e ∙ (firstIdx-key ix k0 H.0).1)
+
+pub raymem : RAYMEM
+raymem ix db d0 d v ws small sl fi hw hn =
+  go-back ix db d v ws (image ix d0) big grow
+    (λ k m. let z = hw k m in (z.0, (z.1, z.2), (z.4, z.5, omega (z.3, place ix db k (nAccs ix) z.0 (firstIdx-key ix k z.0).0, big, small))))
+    (λ k ma nw. rw (hn k ma nw) (svm.Runtime.CpiImage.imgOk-image ix db d0 sl fi k ma))
+  where
+    big : slotAddr ix db (nAccs ix) ≤ length (image ix d0)
+    big = rw (← svm.Serial.slotAddr-cong ix db d0 (nAccs ix) sl) (all-in ix d0)
+    grow : (k : ℕ) → mem k ix.accs ≡ true → length (d k).bytes ≤ length (db k).bytes + 10240
+    grow k ma = svm.sBPF.Tail.by-cases (mem k ws) (λ q. (hw k q).3) (λ q. rw (hn k ma q, sl k) omega)

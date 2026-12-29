@@ -1,0 +1,264 @@
+-- WHAT THE COMPILER THEOREM WITH CALLS (cpI-ok in Steps.antt) NEEDS TO KNOW ABOUT `denP`, for Walk.antt:
+--   exec-side   code without calls leaves the accounts alone that aren't accounts of the instruction
+--   agw-keep    so the host's old table of accounts stays in the relation `AgW` of FileSpec.antt
+--   den-calls   at the two calls of `denP` (the vault pays tokens, in open and in buy) the Token program keeps the runtime's rules and changes
+--               no account's length, owner or flag. From `Obeys`, and from the test of the program's address before every call.
+-- (iter-side and exec-side are after iter-bo and exec-bo of svm-antt's sBPF/CorrectI.antt, Apache-2.0, https://github.com/aeyakovenko/svm-antt.)
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, ◌∷◌
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from native.Bool use eqb, ltb, eqb-eq-true_iff
+from native.List use length
+from svm.Bytes use rd
+from svm.Account use Db, Ix, ok, key, nAccs, mem
+from svm.sBPF.Prog use Prog, PS, Env, Loc, exec, skip, seq, set, ite, fail, wfld, wkey, wlam, loop, clock, log5, invoke
+from svm.sBPF.CpiDec use bind-inv, ok-inj, err-ok
+from svm.sBPF.CorrectI use noInv, bo-put, withDb-inv, wdata-inv, cond-t, cond-f, cond-ok, CallOkI, CallAt
+from svm.sBPF.CpiDec use expMetas
+from svm.sBPF.CpiEnc use datB
+from svm.sBPF.CpiRun use Keeps
+from svm.Cpi use okAll, okAll-intro, okChange, okChange-same, restrict, invoke-ok, beqL-refl
+from svm.Runtime.CpiStep use cixOf, liftC
+from svm.Runtime.Invoke use keysOf, wKeys
+from svm.Runtime.Pda use Sha
+from den.Program use denP
+from denproof.Spec use Solana, checked, IsToken
+from denproof.FileSpec use AgW, Obeys, ctx
+
+abbrev pub Side : Ix → Db → Db → Type 0
+Side ix a b = (k : ℕ) → mem k ix.accs ≡ false → b k ≡ a k
+
+side-trans : (ix : Ix) (a b c : Db) → Side ix a b → Side ix b c → Side ix a c
+side-trans ix a b c h1 h2 = λ k m. h2 k m ∙ h1 k m
+
+not-key : (ix : Ix) (i k : ℕ) → i < nAccs ix → mem k ix.accs ≡ false → eqb k (key ix i) ≡ false
+not-key ix i k hi m = svm.sBPF.Tail.by-cases (eqb k (key ix i))
+  (λ q. let mk : mem (key ix i) ix.accs ≡ true = unfold key in svm.Serial.mem-get ix.accs i hi in
+    let mk' : mem k ix.accs ≡ true = std.Path.subst (λ x. mem x ix.accs ≡ true) (sym ((eqb-eq-true_iff k (key ix i)).0 q)) mk in
+    absurd (std.Path.subst (λ b. cond b ⊥ svm.sBPF.Isa.One) (sym m ∙ mk') svm.sBPF.Isa.u0))
+  (λ q. q)
+
+iter-side : (e : Env) (b : Prog) (n k : ℕ) (f : ℕ) (t r : PS) → ((u u' : PS) → exec e b u ≡ ok u' → Side e.ix u.0 u'.0)
+  → svm.sBPF.Prog.iterL (λ x. exec e b x) n k f t ≡ ok r → Side e.ix t.0 r.0
+unfolding svm.sBPF.Prog.iterL
+iter-side e b n k zero t r hb h = std.Path.subst (λ z. Side e.ix t.0 z.0) (ok-inj _ _ h) (λ k m. refl)
+iter-side e b n k (suc f) t r hb h = svm.sBPF.Tail.by-cases (ltb (t.1 k) n)
+  (λ q. let r1 = bind-inv _ _ r (cond-t _ _ _ _ q h) in
+    side-trans e.ix t.0 r1.0.0 r.0 (hb t r1.0 r1.1) (iter-side e b n k f (r1.0.0, svm.sBPF.Prog.setL r1.0.1 k (svm.sBPF.Isa.wadd (r1.0.1 k) 1)) r hb r1.2))
+  (λ q. std.Path.subst (λ z. Side e.ix t.0 z.0) (ok-inj _ _ (cond-f _ _ _ _ q h)) (λ k m. refl))
+
+pub exec-side : (e : Env) (p : Prog) (s r : PS) → noInv p ≡ true → exec e p s ≡ ok r → Side e.ix s.0 r.0
+unfolding noInv exec
+exec-side e skip s r pp h = std.Path.subst (λ z. Side e.ix s.0 z.0) (ok-inj _ _ h) (λ k m. refl)
+exec-side e (seq p q) s r pp h =
+  let r1 = bind-inv _ _ r h in
+  side-trans e.ix s.0 r1.0.0 r.0 (exec-side e p s r1.0 (svm.sBPF.Correct.and-l pp) r1.1) (exec-side e q r1.0 r (svm.sBPF.Correct.and-r {a = noInv p} pp) r1.2)
+exec-side e (set n v) s r pp h = let r1 = bind-inv (svm.sBPF.Prog.ev e s.0 s.1 v) _ r h in std.Path.subst (λ z. Side e.ix s.0 z.0) (ok-inj _ _ r1.2) (λ k m. refl)
+exec-side e (ite v p q) s r pp h =
+  let r1 = bind-inv (svm.sBPF.Prog.ev e s.0 s.1 v) _ r h in
+  svm.sBPF.Tail.by-cases (eqb r1.0 0)
+    (λ z. exec-side e q s r (svm.sBPF.Correct.and-r {a = noInv p} pp) (cond-t (eqb r1.0 0) (exec e q s) (exec e p s) (ok r) z r1.2))
+    (λ z. exec-side e p s r (svm.sBPF.Correct.and-l pp) (cond-f (eqb r1.0 0) (exec e q s) (exec e p s) (ok r) z r1.2))
+exec-side e (fail c) s r pp h = absurd (err-ok c r h)
+exec-side e (wfld i w o v) s r pp h =
+  let r1 = bind-inv (svm.sBPF.Prog.ev e s.0 s.1 o) _ r h in let r2 = bind-inv (svm.sBPF.Prog.ev e s.0 s.1 v) _ r r1.2 in
+  let wd = withDb-inv s.1 _ r r2.2 in let wi = wdata-inv e s.0 i w r1.0 r2.0 wd.0 wd.1 in
+  std.Path.subst (λ z. Side e.ix s.0 z) (sym (wd.2 ∙ wi.1)) (bo-put e.ix s.0 i w r1.0 r2.0 wi.0).1
+exec-side e (wkey i o kr) s r pp h =
+  let r1 = bind-inv (svm.sBPF.Prog.kref e s.0 kr) _ r h in
+  let wd = withDb-inv s.1 _ r r1.2 in let wi = wdata-inv e s.0 i 32 o r1.0 wd.0 wd.1 in
+  std.Path.subst (λ z. Side e.ix s.0 z) (sym (wd.2 ∙ wi.1)) (bo-put e.ix s.0 i 32 o r1.0 wi.0).1
+exec-side e (wlam i v) s r pp h =
+  let r1 = bind-inv (svm.sBPF.Prog.ev e s.0 s.1 v) _ r h in let r2 = bind-inv (svm.sBPF.Prog.accChk e.ix i) _ r r1.2 in
+  let hi = svm.sBPF.CpiEnc.acc-lt e.ix i r2.0 r2.1 in
+  let ek : r2.0 ≡ key e.ix i = ok-inj _ _ (sym r2.1 ∙ svm.sBPF.Correct.accChk-ok e.ix i hi) in
+  let er = ap (λ z. z.0) (sym (ok-inj _ _ r2.2)) in
+  λ k m. rw er (unfold svm.Account.upd in rw (ek, not-key e.ix i k hi m) refl)
+exec-side e (loop n k b) s r pp h = iter-side e b n k n (s.0, svm.sBPF.Prog.setL s.1 k 0) r (λ u u' x. exec-side e b u u' pp x) h
+exec-side e (clock a b) s r pp h = std.Path.subst (λ z. Side e.ix s.0 z.0) (ok-inj _ _ h) (λ k m. refl)
+exec-side e (log5 a b c d f) s r pp h = std.Path.subst (λ z. Side e.ix s.0 z.0) (ok-inj _ _ h) (λ k m. refl)
+exec-side e (invoke pid ms ds sd) s r pp h = absurd (std.Path.subst (λ b. cond b ⊥ svm.sBPF.Isa.One) pp svm.sBPF.Isa.u0)
+
+-- the relation between the host's table and the accounts, along code without calls
+pub agw-keep : (X : svm.sBPF.Sim.Ctx) (p : Prog) → noInv p ≡ true → (A db : Db) (L : Loc) (r : PS) → exec (svm.sBPF.Sim.envOf X) p (db, L) ≡ ok r
+  → svm.sBPF.Sim.Same X.db0 db → svm.sBPF.Sim.Same X.db0 r.0 → AgW X.ix A db → AgW X.ix A r.0
+agw-keep X p ni A db L r ex s1 s2 w = λ k.
+  ( (w k).0 ∙ (s1 k).1 ∙ sym (s2 k).1, (w k).1 ∙ (s1 k).2 ∙ sym (s2 k).2, (w k).2 ∙ (s1 k).0 ∙ sym (s2 k).0
+  , λ m. (w k).3 m ∙ sym (exec-side (svm.sBPF.Sim.envOf X) p (db, L) r ni ex k m) )
+
+-- ==== THE TWO CALLS ====
+-- what the checked callee says, the callee says
+pub under : (e : Solana) (c : Ix) (d p : Db) → checked e c d ≡ ok p → e.callee c d ≡ ok p
+unfolding checked
+under e c d p h =
+  let a = cond-ok _ _ svm.Cpi.CPI_VIOLATION p h in
+  let b = bind-inv _ _ p a in
+  b.1 ∙ cond-ok _ _ svm.Cpi.CPI_VIOLATION p b.2
+
+-- the runtime's rules for a call to ANY other program (also for Raydium's)
+pub rules : (e : Solana) → Obeys e.ix.prog e.callee → (pk : ℕ) (mts : List svm.Runtime.Invoke.Meta) (dat : List ℕ) (db post : Db)
+  → checked e (cixOf e.ix pk mts dat) db ≡ ok post → (okAll pk e.ix.prog (keysOf mts) (wKeys mts) db post ≡ true) × (restrict (keysOf mts) db post ≡ post)
+rules e o pk mts dat db post h =
+  (okAll-intro pk e.ix.prog (keysOf mts) (wKeys mts) db post (λ j m. svm.sBPF.Tail.by-cases (mem j (wKeys mts))
+     (λ w. rw w (svm.sBPF.Tail.by-cases (eqb (db j).owner e.ix.prog)
+        (λ q. let u = o.ours c db post k j ((eqb-eq-true_iff _ _).0 q) in
+          unfold okChange in rw (u.0, u.1, (eqb-eq-true_iff _ _).0 q) (grind_qf (svm.Account.eqb-refl e.ix.prog, beqL-refl (db j).bytes, (native.Bool.leb-eq-true_iff _ _).1 u.2)))
+        (λ q. unfold okChange in grind_qf q)))
+     (λ w. rw (o.only c db post k j (rw w (svm.sBPF.Tail.by-cases (mem j (keysOf mts)) (λ z. rw z refl) (λ z. rw z refl)))) (okChange-same _ _ _ _))),
+   svm.sBPF.Proc.funext _ _ (λ j. unfold restrict in svm.sBPF.Tail.by-cases (mem j (keysOf mts)) (λ z. rw z refl) (λ z. rw z (sym (o.only c db post k j (rw z refl))))))
+  where
+    c : Ix
+    c = cixOf e.ix pk mts dat
+    k : e.callee c db ≡ ok post
+    k = under e c db post h
+
+pub token-call : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (db0 : Db) → Obeys e.ix.prog e.callee → (tx stack : List ℕ) → IsToken (key e.ix 4)
+  → (ms : List (ℕ × ℕ × ℕ)) (ds : List svm.sBPF.Prog.DField) (db : Db) (L : Loc)
+  → CallAt (ctx e cuse db0) S (liftC cuse (checked e)) tx stack 4 ms (svm.sBPF.Prog.dv 1 (svm.sBPF.Prog.lit 3) ∷ ds) db L
+unfolding svm.Bytes.byte svm.Bytes.wr native.List.replicate
+token-call S e cuse db0 o tx stack T ms ds db L sm = (one, two)
+  where
+    mts : List svm.Runtime.Invoke.Meta
+    mts = expMetas e.ix ms
+    c : Ix
+    c = cixOf e.ix (key e.ix 4) mts (datB (ctx e cuse db0) db L (svm.sBPF.Prog.dv 1 (svm.sBPF.Prog.lit 3) ∷ ds))
+    ro-way : (post : Db) → checked e c db ≡ ok post → (j : ℕ) → (mem j (keysOf mts) && mem j (wKeys mts)) ≡ false → post j ≡ db j
+    ro-way post h j m = o.only c db post (under e c db post h) j m
+    one : (post : Db) → checked e c db ≡ ok post → (okAll (key e.ix 4) e.ix.prog (keysOf mts) (wKeys mts) db post ≡ true) × (restrict (keysOf mts) db post ≡ post)
+    one post h =
+      (okAll-intro (key e.ix 4) e.ix.prog (keysOf mts) (wKeys mts) db post (λ j m. svm.sBPF.Tail.by-cases (mem j (wKeys mts))
+         (λ w. rw w (svm.sBPF.Tail.by-cases (eqb (db j).owner e.ix.prog)
+            (λ q. let u = o.ours c db post (under e c db post h) j ((eqb-eq-true_iff _ _).0 q) in
+              unfold okChange in rw (u.0, u.1, (eqb-eq-true_iff _ _).0 q) (grind_qf (svm.Account.eqb-refl e.ix.prog, beqL-refl (db j).bytes, (native.Bool.leb-eq-true_iff _ _).1 u.2)))
+            (λ q. unfold okChange in grind_qf q)))
+         (λ w. rw (ro-way post h j (rw w (svm.sBPF.Tail.by-cases (mem j (keysOf mts)) (λ z. rw z refl) (λ z. rw z refl)))) (okChange-same _ _ _ _))),
+       svm.sBPF.Proc.funext _ _ (λ j. unfold restrict in svm.sBPF.Tail.by-cases (mem j (keysOf mts)) (λ z. rw z refl) (λ z. rw z (sym (ro-way post h j (rw z refl))))))
+    three : rd 1 c.ixd 0 ≡ 3
+    three = unfold datB in unfold svm.sBPF.CpiEnc.svv in unfold svm.Bytes.le in unfold rd in refl
+    two : (d : Db) → svm.Cpi.invoke (checked e) e.ix.prog c db ≡ ok d → Keeps (ctx e cuse db0) db d mts
+    two d h =
+      let r = invoke-ok (checked e) e.ix.prog c db d h in
+      let same : r.0 ≡ d = sym (one r.0 r.1).1 ∙ r.3 in
+      let k = under e c db r.0 r.1 in
+      let t = o.token c db r.0 T three k in let f = λ (j : ℕ). (o.fits c db r.0 k j).0 (sm j).3 in
+      std.Path.subst (λ z. Keeps (ctx e cuse db0) db z mts) same
+        ((λ j m. ((t j).0, (t j).2)),
+         (λ j m1 m2. ro-way r.0 r.1 j (rw m2 (svm.sBPF.Tail.by-cases (mem j (keysOf mts)) (λ z. rw z refl) (λ z. rw z refl)))),
+         (λ j. ((t j).0 ∙ (sm j).0, (t j).1 ∙ (sm j).1, (t j).2 ∙ (sm j).2, f j)))
+
+-- the premises at every call, along a program: `D` for short
+abbrev D : Sha → (e : Solana) → (Ix → Db → ℕ) → Db → List ℕ → List ℕ → Prog → Db → Loc → Type 0
+D S e cuse db0 tx stack p db L = CallOkI (ctx e cuse db0) S (liftC cuse (checked e)) tx stack p db L
+
+take-one : (b : Bool) {P Q : Type 0} → P → Q → cond b P Q
+take-one true x y = x
+take-one false x y = y
+
+no-callI : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (db0 : Db) (tx stack : List ℕ) (p : Prog) → noInv p ≡ true → (db : Db) (L : Loc) → D S e cuse db0 tx stack p db L
+unfolding noInv CallOkI
+no-callI S e cuse db0 tx stack (seq a b) h db L =
+  (no-callI S e cuse db0 tx stack a (svm.sBPF.Correct.and-l h) db L, λ r x. no-callI S e cuse db0 tx stack b (svm.sBPF.Correct.and-r {a = noInv a} h) r.0 r.1)
+no-callI S e cuse db0 tx stack (ite v a b) h db L = λ x q. take-one (eqb x 0)
+  (no-callI S e cuse db0 tx stack b (svm.sBPF.Correct.and-r {a = noInv a} h) db L) (no-callI S e cuse db0 tx stack a (svm.sBPF.Correct.and-l h) db L)
+no-callI S e cuse db0 tx stack (invoke pid ms ds sd) h db L = svm.sBPF.CorrectI.ff h
+no-callI S e cuse db0 tx stack p h db L = svm.sBPF.Isa.u0
+
+-- every call in the program goes to account 4 and says "transfer" (3)
+unfoldable three : List svm.sBPF.Prog.DField → Bool
+three (svm.sBPF.Prog.dv w (svm.sBPF.Prog.lit n) ∷ ds) = eqb w 1 && eqb n 3
+three ds = false
+
+unfoldable tok : Prog → Bool
+tok (seq a b) = tok a && tok b
+tok (invoke pid ms ds sd) = eqb pid 4 && three ds
+tok p = noInv p
+
+tok-call : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (db0 : Db) → Obeys e.ix.prog e.callee → (tx stack : List ℕ) → IsToken (key e.ix 4)
+  → (pid : ℕ) (ms : List (ℕ × ℕ × ℕ)) (ds : List svm.sBPF.Prog.DField) → (eqb pid 4 && three ds) ≡ true → (db : Db) (L : Loc)
+  → CallAt (ctx e cuse db0) S (liftC cuse (checked e)) tx stack pid ms ds db L
+unfolding three
+tok-call S e cuse db0 o tx stack T pid ms (svm.sBPF.Prog.dv w (svm.sBPF.Prog.lit n) ∷ ds) h db L =
+  let a = (eqb-eq-true_iff pid 4).0 (svm.sBPF.Correct.and-l h) in
+  let b = svm.sBPF.Correct.and-r {a = eqb pid 4} h in
+  let c = (eqb-eq-true_iff w 1).0 (svm.sBPF.Correct.and-l b) in
+  let d = (eqb-eq-true_iff n 3).0 (svm.sBPF.Correct.and-r {a = eqb w 1} b) in
+  rw (a, c, d) (token-call S e cuse db0 o tx stack T ms ds db L)
+tok-call S e cuse db0 o tx stack T pid ms ds h db L = svm.sBPF.CorrectI.ff (svm.sBPF.Correct.and-r {a = eqb pid 4} h)
+
+all-tok : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (db0 : Db) → Obeys e.ix.prog e.callee → (tx stack : List ℕ) → IsToken (key e.ix 4)
+  → (p : Prog) → tok p ≡ true → (db : Db) (L : Loc) → D S e cuse db0 tx stack p db L
+unfolding tok CallOkI
+all-tok S e cuse db0 o tx stack T (seq a b) h db L =
+  (all-tok S e cuse db0 o tx stack T a (svm.sBPF.Correct.and-l h) db L, λ r x. all-tok S e cuse db0 o tx stack T b (svm.sBPF.Correct.and-r {a = tok a} h) r.0 r.1)
+all-tok S e cuse db0 o tx stack T (invoke pid ms ds sd) h db L = tok-call S e cuse db0 o tx stack T pid ms ds h db L
+all-tok S e cuse db0 o tx stack T p h db L = no-callI S e cuse db0 tx stack p h db L
+
+-- `n` statements without a call, then the test that account 4 is the Token program, then calls to account 4 only
+unfoldable Cut : ℕ → Prog → Type 0
+Cut zero (seq a b) = (a ≡ den.Program.tokenP 4) × (tok b ≡ true)
+Cut (suc n) (seq a b) = (noInv a ≡ true) × Cut n b
+Cut n p = ⊥
+
+token-ni : noInv (den.Program.tokenP 4) ≡ true
+unfolding noInv den.Program.tokenP den.Program.isP svm.sBPF.Examples.seqs svm.sBPF.Examples.req
+token-ni = refl
+
+cut-ok : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (db0 : Db) → Obeys e.ix.prog e.callee → (tx stack : List ℕ)
+  → (n : ℕ) (p : Prog) → Cut n p → (db : Db) (L : Loc) → D S e cuse db0 tx stack p db L
+unfolding Cut CallOkI
+cut-ok S e cuse db0 o tx stack zero (seq a b) h db L =
+  (rw h.0 (no-callI S e cuse db0 tx stack (den.Program.tokenP 4) token-ni db L),
+   λ r x. let y : exec (svm.sBPF.Sim.envOf (ctx e cuse db0)) (seq (den.Program.tokenP 4) skip) (db, L) ≡ ok r = unfold exec in (let x2 = rw h.0 at x in rw x2 refl) in
+     all-tok S e cuse db0 o tx stack (denproof.Ev.i-token y).0 b h.1 r.0 r.1)
+cut-ok S e cuse db0 o tx stack (suc n) (seq a b) h db L =
+  (no-callI S e cuse db0 tx stack a h.0 db L, λ r x. cut-ok S e cuse db0 o tx stack n b h.1 r.0 r.1)
+cut-ok S e cuse db0 o tx stack n p h db L = absurd h
+
+both : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (db0 : Db) (tx stack : List ℕ) (v : svm.sBPF.Prog.Val) (a b : Prog)
+  → ((db : Db) (L : Loc) → D S e cuse db0 tx stack a db L) → ((db : Db) (L : Loc) → D S e cuse db0 tx stack b db L) → (db : Db) (L : Loc) → D S e cuse db0 tx stack (ite v a b) db L
+unfolding CallOkI
+both S e cuse db0 tx stack v a b f g db L = λ x q. take-one (eqb x 0) (g db L) (f db L)
+
+open-cut : Cut 9 den.Program.openP
+unfolding Cut tok three svm.sBPF.Examples.seqs den.Program.buyP den.Program.potP den.Program.tokenP den.Program.isP den.Program.loadP svm.sBPF.MulDivF.mulDivF den.Program.feesP den.Program.storeP den.Program.pointP den.Program.sellP den.Program.openP den.Program.creatorP den.Program.payP den.Program.rewardsP den.Program.moveP den.Program.poolP den.Program.wsolP svm.sBPF.Compile.cp svm.sBPF.Compile.cpData svm.sBPF.Compile.cpInvoke svm.sBPF.Compile.cpMetas svm.sBPF.Compile.cpSeeds svm.sBPF.Compile.cv svm.sBPF.Compile.dataLen svm.sBPF.Compile.kaddr svm.sBPF.Compile.lgArg svm.sBPF.Compile.opc svm.sBPF.CorrectP.hasSys svm.sBPF.CorrectP.wfP svm.sBPF.Correct.wfV svm.sBPF.Correct.isW svm.sBPF.Correct.wfK svm.sBPF.CorrectI.noInv svm.sBPF.CorrectI.postCl svm.sBPF.CorrectI.pureP svm.sBPF.CorrectI.wfInvB svm.sBPF.CorrectP.assigns svm.sBPF.CorrectP.lgOk svm.sBPF.CpiEnc.simpleV svm.sBPF.CpiEnc.wfDs svm.sBPF.CpiEnc.wfMs svm.sBPF.CpiEnc.wfSd
+open-cut = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, refl))))))))))
+
+buy-cut : Cut 5 den.Program.buyP
+unfolding Cut tok three svm.sBPF.Examples.seqs den.Program.buyP den.Program.potP den.Program.tokenP den.Program.isP den.Program.loadP svm.sBPF.MulDivF.mulDivF den.Program.feesP den.Program.storeP den.Program.pointP den.Program.sellP den.Program.openP den.Program.creatorP den.Program.payP den.Program.rewardsP den.Program.moveP den.Program.poolP den.Program.wsolP svm.sBPF.Compile.cp svm.sBPF.Compile.cpData svm.sBPF.Compile.cpInvoke svm.sBPF.Compile.cpMetas svm.sBPF.Compile.cpSeeds svm.sBPF.Compile.cv svm.sBPF.Compile.dataLen svm.sBPF.Compile.kaddr svm.sBPF.Compile.lgArg svm.sBPF.Compile.opc svm.sBPF.CorrectP.hasSys svm.sBPF.CorrectP.wfP svm.sBPF.Correct.wfV svm.sBPF.Correct.isW svm.sBPF.Correct.wfK svm.sBPF.CorrectI.noInv svm.sBPF.CorrectI.postCl svm.sBPF.CorrectI.pureP svm.sBPF.CorrectI.wfInvB svm.sBPF.CorrectP.assigns svm.sBPF.CorrectP.lgOk svm.sBPF.CpiEnc.simpleV svm.sBPF.CpiEnc.wfDs svm.sBPF.CpiEnc.wfMs svm.sBPF.CpiEnc.wfSd
+buy-cut = (refl, (refl, (refl, (refl, (refl, (refl, refl))))))
+
+-- what the seven tests are followed by
+abbrev F7 : Prog
+F7 = svm.sBPF.Prog.fail den.Program.E_OP
+abbrev F6 : Prog
+F6 = ite (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 6)) den.Program.poolP F7
+abbrev F5 : Prog
+F5 = ite (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 5)) den.Program.moveP F6
+abbrev F4 : Prog
+F4 = ite (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 4)) den.Program.rewardsP F5
+abbrev F3 : Prog
+F3 = ite (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 3)) den.Program.creatorP F4
+abbrev F0 : Prog
+F0 = ite (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 0)) den.Program.openP F3
+abbrev F2 : Prog
+F2 = ite (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 2)) den.Program.sellP F0
+
+-- THE PREMISES OF THE COMPILER THEOREM AT THE CALLS OF `denP`
+pub den-calls : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (db0 : Db) → Obeys e.ix.prog e.callee → (tx stack : List ℕ) → (db : Db) (L : Loc)
+  → CallOkI (ctx e cuse db0) S (liftC cuse (checked e)) tx stack denP db L
+unfolding denP svm.sBPF.Examples.seqs CallOkI
+den-calls S e cuse db0 o tx stack db L =
+  (no-callI S e cuse db0 tx stack (svm.sBPF.Examples.req (den.Program.vle (svm.sBPF.Prog.lit 1) svm.sBPF.Prog.ixlen) den.Program.E_DATA) (unfold noInv in refl) db L,
+   λ r1 x1. (svm.sBPF.Isa.u0, λ r2 x2. (
+     both S e cuse db0 tx stack (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 1)) den.Program.buyP F2 (cut-ok S e cuse db0 o tx stack 5 den.Program.buyP buy-cut)
+       (both S e cuse db0 tx stack (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 2)) den.Program.sellP F0 (no den.Program.sellP den.Checks.sell-wf)
+       (both S e cuse db0 tx stack (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 0)) den.Program.openP F3 (cut-ok S e cuse db0 o tx stack 9 den.Program.openP open-cut)
+       (both S e cuse db0 tx stack (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 3)) den.Program.creatorP F4 (no den.Program.creatorP den.Checks.creator-wf)
+       (both S e cuse db0 tx stack (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 4)) den.Program.rewardsP F5 (no den.Program.rewardsP den.Checks.rewards-wf)
+       (both S e cuse db0 tx stack (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 5)) den.Program.moveP F6 (no den.Program.moveP den.Checks.move-wf)
+       (both S e cuse db0 tx stack (svm.sBPF.Prog.bin svm.sBPF.Prog.ceq (svm.sBPF.Prog.loc 19) (svm.sBPF.Prog.lit 6)) den.Program.poolP F7 (no den.Program.poolP den.Checks.pool-wf) (λ d M. svm.sBPF.Isa.u0))))))) r2.0 r2.1,
+     λ r3 x3. svm.sBPF.Isa.u0)))
+  where
+    no : (p : Prog) → svm.sBPF.CorrectP.wfP p ≡ true → (d : Db) (M : Loc) → D S e cuse db0 tx stack p d M
+    no p w = no-callI S e cuse db0 tx stack p (denproof.Steps.wf-ni p w)

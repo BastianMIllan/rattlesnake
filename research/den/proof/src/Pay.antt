@@ -1,0 +1,99 @@
+-- INSTRUCTIONS 3 AND 4: the two fees are paid. The smallest handlers, and the pattern for the others:
+--   1. walk through the handler with the lemmas `i-…` of Ev.antt, one `let` per statement, and give each fact its type in plain words;
+--   2. put the last state together (`settle`): who has how many lamports, and that nobody else has changed;
+--   3. show that the pot is in order again (`Pot`), and that only the right pieces of its data have changed (`Only`);
+--   4. fill in the instruction's record of Spec.antt; `settled-leaves` is for the Den's other accounts.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from native.List use length
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ap, ◌≡◌, ◌∙◌
+from std.List use [], ◌∷◌
+from svm.Bytes use rd
+from svm.Account use Account, Db, key, ixLen, nAccs, fld, ok
+from svm.sBPF.Prog use Prog, Env, Loc, PS, exec, setL, binop, seq
+from svm.sBPF.ProgSpec use evL, kL
+from svm.sBPF.Examples use seqs
+from den.Config use R0, R1, R2, R3
+from den.Program use payP, payL, creatorP, rewardsP
+from denproof.Spec use Fits, Pot, ToCreator, ToRewards, Address, creatorOf, need, Wrote, Only
+from denproof.Ev use i-in, i-eq, i-le, i-keq, i-kne, i-wri, i-set, i-wfld, i-log, i-pay, i-pot, i-skip, into, pot-of, on-pot, puts, puts-wrote, rd-hit, rd-miss, within-no, put-only, only-same, wrote-fits, Settled, settle, settled-leaves, phase-same, Run
+
+-- payP off, for off = 64 or 72: the fee that stands there goes from the pot p to account 1, and there stands 0 afterwards
+pub record Fee (e : Env) (db d : Db) (off : ℕ) : Type 0 where
+  pub settled : Settled db (puts [ (8, off, 0) ] db (key e.ix 0)) d (key e.ix 0) (key e.ix 1) (rd 8 (db (key e.ix 0)).bytes off)
+  pub zero : rd 8 (d (key e.ix 0)).bytes off ≡ 0
+  pub rest : (w o : ℕ) → (o + w ≤ off) ⊎ (off + 8 ≤ o) → rd w (d (key e.ix 0)).bytes o ≡ rd w (db (key e.ix 0)).bytes o
+  pub only : Only (db (key e.ix 0)) (d (key e.ix 0)) [ (off, 8) ]
+  pub another : key e.ix 1 ≡ key e.ix 0 → ⊥
+
+pub i-fee : {e : Env} {off : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (payP off) R) (db, L) ≡ ok s → Fits db
+  → length (db (key e.ix 0)).bytes ≡ 2304 → off + 8 ≤ 2304 → rd 8 (db (key e.ix 0)).bytes off ≤ (db (key e.ix 0)).lamports
+  → (d : Db) × (L' : Loc) × Fee e db d off × (exec e R (d, L') ≡ ok s)
+unfolding payP into evL kL binop fld setL puts
+i-fee {e} {off} {R} {db} {L} {s} h f size inside le =
+  let p = key e.ix 0 in let q = key e.ix 1 in let x = rd 8 (db p).bytes off in
+  let a = i-kne (i-in (payL off) h) in let ne : q ≡ p → ⊥ = a.0 in
+  let b = i-wri a.1 in
+  let c = i-wfld (i-set b.1) in
+  let d1 = puts [ (8, off, 0) ] db p in
+  let w : Wrote db d1 p = puts-wrote [ (8, off, 0) ] db p in
+  let g = i-pay (i-log c.3) (wrote-fits w f) ne (rw (w.lam) le) in
+  let t = settle w g.1 ne le in
+  (g.0, setL L 0 x,
+   record { settled = t
+          ; zero = ap (λ z. rd 8 z off) t.bytes ∙ rd-hit 8 db p off 0 (rw size inside) omega
+          ; rest = λ w o n. ap (λ z. rd w z o) t.bytes ∙ rd-miss w o 8 db p off 0 n
+          ; only = only-same (put-only 8 db p off 0 [ (off, 8) ] (λ i n. (within-no i off 8 [] n).0)) t.bytes
+          ; another = ne },
+   g.2)
+
+-- the pot is in order after that: what it has to hold and what it holds have become less by the same number
+pub paid-pot : {a b : Account} {off : ℕ} → (off ≡ 64) ⊎ (off ≡ 72) → Pot a → length b.bytes ≡ length a.bytes → b.lamports + rd 8 a.bytes off ≡ a.lamports
+  → rd 8 b.bytes off ≡ 0 → ((w o : ℕ) → (o + w ≤ off) ⊎ (off + 8 ≤ o) → rd w b.bytes o ≡ rd w a.bytes o) → Pot b
+paid-pot {a} {b} {off} which p len lam zero rest =
+  let r : (o : ℕ) → o + 8 ≤ 64 → rd 8 b.bytes o ≡ rd 8 a.bytes o = λ o h. rest 8 o (inl (omega (which, h))) in
+  let r2 : (o : ℕ) → 80 ≤ o → rd 8 b.bytes o ≡ rd 8 a.bytes o = λ o h. rest 8 o (inr (omega (which, h))) in
+  let x = r 8 omega in let rent = r2 216 omega in
+  record { isPot = r 0 omega ∙ p.isPot; size = len ∙ p.size; holds = holds which; deposit = rw rent p.deposit; least = rw x p.least
+         ; inPhase = phase-same (r2 88 omega) x (r 16 omega) p.inPhase }
+  where
+    holds : (off ≡ 64) ⊎ (off ≡ 72) → need b ≤ b.lamports
+    holds (inl e) =
+      let z : rd 8 b.bytes 64 ≡ 0 = rw e at zero in let l : b.lamports + rd 8 a.bytes 64 ≡ a.lamports = rw e at lam in
+      let x : rd 8 b.bytes 8 ≡ rd 8 a.bytes 8 = rest 8 8 (inl omega) in let y : rd 8 b.bytes 216 ≡ rd 8 a.bytes 216 = rest 8 216 (inr omega) in
+      let c : rd 8 b.bytes 72 ≡ rd 8 a.bytes 72 = rest 8 72 (inr omega) in omega (z, l, x, y, c, p.holds)
+    holds (inr e) =
+      let z : rd 8 b.bytes 72 ≡ 0 = rw e at zero in let l : b.lamports + rd 8 a.bytes 72 ≡ a.lamports = rw e at lam in
+      let x : rd 8 b.bytes 8 ≡ rd 8 a.bytes 8 = rest 8 8 (inl omega) in let y : rd 8 b.bytes 216 ≡ rd 8 a.bytes 216 = rest 8 216 (inr omega) in
+      let c : rd 8 b.bytes 64 ≡ rd 8 a.bytes 64 = rest 8 64 (inl omega) in omega (z, l, x, y, c, p.holds)
+
+pub creator-run : Run creatorP ToCreator
+unfolding creatorP seqs evL kL fld binop
+creator-run e db L s F G h =
+  let p = key e.ix 0 in
+  let a = i-eq h in let one : ixLen e.ix ≡ 1 = a.0 in
+  let b = i-le a.1 in let two : 2 ≤ nAccs e.ix = b.0 in
+  let c = i-pot b.1 in let pot : Pot (db p) = pot-of c.0 G in
+  let d = i-keq c.1 in let who : key e.ix 1 ≡ creatorOf (db p) = d.0 in
+  let f = i-fee d.1 F c.0.size omega (omega (pot.holds)) in
+  let end : f.0 ≡ s.0 = ap (λ t. t.0) (i-skip f.3) in
+  let t = f.2.settled in
+  let good : Pot (f.0 p) = paid-pot (inr omega) pot f.2.only.long t.loses f.2.zero f.2.rest in
+  rw (← end) (record { pot = on-pot c.0 pot t.owner good f.2.only; who = who; another = f.2.another; loses = t.loses; gets = t.gets; others = t.others; paid = f.2.zero },
+    settled-leaves t)
+
+pub rewards-run : Run rewardsP ToRewards
+unfolding rewardsP seqs evL kL fld binop
+rewards-run e db L s F G h =
+  let p = key e.ix 0 in
+  let a = i-eq h in let one : ixLen e.ix ≡ 1 = a.0 in
+  let b = i-le a.1 in let two : 2 ≤ nAccs e.ix = b.0 in
+  let c = i-pot b.1 in let pot : Pot (db p) = pot-of c.0 G in
+  let w0 = i-eq c.1 in let w1 = i-eq w0.1 in let w2 = i-eq w1.1 in let w3 = i-eq w2.1 in
+  let who : Address (key e.ix 1) R0 R1 R2 R3 = (w0.0, w1.0, w2.0, w3.0) in
+  let f = i-fee w3.1 F c.0.size omega (omega (pot.holds)) in
+  let end : f.0 ≡ s.0 = ap (λ t. t.0) (i-skip f.3) in
+  let t = f.2.settled in
+  let good : Pot (f.0 p) = paid-pot (inl omega) pot f.2.only.long t.loses f.2.zero f.2.rest in
+  rw (← end) (record { pot = on-pot c.0 pot t.owner good f.2.only; who = who; another = f.2.another; loses = t.loses; gets = t.gets; others = t.others; paid = f.2.zero },
+    settled-leaves t)

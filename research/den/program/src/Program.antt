@@ -1,0 +1,369 @@
+-- THE DEN: the program that holds the money of a launch, in Prog, the handler language of svm-antt
+-- (https://github.com/aeyakovenko/svm-antt), whose compiler to sBPF v3 is proved.
+--
+-- Only this program can take SOL out of a pot. The key of the pot's address is needed once, to open it, and it can do nothing later.
+-- There are seven instructions, and any other one fails:
+--   0 open   accounts [pot: signer, writable; vault; mint; authority; token program; creator: signer], data 0, bump (u64)
+--   1 buy    accounts [pot: w; vault: w; receiver's token account: w; authority; token program; change: w], data 1, tokens (u64)
+--   2 sell   accounts [pot: w; vault; receiver of the SOL: w], data 2, least SOL (u64)
+--   3 pay the creator's fees    accounts [pot: w; creator: w], data 3
+--   4 pay the rewards' fees     accounts [pot: w; rewards: w], data 4
+--   5 move   accounts [pot: w; authority: w; its wrapped-SOL account: w; vault], data 5, what the pool costs (u64)
+--   6 pool   accounts [pot: w; Raydium's program; the 20 accounts of its `initialize`, in its order], data 6
+-- The buyer's SOL is sent to the pot by the same transaction, before `buy`, and a seller's tokens to the vault, before
+-- `sell`. The program compares what is there with what has to be there; what is more was paid just now.
+-- Anybody can send 5 and 6 once a coin is sold out. 5 puts the pot's SOL into two accounts that only this program signs
+-- for, 6 makes the pool from them (the call is in den.Pool). The pool's shares go to the authority and stay there:
+-- no instruction moves them.
+--
+-- The pot's data (2304 bytes; numbers are u64)
+--    0 magic        8 X, the SOL side of the price (V + what the pot holds for sellers)    16 Y, the token side
+--   24 the SOL for the pool    32 the pool's address
+--   64 fees for the rewards    72 fees for the creator    80 bump    88 phase: 1 open, 2 sold out, 3 on its way, 4 on Raydium
+--   96 mint   128 vault   160 creator   192 time of the opening   200 trades   208 volume   216 the pot's own rent
+--  224 free: the mint of the other side, for pairs that aren't with SOL
+--  256 the chart of the last half hour, 1280 the chart of the last day: 128 points each. A trade writes its point to
+--      the place (time / step) mod 128: the time in steps in the upper four bytes, X / 32 in the lower four. X gives the price.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from svm.sBPF.Prog use Prog, Val, KRef, DField, Seed, lit, loc, nacc, ixlen, ixd, dat, dlen, lam, signer, writable, keq, bin, kw, kKey, kOwner, kProg, kFld, kIxd, oadd, osub, omul, odiv, oand, ceq, clt, cle, cne, skip, seq, set, ite, fail, wfld, wkey, wlam, clock, log5, invoke, dv, sKey, sFld
+from svm.sBPF.Compile use compile
+from svm.sBPF.Elf use elf
+from svm.sBPF.Examples use seqs, req
+from svm.sBPF.CorrectP use wfP
+from svm.sBPF.MulDivF use mulDivF
+from den.Config use MAGIC, SUPPLY, V, T, D, YMIN, RDIV, CDIV, POOLT, MOST, LEAST, DEPOSIT, STEP1, STEP2, SIZE, R0, R1, R2, R3
+
+-- ---- why it refuses
+abbrev pub E_DATA : ℕ
+E_DATA = 1
+abbrev pub E_KEYS : ℕ
+E_KEYS = 2
+abbrev pub E_POT : ℕ
+E_POT = 3
+abbrev pub E_USED : ℕ
+E_USED = 4
+abbrev pub E_SIGN : ℕ
+E_SIGN = 5
+abbrev pub E_TOKEN : ℕ
+E_TOKEN = 6
+abbrev pub E_MINT : ℕ
+E_MINT = 7
+abbrev pub E_VAULT : ℕ
+E_VAULT = 8
+abbrev pub E_AUTH : ℕ
+E_AUTH = 9
+abbrev pub E_ALIAS : ℕ
+E_ALIAS = 10
+abbrev pub E_ZERO : ℕ
+E_ZERO = 11
+abbrev pub E_SOLD : ℕ
+E_SOLD = 12
+abbrev pub E_MATH : ℕ
+E_MATH = 13
+abbrev pub E_PAID : ℕ
+E_PAID = 14
+abbrev pub E_SLIP : ℕ
+E_SLIP = 15
+abbrev pub E_CLOSED : ℕ
+E_CLOSED = 16
+abbrev pub E_WHO : ℕ
+E_WHO = 17
+abbrev pub E_WRITE : ℕ
+E_WRITE = 18
+abbrev pub E_OP : ℕ
+E_OP = 19
+abbrev pub E_PHASE : ℕ
+E_PHASE = 20
+abbrev pub E_POOL : ℕ
+E_POOL = 21
+abbrev pub E_WSOL : ℕ
+E_WSOL = 22
+abbrev pub E_COST : ℕ
+E_COST = 23
+
+-- ---- short words
+abbrev pub vle : Val → Val → Val
+vle a b = bin cle a b
+abbrev pub vlt : Val → Val → Val
+vlt a b = bin clt a b
+abbrev pub veq : Val → Val → Val
+veq a b = bin ceq a b
+abbrev pub vnot : Val → Val
+vnot a = bin ceq a (lit 0)
+abbrev pub vadd : Val → Val → Val
+vadd a b = bin oadd a b
+abbrev pub vsub : Val → Val → Val
+vsub a b = bin osub a b
+abbrev pub pot8 : ℕ → Val
+pot8 o = dat 0 8 (lit o)
+abbrev pub wpot : ℕ → Val → Prog
+wpot o v = wfld 0 8 (lit o) v
+
+-- ---- account i has the address with these four words, or it refuses with code e
+abbrev pub isL : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Prog
+isL i e a b c d =
+  [ req (veq (kw i 0) (lit a)) e, req (veq (kw i 1) (lit b)) e, req (veq (kw i 2) (lit c)) e, req (veq (kw i 3) (lit d)) e ]
+unfoldable pub isP : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Prog
+isP i e a b c d = seqs (isL i e a b c d)
+-- the classic Token program
+unfoldable pub tokenP : ℕ → Prog
+tokenP i = isP i E_TOKEN 10637895772709248262 12428223917890587609 10463932726783620124 12178014311288245306
+
+-- ---- account 0 is an open pot of this program
+abbrev pub potL : List Prog
+potL =
+  [ req (keq (kOwner 0) kProg) E_POT
+  , req (veq (dlen 0) (lit SIZE)) E_POT
+  , req (veq (pot8 0) (lit MAGIC)) E_POT
+  , req (writable 0) E_WRITE ]
+unfoldable pub potP : Prog
+potP = seqs potL
+
+-- ---- locals: 0 tokens   1 slot   2 time   3 X   4 Y   9 price   10 11 its fees   12 13 the fees so far   14 what has to be in the pot
+--              15 change   16 17 18 20 scratch   19 the instruction's number
+abbrev pub loadL : List Prog
+loadL = [ set 3 (pot8 8), set 4 (pot8 16), set 12 (pot8 64), set 13 (pot8 72) ]
+unfoldable pub loadP : Prog
+loadP = seqs loadL
+
+-- the fees on local 9
+abbrev pub feesL : List Prog
+feesL = [ set 10 (bin odiv (loc 9) (lit RDIV)), set 11 (bin odiv (loc 9) (lit CDIV)) ]
+unfoldable pub feesP : Prog
+feesP = seqs feesL
+
+-- one point of the chart
+abbrev pub pointL : ℕ → ℕ → List Prog
+pointL at step =
+  [ set 16 (bin odiv (loc 2) (lit step))
+  , wfld 0 8 (vadd (lit at) (bin omul (bin oand (loc 16) (lit 127)) (lit 8))) (vadd (bin omul (loc 16) (lit 4294967296)) (loc 20)) ]
+unfoldable pub pointP : ℕ → ℕ → Prog
+pointP at step = seqs (pointL at step)
+
+-- the pot's new numbers
+abbrev pub storeL : List Prog
+storeL =
+  [ wpot 8 (loc 3), wpot 16 (loc 4)
+  , wpot 64 (vadd (loc 12) (loc 10)), wpot 72 (vadd (loc 13) (loc 11))
+  , wpot 200 (vadd (pot8 200) (lit 1)), wpot 208 (vadd (pot8 208) (loc 9))
+  , clock 1 2, set 20 (bin odiv (loc 3) (lit 32)), pointP 256 STEP1, pointP 1280 STEP2 ]
+unfoldable pub storeP : Prog
+storeP = seqs storeL
+
+-- ---- 0 open: only with the whole supply in the vault, and when nobody can print or freeze any more
+abbrev pub openL : List Prog
+openL =
+  [ req (veq ixlen (lit 9)) E_DATA
+  , req (vle (lit 6) nacc) E_KEYS
+  , req (keq (kOwner 0) kProg) E_POT
+  , req (veq (dlen 0) (lit SIZE)) E_POT
+  , req (veq (pot8 0) (lit 0)) E_USED
+  , req (writable 0) E_WRITE
+  , req (vle (lit DEPOSIT) (lam 0)) E_POT
+  , req (signer 0) E_SIGN
+  , req (signer 5) E_SIGN
+  , tokenP 4
+  , req (keq (kOwner 2) (kKey 4)) E_MINT
+  , req (veq (dlen 2) (lit 82)) E_MINT
+  , req (veq (dat 2 4 (lit 0)) (lit 0)) E_MINT
+  , req (veq (dat 2 8 (lit 36)) (lit SUPPLY)) E_MINT
+  , req (veq (dat 2 1 (lit 44)) (lit 6)) E_MINT
+  , req (veq (dat 2 1 (lit 45)) (lit 1)) E_MINT
+  , req (veq (dat 2 4 (lit 46)) (lit 0)) E_MINT
+  -- wrapped SOL has the smaller address of the two, as Raydium wants them in order: its first byte is 6
+  , req (vle (lit 7) (bin oand (kw 2 0) (lit 255))) E_MINT
+  , req (keq (kOwner 1) (kKey 4)) E_VAULT
+  , req (veq (dlen 1) (lit 165)) E_VAULT
+  , req (keq (kFld 1 0) (kKey 2)) E_VAULT
+  , req (keq (kFld 1 32) (kKey 3)) E_VAULT
+  , req (veq (dat 1 8 (lit 64)) (lit SUPPLY)) E_VAULT
+  , req (veq (dat 1 4 (lit 72)) (lit 0)) E_VAULT
+  , req (veq (dat 1 1 (lit 108)) (lit 1)) E_VAULT
+  , req (veq (dat 1 4 (lit 109)) (lit 0)) E_VAULT
+  , req (veq (dat 1 4 (lit 129)) (lit 0)) E_VAULT
+  -- the authority isn't somebody's own key: it doesn't sign from outside, and the call below signs with the pot's seeds
+  , req (vnot (signer 3)) E_AUTH
+  , clock 1 2
+  , wpot 0 (lit MAGIC)
+  , wpot 8 (lit V), wpot 16 (lit T)
+  , wpot 64 (lit 0), wpot 72 (lit 0)
+  , wpot 80 (ixd 8 (lit 1)), wpot 88 (lit 1)
+  , wkey 0 96 (kKey 2), wkey 0 128 (kKey 1), wkey 0 160 (kKey 5)
+  , wpot 192 (loc 2), wpot 200 (lit 0), wpot 208 (lit 0), wpot 216 (lam 0)
+  , invoke 4 [ (1, 1, 0), (1, 1, 0), (3, 0, 1) ] [ dv 1 (lit 3), dv 8 (lit 0) ] [ sKey 0, sFld 0 80 1 ] ]
+unfoldable pub openP : Prog
+openP = seqs openL
+
+-- ---- 1 buy: tokens out of the vault for SOL that has just been sent to the pot; the change goes back
+abbrev pub buyL : List Prog
+buyL =
+  [ req (veq ixlen (lit 9)) E_DATA
+  , req (vle (lit 6) nacc) E_KEYS
+  , potP
+  , req (veq (pot8 88) (lit 1)) E_CLOSED
+  , req (keq (kKey 1) (kFld 0 128)) E_VAULT
+  , tokenP 4
+  , req (vnot (keq (kKey 5) (kKey 0))) E_ALIAS
+  , req (writable 5) E_WRITE
+  , set 0 (ixd 8 (lit 1))
+  , req (vlt (lit 0) (loc 0)) E_ZERO
+  , loadP
+  , req (vle (lit YMIN) (loc 4)) E_SOLD
+  , req (vle (loc 0) (vsub (loc 4) (lit YMIN))) E_SOLD
+  -- the price: X * tokens / (Y - tokens), and always one lamport more, so that rounding never costs the pot anything
+  , set 17 (vsub (loc 4) (loc 0))
+  , mulDivF 3 0 17 9 E_MATH
+  , set 9 (vadd (loc 9) (lit 1))
+  , feesP
+  , set 14 (vadd (vadd (pot8 216) (vsub (loc 3) (lit V))) (vadd (loc 12) (loc 13)))
+  , req (vle (loc 14) (lam 0)) E_POT
+  , set 15 (vsub (lam 0) (loc 14))
+  , set 18 (vadd (loc 9) (vadd (loc 10) (loc 11)))
+  , req (vle (loc 18) (loc 15)) E_PAID
+  , set 15 (vsub (loc 15) (loc 18))
+  , set 3 (vadd (loc 3) (loc 9)), set 4 (loc 17)
+  , storeP
+  , ite (veq (loc 4) (lit YMIN)) (wpot 88 (lit 2)) skip
+  , log5 (lit 1) (loc 0) (loc 9) (loc 3) (loc 4)
+  , invoke 4 [ (1, 1, 0), (2, 1, 0), (3, 0, 1) ] [ dv 1 (lit 3), dv 8 (loc 0) ] [ sKey 0, sFld 0 80 1 ]
+  , wlam 0 (vsub (lam 0) (loc 15))
+  , wlam 5 (vadd (lam 5) (loc 15)) ]
+unfoldable pub buyP : Prog
+buyP = seqs buyL
+
+-- ---- 2 sell: SOL out of the pot for tokens that have just been sent to the vault
+abbrev pub sellL : List Prog
+sellL =
+  [ req (veq ixlen (lit 9)) E_DATA
+  , req (vle (lit 3) nacc) E_KEYS
+  , potP
+  , req (veq (pot8 88) (lit 1)) E_CLOSED
+  , req (keq (kKey 1) (kFld 0 128)) E_VAULT
+  , req (vnot (keq (kKey 2) (kKey 0))) E_ALIAS
+  , req (writable 2) E_WRITE
+  , loadP
+  , set 17 (vsub (loc 4) (lit D))
+  , req (vle (loc 17) (dat 1 8 (lit 64))) E_VAULT
+  , set 0 (vsub (dat 1 8 (lit 64)) (loc 17))
+  , req (vlt (lit 0) (loc 0)) E_ZERO
+  , req (vle (loc 0) (vsub (lit T) (loc 4))) E_MATH
+  -- the price: X * tokens / (Y + tokens), rounded down
+  , set 17 (vadd (loc 4) (loc 0))
+  , mulDivF 3 0 17 9 E_MATH
+  , feesP
+  , set 18 (vsub (loc 9) (vadd (loc 10) (loc 11)))
+  , req (vle (ixd 8 (lit 1)) (loc 18)) E_SLIP
+  , set 3 (vsub (loc 3) (loc 9)), set 4 (loc 17)
+  , storeP
+  , log5 (lit 2) (loc 0) (loc 9) (loc 3) (loc 4)
+  , wlam 0 (vsub (lam 0) (loc 18))
+  , wlam 2 (vadd (lam 2) (loc 18)) ]
+unfoldable pub sellP : Prog
+sellP = seqs sellL
+
+-- ---- 3 and 4: the fees that have come in, at `off`, go to account 1
+abbrev pub payL : ℕ → List Prog
+payL off =
+  [ req (vnot (keq (kKey 1) (kKey 0))) E_ALIAS
+  , req (writable 1) E_WRITE
+  , set 0 (pot8 off)
+  , wpot off (lit 0)
+  , log5 (lit 3) (loc 0) (lit off) (lit 0) (lit 0)
+  , wlam 0 (vsub (lam 0) (loc 0))
+  , wlam 1 (vadd (lam 1) (loc 0)) ]
+unfoldable pub payP : ℕ → Prog
+payP off = seqs (payL off)
+abbrev pub creatorL : List Prog
+creatorL =
+  [ req (veq ixlen (lit 1)) E_DATA, req (vle (lit 2) nacc) E_KEYS, potP
+  , req (keq (kKey 1) (kFld 0 160)) E_WHO, payP 72 ]
+unfoldable pub creatorP : Prog
+creatorP = seqs creatorL
+abbrev pub rewardsL : List Prog
+rewardsL =
+  [ req (veq ixlen (lit 1)) E_DATA, req (vle (lit 2) nacc) E_KEYS, potP
+  , req (veq (kw 1 0) (lit R0)) E_WHO, req (veq (kw 1 1) (lit R1)) E_WHO
+  , req (veq (kw 1 2) (lit R2)) E_WHO, req (veq (kw 1 3) (lit R3)) E_WHO, payP 64 ]
+unfoldable pub rewardsP : Prog
+rewardsP = seqs rewardsL
+
+-- ---- 5 move: the SOL of a sold-out coin goes to its authority's wrapped-SOL account, and what the pool costs to the
+-- authority itself. Afterwards somebody has to send the Token program's SyncNative for that account; it needs no key.
+abbrev pub wsolL : ℕ → List Prog
+wsolL i = [ req (veq (dat i 8 (lit 0)) (lit 9548101793880775430)) E_WSOL, req (veq (dat i 8 (lit 8)) (lit 3873122370134698235)) E_WSOL
+  , req (veq (dat i 8 (lit 16)) (lit 6141761017446253786)) E_WSOL, req (veq (dat i 8 (lit 24)) (lit 72057594053697688)) E_WSOL ]
+unfoldable pub wsolP : ℕ → Prog
+wsolP i = seqs (wsolL i)
+abbrev pub moveL : List Prog
+moveL =
+  [ req (veq ixlen (lit 9)) E_DATA
+  , req (vle (lit 4) nacc) E_KEYS
+  , potP
+  , req (veq (pot8 88) (lit 2)) E_PHASE
+  , req (keq (kKey 3) (kFld 0 128)) E_VAULT
+  , req (keq (kKey 1) (kFld 3 32)) E_AUTH
+  , req (vnot (keq (kKey 1) (kKey 0))) E_ALIAS
+  , req (writable 1) E_WRITE
+  , req (writable 2) E_WRITE
+  -- account 2 belongs to the authority and nobody else can take anything out of it
+  , req (keq (kOwner 2) (kOwner 3)) E_WSOL
+  , req (veq (dlen 2) (lit 165)) E_WSOL
+  , wsolP 2
+  , req (keq (kFld 2 32) (kKey 1)) E_WSOL
+  , req (veq (dat 2 4 (lit 72)) (lit 0)) E_WSOL
+  , req (veq (dat 2 1 (lit 108)) (lit 1)) E_WSOL
+  , req (veq (dat 2 4 (lit 109)) (lit 1)) E_WSOL
+  , req (veq (dat 2 4 (lit 129)) (lit 0)) E_WSOL
+  , set 0 (ixd 8 (lit 1))
+  , req (vle (loc 0) (lit MOST)) E_COST
+  , req (vle (lit LEAST) (loc 0)) E_COST
+  , set 9 (vsub (pot8 8) (lit V))
+  , req (vle (vadd (vadd (vadd (loc 9) (pot8 64)) (pot8 72)) (lit DEPOSIT)) (lam 0)) E_POT
+  , set 10 (vsub (loc 9) (loc 0))
+  , wpot 8 (lit V), wpot 24 (loc 10), wpot 88 (lit 3)
+  , wkey 0 32 (kKey 2)
+  , log5 (lit 5) (loc 0) (loc 10) (lit 0) (lit 0)
+  , wlam 0 (vsub (lam 0) (loc 9))
+  , wlam 1 (vadd (lam 1) (loc 0))
+  , wlam 2 (vadd (lam 2) (loc 10)) ]
+unfoldable pub moveP : Prog
+moveP = seqs moveL
+
+-- ---- 6 pool: everything that is checked and written down before den.Pool calls Raydium. Local 0 is the SOL for the pool.
+-- Raydium itself checks that accounts 11 and 10 belong to account 2 and have these mints, and that the rest is its own.
+abbrev pub poolL : List Prog
+poolL =
+  [ req (veq ixlen (lit 1)) E_DATA
+  , req (vle (lit 22) nacc) E_KEYS
+  , potP
+  , req (veq (pot8 88) (lit 3)) E_PHASE
+  , isP 1 E_POOL 5933819405654436521 10762474545191331204 10596005564144594101 8353086646543134356
+  , isP 3 E_POOL 9207883816679449011 9494477066306264745 4512826284403461088 17579453491075660291
+  , isP 6 E_WSOL 9548101793880775430 3873122370134698235 6141761017446253786 72057594053697688
+  , req (keq (kKey 7) (kFld 0 96)) E_MINT
+  , req (keq (kKey 10) (kFld 0 128)) E_VAULT
+  , req (keq (kKey 2) (kFld 10 32)) E_AUTH
+  , set 0 (pot8 24)
+  , wkey 0 32 (kKey 5)
+  , wpot 88 (lit 4)
+  , log5 (lit 6) (loc 0) (lit 0) (lit 0) (lit 0) ]
+unfoldable pub poolP : Prog
+poolP = seqs poolL
+
+-- ==== THE PROGRAM ====
+abbrev pub denL : List Prog
+denL =
+  [ req (vle (lit 1) ixlen) E_DATA
+  , set 19 (ixd 1 (lit 0))
+  , ite (veq (loc 19) (lit 1)) buyP
+    (ite (veq (loc 19) (lit 2)) sellP
+    (ite (veq (loc 19) (lit 0)) openP
+    (ite (veq (loc 19) (lit 3)) creatorP
+    (ite (veq (loc 19) (lit 4)) rewardsP
+    (ite (veq (loc 19) (lit 5)) moveP
+    (ite (veq (loc 19) (lit 6)) poolP (fail E_OP))))))) ]
+unfoldable pub denP : Prog
+denP = seqs denL

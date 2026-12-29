@@ -1,0 +1,142 @@
+-- INSTRUCTION 1: somebody buys. The pot is paid before; what is too much goes back.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length
+from std.Bool use true, cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd, byte
+from svm.Account use Account, Db, key, fld, ok
+from svm.sBPF.Prog use Prog, Env, Loc, PS, exec, setL, binop, bin, ceq, lit, loc, seq, ite, skip
+from svm.sBPF.ProgSpec use evL, kL
+from svm.sBPF.Examples use seqs
+from svm.sBPF.Isa use wadd, wsub
+from den.Config use V, T, YMIN
+from den.Program use buyP, wpot
+from denproof.Spec use Called, transferIx, Pot, Phase, Bought, IsToken, X, Y, phase, rent, feesR, feesC, need, vaultOf, opened, soldOut, Wrote, Only, within
+from denproof.Runtime use called
+from denproof.Curve use price, change, due, known64, buy64, bought64, buy-keeps
+from denproof.Ev use i-eq, i-le, i-lt, i-keq, i-kne, i-wri, i-set, i-log, i-load, i-fees, i-muldiv, i-store, i-pay, i-pot, i-skip, i-skp, i-token, i-ifeq, i-transfer, i-wfld, pot-of, on-pot, when-open, loaded, feed, wrote-none, wrote-trans, wrote-fits, puts, puts-wrote, rd-hit, within-no, within-non, put-only, only-rd, clear, only-same, only-more, only-trans, drawn-on, mem-no, fits1, rd8-lt, wsub-lt, wadd-lt, called-leaves, paid-leaves, Run
+
+-- the step after storeP: phase 2 if these were the last tokens. a is the pot before that step, b the pot after it, y the new Y.
+pub record Phased (a b : Account) (y : ℕ) : Type 0 where
+  pub now : ((y ≡ YMIN) × (rd 8 b.bytes 88 ≡ 2)) ⊎ ((y ≡ YMIN → ⊥) × (rd 8 b.bytes 88 ≡ rd 8 a.bytes 88))
+  pub only : Only a b [ (88, 8) ]
+
+pub i-soldout : {e : Env} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (ite (bin ceq (loc 4) (lit YMIN)) (wpot 88 (lit 2)) skip) R) (db, L) ≡ ok s
+  → length (db (key e.ix 0)).bytes ≡ 2304 → (d : Db) × Wrote db d (key e.ix 0) × Phased (db (key e.ix 0)) (d (key e.ix 0)) (L 4) × (exec e R (d, L) ≡ ok s)
+unfolding evL puts
+i-soldout {e} {R} {db} {L} {s} h size = go (i-ifeq h)
+  where
+    p : ℕ
+    p = key e.ix 0
+    go : ((L 4 ≡ YMIN) × (exec e (seq (wpot 88 (lit 2)) R) (db, L) ≡ ok s)) ⊎ ((L 4 ≡ YMIN → ⊥) × (exec e (seq skip R) (db, L) ≡ ok s))
+      → (d : Db) × Wrote db d p × Phased (db p) (d p) (L 4) × (exec e R (d, L) ≡ ok s)
+    go (inl x) = (puts [ (8, 88, 2) ] db p, puts-wrote [ (8, 88, 2) ] db p,
+      record { now = inl (x.0, rd-hit 8 db p 88 2 (rw size omega) omega); only = put-only 8 db p 88 2 [ (88, 8) ] (λ i n. (within-no i 88 8 [] n).0) }, (i-wfld x.1).3)
+    go (inr x) = (db, wrote-none db p, record { now = inr (x.0, refl); only = record { long = refl; rest = λ i n. refl } }, i-skp x.1)
+
+-- sold out, or still open
+phase-after : {b : Account} {y : ℕ} → ((y ≡ YMIN) × (phase b ≡ 2)) ⊎ ((y ≡ YMIN → ⊥) × (phase b ≡ 1)) → Y b ≡ y → YMIN ≤ y → y ≤ T → V * T ≤ X b * Y b
+  → Phase b × (phase b ≡ cond (eqb (Y b) YMIN) 2 1)
+phase-after {b} {y} (inl z) e l u m = let s : Y b ≡ YMIN = e ∙ z.0 in (soldOut z.1 s m, z.1 ∙ rw ((eqb-eq-true_iff _ _).1 s) refl)
+phase-after {b} {y} (inr z) e l u m = let n : Y b ≡ YMIN → ⊥ = λ s. z.0 (sym e ∙ s) in
+  (opened z.1 (omega (n, e, l)) (omega (e, u)) m, z.1 ∙ rw ((eqb-eq-false_iff _ _).1 n) refl)
+
+-- the phase after both steps (b is the pot before `i-soldout`, c after it, d in the end)
+now-in : (b c d : Account) (y : ℕ) → d.bytes ≡ c.bytes → rd 8 b.bytes 88 ≡ 1 → ((y ≡ YMIN) × (rd 8 c.bytes 88 ≡ 2)) ⊎ ((y ≡ YMIN → ⊥) × (rd 8 c.bytes 88 ≡ rd 8 b.bytes 88))
+  → ((y ≡ YMIN) × (phase d ≡ 2)) ⊎ ((y ≡ YMIN → ⊥) × (phase d ≡ 1))
+now-in b c d y s o (inl z) = inl (z.0, ap (λ t. rd 8 t 88) s ∙ z.1)
+now-in b c d y s o (inr z) = inr (z.0, ap (λ t. rd 8 t 88) s ∙ z.1 ∙ o)
+
+pub buy-run : Run buyP Bought
+unfolding buyP seqs evL kL fld binop setL loaded feed clear
+buy-run e db L s F G h =
+  let p = key e.ix 0 in let r = key e.ix 5 in let a = db p in let n = rd 8 e.ix.ixd 1 in
+  let h1 = i-eq h in let h2 = i-le h1.1 in
+  let h3 = i-pot h2.1 in let pot : Pot a = pot-of h3.0 G in
+  let h4 = i-eq h3.1 in let isOpen : phase a ≡ 1 = h4.0 in
+  let h5 = i-keq h4.1 in let vault : key e.ix 1 ≡ vaultOf a = h5.0 in
+  let h6 = i-token h5.1 in let token : IsToken (key e.ix 4) = h6.0 in
+  let h7 = i-kne h6.1 in let another : r ≡ p → ⊥ = h7.0 in
+  let h8 = i-wri h7.1 in
+  let h9 = i-lt (i-set h8.1) in let some : 0 < n = h9.0 in
+  let h10 = i-le (i-load h9.1) in
+  let h11 = i-le h10.1 in
+  -- the coin is open: YMIN < Y, Y ≤ T and V * T ≤ X * Y; and n is at most what is still for sale. So nothing wraps.
+  let x = X a in let y = Y a in let lam = a.lamports in
+  let o = when-open pot.inPhase isOpen in
+  let most : n ≤ y - YMIN = rw (known64 y (omega o.0) o.1).0 at h11.0 in
+  let w = buy64 (rent a) x y (feesR a) (feesC a) lam n pot.least (omega o.0) o.1 most pot.holds (fits1 F p) in
+  -- the price X * n / (Y - n) + 1 into local 9, and the fees into 10 and 11
+  let md = i-muldiv (i-set h11.1) omega omega omega omega (rd8-lt a.bytes 8) (rd8-lt e.ix.ixd 1) (wsub-lt _ _) in
+  let M = md.0 in
+  let q = price x y n in
+  let m9 : wadd (M 9) 1 ≡ q = rw (md.1.is ∙ ap (λ z. x * n / z) w.z) w.q in
+  let m0 : M 0 ≡ n = md.1.keep 0 omega (λ z. absurd cc) in
+  let m3 : M 3 ≡ x = md.1.keep 3 omega (λ z. absurd cc) in
+  let m17 : M 17 ≡ y - n = md.1.keep 17 omega (λ z. absurd cc) ∙ w.z in
+  let m12 : M 12 ≡ feesR a = md.1.keep 12 omega (λ z. absurd cc) in
+  let m13 : M 13 ≡ feesC a = md.1.keep 13 omega (λ z. absurd cc) in
+  let h12 = i-fees (i-set md.2) in
+  -- local 14: what the pot has to hold already; local 15: what has been sent on top; local 18: the price and the fees
+  let h13 = i-le (i-set h12) in
+  let h14 = i-le (i-set (i-set h13.1)) in
+  let has : wadd (wadd (rent a) (wsub (M 3) V)) (wadd (M 12) (M 13)) ≡ need a = rw (m3, m12, m13) w.need in
+  let pay : wadd (wadd (M 9) 1) (wadd (wadd (M 9) 1 / 100) (wadd (M 9) 1 / 400)) ≡ due q = rw m9 w.pay in
+  let paid : due q ≤ lam - need a = rw (pay, has, w.over) at h14.0 in
+  let u = bought64 (rent a) x (feesR a) (feesC a) lam q pot.least pot.holds (fits1 F p) paid in
+  let c = change (rent a) x (feesR a) (feesC a) lam q in
+  -- the new X, Y and fees into the pot; phase 2 if these were the last tokens
+  let st = i-store (i-set (i-set (i-set h14.1))) h3.0.size (wadd-lt _ _) (rw m17 (omega (o.1))) in
+  let so = i-soldout st.5 (st.2.len ∙ h3.0.size) in
+  let l0 : st.1 0 ≡ n = st.4 0 refl ∙ m0 in
+  let l4 : st.1 4 ≡ y - n = st.4 4 refl ∙ m17 in
+  let l15 : st.1 15 ≡ c = st.4 15 refl ∙ (rw (has, pay, w.over) u.back) in
+  let d1 = so.0 in
+  let w1 : Wrote db d1 p = wrote-trans st.2 so.1 in
+  -- the Token program sends the tokens to the buyer; it isn't the Den, so it can't take anything from the pot
+  let iv = i-transfer (i-log so.3) in
+  let d2 = iv.0 in
+  let call : Called e (transferIx e.ix 2 n) d1 d2 = rw l0 at iv.1 in
+  let k = (called call).0 in
+  let kp = k.mine p (w1.own ∙ h3.0.own) in
+  let rich : lam ≤ (d2 p).lamports = omega (kp.2, w1.lam) in
+  -- the change goes from the pot to account 5
+  let py = i-pay iv.2 (k.fits (wrote-fits w1 F)) another (rw l15 (omega (u.still (d2 p).lamports rich))) in
+  let from = py.1.from in
+  let end : py.0 ≡ s.0 = ap (λ t. t.0) (i-skip py.2) in
+  let d = py.0 p in
+  let loses : d.lamports + c ≡ (d2 p).lamports = let z : d.lamports ≡ (d2 p).lamports - st.1 15 = ap (λ t. t.lamports) from in omega (z, l15, u.still (d2 p).lamports rich) in
+  let by : d.bytes ≡ (d1 p).bytes = ap (λ t. t.bytes) from ∙ kp.0 in
+  let own : d.owner ≡ a.owner = ap (λ t. t.owner) from ∙ kp.1 ∙ w1.own in
+  -- what stands in the pot now
+  let P : List (ℕ × ℕ) = [ (8, 16), (64, 16), (88, 8), (200, 16), (256, 2048) ] in
+  let only1 : Only a (st.0 p) P = only-more st.3.only (λ i m. let c1 = within-no i 8 16 _ m in let c2 = within-no i 64 16 _ c1.1 in let c3 = within-no i 88 8 _ c2.1 in
+    within-non i 8 16 _ c1.0 (within-non i 64 16 _ c2.0 c3.1)) in
+  let only2 : Only (st.0 p) (d1 p) P = only-more so.2.only (λ i m. let c1 = within-no i 8 16 _ m in let c2 = within-no i 64 16 _ c1.1 in let c3 = within-no i 88 8 _ c2.1 in
+    within-non i 88 8 [] c3.0 (unfold within in refl)) in
+  let only : Only a d P = only-same (only-trans only1 only2) by in
+  let at : (m o : ℕ) → clear m o [ (88, 8) ] ≡ true → rd m d.bytes o ≡ rd m (st.0 p).bytes o = λ m o f. ap (λ z. rd m z o) by ∙ only-rd so.2.only m o f in
+  let x2 : X d ≡ x + q = at 8 8 refl ∙ st.3.x ∙ (rw (m3, m9) u.x) in
+  let y2 : Y d ≡ y - n = at 8 16 refl ∙ st.3.y ∙ m17 in
+  let r2 : feesR d ≡ feesR a + q / 100 = at 8 64 refl ∙ st.3.fr ∙ (rw (m12, m9) u.fr) in
+  let c2 : feesC d ≡ feesC a + q / 400 = at 8 72 refl ∙ st.3.fc ∙ (rw (m13, m9) u.fc) in
+  let dep : rent d ≡ rent a = only-rd only 8 216 refl in
+  let ph : ((st.1 4 ≡ YMIN) × (phase d ≡ 2)) ⊎ ((st.1 4 ≡ YMIN → ⊥) × (phase d ≡ 1)) = now-in (st.0 p) (d1 p) d (st.1 4) by (only-rd st.3.only 8 88 refl ∙ isOpen) so.2.now in
+  let bk = buy-keeps x y n pot.least o.2 (omega o.0) o.1 most in
+  let pa = phase-after {b = d} {y = st.1 4} ph (y2 ∙ sym l4) (rw l4 bk.2) (rw l4 bk.3) (rw (x2, y2) bk.0) in
+  let good : Pot d = record
+    { isPot = only-rd only 8 0 refl ∙ pot.isPot; size = only.long ∙ pot.size
+    ; holds = rw (dep, x2, r2, c2) (omega (u.still (d2 p).lamports rich, loses)); deposit = rw dep pot.deposit; least = rw x2 bk.1; inPhase = pa.0 } in
+  rw (← end) (record
+    { pot = on-pot h3.0 pot own good only; isOpen = isOpen; vault = vault; token = token
+    ; n = n; asked = refl; some = some; left = omega (most, o.0); price = q; is = refl
+    ; x = x2; y = omega (y2, most, o.0); rewards = r2; creator = c2; nowPhase = pa.1
+    ; change = c; covered = rw (dep, x2, r2, c2) (omega (u.exact, u.still lam omega))
+    ; written = d1; wrote = w1; sent = d2; call = call; another = another; loses = loses
+    ; back = rw l15 at py.1.to; others = λ j m. py.1.others j (mem-no m).0 (mem-no (mem-no m).1).0
+    ; trades = at 8 200 refl ∙ st.3.trades; volume = at 8 208 refl ∙ st.3.volume ∙ (rw m9 refl)
+    ; chart = drawn-on st.3.chart (λ i k. ap (λ z. byte z i) by ∙ so.2.only.rest i (within-non i 88 8 [] (inr (omega k)) (unfold within in refl))) (at 8 8 refl) }
+    , paid-leaves (called-leaves w1 k) py.1)

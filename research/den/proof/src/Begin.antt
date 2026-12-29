@@ -1,0 +1,147 @@
+-- THE BEGINNING OF THE FILE'S CODE. The first 38 instructions (the prologue) look through the input and write a table of the accounts'
+-- places into the frame. They make no system call, so the runtime can't refuse anything here. After them the machine is ready for `denP`.
+-- And: whether a run of `denP` comes to a call of another program (it doesn't for the instructions 2 to 6).
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from native.Bool use eqb
+from native.List use length
+from svm.Bytes use rd
+from svm.Account use Db, Ix, nAccs, ok
+from svm.Serial use image
+from svm.sBPF.Isa use Insn, St, alu64, amov, imm, exit, jmp, jne, run, fetch, startH, faulted
+from svm.sBPF.Hoare use In, in-l, in-r
+from svm.sBPF.Lift use up
+from svm.sBPF.Sim use Rep
+from svm.sBPF.Prog use Prog, PS, Loc, exec, ite, seq, set, skip, bin, ceq, loc, lit, ixd
+from svm.sBPF.Compile use cp, cv, prologue
+from svm.Runtime.Pda use Sha
+from svm.Runtime.sBPFHost use RtH
+from svm.sBPF.CorrectI use noInv
+from den.Program use denP
+from den.Pool use raydium, code
+from denproof.Spec use Solana
+from denproof.FileSpec use Input, ctx, cfg
+
+-- `denP`'s code begins at instruction 38
+pub at-den : (S : Sha) (ro : List ℕ) → In (cfg S ro) 38 (cp denP)
+unfolding den.Pool.code
+at-den S ro =
+  let C = cfg S ro in
+  let T : List Insn = cv (loc 19) 0 ++ (jmp jne 1 (imm 6) (length raydium) ∷ (raydium ++ [ alu64 amov 0 (imm 0), exit ])) in
+  let h : In C 0 (prologue ++ (cp denP ++ T)) = (λ j jl. ap (fetch C.code) (native.Nat.zero-add j), λ u. refl) in
+  in-l C 38 (cp denP) T (in-r C 0 prologue (cp denP ++ T) h)
+
+-- what the compiler theorem wants to know about the input
+pub wf-in : (e : Solana) (cuse : Ix → Db → ℕ) (db : Db) → Input e db → svm.sBPF.Correct.WfX (ctx e cuse db)
+wf-in e cuse db inp = (inp.few, inp.small, inp.keys, inp.prog, inp.owners, inp.time)
+
+-- THE PROLOGUE: it gets to instruction 38 in at most `prologueB` steps, the host's state is untouched, and the frame is as `denP` needs it
+pub begins : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (db : Db) (ro : List ℕ) (h0 : RtH) → Input e db
+  → ((o w : ℕ) (b : Bool) → h0.inOk o w b ≡ svm.sBPF.Load.inOk e.ix db e.ix.prog o w b)
+  → (t : St) × (m : ℕ) × (m ≤ svm.sBPF.Prologue.prologueB (nAccs e.ix)) × (run (cfg S ro) m (startH h0 (image e.ix db)) ≡ up t h0)
+    × (t.pc ≡ 38) × Rep (ctx e cuse db) db (λ m. 0) t
+unfolding den.Pool.code svm.sBPF.Isa.start svm.sBPF.Isa.startH
+begins S e cuse db ro h0 inp reg =
+  let X = ctx e cuse db in
+  let C1 = svm.sBPF.RtLift.refCfgZ X code ro in
+  let C2 = cfg S ro in
+  let T : List Insn = cp denP ++ (cv (loc 19) 0 ++ (jmp jne 1 (imm 6) (length raydium) ∷ (raydium ++ [ alu64 amov 0 (imm 0), exit ]))) in
+  let h : In C2 0 (prologue ++ T) = (λ j jl. ap (fetch C2.code) (native.Nat.zero-add j), λ u. refl) in
+  let I : RtH → Type 0 = λ g. g ≡ h0 in
+  let s0 = svm.sBPF.Isa.start (image e.ix db) in
+  let pr = svm.sBPF.Prologue.prologue-okB X C1 (wf-in e cuse db inp) (svm.sBPF.RtLift.refCfgZ-ok X code ro) (λ k. (refl, refl, refl, inp.lams k))
+    ((in-l C2 0 prologue T h).0, λ u. refl) s0 refl (svm.sBPF.Prologue.start-ok X) in
+  let nf : (run C1 pr.1.0 s0).stat ≡ faulted → ⊥ = λ f. svm.sBPF.CorrectI.run-nf pr.0 pr.3.0 (ap (λ x. x.stat) (sym pr.1.2) ∙ f) in
+  let r = svm.sBPF.Lift.run-u C1 C2 I ⊥ refl refl (λ u. refl) (λ u. refl) (λ g i o w b. rw i (reg o w b)) (svm.sBPF.RtLift.hqZ S X code ro I ⊥) pr.1.0 s0 h0 refl nf in
+  elim r
+  [ inl z ↦ (pr.0, pr.1.0, pr.1.1, z.1 ∙ ap (λ x. up x z.0) pr.1.2 ∙ ap (λ g. up pr.0 g) z.2, pr.2, pr.3)
+  | inr f ↦ absurd f.1 ]
+
+-- ---- WHICH INSTRUCTION RUNS: the seven tests for the first byte, in the words of `NoCall` (Steps.antt)
+skip-ite : (X : svm.sBPF.Sim.Ctx) (n k : ℕ) (a b : Prog) (d : Db) (L : Loc) → L 19 ≡ n → eqb n k ≡ false
+  → denproof.Steps.NoCall X b d L → denproof.Steps.NoCall X (ite (bin ceq (loc 19) (lit k)) a b) d L
+unfolding denproof.Steps.NoCall svm.sBPF.Prog.ev svm.sBPF.Prog.binop svm.sBPF.Prog.b2n
+skip-ite X n k a b d L e1 e2 nb x ex = let q : 0 ≡ x = svm.sBPF.CpiDec.ok-inj _ _ (rw (e1, e2) at ex) in rw (← q) nb
+
+take-ite : (X : svm.sBPF.Sim.Ctx) (n k : ℕ) (a b : Prog) (d : Db) (L : Loc) → L 19 ≡ n → eqb n k ≡ true
+  → denproof.Steps.NoCall X a d L → denproof.Steps.NoCall X (ite (bin ceq (loc 19) (lit k)) a b) d L
+unfolding denproof.Steps.NoCall svm.sBPF.Prog.ev svm.sBPF.Prog.binop svm.sBPF.Prog.b2n
+take-ite X n k a b d L e1 e2 nb x ex = let q : 1 ≡ x = svm.sBPF.CpiDec.ok-inj _ _ (rw (e1, e2) at ex) in rw (← q) nb
+
+set19 : (E : svm.sBPF.Prog.Env) (d : Db) (L : Loc) (r : PS) → exec E (set 19 (ixd 1 (lit 0))) (d, L) ≡ ok r → r.1 19 ≡ rd 1 E.ix.ixd 0
+unfolding svm.sBPF.ProgSpec.evL svm.sBPF.Prog.setL
+set19 E d L r h =
+  let h2 : exec E (seq (set 19 (ixd 1 (lit 0))) skip) (d, L) ≡ ok r = unfold exec in rw h refl in
+  let q = denproof.Ev.i-skip (denproof.Ev.i-set h2) in
+  rw (← q) refl
+
+-- what the seven tests are followed by
+abbrev F7 : Prog
+F7 = svm.sBPF.Prog.fail den.Program.E_OP
+abbrev F6 : Prog
+F6 = ite (bin ceq (loc 19) (lit 6)) den.Program.poolP F7
+abbrev F5 : Prog
+F5 = ite (bin ceq (loc 19) (lit 5)) den.Program.moveP F6
+abbrev F4 : Prog
+F4 = ite (bin ceq (loc 19) (lit 4)) den.Program.rewardsP F5
+abbrev F3 : Prog
+F3 = ite (bin ceq (loc 19) (lit 3)) den.Program.creatorP F4
+abbrev F0 : Prog
+F0 = ite (bin ceq (loc 19) (lit 0)) den.Program.openP F3
+abbrev F2 : Prog
+F2 = ite (bin ceq (loc 19) (lit 2)) den.Program.sellP F0
+
+sell-no : noInv den.Program.sellP ≡ true
+sell-no = denproof.Steps.wf-ni _ den.Checks.sell-wf
+move-no : noInv den.Program.moveP ≡ true
+move-no = denproof.Steps.wf-ni _ den.Checks.move-wf
+
+-- the instructions 2 (sell) and 5 (move) come to no `invoke` in `denP`
+pub no-call-den : (X : svm.sBPF.Sim.Ctx) (db : Db) → (rd 1 X.ix.ixd 0 ≡ 2) ⊎ (rd 1 X.ix.ixd 0 ≡ 5) → denproof.Steps.NoCall X denP db (λ m. 0)
+unfolding denP svm.sBPF.Examples.seqs
+no-call-den X db w =
+  unfold denproof.Steps.NoCall in
+  (denproof.Steps.no-call X (svm.sBPF.Examples.req (den.Program.vle (lit 1) svm.sBPF.Prog.ixlen) den.Program.E_DATA) (unfold noInv in refl) db (λ m. 0),
+   λ r e1. (svm.sBPF.Isa.u0, λ s e2. (go s.0 s.1 (set19 (svm.sBPF.Sim.envOf X) r.0 r.1 s e2), λ t e3. svm.sBPF.Isa.u0)))
+  where
+    go : (d : Db) (L : Loc) → L 19 ≡ rd 1 X.ix.ixd 0 → denproof.Steps.NoCall X (ite (bin ceq (loc 19) (lit 1)) den.Program.buyP F2) d L
+    go d L e = elim w
+      [ inl a ↦ skip-ite X 2 1 den.Program.buyP F2 d L (e ∙ a) refl (take-ite X 2 2 den.Program.sellP F0 d L (e ∙ a) refl
+                  (denproof.Steps.no-call X den.Program.sellP sell-no d L))
+      | inr a ↦ skip-ite X 5 1 den.Program.buyP F2 d L (e ∙ a) refl (skip-ite X 5 2 den.Program.sellP F0 d L (e ∙ a) refl
+                  (skip-ite X 5 0 den.Program.openP F3 d L (e ∙ a) refl (skip-ite X 5 3 den.Program.creatorP F4 d L (e ∙ a) refl
+                    (skip-ite X 5 4 den.Program.rewardsP F5 d L (e ∙ a) refl (take-ite X 5 5 den.Program.moveP F6 d L (e ∙ a) refl
+                      (denproof.Steps.no-call X den.Program.moveP move-no d L)))))) ]
+
+-- nor does instruction 6 (pool), which makes its call after `denP`
+pub no-call-six : (X : svm.sBPF.Sim.Ctx) (db : Db) → rd 1 X.ix.ixd 0 ≡ 6 → denproof.Steps.NoCall X denP db (λ m. 0)
+unfolding denP svm.sBPF.Examples.seqs
+no-call-six X db a =
+  unfold denproof.Steps.NoCall in
+  (denproof.Steps.no-call X (svm.sBPF.Examples.req (den.Program.vle (lit 1) svm.sBPF.Prog.ixlen) den.Program.E_DATA) (unfold noInv in refl) db (λ m. 0),
+   λ r e1. (svm.sBPF.Isa.u0, λ s e2. (go s.0 s.1 (set19 (svm.sBPF.Sim.envOf X) r.0 r.1 s e2), λ t e3. svm.sBPF.Isa.u0)))
+  where
+    go : (d : Db) (L : Loc) → L 19 ≡ rd 1 X.ix.ixd 0 → denproof.Steps.NoCall X (ite (bin ceq (loc 19) (lit 1)) den.Program.buyP F2) d L
+    go d L e = skip-ite X 6 1 den.Program.buyP F2 d L (e ∙ a) refl (skip-ite X 6 2 den.Program.sellP F0 d L (e ∙ a) refl
+                  (skip-ite X 6 0 den.Program.openP F3 d L (e ∙ a) refl (skip-ite X 6 3 den.Program.creatorP F4 d L (e ∙ a) refl
+                    (skip-ite X 6 4 den.Program.rewardsP F5 d L (e ∙ a) refl (skip-ite X 6 5 den.Program.moveP F6 d L (e ∙ a) refl
+                      (take-ite X 6 6 den.Program.poolP F7 d L (e ∙ a) refl
+                        (denproof.Steps.no-call X den.Program.poolP (denproof.Steps.wf-ni _ den.Checks.pool-wf) d L)))))))
+
+-- ---- after `denP` the instruction's number is still in local 19, whichever of the seven instructions ran
+pub the19 : (E : svm.sBPF.Prog.Env) (db : Db) (r : PS) → exec E denP (db, λ j. 0) ≡ ok r → r.1 19 ≡ rd 1 E.ix.ixd 0
+the19 E db r h = go (denproof.All.den-ran E db r h)
+  where
+    k : (p : Prog) → exec E p (db, denproof.All.L0 E) ≡ ok r → svm.sBPF.CorrectP.assigns p 19 ≡ false → r.1 19 ≡ rd 1 E.ix.ixd 0
+    k p x a = svm.sBPF.CorrectP.exec-keeps E p 19 a (db, denproof.All.L0 E) r x ∙ denproof.All.at19 E
+    go : denproof.All.Ran E db (denproof.All.L0 E) r → r.1 19 ≡ rd 1 E.ix.ixd 0
+    go (denproof.All.ran0 o x) = k _ x denproof.All.k0
+    go (denproof.All.ran1 o x) = k _ x denproof.All.k1
+    go (denproof.All.ran2 o x) = k _ x denproof.All.k2
+    go (denproof.All.ran3 o x) = k _ x denproof.All.k3
+    go (denproof.All.ran4 o x) = k _ x denproof.All.k4
+    go (denproof.All.ran5 o x) = k _ x denproof.All.k5
+    go (denproof.All.ran6 o x) = k _ x denproof.All.k6

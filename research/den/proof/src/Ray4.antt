@@ -1,0 +1,479 @@
+-- FOR A POOL INSTRUCTION THE FILE DOES CALL RAYDIUM'S PROGRAM (`ray-asks`): when `denP` has gone through, the machine always gets to the system call, and
+-- there the runtime reads exactly the request `rayReq` (Ray3.antt). `lay-run` in RayLay.antt leaves open that the instruction ends before it.
+-- `file-asks` says the same from the first instruction of the file on.
+-- E of FileSpec.antt doesn't rest on this module. It says that the proof about the call (`ray` in Ray.antt) is not about nothing. And `lay-gets` is
+-- a step of `file-pools` (WorksPool.antt): that the instruction goes through.
+-- `data-any`, `instr-any`, `regs-any` are data-ok, instr-ok, regs-ok of RayRest.antt, word for word, but for any error outcome R: these instructions
+-- can't end the program. `metas-sure`, `lay-sure`, `lay-gets` are metas-ok, lay-ok and lay-run for an instruction with 22 accounts.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, eqb
+from native.List use length
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd, wr
+from svm.Account use Db, Ix, key, nAccs, ok, err
+from svm.Runtime.Pda use Sha
+from svm.Runtime.CpiDecode use decodeC
+from svm.Runtime.sBPFHost use RtH, isaMem
+from svm.sBPF.Isa use Cfg, St, StH, Mem, SysRes, sysOk, sysErr, One, u0, running, step, run, fetch, setR, U64, Insn, ldx, stx, st, lddw, lddw2, alu64, amov, aadd, asub, reg, imm, jne, syscall
+from svm.sBPF.Hoare use Spec, In, Reach, reach-trans, spec-one, spec-seq, spec-mono, in-l, in-r, in-at
+from svm.sBPF.Correct use spec-alu, WfX, CfgOk
+from svm.sBPF.Sim use Ctx, TOP, MMI, setR-same, setR-other, tblv
+from svm.sBPF.Prog use PS, Env, Prog, Loc, exec, accChk
+from svm.sBPF.RtLift use AgB, agb-refl
+from svm.sBPF.CorrectI use pureP, exec-bo, agb-bo
+from svm.sBPF.Examples use seqs
+from svm.sBPF.ProgSpec use evL
+from svm.sBPF.Compile use accAddr
+from svm.sBPF.Lift use dn, up
+from den.Config use POOLT
+from den.Program use denP, poolP
+from den.Pool use MB, IB, IXB, DB, SB, GB, WS, meta, metas, raydium
+from denproof.Spec use Solana, env, opcode
+from denproof.FileSpec use Input, Clock, AtTail, AgW, TAIL, ctx, cfg, hook, start
+from denproof.Clk use Five as Five5
+from denproof.Steps use cpN-ok, PreI
+from denproof.Shape use den-okS, den-cost
+from denproof.Calls use exec-side
+from denproof.Ev use i-eq, i-le, i-pot
+from denproof.Tail use FIN, at-ray, loaded, step-load, is-jne, test-is
+from denproof.RayMeta use metaS, metasS, flags, RepM, regM, stkM, stwM, stiM, ldM
+from denproof.RayRest use TAG, dataC, instrC, regsC, layC, lay-is, dataS, instrS, layS, Five
+from denproof.Ray3 use rayReq, ray-goes
+
+lddM : (X : Ctx) (C : Cfg) (db : Db) (K q r n : ℕ) (P Q R : St → Type 0) → n < U64 → In C q [ lddw r n, lddw2 (n / 4294967296) ]
+  → ((s : St) → P s → RepM X db K s × Q (record s { pc = suc (suc s.pc); regs = setR s.regs r n })) → Spec C q [ lddw r n, lddw2 (n / 4294967296) ] P Q R
+unfolding svm.sBPF.Isa.fetch
+lddM X C db K q r n P Q R lt h k =
+  spec-one C q [ lddw r n, lddw2 (n / 4294967296) ] (lddw r n) _ _ _ h omega refl (λ s e p.
+    let ex = svm.sBPF.Hoare.exec-lddw C s r n ∙ ap (λ v. record s { pc = suc (suc s.pc); regs = setR s.regs r v }) (let z : n % U64 ≡ n = omega lt in z) in
+    let z = k s p in (z.0.0, rw ex (rw e omega), rw ex z.1))
+
+ldzM : (X : Ctx) (C : Cfg) (db : Db) (K q r : ℕ) (P Q R : St → Type 0) → In C q [ ldx 8 r 10 (61440 + 0) ]
+  → ((s : St) → P s → RepM X db K s × Q (record s { pc = suc s.pc; regs = setR s.regs r K })) → Spec C q [ ldx 8 r 10 (61440 + 0) ] P Q R
+unfolding svm.sBPF.Isa.fetch
+ldzM X C db K q r P Q R h k =
+  spec-one C q [ ldx 8 r 10 (61440 + 0) ] (ldx 8 r 10 (61440 + 0)) _ _ _ h omega refl (λ s e p.
+    let z = k s p in let ex = ldM X C db K s r 0 omega z.0 ∙ ap (λ v. record s { pc = suc s.pc; regs = setR s.regs r v }) z.0.4.1 in
+    (z.0.0, rw ex (ap suc e ∙ omega), rw ex z.1))
+
+-- the authority's flag and the data
+data-any : (R : St → Type 0) → (X : Ctx) (C : Cfg) (db : Db) (K q : ℕ) (S : List ℕ) → WfX X → In C q dataC
+  → Spec C q dataC (λ t. RepM X db K t × (t.mem.stack ≡ S)) (λ t. RepM X db K t × (t.mem.stack ≡ wr 8 (wr 8 (wr 8 (wr 8 (wr 1 (S) (MB + 9) 1) (DB) TAG) (DB + 8) K) (DB + 16) POOLT) (DB + 24) 0)) R
+data-any R X C db K q S wx h0 =
+  let s1 : List ℕ = wr 1 S (MB + 9) 1 in
+  let s2 : List ℕ = wr 8 s1 (DB) TAG in
+  let s3 : List ℕ = wr 8 s2 (DB + 8) K in
+  let s4 : List ℕ = wr 8 s3 (DB + 16) POOLT in
+  let s5 : List ℕ = wr 8 s4 (DB + 24) 0 in
+  let B8 : List Insn = [] in
+  let B7 : List Insn = [ st 8 10 (61440 + (DB + 24)) 0 ] ++ B8 in
+  let B6 : List Insn = [ stx 8 10 1 (61440 + (DB + 16)) ] ++ B7 in
+  let B5 : List Insn = [ lddw 1 POOLT, lddw2 (POOLT / 4294967296) ] ++ B6 in
+  let B4 : List Insn = [ stx 8 10 1 (61440 + (DB + 8)) ] ++ B5 in
+  let B3 : List Insn = [ ldx 8 1 10 (61440 + 0) ] ++ B4 in
+  let B2 : List Insn = [ stx 8 10 1 (61440 + (DB)) ] ++ B3 in
+  let B1 : List Insn = [ lddw 1 TAG, lddw2 (TAG / 4294967296) ] ++ B2 in
+  let B0 : List Insn = [ st 1 10 (61440 + (MB + 9)) 1 ] ++ B1 in
+  let P0 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ S) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ t.regs 2) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P1 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s1) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ t.regs 2) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P2 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s1) × (t.regs 1 ≡ TAG) × (t.regs 2 ≡ t.regs 2) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P3 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s2) × (t.regs 1 ≡ TAG) × (t.regs 2 ≡ t.regs 2) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P4 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s2) × (t.regs 1 ≡ K) × (t.regs 2 ≡ t.regs 2) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P5 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s3) × (t.regs 1 ≡ K) × (t.regs 2 ≡ t.regs 2) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P6 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s3) × (t.regs 1 ≡ POOLT) × (t.regs 2 ≡ t.regs 2) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P7 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s4) × (t.regs 1 ≡ POOLT) × (t.regs 2 ≡ t.regs 2) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P8 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s5) × (t.regs 1 ≡ POOLT) × (t.regs 2 ≡ t.regs 2) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  spec-mono C q B0 P0 _ P8 _ R R (λ s z. (z.0, z.1, refl, refl, refl, refl, refl)) (λ t z. (z.0, z.1)) (λ t z. z)
+    (spec-seq C q ([ st 1 10 (61440 + (MB + 9)) 1 ]) B1 P0 P1 P8 R
+      (stiM X C db K q 1 (MB + 9) 1 P0 P1 R omega omega omega (in-l C q ([ st 1 10 (61440 + (MB + 9)) 1 ]) B1 h0) (λ s z. (z.0, (stkM X db K s (suc s.pc) 1 (MB + 9) _ (inr (omega, omega)) z.0, rw z.1 refl, refl, refl, refl, refl, refl))))
+      (let h1 = in-r C q ([ st 1 10 (61440 + (MB + 9)) 1 ]) B1 h0 in
+    (spec-seq C (q + 1) ([ lddw 1 TAG, lddw2 (TAG / 4294967296) ]) B2 P1 P2 P8 R
+      (lddM X C db K (q + 1) 1 TAG P1 P2 R omega (in-l C (q + 1) ([ lddw 1 TAG, lddw2 (TAG / 4294967296) ]) B2 h1) (λ s z. (z.0, (regM X db K s (suc (suc s.pc)) 1 TAG (λ e. absurd omega) z.0, z.1, setR-same s.regs 1 (TAG), refl, refl, refl, refl))))
+      (let h2 = in-r C (q + 1) ([ lddw 1 TAG, lddw2 (TAG / 4294967296) ]) B2 h1 in
+    (spec-seq C ((q + 1) + 2) ([ stx 8 10 1 (61440 + (DB)) ]) B3 P2 P3 P8 R
+      (stwM X C db K ((q + 1) + 2) 8 1 (DB) P2 P3 R omega omega (in-l C ((q + 1) + 2) ([ stx 8 10 1 (61440 + (DB)) ]) B3 h2) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (DB) _ (inl omega) z.0, rw (z.1, z.2) refl, z.2, refl, refl, refl, refl))))
+      (let h3 = in-r C ((q + 1) + 2) ([ stx 8 10 1 (61440 + (DB)) ]) B3 h2 in
+    (spec-seq C (((q + 1) + 2) + 1) ([ ldx 8 1 10 (61440 + 0) ]) B4 P3 P4 P8 R
+      (ldzM X C db K (((q + 1) + 2) + 1) 1 P3 P4 R (in-l C (((q + 1) + 2) + 1) ([ ldx 8 1 10 (61440 + 0) ]) B4 h3) (λ s z. (z.0, (regM X db K s (suc s.pc) 1 K (λ e. absurd omega) z.0, z.1, setR-same s.regs 1 (K), refl, refl, refl, refl))))
+      (let h4 = in-r C (((q + 1) + 2) + 1) ([ ldx 8 1 10 (61440 + 0) ]) B4 h3 in
+    (spec-seq C ((((q + 1) + 2) + 1) + 1) ([ stx 8 10 1 (61440 + (DB + 8)) ]) B5 P4 P5 P8 R
+      (stwM X C db K ((((q + 1) + 2) + 1) + 1) 8 1 (DB + 8) P4 P5 R omega omega (in-l C ((((q + 1) + 2) + 1) + 1) ([ stx 8 10 1 (61440 + (DB + 8)) ]) B5 h4) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (DB + 8) _ (inl omega) z.0, rw (z.1, z.2) refl, z.2, refl, refl, refl, refl))))
+      (let h5 = in-r C ((((q + 1) + 2) + 1) + 1) ([ stx 8 10 1 (61440 + (DB + 8)) ]) B5 h4 in
+    (spec-seq C (((((q + 1) + 2) + 1) + 1) + 1) ([ lddw 1 POOLT, lddw2 (POOLT / 4294967296) ]) B6 P5 P6 P8 R
+      (lddM X C db K (((((q + 1) + 2) + 1) + 1) + 1) 1 POOLT P5 P6 R omega (in-l C (((((q + 1) + 2) + 1) + 1) + 1) ([ lddw 1 POOLT, lddw2 (POOLT / 4294967296) ]) B6 h5) (λ s z. (z.0, (regM X db K s (suc (suc s.pc)) 1 POOLT (λ e. absurd omega) z.0, z.1, setR-same s.regs 1 (POOLT), refl, refl, refl, refl))))
+      (let h6 = in-r C (((((q + 1) + 2) + 1) + 1) + 1) ([ lddw 1 POOLT, lddw2 (POOLT / 4294967296) ]) B6 h5 in
+    (spec-seq C ((((((q + 1) + 2) + 1) + 1) + 1) + 2) ([ stx 8 10 1 (61440 + (DB + 16)) ]) B7 P6 P7 P8 R
+      (stwM X C db K ((((((q + 1) + 2) + 1) + 1) + 1) + 2) 8 1 (DB + 16) P6 P7 R omega omega (in-l C ((((((q + 1) + 2) + 1) + 1) + 1) + 2) ([ stx 8 10 1 (61440 + (DB + 16)) ]) B7 h6) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (DB + 16) _ (inl omega) z.0, rw (z.1, z.2) refl, z.2, refl, refl, refl, refl))))
+      (let h7 = in-r C ((((((q + 1) + 2) + 1) + 1) + 1) + 2) ([ stx 8 10 1 (61440 + (DB + 16)) ]) B7 h6 in
+    (spec-seq C (((((((q + 1) + 2) + 1) + 1) + 1) + 2) + 1) ([ st 8 10 (61440 + (DB + 24)) 0 ]) B8 P7 P8 P8 R
+      (stiM X C db K (((((((q + 1) + 2) + 1) + 1) + 1) + 2) + 1) 8 (DB + 24) 0 P7 P8 R omega omega omega (in-l C (((((((q + 1) + 2) + 1) + 1) + 1) + 2) + 1) ([ st 8 10 (61440 + (DB + 24)) 0 ]) B8 h7) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (DB + 24) _ (inl omega) z.0, rw z.1 refl, z.2, refl, refl, refl, refl))))
+      (let h8 = in-r C (((((((q + 1) + 2) + 1) + 1) + 1) + 2) + 1) ([ st 8 10 (61440 + (DB + 24)) 0 ]) B8 h7 in
+    svm.sBPF.Hoare.spec-nil C ((((((((q + 1) + 2) + 1) + 1) + 1) + 2) + 1) + 1) P8 R))))))))))))))))
+
+-- the instruction
+instr-any : (R : St → Type 0) → (X : Ctx) (C : Cfg) (db : Db) (K q : ℕ) (S : List ℕ) → WfX X → 1 < nAccs X.ix → tblv X 1 + 88 < MMI + 4294967296 → In C q instrC
+  → Spec C q instrC (λ t. RepM X db K t × (t.mem.stack ≡ S) × (t.regs 2 ≡ (tblv X 1))) (λ t. RepM X db K t × (t.mem.stack ≡ wr 8 (wr 8 (wr 8 (wr 8 (wr 8 (S) (IXB) ((tblv X 1) + 8)) (IXB + 8) (8589934592 + MB)) (IXB + 16) 20) (IXB + 24) (8589934592 + DB)) (IXB + 32) 32)) R
+instr-any R X C db K q S wx n1 hn h0 =
+  let s1 : List ℕ = wr 8 S (IXB) ((tblv X 1) + 8) in
+  let s2 : List ℕ = wr 8 s1 (IXB + 8) (8589934592 + MB) in
+  let s3 : List ℕ = wr 8 s2 (IXB + 16) 20 in
+  let s4 : List ℕ = wr 8 s3 (IXB + 24) (8589934592 + DB) in
+  let s5 : List ℕ = wr 8 s4 (IXB + 32) 32 in
+  let B10 : List Insn = [] in
+  let B9 : List Insn = [ st 8 10 (61440 + (IXB + 32)) 32 ] ++ B10 in
+  let B8 : List Insn = [ stx 8 10 3 (61440 + (IXB + 24)) ] ++ B9 in
+  let B7 : List Insn = [ alu64 asub 3 (imm (4096 - DB)) ] ++ B8 in
+  let B6 : List Insn = [ alu64 amov 3 (reg 10) ] ++ B7 in
+  let B5 : List Insn = [ st 8 10 (61440 + (IXB + 16)) 20 ] ++ B6 in
+  let B4 : List Insn = [ stx 8 10 3 (61440 + (IXB + 8)) ] ++ B5 in
+  let B3 : List Insn = [ alu64 asub 3 (imm (4096 - MB)) ] ++ B4 in
+  let B2 : List Insn = [ alu64 amov 3 (reg 10) ] ++ B3 in
+  let B1 : List Insn = [ stx 8 10 2 (61440 + (IXB)) ] ++ B2 in
+  let B0 : List Insn = [ alu64 aadd 2 (imm 8) ] ++ B1 in
+  let P0 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ S) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ (tblv X 1)) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P1 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ S) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 1) + 8)) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P2 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s1) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 1) + 8)) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P3 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s1) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 1) + 8)) × (t.regs 3 ≡ TOP) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P4 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s1) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 1) + 8)) × (t.regs 3 ≡ (8589934592 + MB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P5 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s2) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 1) + 8)) × (t.regs 3 ≡ (8589934592 + MB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P6 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s3) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 1) + 8)) × (t.regs 3 ≡ (8589934592 + MB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P7 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s3) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 1) + 8)) × (t.regs 3 ≡ TOP) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P8 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s3) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 1) + 8)) × (t.regs 3 ≡ (8589934592 + DB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P9 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s4) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 1) + 8)) × (t.regs 3 ≡ (8589934592 + DB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P10 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s5) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 1) + 8)) × (t.regs 3 ≡ (8589934592 + DB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  spec-mono C q B0 P0 _ P10 _ R R (λ s z. (z.0, z.1, refl, z.2, refl, refl, refl)) (λ t z. (z.0, z.1)) (λ t z. z)
+    (spec-seq C q ([ alu64 aadd 2 (imm 8) ]) B1 P0 P1 P10 R
+      (spec-alu C q aadd 2 (imm 8) P0 P1 R (in-l C q ([ alu64 aadd 2 (imm 8) ]) B1 h0) (λ s z. (z.0.0, ((tblv X 1) + 8), unfold svm.sBPF.Isa.operand svm.sBPF.Isa.sext32 in rw z.3 (svm.sBPF.Correct.alu-add-lt (tblv X 1) 8 (omega hn)), (regM X db K s (suc s.pc) 2 (((tblv X 1) + 8)) (λ e. absurd omega) z.0, z.1, refl, setR-same s.regs 2 (((tblv X 1) + 8)), refl, refl, refl))))
+      (let h1 = in-r C q ([ alu64 aadd 2 (imm 8) ]) B1 h0 in
+    (spec-seq C (q + 1) ([ stx 8 10 2 (61440 + (IXB)) ]) B2 P1 P2 P10 R
+      (stwM X C db K (q + 1) 8 2 (IXB) P1 P2 R omega omega (in-l C (q + 1) ([ stx 8 10 2 (61440 + (IXB)) ]) B2 h1) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (IXB) _ (inl omega) z.0, rw (z.1, z.3) refl, refl, z.3, refl, refl, refl))))
+      (let h2 = in-r C (q + 1) ([ stx 8 10 2 (61440 + (IXB)) ]) B2 h1 in
+    (spec-seq C ((q + 1) + 1) ([ alu64 amov 3 (reg 10) ]) B3 P2 P3 P10 R
+      (spec-alu C ((q + 1) + 1) amov 3 (reg 10) P2 P3 R (in-l C ((q + 1) + 1) ([ alu64 amov 3 (reg 10) ]) B3 h2) (λ s z. (z.0.0, TOP, unfold svm.sBPF.Isa.alu svm.sBPF.Isa.operand in rw z.0.2 refl, (regM X db K s (suc s.pc) 3 (TOP) (λ e. absurd omega) z.0, z.1, refl, setR-other s.regs 3 (TOP) 2 (λ e. absurd omega) ∙ z.3, setR-same s.regs 3 (TOP), refl, refl))))
+      (let h3 = in-r C ((q + 1) + 1) ([ alu64 amov 3 (reg 10) ]) B3 h2 in
+    (spec-seq C (((q + 1) + 1) + 1) ([ alu64 asub 3 (imm (4096 - MB)) ]) B4 P3 P4 P10 R
+      (spec-alu C (((q + 1) + 1) + 1) asub 3 (imm (4096 - MB)) P3 P4 R (in-l C (((q + 1) + 1) + 1) ([ alu64 asub 3 (imm (4096 - MB)) ]) B4 h3) (λ s z. (z.0.0, (8589934592 + MB), unfold svm.sBPF.Isa.operand in rw (z.4, svm.sBPF.Correct.sext32-small (4096 - MB) omega) (svm.sBPF.Correct.alu-sub-le TOP (4096 - MB) omega omega ∙ ap std.Option.some omega), (regM X db K s (suc s.pc) 3 ((8589934592 + MB)) (λ e. absurd omega) z.0, z.1, refl, setR-other s.regs 3 ((8589934592 + MB)) 2 (λ e. absurd omega) ∙ z.3, setR-same s.regs 3 ((8589934592 + MB)), refl, refl))))
+      (let h4 = in-r C (((q + 1) + 1) + 1) ([ alu64 asub 3 (imm (4096 - MB)) ]) B4 h3 in
+    (spec-seq C ((((q + 1) + 1) + 1) + 1) ([ stx 8 10 3 (61440 + (IXB + 8)) ]) B5 P4 P5 P10 R
+      (stwM X C db K ((((q + 1) + 1) + 1) + 1) 8 3 (IXB + 8) P4 P5 R omega omega (in-l C ((((q + 1) + 1) + 1) + 1) ([ stx 8 10 3 (61440 + (IXB + 8)) ]) B5 h4) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (IXB + 8) _ (inl omega) z.0, rw (z.1, z.4) refl, refl, z.3, z.4, refl, refl))))
+      (let h5 = in-r C ((((q + 1) + 1) + 1) + 1) ([ stx 8 10 3 (61440 + (IXB + 8)) ]) B5 h4 in
+    (spec-seq C (((((q + 1) + 1) + 1) + 1) + 1) ([ st 8 10 (61440 + (IXB + 16)) 20 ]) B6 P5 P6 P10 R
+      (stiM X C db K (((((q + 1) + 1) + 1) + 1) + 1) 8 (IXB + 16) 20 P5 P6 R omega omega omega (in-l C (((((q + 1) + 1) + 1) + 1) + 1) ([ st 8 10 (61440 + (IXB + 16)) 20 ]) B6 h5) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (IXB + 16) _ (inl omega) z.0, rw z.1 refl, refl, z.3, z.4, refl, refl))))
+      (let h6 = in-r C (((((q + 1) + 1) + 1) + 1) + 1) ([ st 8 10 (61440 + (IXB + 16)) 20 ]) B6 h5 in
+    (spec-seq C ((((((q + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 3 (reg 10) ]) B7 P6 P7 P10 R
+      (spec-alu C ((((((q + 1) + 1) + 1) + 1) + 1) + 1) amov 3 (reg 10) P6 P7 R (in-l C ((((((q + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 3 (reg 10) ]) B7 h6) (λ s z. (z.0.0, TOP, unfold svm.sBPF.Isa.alu svm.sBPF.Isa.operand in rw z.0.2 refl, (regM X db K s (suc s.pc) 3 (TOP) (λ e. absurd omega) z.0, z.1, refl, setR-other s.regs 3 (TOP) 2 (λ e. absurd omega) ∙ z.3, setR-same s.regs 3 (TOP), refl, refl))))
+      (let h7 = in-r C ((((((q + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 3 (reg 10) ]) B7 h6 in
+    (spec-seq C (((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 3 (imm (4096 - DB)) ]) B8 P7 P8 P10 R
+      (spec-alu C (((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) asub 3 (imm (4096 - DB)) P7 P8 R (in-l C (((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 3 (imm (4096 - DB)) ]) B8 h7) (λ s z. (z.0.0, (8589934592 + DB), unfold svm.sBPF.Isa.operand in rw (z.4, svm.sBPF.Correct.sext32-small (4096 - DB) omega) (svm.sBPF.Correct.alu-sub-le TOP (4096 - DB) omega omega ∙ ap std.Option.some omega), (regM X db K s (suc s.pc) 3 ((8589934592 + DB)) (λ e. absurd omega) z.0, z.1, refl, setR-other s.regs 3 ((8589934592 + DB)) 2 (λ e. absurd omega) ∙ z.3, setR-same s.regs 3 ((8589934592 + DB)), refl, refl))))
+      (let h8 = in-r C (((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 3 (imm (4096 - DB)) ]) B8 h7 in
+    (spec-seq C ((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ stx 8 10 3 (61440 + (IXB + 24)) ]) B9 P8 P9 P10 R
+      (stwM X C db K ((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) 8 3 (IXB + 24) P8 P9 R omega omega (in-l C ((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ stx 8 10 3 (61440 + (IXB + 24)) ]) B9 h8) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (IXB + 24) _ (inl omega) z.0, rw (z.1, z.4) refl, refl, z.3, z.4, refl, refl))))
+      (let h9 = in-r C ((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ stx 8 10 3 (61440 + (IXB + 24)) ]) B9 h8 in
+    (spec-seq C (((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ st 8 10 (61440 + (IXB + 32)) 32 ]) B10 P9 P10 P10 R
+      (stiM X C db K (((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) 8 (IXB + 32) 32 P9 P10 R omega omega omega (in-l C (((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ st 8 10 (61440 + (IXB + 32)) 32 ]) B10 h9) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (IXB + 32) _ (inl omega) z.0, rw z.1 refl, refl, z.3, z.4, refl, refl))))
+      (let h10 = in-r C (((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ st 8 10 (61440 + (IXB + 32)) 32 ]) B10 h9 in
+    svm.sBPF.Hoare.spec-nil C ((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) P10 R))))))))))))))))))))
+
+-- the seeds and the five registers
+regs-any : (R : St → Type 0) → (X : Ctx) (C : Cfg) (db : Db) (K q : ℕ) (S : List ℕ) → WfX X → 0 < nAccs X.ix → tblv X 0 + 88 < MMI + 4294967296 → In C q regsC
+  → Spec C q regsC (λ t. RepM X db K t × (t.mem.stack ≡ S) × (t.regs 2 ≡ (tblv X 0))) (λ t. RepM X db K t × (t.mem.stack ≡ wr 8 (wr 8 (wr 8 (wr 8 (wr 8 (wr 8 (S) (SB) ((tblv X 0) + 8)) (SB + 8) 32) (SB + 16) (((tblv X 0) + 8) + 160)) (SB + 24) 1) (GB) (8589934592 + SB)) (GB + 8) 2) × (t.regs 1 ≡ (8589934592 + IXB)) × (t.regs 2 ≡ (8589934592 + IB)) × (t.regs 3 ≡ 20) × (t.regs 4 ≡ (8589934592 + GB)) × (t.regs 5 ≡ 1)) R
+regs-any R X C db K q S wx n1 hn h0 =
+  let s1 : List ℕ = wr 8 S (SB) ((tblv X 0) + 8) in
+  let s2 : List ℕ = wr 8 s1 (SB + 8) 32 in
+  let s3 : List ℕ = wr 8 s2 (SB + 16) (((tblv X 0) + 8) + 160) in
+  let s4 : List ℕ = wr 8 s3 (SB + 24) 1 in
+  let s5 : List ℕ = wr 8 s4 (GB) (8589934592 + SB) in
+  let s6 : List ℕ = wr 8 s5 (GB + 8) 2 in
+  let B18 : List Insn = [] in
+  let B17 : List Insn = [ alu64 amov 5 (imm 1) ] ++ B18 in
+  let B16 : List Insn = [ alu64 asub 4 (imm (4096 - GB)) ] ++ B17 in
+  let B15 : List Insn = [ alu64 amov 4 (reg 10) ] ++ B16 in
+  let B14 : List Insn = [ alu64 amov 3 (imm 20) ] ++ B15 in
+  let B13 : List Insn = [ alu64 asub 2 (imm (4096 - IB)) ] ++ B14 in
+  let B12 : List Insn = [ alu64 amov 2 (reg 10) ] ++ B13 in
+  let B11 : List Insn = [ alu64 asub 1 (imm (4096 - IXB)) ] ++ B12 in
+  let B10 : List Insn = [ alu64 amov 1 (reg 10) ] ++ B11 in
+  let B9 : List Insn = [ st 8 10 (61440 + (GB + 8)) 2 ] ++ B10 in
+  let B8 : List Insn = [ stx 8 10 3 (61440 + (GB)) ] ++ B9 in
+  let B7 : List Insn = [ alu64 asub 3 (imm (4096 - SB)) ] ++ B8 in
+  let B6 : List Insn = [ alu64 amov 3 (reg 10) ] ++ B7 in
+  let B5 : List Insn = [ st 8 10 (61440 + (SB + 24)) 1 ] ++ B6 in
+  let B4 : List Insn = [ stx 8 10 2 (61440 + (SB + 16)) ] ++ B5 in
+  let B3 : List Insn = [ alu64 aadd 2 (imm 160) ] ++ B4 in
+  let B2 : List Insn = [ st 8 10 (61440 + (SB + 8)) 32 ] ++ B3 in
+  let B1 : List Insn = [ stx 8 10 2 (61440 + (SB)) ] ++ B2 in
+  let B0 : List Insn = [ alu64 aadd 2 (imm 8) ] ++ B1 in
+  let P0 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ S) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ (tblv X 0)) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P1 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ S) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 0) + 8)) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P2 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s1) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 0) + 8)) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P3 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s2) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ ((tblv X 0) + 8)) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P4 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s2) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ (((tblv X 0) + 8) + 160)) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P5 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s3) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ (((tblv X 0) + 8) + 160)) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P6 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s4) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ (((tblv X 0) + 8) + 160)) × (t.regs 3 ≡ t.regs 3) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P7 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s4) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ (((tblv X 0) + 8) + 160)) × (t.regs 3 ≡ TOP) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P8 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s4) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ (((tblv X 0) + 8) + 160)) × (t.regs 3 ≡ (8589934592 + SB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P9 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s5) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ (((tblv X 0) + 8) + 160)) × (t.regs 3 ≡ (8589934592 + SB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P10 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s6) × (t.regs 1 ≡ t.regs 1) × (t.regs 2 ≡ (((tblv X 0) + 8) + 160)) × (t.regs 3 ≡ (8589934592 + SB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P11 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s6) × (t.regs 1 ≡ TOP) × (t.regs 2 ≡ (((tblv X 0) + 8) + 160)) × (t.regs 3 ≡ (8589934592 + SB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P12 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s6) × (t.regs 1 ≡ (8589934592 + IXB)) × (t.regs 2 ≡ (((tblv X 0) + 8) + 160)) × (t.regs 3 ≡ (8589934592 + SB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P13 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s6) × (t.regs 1 ≡ (8589934592 + IXB)) × (t.regs 2 ≡ TOP) × (t.regs 3 ≡ (8589934592 + SB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P14 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s6) × (t.regs 1 ≡ (8589934592 + IXB)) × (t.regs 2 ≡ (8589934592 + IB)) × (t.regs 3 ≡ (8589934592 + SB)) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P15 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s6) × (t.regs 1 ≡ (8589934592 + IXB)) × (t.regs 2 ≡ (8589934592 + IB)) × (t.regs 3 ≡ 20) × (t.regs 4 ≡ t.regs 4) × (t.regs 5 ≡ t.regs 5) in
+  let P16 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s6) × (t.regs 1 ≡ (8589934592 + IXB)) × (t.regs 2 ≡ (8589934592 + IB)) × (t.regs 3 ≡ 20) × (t.regs 4 ≡ TOP) × (t.regs 5 ≡ t.regs 5) in
+  let P17 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s6) × (t.regs 1 ≡ (8589934592 + IXB)) × (t.regs 2 ≡ (8589934592 + IB)) × (t.regs 3 ≡ 20) × (t.regs 4 ≡ (8589934592 + GB)) × (t.regs 5 ≡ t.regs 5) in
+  let P18 : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ s6) × (t.regs 1 ≡ (8589934592 + IXB)) × (t.regs 2 ≡ (8589934592 + IB)) × (t.regs 3 ≡ 20) × (t.regs 4 ≡ (8589934592 + GB)) × (t.regs 5 ≡ 1) in
+  spec-mono C q B0 P0 _ P18 _ R R (λ s z. (z.0, z.1, refl, z.2, refl, refl, refl)) (λ t z. (z.0, z.1, z.2, z.3, z.4, z.5, z.6)) (λ t z. z)
+    (spec-seq C q ([ alu64 aadd 2 (imm 8) ]) B1 P0 P1 P18 R
+      (spec-alu C q aadd 2 (imm 8) P0 P1 R (in-l C q ([ alu64 aadd 2 (imm 8) ]) B1 h0) (λ s z. (z.0.0, ((tblv X 0) + 8), unfold svm.sBPF.Isa.operand svm.sBPF.Isa.sext32 in rw z.3 (svm.sBPF.Correct.alu-add-lt (tblv X 0) 8 (omega hn)), (regM X db K s (suc s.pc) 2 (((tblv X 0) + 8)) (λ e. absurd omega) z.0, z.1, refl, setR-same s.regs 2 (((tblv X 0) + 8)), refl, refl, refl))))
+      (let h1 = in-r C q ([ alu64 aadd 2 (imm 8) ]) B1 h0 in
+    (spec-seq C (q + 1) ([ stx 8 10 2 (61440 + (SB)) ]) B2 P1 P2 P18 R
+      (stwM X C db K (q + 1) 8 2 (SB) P1 P2 R omega omega (in-l C (q + 1) ([ stx 8 10 2 (61440 + (SB)) ]) B2 h1) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (SB) _ (inl omega) z.0, rw (z.1, z.3) refl, refl, z.3, refl, refl, refl))))
+      (let h2 = in-r C (q + 1) ([ stx 8 10 2 (61440 + (SB)) ]) B2 h1 in
+    (spec-seq C ((q + 1) + 1) ([ st 8 10 (61440 + (SB + 8)) 32 ]) B3 P2 P3 P18 R
+      (stiM X C db K ((q + 1) + 1) 8 (SB + 8) 32 P2 P3 R omega omega omega (in-l C ((q + 1) + 1) ([ st 8 10 (61440 + (SB + 8)) 32 ]) B3 h2) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (SB + 8) _ (inl omega) z.0, rw z.1 refl, refl, z.3, refl, refl, refl))))
+      (let h3 = in-r C ((q + 1) + 1) ([ st 8 10 (61440 + (SB + 8)) 32 ]) B3 h2 in
+    (spec-seq C (((q + 1) + 1) + 1) ([ alu64 aadd 2 (imm 160) ]) B4 P3 P4 P18 R
+      (spec-alu C (((q + 1) + 1) + 1) aadd 2 (imm 160) P3 P4 R (in-l C (((q + 1) + 1) + 1) ([ alu64 aadd 2 (imm 160) ]) B4 h3) (λ s z. (z.0.0, (((tblv X 0) + 8) + 160), unfold svm.sBPF.Isa.operand svm.sBPF.Isa.sext32 in rw z.3 (svm.sBPF.Correct.alu-add-lt ((tblv X 0) + 8) 160 (omega hn)), (regM X db K s (suc s.pc) 2 ((((tblv X 0) + 8) + 160)) (λ e. absurd omega) z.0, z.1, refl, setR-same s.regs 2 ((((tblv X 0) + 8) + 160)), refl, refl, refl))))
+      (let h4 = in-r C (((q + 1) + 1) + 1) ([ alu64 aadd 2 (imm 160) ]) B4 h3 in
+    (spec-seq C ((((q + 1) + 1) + 1) + 1) ([ stx 8 10 2 (61440 + (SB + 16)) ]) B5 P4 P5 P18 R
+      (stwM X C db K ((((q + 1) + 1) + 1) + 1) 8 2 (SB + 16) P4 P5 R omega omega (in-l C ((((q + 1) + 1) + 1) + 1) ([ stx 8 10 2 (61440 + (SB + 16)) ]) B5 h4) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (SB + 16) _ (inl omega) z.0, rw (z.1, z.3) refl, refl, z.3, refl, refl, refl))))
+      (let h5 = in-r C ((((q + 1) + 1) + 1) + 1) ([ stx 8 10 2 (61440 + (SB + 16)) ]) B5 h4 in
+    (spec-seq C (((((q + 1) + 1) + 1) + 1) + 1) ([ st 8 10 (61440 + (SB + 24)) 1 ]) B6 P5 P6 P18 R
+      (stiM X C db K (((((q + 1) + 1) + 1) + 1) + 1) 8 (SB + 24) 1 P5 P6 R omega omega omega (in-l C (((((q + 1) + 1) + 1) + 1) + 1) ([ st 8 10 (61440 + (SB + 24)) 1 ]) B6 h5) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (SB + 24) _ (inl omega) z.0, rw z.1 refl, refl, z.3, refl, refl, refl))))
+      (let h6 = in-r C (((((q + 1) + 1) + 1) + 1) + 1) ([ st 8 10 (61440 + (SB + 24)) 1 ]) B6 h5 in
+    (spec-seq C ((((((q + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 3 (reg 10) ]) B7 P6 P7 P18 R
+      (spec-alu C ((((((q + 1) + 1) + 1) + 1) + 1) + 1) amov 3 (reg 10) P6 P7 R (in-l C ((((((q + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 3 (reg 10) ]) B7 h6) (λ s z. (z.0.0, TOP, unfold svm.sBPF.Isa.alu svm.sBPF.Isa.operand in rw z.0.2 refl, (regM X db K s (suc s.pc) 3 (TOP) (λ e. absurd omega) z.0, z.1, refl, setR-other s.regs 3 (TOP) 2 (λ e. absurd omega) ∙ z.3, setR-same s.regs 3 (TOP), refl, refl))))
+      (let h7 = in-r C ((((((q + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 3 (reg 10) ]) B7 h6 in
+    (spec-seq C (((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 3 (imm (4096 - SB)) ]) B8 P7 P8 P18 R
+      (spec-alu C (((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) asub 3 (imm (4096 - SB)) P7 P8 R (in-l C (((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 3 (imm (4096 - SB)) ]) B8 h7) (λ s z. (z.0.0, (8589934592 + SB), unfold svm.sBPF.Isa.operand in rw (z.4, svm.sBPF.Correct.sext32-small (4096 - SB) omega) (svm.sBPF.Correct.alu-sub-le TOP (4096 - SB) omega omega ∙ ap std.Option.some omega), (regM X db K s (suc s.pc) 3 ((8589934592 + SB)) (λ e. absurd omega) z.0, z.1, refl, setR-other s.regs 3 ((8589934592 + SB)) 2 (λ e. absurd omega) ∙ z.3, setR-same s.regs 3 ((8589934592 + SB)), refl, refl))))
+      (let h8 = in-r C (((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 3 (imm (4096 - SB)) ]) B8 h7 in
+    (spec-seq C ((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ stx 8 10 3 (61440 + (GB)) ]) B9 P8 P9 P18 R
+      (stwM X C db K ((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) 8 3 (GB) P8 P9 R omega omega (in-l C ((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ stx 8 10 3 (61440 + (GB)) ]) B9 h8) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (GB) _ (inl omega) z.0, rw (z.1, z.4) refl, refl, z.3, z.4, refl, refl))))
+      (let h9 = in-r C ((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ stx 8 10 3 (61440 + (GB)) ]) B9 h8 in
+    (spec-seq C (((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ st 8 10 (61440 + (GB + 8)) 2 ]) B10 P9 P10 P18 R
+      (stiM X C db K (((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) 8 (GB + 8) 2 P9 P10 R omega omega omega (in-l C (((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ st 8 10 (61440 + (GB + 8)) 2 ]) B10 h9) (λ s z. (z.0, (stkM X db K s (suc s.pc) 8 (GB + 8) _ (inl omega) z.0, rw z.1 refl, refl, z.3, z.4, refl, refl))))
+      (let h10 = in-r C (((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ st 8 10 (61440 + (GB + 8)) 2 ]) B10 h9 in
+    (spec-seq C ((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 1 (reg 10) ]) B11 P10 P11 P18 R
+      (spec-alu C ((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) amov 1 (reg 10) P10 P11 R (in-l C ((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 1 (reg 10) ]) B11 h10) (λ s z. (z.0.0, TOP, unfold svm.sBPF.Isa.alu svm.sBPF.Isa.operand in rw z.0.2 refl, (regM X db K s (suc s.pc) 1 (TOP) (λ e. absurd omega) z.0, z.1, setR-same s.regs 1 (TOP), setR-other s.regs 1 (TOP) 2 (λ e. absurd omega) ∙ z.3, setR-other s.regs 1 (TOP) 3 (λ e. absurd omega) ∙ z.4, refl, refl))))
+      (let h11 = in-r C ((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 1 (reg 10) ]) B11 h10 in
+    (spec-seq C (((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 1 (imm (4096 - IXB)) ]) B12 P11 P12 P18 R
+      (spec-alu C (((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) asub 1 (imm (4096 - IXB)) P11 P12 R (in-l C (((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 1 (imm (4096 - IXB)) ]) B12 h11) (λ s z. (z.0.0, (8589934592 + IXB), unfold svm.sBPF.Isa.operand in rw (z.2, svm.sBPF.Correct.sext32-small (4096 - IXB) omega) (svm.sBPF.Correct.alu-sub-le TOP (4096 - IXB) omega omega ∙ ap std.Option.some omega), (regM X db K s (suc s.pc) 1 ((8589934592 + IXB)) (λ e. absurd omega) z.0, z.1, setR-same s.regs 1 ((8589934592 + IXB)), setR-other s.regs 1 ((8589934592 + IXB)) 2 (λ e. absurd omega) ∙ z.3, setR-other s.regs 1 ((8589934592 + IXB)) 3 (λ e. absurd omega) ∙ z.4, refl, refl))))
+      (let h12 = in-r C (((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 1 (imm (4096 - IXB)) ]) B12 h11 in
+    (spec-seq C ((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 2 (reg 10) ]) B13 P12 P13 P18 R
+      (spec-alu C ((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) amov 2 (reg 10) P12 P13 R (in-l C ((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 2 (reg 10) ]) B13 h12) (λ s z. (z.0.0, TOP, unfold svm.sBPF.Isa.alu svm.sBPF.Isa.operand in rw z.0.2 refl, (regM X db K s (suc s.pc) 2 (TOP) (λ e. absurd omega) z.0, z.1, setR-other s.regs 2 (TOP) 1 (λ e. absurd omega) ∙ z.2, setR-same s.regs 2 (TOP), setR-other s.regs 2 (TOP) 3 (λ e. absurd omega) ∙ z.4, refl, refl))))
+      (let h13 = in-r C ((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 2 (reg 10) ]) B13 h12 in
+    (spec-seq C (((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 2 (imm (4096 - IB)) ]) B14 P13 P14 P18 R
+      (spec-alu C (((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) asub 2 (imm (4096 - IB)) P13 P14 R (in-l C (((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 2 (imm (4096 - IB)) ]) B14 h13) (λ s z. (z.0.0, (8589934592 + IB), unfold svm.sBPF.Isa.operand in rw (z.3, svm.sBPF.Correct.sext32-small (4096 - IB) omega) (svm.sBPF.Correct.alu-sub-le TOP (4096 - IB) omega omega ∙ ap std.Option.some omega), (regM X db K s (suc s.pc) 2 ((8589934592 + IB)) (λ e. absurd omega) z.0, z.1, setR-other s.regs 2 ((8589934592 + IB)) 1 (λ e. absurd omega) ∙ z.2, setR-same s.regs 2 ((8589934592 + IB)), setR-other s.regs 2 ((8589934592 + IB)) 3 (λ e. absurd omega) ∙ z.4, refl, refl))))
+      (let h14 = in-r C (((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 2 (imm (4096 - IB)) ]) B14 h13 in
+    (spec-seq C ((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 3 (imm 20) ]) B15 P14 P15 P18 R
+      (spec-alu C ((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) amov 3 (imm 20) P14 P15 R (in-l C ((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 3 (imm 20) ]) B15 h14) (λ s z. (z.0.0, 20, unfold svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.sext32 in refl, (regM X db K s (suc s.pc) 3 (20) (λ e. absurd omega) z.0, z.1, setR-other s.regs 3 (20) 1 (λ e. absurd omega) ∙ z.2, setR-other s.regs 3 (20) 2 (λ e. absurd omega) ∙ z.3, setR-same s.regs 3 (20), refl, refl))))
+      (let h15 = in-r C ((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 3 (imm 20) ]) B15 h14 in
+    (spec-seq C (((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 4 (reg 10) ]) B16 P15 P16 P18 R
+      (spec-alu C (((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) amov 4 (reg 10) P15 P16 R (in-l C (((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 4 (reg 10) ]) B16 h15) (λ s z. (z.0.0, TOP, unfold svm.sBPF.Isa.alu svm.sBPF.Isa.operand in rw z.0.2 refl, (regM X db K s (suc s.pc) 4 (TOP) (λ e. absurd omega) z.0, z.1, setR-other s.regs 4 (TOP) 1 (λ e. absurd omega) ∙ z.2, setR-other s.regs 4 (TOP) 2 (λ e. absurd omega) ∙ z.3, setR-other s.regs 4 (TOP) 3 (λ e. absurd omega) ∙ z.4, setR-same s.regs 4 (TOP), refl))))
+      (let h16 = in-r C (((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 4 (reg 10) ]) B16 h15 in
+    (spec-seq C ((((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 4 (imm (4096 - GB)) ]) B17 P16 P17 P18 R
+      (spec-alu C ((((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) asub 4 (imm (4096 - GB)) P16 P17 R (in-l C ((((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 4 (imm (4096 - GB)) ]) B17 h16) (λ s z. (z.0.0, (8589934592 + GB), unfold svm.sBPF.Isa.operand in rw (z.5, svm.sBPF.Correct.sext32-small (4096 - GB) omega) (svm.sBPF.Correct.alu-sub-le TOP (4096 - GB) omega omega ∙ ap std.Option.some omega), (regM X db K s (suc s.pc) 4 ((8589934592 + GB)) (λ e. absurd omega) z.0, z.1, setR-other s.regs 4 ((8589934592 + GB)) 1 (λ e. absurd omega) ∙ z.2, setR-other s.regs 4 ((8589934592 + GB)) 2 (λ e. absurd omega) ∙ z.3, setR-other s.regs 4 ((8589934592 + GB)) 3 (λ e. absurd omega) ∙ z.4, setR-same s.regs 4 ((8589934592 + GB)), refl))))
+      (let h17 = in-r C ((((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 asub 4 (imm (4096 - GB)) ]) B17 h16 in
+    (spec-seq C (((((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 5 (imm 1) ]) B18 P17 P18 P18 R
+      (spec-alu C (((((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) amov 5 (imm 1) P17 P18 R (in-l C (((((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 5 (imm 1) ]) B18 h17) (λ s z. (z.0.0, 1, unfold svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.sext32 in refl, (regM X db K s (suc s.pc) 5 (1) (λ e. absurd omega) z.0, z.1, setR-other s.regs 5 (1) 1 (λ e. absurd omega) ∙ z.2, setR-other s.regs 5 (1) 2 (λ e. absurd omega) ∙ z.3, setR-other s.regs 5 (1) 3 (λ e. absurd omega) ∙ z.4, setR-other s.regs 5 (1) 4 (λ e. absurd omega) ∙ z.5, setR-same s.regs 5 (1)))))
+      (let h18 = in-r C (((((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) ([ alu64 amov 5 (imm 1) ]) B18 h17 in
+    svm.sBPF.Hoare.spec-nil C ((((((((((((((((((q + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) P18 R))))))))))))))))))))))))))))))))))))
+
+-- ==== WITH 22 ACCOUNTS THE 650 INSTRUCTIONS ALWAYS GET TO THE SYSTEM CALL
+no-miss : (ix : Ix) (n c : ℕ) → n < nAccs ix → accChk ix n ≡ err c → ⊥
+unfolding accChk
+no-miss ix n c hn h = let h2 = rw ((native.Bool.ltb-eq-true_iff _ _).1 hn) at h in svm.sBPF.CpiDec.err-ok c _ (sym h2)
+
+abbrev Never : St → Type 0
+Never t = ⊥
+
+metas-sure : (X : Ctx) (C : Cfg) (db : Db) (K j : ℕ) (ws : List ℕ) (o : ℕ) (st0 : List ℕ) → WfX X → CfgOk X C → flags ws ≡ true → j + length ws ≤ 20 → 22 ≤ nAccs X.ix
+  → In C o (metas j ws) → Spec C o (metas j ws) (λ s. RepM X db K s × (s.mem.stack ≡ st0)) (λ t. RepM X db K t × (t.mem.stack ≡ metasS X db j ws st0)) Never
+unfolding metas metasS flags
+metas-sure X C db K j [] o st0 wx co wf hl hn h = svm.sBPF.Hoare.spec-nil C o _ _
+metas-sure X C db K j (w ∷ ws) o st0 wx co wf hl hn h =
+  let A : List Insn = meta j w in
+  let Bm : List Insn = metas (suc j) ws in
+  let hw : w < 2 = (native.Bool.ltb-eq-true_iff w 2).0 (svm.sBPF.Correct.and-l wf) in
+  let M : St → Type 0 = λ t. RepM X db K t × (t.mem.stack ≡ metaS X db j w st0) in
+  spec-seq C o A Bm _ M _ Never
+    (spec-mono C o A _ _ _ M _ Never (λ s p. p) (λ t z. (z.0, z.2)) (λ t z. no-miss X.ix (j + 2) _ (omega (hl, hn)) z.1)
+      (denproof.RayMeta.meta-ok X C db K j w o st0 wx co (omega hl) (omega hw) (in-l C o A Bm h)))
+    (metas-sure X C db K (suc j) ws (o + length A) _ wx co (svm.sBPF.Correct.and-r {a = ltb w 2} wf) (omega hl) hn (in-r C o A Bm h))
+
+ws-flags : flags WS ≡ true
+unfolding flags
+ws-flags = refl
+
+pub lay-sure : (X : Ctx) (C : Cfg) (db : Db) (K q : ℕ) (S : List ℕ) → WfX X → CfgOk X C → 22 ≤ nAccs X.ix → In C q layC
+  → Spec C q layC (λ t. RepM X db K t × (t.mem.stack ≡ S)) (λ t. RepM X db K t × (t.mem.stack ≡ layS X db K S) × Five t) Never
+lay-sure X C db K q S wx co hn h =
+  let c1 = metas 0 WS in
+  let c6 : List Insn = regsC in let c5 : List Insn = accAddr 0 ++ c6 in let c4 : List Insn = instrC ++ c5 in let c3 : List Insn = accAddr 1 ++ c4 in let c2 : List Insn = dataC ++ c3 in
+  let S1 = metasS X db 0 WS S in let S2 = dataS K S1 in let S4 = instrS X S2 in
+  let q2 = q + length c1 in let q3 = q2 + length dataC in let q4 = q3 + length (accAddr 1) in let q5 = q4 + length instrC in let q6 = q5 + length (accAddr 0) in
+  let h2 = in-r C q c1 c2 h in let h3 = in-r C q2 dataC c3 h2 in let h4 = in-r C q3 (accAddr 1) c4 h3 in let h5 = in-r C q4 instrC c5 h4 in let h6 = in-r C q5 (accAddr 0) c6 h5 in
+  let at : List ℕ → St → Type 0 = λ s t. RepM X db K t × (t.mem.stack ≡ s) in
+  let acc : (i o : ℕ) → (s : List ℕ) → i < 64 → i < nAccs X.ix → In C o (accAddr i) → Spec C o (accAddr i) (at s) (λ t. at s t × (t.regs 2 ≡ tblv X i)) Never = λ i o s li hi ha.
+    spec-mono C o (accAddr i) _ _ _ _ _ Never (λ s p. p) (λ t z. ((z.0, z.1), z.3)) (λ t z. no-miss X.ix i _ hi z.1)
+      (denproof.RayMeta.accM X C db K (λ t. t.mem.stack ≡ s) i o li ((λ s p v e. e), (λ s p e. e), (λ s p v e. e)) ha) in
+  spec-seq C q c1 c2 _ (at S1) _ Never (metas-sure X C db K 0 WS q S wx co ws-flags omega hn (in-l C q c1 c2 h))
+  (spec-seq C q2 dataC c3 (at S1) (at S2) _ Never (data-any Never X C db K q2 S1 wx (in-l C q2 dataC c3 h2))
+  (spec-seq C q3 (accAddr 1) c4 (at S2) (λ t. at S2 t × (t.regs 2 ≡ tblv X 1)) _ Never (acc 1 q3 S2 omega (omega hn) (in-l C q3 (accAddr 1) c4 h3))
+  (spec-seq C q4 instrC c5 _ (at S4) _ Never
+    (spec-mono C q4 instrC _ _ _ _ _ Never (λ s p. (p.0.0, p.0.1, p.1)) (λ t z. z) (λ t z. z)
+      (instr-any Never X C db K q4 S2 wx (omega hn) (svm.sBPF.CpiEnc.tbl-lt X 1 wx (omega hn)) (in-l C q4 instrC c5 h4)))
+  (spec-seq C q5 (accAddr 0) c6 (at S4) (λ t. at S4 t × (t.regs 2 ≡ tblv X 0)) _ Never (acc 0 q5 S4 omega (omega hn) (in-l C q5 (accAddr 0) c6 h5))
+    (spec-mono C q6 regsC _ _ _ _ _ Never (λ s p. (p.0.0, p.0.1, p.1)) (λ t z. (z.0, z.1, (z.2, z.3, z.4, z.5, z.6))) (λ t z. z)
+      (regs-any Never X C db K q6 S4 wx (omega hn) (svm.sBPF.CpiEnc.tbl-lt X 0 wx (omega hn)) h6))))))
+
+-- ==== THE SAME ON THE MACHINE WITH THE RUNTIME (`plain`, `no-sys`, `lay-len`, `lay-in` as in RayLay.antt)
+abbrev plain : Solana → Db → List ℕ → Cfg
+plain e db ro = record { code = den.Pool.code; ro = ro; tick = λ u. some u; inOk = λ u. svm.sBPF.Load.inOk e.ix db e.ix.prog; host = λ n rs m u. sysErr 0; faultCode = λ u a w st. 0 }
+
+no-sys : (r : ℕ) (m : Mem) → (let x : SysRes One = sysErr 0 in x) ≡ sysOk r m u0 → ⊥
+no-sys r m q = std.Path.subst (λ x. elim x [ sysOk a b c ↦ ⊥ | sysErr n ↦ One ]) q u0
+
+lay-len : length layC ≡ 650
+unfolding den.Pool.metas
+lay-len = refl
+
+lay-in : (S : Sha) (ro : List ℕ) → In (cfg S ro) (TAIL + 2) layC
+lay-in S ro = in-l (cfg S ro) (TAIL + 2) layC [ syscall svm.sBPF.Host.H_INVOKE ]
+  (in-l (cfg S ro) (TAIL + 2) (layC ++ [ syscall svm.sBPF.Host.H_INVOKE ]) FIN
+    (std.Path.subst (λ c. In (cfg S ro) (TAIL + 2) (c ++ FIN)) lay-is (at-ray S ro)))
+
+pub lay-gets : (S : Sha) (e : Solana) (db : Db) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) → Input e db → 22 ≤ nAccs e.ix → (r : PS) (t : StH RtH)
+  → AtTail S e cuse tx stack ro db (TAIL + 2) r t
+  → (v : StH RtH) × Reach (cfg S ro) t v × (v.pc ≡ TAIL + 2 + 650) × (v.hs ≡ t.hs) × RepM (ctx e cuse db) r.0 (r.1 0) (dn v)
+      × (v.mem.stack ≡ layS (ctx e cuse db) r.0 (r.1 0) t.mem.stack) × Five (dn v)
+lay-gets S e db cuse tx stack ro inp hn r t a =
+  let X : Ctx = ctx e cuse db in
+  let C1 = plain e db ro in
+  let R = a.rep in
+  let w = svm.sBPF.Lift.spec-u C1 (cfg S ro) (λ h. h ≡ t.hs) ⊥ refl refl (λ u. refl) (λ u. refl)
+      (λ h i o w st. rw i (a.regions o w st)) (λ h i n rs m x m' q. absurd (no-sys x m' q)) (TAIL + 2) layC _ _ _
+      (λ t2 z f. svm.sBPF.CorrectI.run-nf t2 z.0.0 f) (λ t2 z f. z)
+      (lay-sure X C1 r.0 (r.1 0) (TAIL + 2) t.mem.stack (denproof.Begin.wf-in e cuse db inp) (λ o w st. refl) hn ((lay-in S ro).0, λ u. refl))
+      t a.at (((R.0, R.1, R.2, R.3, (R.4.0, R.4.1 0 omega, R.4.2, R.4.3), R.5), refl), refl) in
+  elim w.2
+    [ inl x ↦ (w.0, w.1, x.0 ∙ ap (λ n. TAIL + 2 + n) lay-len, x.1.1, x.1.0.0, x.1.0.1, x.1.0.2)
+    | inr y ↦ absurd (elim y [ inl m ↦ m.0 | inr f ↦ f.1 ]) ]
+
+-- ==== `denP` HAS ASKED for 22 accounts, and account 0 is a pot, which has 2,304 bytes
+asked : (e : Env) (db : Db) (L : Loc) (s : PS) → exec e poolP (db, L) ≡ ok s → (22 ≤ nAccs e.ix) × (length (db (key e.ix 0)).bytes ≡ 2304)
+unfolding poolP seqs evL
+asked e db L s h = let h2 = i-le (i-eq h).1 in (h2.0, (i-pot h2.1).0.size)
+
+pub den-asked : (e : Env) (db : Db) (s : PS) → exec e denP (db, λ j. 0) ≡ ok s → s.1 19 ≡ 6 → (22 ≤ nAccs e.ix) × (length (db (key e.ix 0)).bytes ≡ 2304)
+den-asked e db s h six = go (denproof.All.den-ran e db s h)
+  where
+    op : rd 1 e.ix.ixd 0 ≡ 6
+    op = sym (denproof.Begin.the19 e db s h) ∙ six
+    no : (n : ℕ) → rd 1 e.ix.ixd 0 ≡ n → eqb n 6 ≡ false → ⊥
+    no n x y = svm.sBPF.CorrectI.ff (sym y ∙ (rw (← x, op) refl))
+    go : denproof.All.Ran e db (denproof.All.L0 e) s → (22 ≤ nAccs e.ix) × (length (db (key e.ix 0)).bytes ≡ 2304)
+    go (denproof.All.ran0 o x) = absurd (no 0 o refl)
+    go (denproof.All.ran1 o x) = absurd (no 1 o refl)
+    go (denproof.All.ran2 o x) = absurd (no 2 o refl)
+    go (denproof.All.ran3 o x) = absurd (no 3 o refl)
+    go (denproof.All.ran4 o x) = absurd (no 4 o refl)
+    go (denproof.All.ran5 o x) = absurd (no 5 o refl)
+    go (denproof.All.ran6 o x) = asked e db (denproof.All.L0 e) s x
+
+pub the-call : fetch (raydium ++ FIN) 650 ≡ some (syscall svm.sBPF.Host.H_INVOKE)
+unfolding fetch den.Pool.raydium den.Pool.metas svm.sBPF.Compile.ldi svm.sBPF.Compile.accAddr svm.sBPF.Compile.faddr
+the-call = refl
+
+pub ray-long : 650 < length (raydium ++ FIN)
+unfolding den.Pool.raydium den.Pool.metas svm.sBPF.Compile.ldi svm.sBPF.Compile.accAddr svm.sBPF.Compile.faddr
+ray-long = (native.Bool.ltb-eq-true_iff 650 (length (raydium ++ FIN))).0 refl
+
+-- THE FILE DOES ASK. From the end of `denP` on, for instruction 6: the machine gets to `sol_invoke_signed_c`, it is still running, and what the runtime
+-- reads there is the request for Raydium's program, with these accounts, this data and these seeds. (The machine is a function: up to here it can't go another way.)
+pub ray-asks : (S : Sha) (e : Solana) (db : Db) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) → Input e db → (r : PS) (t : StH RtH)
+  → AtTail S e cuse tx stack ro db TAIL r t → r.1 19 ≡ 6
+  → (v : StH RtH) × Reach (cfg S ro) t v × (v.stat ≡ running) × (fetch (cfg S ro).code v.pc ≡ some (syscall svm.sBPF.Host.H_INVOKE))
+    × (decodeC (isaMem ro v.hs.inOk) v.mem (v.regs 1) (v.regs 2) (v.regs 3) (v.regs 4) (v.regs 5) ≡ ok (rayReq (ctx e cuse db) r.0 (r.1 0)))
+unfolding run
+ray-asks S e db cuse tx stack ro inp r t a six =
+  let X : Ctx = ctx e cuse db in
+  let C = cfg S ro in
+  let q = den-asked (env e) db r a.ran six in
+  let t2 : StH RtH = record (loaded t) { pc = suc (loaded t).pc } in
+  let s1 = step-load S e cuse ro db r t a.at a.rep in
+  let s2 : step C (loaded t) ≡ t2 = is-jne S e cuse ro db r t a.at a.rep
+    ∙ svm.sBPF.Hoare.exec-jmp-f C (loaded t) jne 1 (imm 6) (length raydium) (test-is S e cuse ro db r t a.at a.rep ∙ rw six refl) in
+  let a2 : AtTail S e cuse tx stack ro db (TAIL + 2) r t2 = record
+    { ran = a.ran; at = ap (λ x. suc (suc x)) a.at ∙ omega
+    ; rep = (a.rep.0, a.rep.1, unfold setR in a.rep.2, a.rep.3, a.rep.4, a.rep.5, a.rep.6)
+    ; regions = a.regions; calls = a.calls; table = a.table; clean = a.clean } in
+  let w = lay-gets S e db cuse tx stack ro inp q.0 r t2 a2 in
+  let v = w.0 in
+  let io : denproof.Ray3.Rules X v.hs.inOk = λ o n b. ap (λ h. h.inOk o n b) w.3 ∙ a.regions o n b in
+  (v, reach-trans C t t2 v (2, rw (s1, s2) refl) w.1, w.4.0, in-at C (TAIL + 2) (raydium ++ FIN) 650 v (at-ray S ro) w.2 ray-long ∙ the-call,
+   rw (w.6.0, w.6.1, w.6.2, w.6.3, w.6.4)
+     (ray-goes X r.0 (r.1 0) t.mem.stack ro v.hs.inOk v.mem (denproof.Begin.wf-in e cuse db inp) q.0 a.rep.5 a.rep.4.0 w.5 w.4.3 io (rw q.1 omega)))
+
+-- ==== FROM THE FIRST INSTRUCTION OF THE FILE ON (`pool-pure`, `six-table` as in Walk.antt)
+pool-pure : pureP poolP ≡ true
+unfolding svm.sBPF.Examples.seqs den.Program.buyP den.Program.potP den.Program.tokenP den.Program.isP den.Program.loadP svm.sBPF.MulDivF.mulDivF den.Program.feesP den.Program.storeP den.Program.pointP den.Program.sellP den.Program.openP den.Program.creatorP den.Program.payP den.Program.rewardsP den.Program.moveP den.Program.poolP den.Program.wsolP svm.sBPF.Compile.cp svm.sBPF.Compile.cpData svm.sBPF.Compile.cpInvoke svm.sBPF.Compile.cpMetas svm.sBPF.Compile.cpSeeds svm.sBPF.Compile.cv svm.sBPF.Compile.dataLen svm.sBPF.Compile.kaddr svm.sBPF.Compile.lgArg svm.sBPF.Compile.opc svm.sBPF.CorrectP.hasSys svm.sBPF.CorrectP.wfP svm.sBPF.Correct.wfV svm.sBPF.Correct.isW svm.sBPF.Correct.wfK svm.sBPF.CorrectI.noInv svm.sBPF.CorrectI.postCl svm.sBPF.CorrectI.pureP svm.sBPF.CorrectI.wfInvB svm.sBPF.CorrectP.assigns svm.sBPF.CorrectP.lgOk svm.sBPF.CpiEnc.simpleV svm.sBPF.CpiEnc.wfDs svm.sBPF.CpiEnc.wfMs svm.sBPF.CpiEnc.wfSd
+pool-pure = refl
+
+-- instruction 6 changes no lamports, owner, flag or length before its call, and no account that it wasn't given
+pub six-table : (e : Solana) (db : Db) (r : PS) → svm.sBPF.Sim.Same db r.0 → exec (env e) denP (db, λ j. 0) ≡ ok r → rd 1 e.ix.ixd 0 ≡ 6 → AgW e.ix db r.0 × AgB e.ix db r.0
+six-table e db r sm h six = go (denproof.All.den-ran (env e) db r h)
+  where
+    no : (n : ℕ) → rd 1 e.ix.ixd 0 ≡ n → eqb n 6 ≡ false → ⊥
+    no n x y = svm.sBPF.CorrectI.ff (sym y ∙ (rw (← x, six) refl))
+    go : denproof.All.Ran (env e) db (denproof.All.L0 (env e)) r → AgW e.ix db r.0 × AgB e.ix db r.0
+    go (denproof.All.ran0 o x) = absurd (no 0 o refl)
+    go (denproof.All.ran1 o x) = absurd (no 1 o refl)
+    go (denproof.All.ran2 o x) = absurd (no 2 o refl)
+    go (denproof.All.ran3 o x) = absurd (no 3 o refl)
+    go (denproof.All.ran4 o x) = absurd (no 4 o refl)
+    go (denproof.All.ran5 o x) = absurd (no 5 o refl)
+    go (denproof.All.ran6 o x) =
+      ((λ k. (sym (sm k).1, sym (sm k).2, sym (sm k).0, λ m. sym (exec-side (env e) poolP (db, denproof.All.L0 (env e)) r (denproof.Steps.wf-ni _ den.Checks.pool-wf) x k m))),
+       agb-bo e.ix db db r.0 (agb-refl e.ix db) (exec-bo (env e) poolP (db, denproof.All.L0 (env e)) r pool-pure x) (λ k. (sm k).0))
+
+-- FOR A POOL INSTRUCTION THE FILE ALWAYS ASKS RAYDIUM: when the checks of `denP` go through and there are units enough for its system calls, the machine
+-- gets from the first instruction of the file to `sol_invoke_signed_c`, it is still running, and the runtime reads there exactly the request `rayReq`.
+-- (This machine has no meter for the instructions, and nothing is said here about what Raydium answers.)
+pub file-asks : (S : Sha) (e : Solana) (db : Db) (clock : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) → Clock e clock → Input e db → 10240 ≤ units
+  → opcode e ≡ 6 → (r : PS) → exec (env e) denP (db, λ j. 0) ≡ ok r
+  → (v : StH RtH) × Reach (cfg S ro) (start e clock units (hook S e cuse tx stack ro db) db) v × (v.stat ≡ running)
+    × (fetch (cfg S ro).code v.pc ≡ some (syscall svm.sBPF.Host.H_INVOKE))
+    × (decodeC (isaMem ro v.hs.inOk) v.mem (v.regs 1) (v.regs 2) (v.regs 3) (v.regs 4) (v.regs 5) ≡ ok (rayReq (ctx e cuse db) r.0 (r.1 0)))
+unfolding svm.sBPF.Isa.startH
+file-asks S e db clock units cuse tx stack ro ck inp en six r ran =
+  let X = ctx e cuse db in
+  let fv : Five5 = record { start = ck.start; epoch = ck.epoch; leaders = ck.leaders } in
+  let CP = hook S e cuse tx stack ro db in
+  let s0 = start e clock units CP db in
+  let h0 : RtH = s0.hs in
+  let reg = svm.sBPF.RtLift.regions-inOk e.ix db inp.noCode in
+  let J : Ctx → Db → Db → Type 0 = λ Y A d. A ≡ db in
+  let jl : (Y : Ctx) (p : Prog) → svm.sBPF.CorrectI.noInv p ≡ true → (A d : Db) (L : Loc) (q : PS) → exec (svm.sBPF.Sim.envOf Y) p (d, L) ≡ ok q
+    → svm.sBPF.Sim.Same Y.db0 d → svm.sBPF.Sim.Same Y.db0 q.0 → J Y A d → J Y A q.0 = λ Y p n A d L q x s1 s2 j. j in
+  let b = denproof.Begin.begins S e cuse db ro h0 inp reg in
+  let u1 : StH RtH = up b.0 h0 in
+  let pre : PreI fv J jl true units X CP true db (λ m. 0) u1 = (b.5, (reg, ck.is), refl, (λ z. agb-refl e.ix db), (λ z. omega), refl) in
+  let kb : svm.sBPF.CorrectI.costP denP ≤ units = rw den-cost en in
+  let body = cpN-ok fv J jl {K = units} S ro X den.Pool.code CP denP 38 true db (λ m. 0) (denproof.Begin.wf-in e cuse db inp) (denproof.Begin.no-call-six X db six) den-okS kb
+    (denproof.Begin.at-den S ro) u1 b.4 pre in
+  let C = cfg S ro in
+  elim body.4
+  [ inl p ↦
+      let q = p.1 in
+      let er : q.0 ≡ r = svm.sBPF.CpiDec.ok-inj _ _ (sym q.1 ∙ ran) in
+      let k = six-table e db q.0 q.2.5 q.1 six in
+      let a : AtTail S e cuse tx stack ro db TAIL q.0 body.0 =
+        record { ran = q.1; at = p.0; rep = q.2; regions = q.3.0; calls = q.4; table = rw q.7 k.0; clean = λ z. rw q.7 k.1 } in
+      let w = ray-asks S e db cuse tx stack ro inp q.0 body.0 a (denproof.Begin.the19 (env e) db q.0 q.1 ∙ six) in
+      (w.0, reach-trans C s0 u1 w.0 (b.1, b.3) (reach-trans C u1 body.0 w.0 (body.1, body.3) w.1), w.2, w.3, w.4 ∙ ap (λ z. ok (rayReq X z.0 (z.1 0))) er)
+  | inr f ↦ absurd (elim f [ inl z ↦ svm.sBPF.CpiDec.err-ok _ r (sym z.1 ∙ ran) | inr z ↦ svm.sBPF.CpiDec.err-ok z.1.0 r (sym z.1.1 ∙ ran) ]) ]

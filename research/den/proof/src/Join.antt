@@ -1,0 +1,281 @@
+-- HOW THE PIECES FIT TOGETHER. The pieces are WALK (Walk.antt) and RAY (Ray.antt):
+--   `runs-from`  WALK and RAY give FILE-RUNS.
+--   `does-from`, `out-from`, `keeps-from`: FILE-RUNS gives A and B of Spec.antt for the file. (Whole histories: History.antt.)
+-- On the way: the loader finds the code of den.Pool in the file (`the-code`), a run that ends well with the meter ends well without it
+-- (`unmetered`), and the machine's own check of the signers together with `Obeys` is `checked` of Spec.antt (`same-hook`).
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌, fun_ext
+from svm.Account use Db, Ix, Res, ok, err, bind, bind-ok, mem
+from svm.Runtime.Pda use Sha, create
+from svm.Runtime.Machine use Code, runCodeM, endM, rtCfgM
+from svm.Runtime.CpiStep use liftC
+from svm.Runtime.sBPFHost use RtH
+from svm.sBPF.Isa use CfgH, StH, Stat, running, halted, faulted, run, startH
+from svm.sBPF.Lift use isRunning, run-past
+from svm.sBPF.MeterSim use sdn
+from svm.sBPF.Prog use PS
+from denproof.Spec use Solana, bareRun, checked, maySign, together, blank, denRun
+from denproof.FileSpec use Loaded, Obeys, Derived, FILE-RUNS, FILE-DOES, FILE-OUT, FILE-KEEPS, WALK, RAY, hook, cfg, start, FileRun, AtTail, TAIL, after
+from denproof.All use den-does, den-out, den-keeps
+
+-- ---- the loader finds the code of den.Pool, and it begins at its first instruction
+pub the-code : (c : Code) → Loaded c → (c.code ≡ den.Pool.code) × (c.entry ≡ 0)
+the-code c l = (svm.sBPF.ElfRt.loaded den.Pool.code c.code den.Checks.den-enc l.code, sym l.entry ∙ svm.sBPF.ElfRt.elf-entry den.Pool.code)
+
+-- ---- a run that has stopped stays where it is: two runs from the same state that both have stopped are in the same state
+pub same-stop : (C : CfgH RtH) (s t : StH RtH) (n m : ℕ) → run C n s ≡ t → isRunning t.stat ≡ false → isRunning (run C m s).stat ≡ false → run C m s ≡ t
+same-stop C s t n m e a b = go (native.Bool.leb n m) refl
+  where
+    go : (l : Bool) → native.Bool.leb n m ≡ l → run C m s ≡ t
+    go true l = let le : n ≤ m = (native.Bool.leb-eq-true_iff n m).0 l in
+      ap (λ k. run C k s) (let z : m ≡ n + (m - n) = omega le in z) ∙ run-past C n (m - n) s (rw e a) ∙ e
+    go false l = let le : m ≤ n = omega ((native.Bool.leb-eq-false_iff n m).0 l) in
+      sym (sym e ∙ ap (λ k. run C k s) (let z : n ≡ m + (n - m) = omega le in z) ∙ run-past C m (n - m) s b)
+
+-- ---- only a machine that has stopped ends well
+pub end-stops : (ix : Ix) (db : Db) (t : StH RtH) (z : Db × ℕ × List ℕ × ℕ) → endM ix db t ≡ ok z → isRunning t.stat ≡ false
+unfolding endM isRunning
+end-stops ix db t z h = go t.stat refl
+  where
+    go : (s : Stat) → t.stat ≡ s → isRunning t.stat ≡ false
+    go running e = absurd (let h2 = rw e at h in cc)
+    go halted e = rw e refl
+    go faulted e = rw e refl
+
+-- ---- what the runtime reads back from the memory when the program has ended with r0 = 0
+abbrev pub back : Ix → Db → StH RtH → Res Db
+back ix db t = let im = t.mem.input in svm.Runtime.Ixn.postIx ix (λ k. length (db k).bytes)
+  (λ k. record { lam = svm.Bytes.rd 8 im (svm.Runtime.CpiGlue.slotOf ix db k + 72); len = svm.Bytes.rd 8 im (svm.Runtime.CpiGlue.slotOf ix db k + 80)
+               ; own = svm.Bytes.rd 32 im (svm.Runtime.CpiGlue.slotOf ix db k + 40) })
+  (λ k. cond (mem k ix.accs) (record (t.hs.acc k) { bytes = native.List.take (length (t.hs.acc k).bytes) (native.List.drop (svm.Runtime.CpiGlue.slotOf ix db k + 88) im) }) (t.hs.acc k))
+
+-- ---- the end doesn't depend on the meter, except for the units that are left
+pub end-meter : (ix : Ix) (db : Db) (t : StH RtH) (k : ℕ) (z : Db × ℕ × List ℕ × ℕ) → endM ix db (sdn t k) ≡ ok z
+  → (left : ℕ) × (endM ix db t ≡ ok (z.0, z.1, z.2, left))
+unfolding endM
+end-meter ix db t k z h = go t.stat refl (eqb (t.regs 0) 0) refl
+  where
+    go : (s : Stat) → t.stat ≡ s → (b : Bool) → eqb (t.regs 0) 0 ≡ b → (left : ℕ) × (endM ix db t ≡ ok (z.0, z.1, z.2, left))
+    go running e b eb = absurd (let h2 = rw e at h in cc)
+    go faulted e b eb = absurd (let h2 = rw e at h in cc)
+    go halted e false eb = absurd (let h2 = rw (e, eb) at h in cc)
+    go halted e true eb =
+      let b1 = bind-ok (back ix db t) (λ d. ok (d, t.hs.hs.retProg, t.hs.hs.ret, t.hs.hs.cu - k)) z (rw (e, eb) at h) in
+      (t.hs.hs.cu, rw (e, eb, b1.1) (ap (λ (w : Db × ℕ × List ℕ × ℕ). ok (w.0, w.1, w.2, t.hs.hs.cu)) (svm.Runtime.Budget.ok-inj b1.2)))
+
+-- ---- WITHOUT THE METER: a run that ends well with the meter on ends well, with the same accounts, on the machine that charges only the
+-- system calls. (With the meter a run can only stop earlier, svm.sBPF.MeterSim.simN.)
+pub den-sys : svm.sBPF.MeterSim.sysAll svm.sBPF.MeterSim.A3 den.Pool.code ≡ true
+unfolding svm.sBPF.MeterSim.sysAll den.Pool.code den.Pool.raydium den.Pool.metas svm.sBPF.Compile.cp svm.sBPF.Compile.cv svm.sBPF.Compile.kaddr svm.sBPF.Compile.opc svm.sBPF.Compile.lgArg svm.sBPF.Compile.cpInvoke svm.sBPF.Compile.cpMetas svm.sBPF.Compile.cpData svm.sBPF.Compile.cpSeeds svm.sBPF.Compile.dataLen svm.sBPF.MulDivF.mulDivF svm.sBPF.MulDiv.mulDivP svm.sBPF.Examples.seqs den.Program.denP den.Program.openP den.Program.buyP den.Program.sellP den.Program.creatorP den.Program.rewardsP den.Program.payP den.Program.potP den.Program.loadP den.Program.feesP den.Program.storeP den.Program.pointP den.Program.tokenP den.Program.isP den.Program.wsolP den.Program.moveP den.Program.poolP
+den-sys = refl
+
+pub end-faults : (ix : Ix) (db : Db) (t : StH RtH) (z : Db × ℕ × List ℕ × ℕ) → t.stat ≡ faulted → endM ix db t ≡ ok z → ⊥
+unfolding endM
+end-faults ix db t z e h = let h2 = rw e at h in cc
+
+pub unmetered : (S : Sha) (e : Solana) (clock : List ℕ) (c : Code) (fuel : ℕ) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (units : ℕ) (db : Db)
+  (z : Db × ℕ × List ℕ × ℕ) → c.code ≡ den.Pool.code → c.entry ≡ 0
+  → runCodeM S clock c fuel (liftC cuse e.callee) tx stack units e.ix db ≡ ok z
+  → (left : ℕ) × (endM e.ix db (run (cfg S c.ro) fuel (start e clock units (svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack c.ro e.ix db) db)) ≡ ok (z.0, z.1, z.2, left))
+unfolding runCodeM startH
+unmetered S e clock c fuel cuse tx stack units db z ec ee h =
+  let CP = svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack c.ro e.ix db in
+  let s0 = start e clock units CP db in
+  let sm = svm.sBPF.MeterSim.simN S den.Pool.code c.ro svm.sBPF.MeterSim.A3 (svm.sBPF.MeterSim.PC CP)
+    (svm.sBPF.MeterSim.rt-law S c.ro (liftC cuse e.callee) tx stack e.ix db (svm.sBPF.MeterSim.liftC-law cuse e.callee))
+    (svm.sBPF.MeterSim.sysIn-of svm.sBPF.MeterSim.A3 den.Pool.code den-sys) fuel s0 0 refl omega in
+  let s1 : sdn s0 0 ≡ s0 = svm.sBPF.MeterSim.sdn-zero s0 in
+  let h1 : endM e.ix db (run (rtCfgM S den.Pool.code c.ro) fuel (sdn s0 0)) ≡ ok z = rw s1 (rw (ec, ee) at h) in
+  elim sm
+  [ inl q ↦ end-meter e.ix db (run (cfg S c.ro) fuel s0) (0 + q.0) z (rw q.2 at h1)
+  | inr q ↦ absurd (end-faults e.ix db (run (rtCfgM S den.Pool.code c.ro) fuel (sdn s0 0)) z q.0 h1) ]
+
+-- ---- WHO SIGNS, AND THE RULES: for the machine `e.callee` and `checked e` are the same. The machine has checked who signs before it calls
+-- (cpiChecks), and the rest of `checked` is `Obeys`.
+pub blank-ok : (q : ℕ) (d p : Db) → ((k : ℕ) → ((d k).owner ≡ q → ⊥) → (p k).owner ≡ q → svm.Trace.zeros (p k).bytes ≡ true)
+  → (ks : List ℕ) → blank q ks d p ≡ true
+unfolding blank
+blank-ok q d p g [] = refl
+blank-ok q d p g (k ∷ ks) = rw (blank-ok q d p g ks) (go (eqb (d k).owner q) refl (eqb (p k).owner q) refl)
+  where
+    go : (a : Bool) → eqb (d k).owner q ≡ a → (b : Bool) → eqb (p k).owner q ≡ b
+      → ((eqb (d k).owner q || not (eqb (p k).owner q) || svm.Trace.zeros (p k).bytes) && true) ≡ true
+    go true ea b eb = rw ea refl
+    go false ea false eb = rw (ea, eb) refl
+    go false ea true eb = rw (ea, eb, g k ((eqb-eq-false_iff _ _).0 ea) ((eqb-eq-true_iff _ _).0 eb)) refl
+
+pub same-answer : (e : Solana) → Obeys e.ix.prog e.callee → (c : Ix) (d : Db) → maySign e c.signers ≡ true → e.callee c d ≡ checked e c d
+unfolding checked
+same-answer e o c d s = go (eqb c.prog e.ix.prog) refl (e.callee c d) refl
+  where
+    go : (b : Bool) → eqb c.prog e.ix.prog ≡ b → (r : Res Db) → e.callee c d ≡ r → e.callee c d ≡ checked e c d
+    go true eb r er = rw (s, eb) (o.itself c d ((eqb-eq-true_iff _ _).0 eb))
+    go false eb (err n) er = rw (s, eb, er) refl
+    go false eb (ok p) er = rw (s, eb, er, o.balance c d p er, svm.Account.eqb-refl (together d c.accs), blank-ok e.ix.prog d p (o.given c d p er) c.accs) refl
+
+-- the addresses that the machine lets the Den sign for are derived from the Den's address
+pub pdas-ok : (S : Sha) (e : Solana) → Derived S e.ix.prog e.derived → (seeds : List (List (List ℕ))) (ps : List ℕ)
+  → svm.Runtime.Invoke.signPdas S e.ix.prog seeds ≡ ok ps → (k : ℕ) → mem k ps ≡ true → e.derived k ≡ true
+unfolding svm.Runtime.Invoke.signPdas mem
+pdas-ok S e dv [] ps h k m = absurd (let z = rw (← svm.Runtime.Budget.ok-inj h) at m in cc)
+pdas-ok S e dv (ss ∷ r) ps h k m = go (λ ps1 h1 m1. pdas-ok S e dv r ps1 h1 k m1) (native.Bool.leb (length ss) 16) refl (create S ss e.ix.prog) refl
+  where
+    go : ((ps1 : List ℕ) → svm.Runtime.Invoke.signPdas S e.ix.prog r ≡ ok ps1 → mem k ps1 ≡ true → e.derived k ≡ true)
+      → (b : Bool) → native.Bool.leb (length ss) 16 ≡ b → (o : Option ℕ) → create S ss e.ix.prog ≡ o → e.derived k ≡ true
+    go ih false eb o eo = absurd (let z = rw eb at h in cc)
+    go ih true eb none eo = absurd (let z = rw (eb, eo) at h in cc)
+    go ih true eb (some a) eo =
+      let b1 = bind-ok (svm.Runtime.Invoke.signPdas S e.ix.prog r) (λ ps. ok (a ∷ ps)) ps (rw (eb, eo) at h) in
+      at2 b1.0 (ih b1.0 b1.1) (svm.Runtime.Budget.ok-inj b1.2) (eqb k a) refl
+      where
+        at2 : (ps1 : List ℕ) → (mem k ps1 ≡ true → e.derived k ≡ true) → a ∷ ps1 ≡ ps → (t : Bool) → eqb k a ≡ t → e.derived k ≡ true
+        at2 ps1 h1 q true t = rw ((eqb-eq-true_iff k a).0 t) (dv.all ss a eo)
+        at2 ps1 h1 q false t = h1 (let z = rw (← q) at m in rw t at z)
+
+-- a signer in a call is one of our own signers or one of these addresses
+s-key : (ms : List svm.Runtime.Invoke.Meta) (k : ℕ) → mem k (svm.Runtime.Invoke.sKeys ms) ≡ true → mem k (svm.Runtime.Invoke.keysOf ms) ≡ true
+unfolding svm.Runtime.Invoke.sKeys svm.Runtime.Invoke.keysOf mem
+s-key [] k h = h
+s-key (m ∷ ms) k h = go (s-key ms k) m.signer refl (eqb k m.key) refl
+  where
+    go : (mem k (svm.Runtime.Invoke.sKeys ms) ≡ true → mem k (svm.Runtime.Invoke.keysOf ms) ≡ true)
+      → (t : Bool) → m.signer ≡ t → (b : Bool) → eqb k m.key ≡ b → (eqb k m.key || mem k (svm.Runtime.Invoke.keysOf ms)) ≡ true
+    go ih t et true eb = rw eb refl
+    go ih true et false eb = rw eb (ih (let z = rw et at h in rw eb at z))
+    go ih false et false eb = rw eb (ih (rw et at h))
+
+one-signs : (c : Ix) (ps : List ℕ) (ms : List svm.Runtime.Invoke.Meta) (m : svm.Runtime.Invoke.Meta) (y : ℕ) → svm.Runtime.Invoke.privOne c ps ms m ≡ ok y
+  → mem m.key (svm.Runtime.Invoke.sKeys ms) ≡ true → (mem m.key c.signers || mem m.key ps) ≡ true
+unfolding svm.Runtime.Invoke.privOne
+one-signs c ps ms m y h s = go (mem m.key c.accs) refl (mem m.key (svm.Runtime.Invoke.wKeys ms) && not (mem m.key c.writable)) refl (mem m.key c.signers || mem m.key ps) refl
+  where
+    go : (a : Bool) → mem m.key c.accs ≡ a → (b : Bool) → (mem m.key (svm.Runtime.Invoke.wKeys ms) && not (mem m.key c.writable)) ≡ b
+      → (t : Bool) → (mem m.key c.signers || mem m.key ps) ≡ t → (mem m.key c.signers || mem m.key ps) ≡ true
+    go a ea b eb true et = et
+    go false ea b eb false et = absurd (let z = rw ea at h in cc)
+    go true ea true eb false et = absurd (let z = rw (ea, eb) at h in cc)
+    go true ea false eb false et = absurd (let z = rw (ea, eb, s, et) at h in cc)
+
+priv-signs : (c : Ix) (ps : List ℕ) (ms r : List svm.Runtime.Invoke.Meta) (x : ℕ) → svm.Runtime.Invoke.privAll c ps ms r ≡ ok x
+  → (k : ℕ) → mem k (svm.Runtime.Invoke.keysOf r) ≡ true → mem k (svm.Runtime.Invoke.sKeys ms) ≡ true → (mem k c.signers || mem k ps) ≡ true
+unfolding svm.Runtime.Invoke.privAll svm.Runtime.Invoke.keysOf mem
+priv-signs c ps ms [] x h k m s = absurd cc
+priv-signs c ps ms (m1 ∷ r) x h k m s =
+  let b1 = bind-ok (svm.Runtime.Invoke.privOne c ps ms m1) (λ y. svm.Runtime.Invoke.privAll c ps ms r) x h in
+  go b1.0 b1.1 (λ m2. priv-signs c ps ms r x b1.2 k m2 s) (eqb k m1.key) refl
+  where
+    go : (y : ℕ) → svm.Runtime.Invoke.privOne c ps ms m1 ≡ ok y → (mem k (svm.Runtime.Invoke.keysOf r) ≡ true → (mem k c.signers || mem k ps) ≡ true)
+      → (b : Bool) → eqb k m1.key ≡ b → (mem k c.signers || mem k ps) ≡ true
+    go y hy ih true eb = let q = (eqb-eq-true_iff k m1.key).0 eb in rw q (one-signs c ps ms m1 y hy (rw q at s))
+    go y hy ih false eb = ih (rw eb at m)
+
+all-sign : (e : Solana) (ks : List ℕ) → ((k : ℕ) → mem k ks ≡ true → (mem k e.ix.signers || e.derived k) ≡ true) → maySign e ks ≡ true
+unfolding maySign mem
+all-sign e [] h = refl
+all-sign e (k ∷ ks) h = rw (h k (rw (svm.Account.eqb-refl k) refl), all-sign e ks (λ j m. h j (rw m (std.Bool.or-true (eqb j k))))) refl
+
+or-then : (a b c : Bool) → (a || b) ≡ true → (b ≡ true → c ≡ true) → (a || c) ≡ true
+or-then true b c h f = refl
+or-then false b c h f = f h
+
+pub signs-ok : (S : Sha) (e : Solana) → Derived S e.ix.prog e.derived → (tx : List ℕ) (cid : ℕ) (ms : List svm.Runtime.Invoke.Meta) (seeds : List (List (List ℕ)))
+  (ps : List ℕ) → svm.Runtime.Invoke.cpiChecks S tx e.ix cid ms seeds ≡ ok ps → maySign e (svm.Runtime.Invoke.sKeys ms) ≡ true
+unfolding svm.Runtime.Invoke.cpiChecks
+signs-ok S e dv tx cid ms seeds ps h = go (native.Bool.leb (length seeds) 16) refl
+  where
+    go : (b : Bool) → native.Bool.leb (length seeds) 16 ≡ b → maySign e (svm.Runtime.Invoke.sKeys ms) ≡ true
+    go false eb = absurd (let z = rw eb at h in cc)
+    go true eb =
+      let b1 = bind-ok (svm.Runtime.Invoke.signPdas S e.ix.prog seeds) _ ps (rw eb at h) in
+      let b2 = bind-ok (svm.Runtime.Invoke.known tx ms) _ ps b1.2 in
+      let b3 = bind-ok (svm.Runtime.Invoke.privAll e.ix b1.0 ms ms) _ ps b2.2 in
+      all-sign e (svm.Runtime.Invoke.sKeys ms) (λ k m. or-then (mem k e.ix.signers) (mem k b1.0) (e.derived k)
+        (priv-signs e.ix b1.0 ms ms b3.0 b3.1 k (s-key ms k m) m) (pdas-ok S e dv seeds b1.0 b1.1 k))
+
+-- ---- THE HOOK
+bind-same : {A B : Type 0} (r : Res A) (f g : A → Res B) → ((a : A) → r ≡ ok a → f a ≡ g a) → bind r f ≡ bind r g
+bind-same (ok a) f g h = h a refl
+bind-same (err n) f g h = refl
+
+bind-first : {A B : Type 0} (r r2 : Res A) (f : A → Res B) → r ≡ r2 → bind r f ≡ bind r2 f
+bind-first r r2 f h = rw h refl
+
+pub same-step : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) → Obeys e.ix.prog e.callee → Derived S e.ix.prog e.derived
+  → (n0 : ℕ → ℕ) (infos : List ℕ) (bad : ℕ → Bool) (v : svm.Runtime.CpiStep.View) (cid : ℕ) (ms : List svm.Runtime.Invoke.Meta) (dat : List ℕ) (seeds : List (List (List ℕ)))
+  → svm.Runtime.CpiStep.cpiStep S (liftC cuse e.callee) tx stack e.ix n0 infos bad v cid ms dat seeds
+    ≡ svm.Runtime.CpiStep.cpiStep S (liftC cuse (checked e)) tx stack e.ix n0 infos bad v cid ms dat seeds
+unfolding svm.Runtime.CpiStep.cpiStep
+same-step S e cuse tx stack o dv n0 infos bad v cid ms dat seeds =
+  let cix : Ix = record { prog = cid; accs = svm.Runtime.Invoke.keysOf ms; signers = svm.Runtime.Invoke.sKeys ms; writable = svm.Runtime.Invoke.wKeys ms; ixd = dat
+                        ; slot = e.ix.slot; slot_ok = e.ix.slot_ok } in
+  let ks = svm.Runtime.CpiStep.uniq [] (svm.Runtime.Invoke.keysOf ms) in
+  bind-same (svm.Runtime.Budget.charge v.cu svm.Runtime.Budget.INVOKE_UNITS) _ _ (λ c1 h1.
+  bind-same (svm.Runtime.Budget.charge c1 (length dat / 250 + 34 * length ms / 250)) _ _ (λ c2 h2.
+  bind-same (svm.Runtime.Invoke.cpiChecks S tx e.ix cid ms seeds) _ _ (λ ps h3.
+  bind-same (svm.Runtime.Budget.charge c2 (80 * length infos / 250 + svm.Runtime.CpiStep.accCost v.live v.ilen ks)) _ _ (λ c3 h4.
+  bind-same (svm.Runtime.CpiStep.translate v.live n0 infos v.ilen bad ks) _ _ (λ y h5.
+  bind-same (svm.Runtime.Exec.syncIn e.ix.prog e.ix.writable (λ k. record (v.hdr k) { len = v.ilen k }) ks v.live) _ _ (λ d h6.
+  bind-same (svm.Runtime.Invoke.push stack cid (eqb (svm.Runtime.Ixn.lsum d [] ks) (svm.Runtime.Ixn.lsum v.live [] ks))) _ _ (λ z h7.
+  bind-first (liftC cuse e.callee (cid ∷ stack) c3 cix d) (liftC cuse (checked e) (cid ∷ stack) c3 cix d) _
+    (rw (same-answer e o cix d (signs-ok S e dv tx cid ms seeds ps h3)) refl))))))))
+
+-- what `sol_invoke_signed_c` does is the same with `e.callee` and with `checked e`
+pub same-hook : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) (db : Db) → Obeys e.ix.prog e.callee → Derived S e.ix.prog e.derived
+  → svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack ro e.ix db ≡ hook S e cuse tx stack ro db
+unfolding svm.Runtime.CpiGlue.rtCpi
+same-hook S e cuse tx stack ro db o dv = fun_ext (λ rs. fun_ext (λ m. fun_ext (λ hs. fun_ext (λ acc. fun_ext (λ inOk. one rs m hs acc inOk)))))
+  where
+    one : (rs : ℕ → ℕ) (m : svm.sBPF.Isa.Mem) (hs : svm.Runtime.Sys.HS) (acc : Db) (inOk : ℕ → ℕ → Bool → Bool)
+      → svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack ro e.ix db rs m hs acc inOk ≡ hook S e cuse tx stack ro db rs m hs acc inOk
+    one rs m hs acc inOk = go (svm.Runtime.CpiDecode.decodeC (svm.Runtime.sBPFHost.isaMem ro inOk) m (rs 1) (rs 2) (rs 3) (rs 4) (rs 5)) refl
+      where
+        go : (r : Res svm.Runtime.CpiDecode.CReq) → svm.Runtime.CpiDecode.decodeC (svm.Runtime.sBPFHost.isaMem ro inOk) m (rs 1) (rs 2) (rs 3) (rs 4) (rs 5) ≡ r
+          → svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack ro e.ix db rs m hs acc inOk ≡ hook S e cuse tx stack ro db rs m hs acc inOk
+        go (err n) h = rw h refl
+        go (ok q) h = rw (h, same-step S e cuse tx stack o dv (λ k. length (db k).bytes) (svm.Runtime.CpiGlue.infoKeys q.infos) (svm.Runtime.CpiGlue.badOf e.ix db q.infos)
+          (svm.Runtime.CpiGlue.rtView e.ix db acc m.input q.infos hs) q.prog q.metas q.dat q.seeds) refl
+
+-- ---- THE TWO PIECES GIVE `FILE-RUNS`
+-- (what is needed of `RAY` for this one run)
+pub runs-at : WALK → (S : Sha) (e : Solana) (db db' : Db) → (r : FileRun S e db db')
+  → ((x : PS) (t : StH RtH) → AtTail S e r.cuse r.tx r.stack r.prog.ro db TAIL x t → (u : StH RtH) × svm.sBPF.Hoare.Reach (cfg S r.prog.ro) t u
+       × (svm.sBPF.Lift.isRunning u.stat ≡ false) × ((z : Db × ℕ × List ℕ × ℕ) → endM e.ix db u ≡ ok z → after e x ≡ ok z.0))
+  → denRun e db ≡ ok db'
+unfolding bareRun
+runs-at w S e db db' r y =
+  let c = the-code r.prog r.loaded in
+  let ro = r.prog.ro in
+  let u1 = unmetered S e r.clock r.prog r.fuel r.cuse r.tx r.stack r.units db (db', r.by, r.ret, r.left) c.0 c.1 r.ends in
+  let s0 = start e r.clock r.units (hook S e r.cuse r.tx r.stack ro db) db in
+  let z : Db × ℕ × List ℕ × ℕ = (db', r.by, r.ret, u1.0) in
+  let u2 : endM e.ix db (run (cfg S ro) r.fuel s0) ≡ ok z =
+    std.Path.subst (λ h. endM e.ix db (run (cfg S ro) r.fuel (start e r.clock r.units h db)) ≡ ok z) (same-hook S e r.cuse r.tx r.stack ro db r.obeys r.pdas) u1.1 in
+  let st = end-stops e.ix db (run (cfg S ro) r.fuel s0) z u2 in
+  let a = w S e db r.clock r.units r.cuse r.tx r.stack ro r.now r.input r.obeys in
+  elim a.2
+  [ inl t ↦
+      let b = y t.0 a.0 t.1 in
+      let j = svm.sBPF.Hoare.reach-trans (cfg S ro) s0 a.0 b.0 a.1 b.1 in
+      let same : run (cfg S ro) r.fuel s0 ≡ b.0 = same-stop (cfg S ro) s0 b.0 j.0 r.fuel j.1 b.2 st in
+      rw t.1.ran (b.3 z (rw same at u2))
+  | inr d ↦
+      let same : run (cfg S ro) r.fuel s0 ≡ a.0 = same-stop (cfg S ro) s0 a.0 a.1.0 r.fuel a.1.1 d.0 st in
+      absurd (d.1 z (rw same at u2)) ]
+
+pub runs-from : WALK → RAY → FILE-RUNS
+runs-from w y S e db db' r = runs-at w S e db db' r (λ x t a. y S e db r.cuse r.tx r.stack r.prog.ro r.input r.obeys x t a)
+
+pub does-from : FILE-RUNS → FILE-DOES
+does-from f S e db db' x a r = den-does e db db' x a (f S e db db' r)
+
+pub out-from : FILE-RUNS → FILE-OUT
+out-from f S e db db' x a r = den-out e db db' x a (f S e db db' r)
+
+pub keeps-from : FILE-RUNS → FILE-KEEPS
+keeps-from f S e db db' x a r = den-keeps e db db' x a (f S e db db' r)

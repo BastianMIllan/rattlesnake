@@ -1,0 +1,312 @@
+-- THE SYSTEM CALL TO RAYDIUM, and what is left of `RAYCALL` (Tail.antt) after it:
+--   `RAYLAY`   the 650 instructions before the system call put the right things into the frame. Only machine code, no runtime.
+--   `RAYMEM`   what the runtime writes back after the call can be read again, also if accounts have grown. Only lists, no machine.
+--   `raycall-from`  the two give `RAYCALL`. They are proved in RayLay.antt and RayMem.antt.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌/◌, ◌^◌
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use some
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from native.Bool use eqb, ltb, eqb-eq-true_iff
+from native.List use length
+from svm.Bytes use le
+from svm.Serial use image
+from svm.Account use Db, Ix, Res, ok, err, key, nAccs, mem, isSigner
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Invoke use Meta, keysOf, wKeys
+from svm.Runtime.CpiStep use View, syncOut, uniq, cixOf, liftC, setO, setN
+from svm.Runtime.CpiDecode use CReq, Info, decodeC
+from svm.Runtime.CpiGlue use ImgOk, InfOk, PtrOk, infoKeys, infoOf, backAll, lensBack
+from svm.Runtime.sBPFHost use RtH, isaMem, wrV
+from svm.sBPF.Isa use StH, Mem, running, faulted, syscall, run, fetch, setR
+from svm.sBPF.Hoare use Reach, reach-trans, in-at, step-exec
+from svm.sBPF.Prog use PS, metaKeys
+from svm.sBPF.CpiDec use expMetas, bind-inv, ok-inj, err-ok
+from svm.sBPF.CpiEnc use keysM, wfMs
+from svm.sBPF.RtLift use AgB
+from svm.sBPF.CorrectI use cond-t, cond-f, cond-ok
+from den.Config use POOLT
+from den.Pool use raydium, WS
+from denproof.Spec use Solana, U64, checked, rayIx, rayMetas, rayKeys
+from denproof.FileSpec use Input, Obeys, AtTail, Dead, TAIL, ctx, cfg, hook
+from denproof.Back use Shown
+from denproof.Tail use RAYCALL, FIN, at-ray
+
+abbrev pub rayDat : ℕ → List ℕ
+rayDat lamps = le 8 17121445590508351407 ++ (le 8 lamps ++ (le 8 POOLT ++ le 8 0))
+
+-- ---- just before the system call
+pub record Laid (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) (db : Db) (r : PS) (v : StH RtH) : Type 0 where
+  pub at : v.pc ≡ TAIL + 2 + 650
+  pub runs : v.stat ≡ running
+  pub frames : v.frames ≡ []
+  -- poolP has asked for 22 accounts
+  pub many : 22 ≤ nAccs e.ix
+  -- nothing but the frame has changed
+  pub input : v.mem.input ≡ image e.ix r.0
+  pub calls : v.hs.cpi ≡ hook S e cuse tx stack ro db
+  pub table : AgB e.ix v.hs.acc r.0
+  -- if the runtime can read what the five registers point to, then it reads this. (An account that comes twice has two infos: the first counts.)
+  pub reads : (q : CReq) → decodeC (isaMem ro v.hs.inOk) v.mem (v.regs 1) (v.regs 2) (v.regs 3) (v.regs 4) (v.regs 5) ≡ ok q
+    → (q.prog ≡ key e.ix 1) × (q.metas ≡ expMetas e.ix (rayMetas e.ix 0 WS)) × (q.dat ≡ rayDat (r.1 0))
+      × InfOk r.0 q.infos × PtrOk e.ix db q.infos × (infoKeys q.infos ≡ keysOf q.metas)
+      × ((k : ℕ) → mem k (infoKeys q.infos) ≡ true → (infoOf q.infos k).lenAddr / 4294967296 ≡ 2)
+
+abbrev pub RAYLAY : Type 0
+RAYLAY = (S : Sha) (e : Solana) (db : Db) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) → Input e db
+  → (r : PS) (t : StH RtH) → AtTail S e cuse tx stack ro db (TAIL + 2) r t → r.1 19 ≡ 6
+  → (v : StH RtH) × Reach (cfg S ro) t v × (Laid S e cuse tx stack ro db r v ⊎ Dead e.ix db v)
+
+-- ---- what the runtime writes back: `db` before the instruction, `d0` before the call, `d` after it, `ws` the accounts that the call could
+-- write to, each once. An account may have grown by up to 10,240 bytes (the room behind its data), its owner may be another one.
+abbrev pub RAYMEM : Type 0
+RAYMEM = (ix : Ix) (db d0 d : Db) (v : View) (ws : List ℕ) → length (image ix d0) < 4294967296 → svm.Serial.SameLens db d0
+  → ((k : ℕ) → mem k ix.accs ≡ true → svm.Serial.Fits (d0 k))
+  → ((k : ℕ) → mem k ws ≡ true → (mem k ix.accs ≡ true) × (v.live k ≡ d k)
+       × (((v.hdr k).lam ≡ (d k).lamports) × ((v.hdr k).own ≡ (d k).owner) × ((v.hdr k).len ≡ length (d k).bytes))
+       × (length (d k).bytes ≤ length (db k).bytes + 10240) × ((d k).lamports < U64) × ((d k).owner < 2 ^ 256))
+  → ((k : ℕ) → mem k ix.accs ≡ true → mem k ws ≡ false → d k ≡ d0 k)
+  → ImgOk ix db d (backAll ix db v ws (image ix d0))
+
+-- ==== the headers after the call say what the accounts are, also with other lengths
+abbrev HdrOk : Db → View → ℕ → Type 0
+HdrOk d v k = ((v.hdr k).lam ≡ (d k).lamports) × ((v.hdr k).own ≡ (d k).owner) × ((v.hdr k).len ≡ length (d k).bytes)
+
+ok-err : {A : Type 0} (c : ℕ) (a : A) → (let x : Res A = err c in x) ≡ ok a → ⊥
+ok-err c a h = err-ok c a h
+
+next : (d : Db) (v v1 v' : View) (k k0 : ℕ) (ks : List ℕ) (b : ℕ → ℕ) → (HdrOk d v k ⊎ (mem k (k0 ∷ ks) ≡ true))
+  → (eqb k k0 ≡ true → HdrOk d v1 k) → (eqb k k0 ≡ false → HdrOk d v k → HdrOk d v1 k) → length (d k0).bytes ≤ b k0
+  → ((HdrOk d v1 k ⊎ (mem k ks ≡ true)) → HdrOk d v' k × (mem k ks ≡ true → length (d k).bytes ≤ b k))
+  → HdrOk d v' k × (mem k (k0 ∷ ks) ≡ true → length (d k).bytes ≤ b k)
+unfolding mem
+next d v v1 v' k k0 ks b w atk keep le ih =
+  let w1 : HdrOk d v1 k ⊎ (mem k ks ≡ true) = svm.sBPF.Tail.by-cases (eqb k k0) (λ z. inl (atk z)) (λ z. elim w [ inl h ↦ inl (keep z h) | inr h ↦ inr (rw z at h) ]) in
+  let r = ih w1 in
+  (r.0, λ h. svm.sBPF.Tail.by-cases (eqb k k0) (λ z. std.Path.subst (λ x. length (d x).bytes ≤ b x) (sym ((eqb-eq-true_iff k k0).0 z)) le) (λ z. r.1 (rw z at h)))
+
+sync-says : (n0 : ℕ → ℕ) (ws : List ℕ) (d : Db) (v v' : View) (ks : List ℕ) → ((j : ℕ) → (v.hdr j).len ≡ v.ilen j) → syncOut n0 ws d v ks ≡ ok v'
+  → (k : ℕ) → mem k ws ≡ true → (HdrOk d v k) ⊎ (mem k ks ≡ true) → HdrOk d v' k × (mem k ks ≡ true → length (d k).bytes ≤ n0 k + 10240)
+unfolding syncOut mem
+sync-says n0 ws d v v' [] inv e k mw w = (elim w [ inl h ↦ rw (← ok-inj _ _ e) h | inr h ↦ svm.sBPF.CorrectI.ff h ], λ h. svm.sBPF.CorrectI.ff h)
+sync-says n0 ws d v v' (k0 ∷ ks) inv e k mw w = svm.sBPF.Tail.by-cases (mem k0 ws)
+  (λ q. let c = svm.sBPF.CpiDec.cond-inv _ _ _ v' (cond-t _ _ _ _ q e) in
+    let le : length (d k0).bytes ≤ n0 k0 + 10240 = (native.Bool.leb-eq-true_iff _ _).0 c.0 in
+    svm.sBPF.Tail.by-cases (eqb (length (d k0).bytes) (v.ilen k0))
+      (λ s. let vA : View = record v { hdr = setO v.hdr k0 (record (v.hdr k0) { lam = (d k0).lamports; own = (d k0).owner }) } in
+        let iA : (j : ℕ) → (vA.hdr j).len ≡ vA.ilen j = λ j. svm.sBPF.Tail.by-cases (eqb j k0)
+              (λ z. rw z (inv k0 ∙ ap v.ilen (sym ((eqb-eq-true_iff j k0).0 z)))) (λ z. rw z (inv j)) in
+        let eA : syncOut n0 ws d vA ks ≡ ok v' = (let c1 = c.1 in rw s at c1) in
+        next d v vA v' k k0 ks (λ x. n0 x + 10240) w
+          (λ z. rw ((eqb-eq-true_iff k k0).0 z, svm.Account.eqb-refl k0) (refl, refl, inv k0 ∙ sym ((eqb-eq-true_iff _ _).0 s)))
+          (λ z h. rw z h) le (sync-says n0 ws d vA v' ks iA eA k mw))
+      (λ s. let vB : View = record v { hdr = setO v.hdr k0 (record { lam = (d k0).lamports; len = length (d k0).bytes; own = (d k0).owner }); ilen = setN v.ilen k0 (length (d k0).bytes) } in
+        let iB : (j : ℕ) → (vB.hdr j).len ≡ vB.ilen j = λ j. svm.sBPF.Tail.by-cases (eqb j k0) (λ z. rw z refl) (λ z. rw z (inv j)) in
+        let eB : syncOut n0 ws d vB ks ≡ ok v' = (let c1 = c.1 in rw s at c1) in
+        next d v vB v' k k0 ks (λ x. n0 x + 10240) w
+          (λ z. rw ((eqb-eq-true_iff k k0).0 z, svm.Account.eqb-refl k0) (refl, refl, refl))
+          (λ z h. rw z h) le (sync-says n0 ws d vB v' ks iB eB k mw)))
+  (λ q. let e1 = cond-f _ _ _ _ q e in svm.sBPF.Tail.by-cases (eqb k k0)
+      (λ z. svm.sBPF.CorrectI.ff (sym q ∙ std.Path.subst (λ x. mem x ws ≡ true) ((eqb-eq-true_iff k k0).0 z) mw))
+      (λ z. let r = sync-says n0 ws d v v' ks inv e1 k mw (elim w [ inl h ↦ inl h | inr h ↦ inr (rw z at h) ]) in (r.0, λ h. r.1 (rw z at h))))
+
+wr-input : (inOk : ℕ → ℕ → Bool → Bool) (fc : ℕ → ℕ → Bool → ℕ) (m m2 : Mem) (a : ℕ) (bs : List ℕ) → a / 4294967296 ≡ 2 → wrV inOk fc m a bs ≡ ok m2 → m2.input ≡ m.input
+unfolding wrV
+wr-input inOk fc m m2 a bs h e =
+  let e1 = rw h at e in let e2 = cond-ok _ _ svm.Runtime.Sys.PFC m2 e1 in ap (λ x. x.input) (sym (ok-inj _ _ e2))
+
+lens-input : (ro : List ℕ) (inOk : ℕ → ℕ → Bool → Bool) (infs : List Info) (v : View) (il0 : ℕ → ℕ) (ws : List ℕ) (m m2 : Mem)
+  → ((k : ℕ) → mem k ws ≡ true → (infoOf infs k).lenAddr / 4294967296 ≡ 2) → lensBack (isaMem ro inOk) infs v il0 ws m ≡ ok m2 → m2.input ≡ m.input
+unfolding lensBack mem
+lens-input ro inOk infs v il0 [] m m2 h e = ap (λ x. x.input) (sym (ok-inj _ _ e))
+lens-input ro inOk infs v il0 (k ∷ ks) m m2 h e = svm.sBPF.Tail.by-cases (eqb (v.ilen k) (il0 k))
+  (λ q. lens-input ro inOk infs v il0 ks m m2 (λ j n. h j (rw n (std.Bool.or-true (eqb j k)))) (cond-t _ _ _ _ q e))
+  (λ q. let b = bind-inv _ _ m2 (cond-f _ _ _ _ q e) in
+    lens-input ro inOk infs v il0 ks b.0 m2 (λ j n. h j (rw n (std.Bool.or-true (eqb j k)))) b.2
+      ∙ wr-input inOk (λ a n s. 0) m b.0 (infoOf infs k).lenAddr _ (h k (rw (svm.Account.eqb-refl k) refl)) b.1)
+
+-- ==== the accounts of the call
+pub ray-metaKeys : (ix : Ix) (j : ℕ) (ws : List ℕ) → j + 2 + length ws ≤ nAccs ix → metaKeys ix (rayMetas ix j ws) ≡ ok (keysM ix (rayMetas ix j ws))
+unfolding metaKeys rayMetas keysM svm.sBPF.Prog.accChk
+ray-metaKeys ix j [] h = refl
+ray-metaKeys ix j (w ∷ ws) h = rw ((native.Bool.ltb-eq-true_iff (j + 2) (nAccs ix)).1 (omega h), ray-metaKeys ix (suc j) ws (omega h)) refl
+
+ray-keysM : (ix : Ix) (j : ℕ) (ws : List ℕ) → rayKeys ix j ws ≡ keysM ix (rayMetas ix j ws)
+unfolding rayMetas rayKeys keysM
+ray-keysM ix j [] = refl
+ray-keysM ix j (w ∷ ws) = ap (λ l. key ix (j + 2) ∷ l) (ray-keysM ix (suc j) ws)
+
+b2 : (b : Bool) → ltb (svm.sBPF.Prog.b2n b) 2 ≡ true
+unfolding svm.sBPF.Prog.b2n
+b2 true = refl
+b2 false = refl
+
+ray-wf : (ix : Ix) → wfMs (rayMetas ix 0 WS) ≡ true
+unfolding wfMs rayMetas
+ray-wf ix = rw (b2 (isSigner ix 3), b2 (isSigner ix 4), b2 (isSigner ix 5), b2 (isSigner ix 6), b2 (isSigner ix 7), b2 (isSigner ix 8), b2 (isSigner ix 9), b2 (isSigner ix 10), b2 (isSigner ix 11), b2 (isSigner ix 12), b2 (isSigner ix 13), b2 (isSigner ix 14), b2 (isSigner ix 15), b2 (isSigner ix 16), b2 (isSigner ix 17), b2 (isSigner ix 18), b2 (isSigner ix 19), b2 (isSigner ix 20), b2 (isSigner ix 21)) refl
+
+w-in-k : (ms : List Meta) (k : ℕ) → mem k (wKeys ms) ≡ true → mem k (keysOf ms) ≡ true
+unfolding wKeys keysOf mem
+w-in-k [] k h = h
+w-in-k (m ∷ ms) k h = svm.sBPF.Tail.by-cases m.writable
+  (λ q. let h2 = rw q at h in svm.sBPF.Tail.by-cases (eqb k m.key) (λ z. rw z refl) (λ z. rw (w-in-k ms k (rw z at h2)) (std.Bool.or-true (eqb k m.key))))
+  (λ q. let h2 = rw q at h in rw (w-in-k ms k h2) (std.Bool.or-true (eqb k m.key)))
+
+-- ==== THE STEP
+abbrev Out : Sha → Solana → Db → List ℕ → PS → StH RtH → Type 0
+Out S e db ro r v = (u : StH RtH) × Reach (cfg S ro) v u
+  × (((u.pc ≡ TAIL + 2 + length raydium) × (u.stat ≡ running) × (u.frames ≡ [])
+      × ((d : Db) × (svm.Cpi.invoke (checked e) e.ix.prog (rayIx e.ix (r.1 0)) r.0 ≡ ok d) × Shown e.ix db d u)) ⊎ Dead e.ix db u)
+
+pub ray-len : length raydium ≡ 651
+unfolding den.Pool.raydium den.Pool.metas svm.sBPF.Compile.ldi svm.sBPF.Compile.accAddr svm.sBPF.Compile.faddr
+ray-len = refl
+
+the-call : fetch (raydium ++ FIN) 650 ≡ some (syscall svm.sBPF.Host.H_INVOKE)
+unfolding fetch den.Pool.raydium den.Pool.metas svm.sBPF.Compile.ldi svm.sBPF.Compile.accAddr svm.sBPF.Compile.faddr
+the-call = refl
+
+pub ray-ix : (ix : Ix) (n : ℕ) → rayIx ix n ≡ cixOf ix (key ix 1) (expMetas ix (rayMetas ix 0 WS)) (rayDat n)
+unfolding rayIx
+ray-ix ix n = rw (ray-keysM ix 0 WS) (svm.sBPF.CpiRun.cix-eq ix (key ix 1) (rayMetas ix 0 WS) (rayDat n) (ray-wf ix))
+
+-- ---- the step itself
+-- the machine's state after a system call that ends well, and after one that ends with an error
+abbrev went : StH RtH → Mem → svm.Runtime.Sys.HS → Db → (ℕ → ℕ → Bool → Bool) → StH RtH
+went v m2 h2 a2 t2 = record v { pc = suc v.pc; regs = setR v.regs 0 0; mem = m2; hs = record v.hs { hs = h2; acc = a2; inOk = t2 } }
+
+abbrev broke : StH RtH → ℕ → StH RtH
+broke v c = record v { stat = faulted; ecode = c }
+
+one-step : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) (db : Db) (r : PS) (v : StH RtH) → Laid S e cuse tx stack ro db r v
+  → (y : svm.Runtime.sBPFHost.CpiR) → v.hs.cpi v.regs v.mem v.hs.hs v.hs.acc v.hs.inOk ≡ y
+  → run (cfg S ro) 1 v ≡ elim y [ svm.Runtime.sBPFHost.cok a m2 h2 a2 t2 ↦ record v { pc = suc v.pc; regs = setR v.regs 0 a; mem = m2; hs = record v.hs { hs = h2; acc = a2; inOk = t2 } }
+                                | svm.Runtime.sBPFHost.cerr c ↦ broke v c ]
+unfolding run svm.sBPF.Isa.exec svm.sBPF.Isa.sysRet svm.Runtime.sBPFHost.rtHostC
+one-step S e cuse tx stack ro db r v l y ey =
+  let C = cfg S ro in
+  let f : fetch C.code v.pc ≡ some (syscall svm.sBPF.Host.H_INVOKE) = in-at C (TAIL + 2) (raydium ++ FIN) 650 v (at-ray S ro) l.at (long) ∙ the-call in
+  step-exec C v _ (at-ray S ro).1 l.runs f ∙ go y ey
+  where
+    long : 650 < length (raydium ++ FIN)
+    long = rw (native.List.length-append raydium FIN, ray-len) omega
+    go : (y : svm.Runtime.sBPFHost.CpiR) → v.hs.cpi v.regs v.mem v.hs.hs v.hs.acc v.hs.inOk ≡ y → svm.sBPF.Isa.exec (cfg S ro) v (syscall svm.sBPF.Host.H_INVOKE)
+      ≡ elim y [ svm.Runtime.sBPFHost.cok a m2 h2 a2 t2 ↦ record v { pc = suc v.pc; regs = setR v.regs 0 a; mem = m2; hs = record v.hs { hs = h2; acc = a2; inOk = t2 } }
+               | svm.Runtime.sBPFHost.cerr c ↦ broke v c ]
+    go (svm.Runtime.sBPFHost.cok a m2 h2 a2 t2) q = rw q refl
+    go (svm.Runtime.sBPFHost.cerr c) q = rw q refl
+
+fault-dead : (e : Solana) (db : Db) (v : StH RtH) (c : ℕ) → Dead e.ix db (broke v c)
+unfolding svm.sBPF.Lift.isRunning
+fault-dead e db v c = (refl, λ z h. denproof.Join.end-faults e.ix db (broke v c) z refl h)
+
+abbrev CPr : Sha → Solana → (Ix → Db → ℕ) → List ℕ → List ℕ → List ℕ → Db → (ℕ → ℕ) → Mem → svm.Runtime.Sys.HS → Db → (ℕ → ℕ → Bool → Bool) → svm.Runtime.sBPFHost.CpiR
+CPr S e cuse tx stack ro db = svm.Runtime.CpiGlue.rtCpi S (liftC cuse (checked e)) tx stack ro e.ix db
+
+-- what the call gives at the level of accounts, for the request q
+abbrev pub Gives : Sha → Solana → (Ix → Db → ℕ) → List ℕ → List ℕ → Db → PS → StH RtH → CReq → Res View
+Gives S e cuse tx stack db r v q = svm.Runtime.CpiStep.cpiDb S (liftC cuse (checked e)) tx stack e.ix (λ k. length (db k).bytes) v.hs.hs.cu v.hs.hs.retProg v.hs.hs.ret r.0 q.prog q.metas q.dat q.seeds
+
+-- the memory after it: the accounts in the input, and in the frame the lengths that have changed
+abbrev pub Wrote : Solana → List ℕ → Db → PS → StH RtH → CReq → View → Res Mem
+Wrote e ro db r v q V = lensBack (isaMem ro v.hs.inOk) q.infos V (svm.Runtime.CpiGlue.ilenOf r.0 q.infos) (uniq [] (wKeys q.metas)) (record v.mem { input = backAll e.ix db V (uniq [] (wKeys q.metas)) v.mem.input })
+
+abbrev pub Asks : List ℕ → StH RtH → CReq → Type 0
+Asks ro v q = decodeC (isaMem ro v.hs.inOk) v.mem (v.regs 1) (v.regs 2) (v.regs 3) (v.regs 4) (v.regs 5) ≡ ok q
+
+abbrev Fine : Solana → Db → PS → Type 0
+Fine e db r = svm.sBPF.Sim.Same db r.0 × (length (image e.ix r.0) < 4294967296) × ((k : ℕ) → mem k e.ix.accs ≡ true → svm.Serial.Fits (r.0 k))
+
+-- the host's table is up to date, so the called program gets to see r.0
+sys-table : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) (db : Db) (r : PS) (v : StH RtH) → Laid S e cuse tx stack ro db r v
+  → v.hs.cpi v.regs v.mem v.hs.hs v.hs.acc v.hs.inOk ≡ CPr S e cuse tx stack ro db v.regs v.mem v.hs.hs r.0 v.hs.inOk
+sys-table S e cuse tx stack ro db r v l =
+  rw l.calls (svm.sBPF.RtLift.rtCpi-acc S (liftC cuse (checked e)) tx stack ro e.ix db v.hs.acc r.0 v.regs v.mem v.hs.hs v.hs.inOk l.table)
+
+sys-is : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) (db : Db) (r : PS) → Fine e db r → (v : StH RtH) → Laid S e cuse tx stack ro db r v
+  → (q : CReq) → Asks ro v q → CPr S e cuse tx stack ro db v.regs v.mem v.hs.hs r.0 v.hs.inOk
+    ≡ elim (Gives S e cuse tx stack db r v q) [ err c ↦ svm.Runtime.sBPFHost.cerr c
+        | ok V ↦ elim (Wrote e ro db r v q V) [ err c ↦ svm.Runtime.sBPFHost.cerr c
+            | ok m2 ↦ svm.Runtime.sBPFHost.cok 0 m2 (record v.hs.hs { cu = V.cu; retProg = V.retProg; ret = V.ret }) V.live (svm.Runtime.CpiGlue.regions e.ix db V.live) ] ]
+sys-is S e cuse tx stack ro db r g v l q h =
+  let R = l.reads q h in
+  let im : ImgOk e.ix db r.0 v.mem.input = rw l.input (svm.Runtime.CpiImage.imgOk-image e.ix db r.0 (λ k. (g.0 k).0) g.2) in
+  svm.Runtime.CpiGlue.rtCpi-cpiDb S (liftC cuse (checked e)) tx stack ro e.ix db r.0 v.regs v.mem v.hs.hs v.hs.inOk q h im R.3 R.4 R.5
+
+-- THE CALL GOES WELL: then the machine goes on behind it, and its memory shows what the called program has left (`invoke` of Spec.antt gives the same).
+pub sys-well : RAYMEM → (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) (db : Db) → Input e db → Obeys e.ix.prog e.callee
+  → (r : PS) → Fine e db r → (v : StH RtH) → Laid S e cuse tx stack ro db r v
+  → (q : CReq) → Asks ro v q → (V : View) → Gives S e cuse tx stack db r v q ≡ ok V → (m2 : Mem) → Wrote e ro db r v q V ≡ ok m2
+  → (u : StH RtH) × (run (cfg S ro) 1 v ≡ u) × ((u.pc ≡ TAIL + 2 + length raydium) × (u.stat ≡ running) × (u.frames ≡ []))
+      × (svm.Cpi.invoke (checked e) e.ix.prog (rayIx e.ix (r.1 0)) r.0 ≡ ok V.live) × Shown e.ix db V.live u × (u.hs.acc ≡ V.live) × (u.hs.hs.cu ≡ V.cu)
+sys-well rm S e cuse tx stack ro db inp ob r g v l q h V ey m2 el =
+  let R = l.reads q h in
+  let ws = uniq [] (wKeys q.metas) in
+  let hg : CPr S e cuse tx stack ro db v.regs v.mem v.hs.hs r.0 v.hs.inOk
+      ≡ svm.Runtime.sBPFHost.cok 0 m2 (record v.hs.hs { cu = V.cu; retProg = V.retProg; ret = V.ret }) V.live (svm.Runtime.CpiGlue.regions e.ix db V.live)
+    = sys-is S e cuse tx stack ro db r g v l q h ∙ (rw (ey, el) refl) in
+  let u = went v m2 (record v.hs.hs { cu = V.cu; retProg = V.retProg; ret = V.ret }) V.live (svm.Runtime.CpiGlue.regions e.ix db V.live) in
+  let ie : m2.input ≡ backAll e.ix db V ws (image e.ix r.0) =
+    lens-input ro v.hs.inOk q.infos V (svm.Runtime.CpiGlue.ilenOf r.0 q.infos) ws _ m2
+      (λ k mk. R.6 k (rw R.5 (w-in-k q.metas k (sym (svm.Runtime.CpiImage.mem-uniq0 (wKeys q.metas) k) ∙ mk)))) el
+    ∙ ap (λ x. backAll e.ix db V ws x) l.input in
+  let mo : ImgOk e.ix db V.live m2.input = std.Path.subst (λ x. ImgOk e.ix db V.live x) (sym ie)
+    (rm e.ix db r.0 V.live V ws g.1 (λ k. (g.0 k).0) g.2
+      (λ k mk. let mw = sym (svm.Runtime.CpiImage.mem-uniq0 (wKeys q.metas) k) ∙ mk in let hd = heads k mw in let f = ob.fits _ r.0 V.live said k in
+         (svm.sBPF.CpiRun.wk-in e.ix (rayMetas e.ix 0 WS) (keysM e.ix (rayMetas e.ix 0 WS)) k (ray-metaKeys e.ix 0 WS l.many) (rw (← R.1) mw),
+          refl, hd.0, hd.1, f.0 (g.0 k).3, f.1 (rw (g.0 k).1 (inp.owners k))))
+      (λ k ma nw. let n2 = sym (svm.Runtime.CpiImage.mem-uniq0 (wKeys q.metas) k) ∙ nw in
+         ob.only _ r.0 V.live said k (rw n2 (svm.sBPF.Tail.by-cases (mem k (keysOf q.metas)) (λ z. rw z refl) (λ z. rw z refl))))) in
+  (u, one-step S e cuse tx stack ro db r v l _ (sys-table S e cuse tx stack ro db r v l ∙ hg),
+     (rw ray-len (ap suc l.at ∙ omega), l.runs, l.frames),
+     rw (ray-ix e.ix (r.1 0), ← R.0, ← R.1, ← R.2) ref, (mo, (λ k m. (refl, refl)), (λ k m. refl)), refl, refl)
+  where
+    ref : svm.Cpi.invoke (checked e) e.ix.prog (cixOf e.ix q.prog q.metas q.dat) r.0 ≡ ok V.live
+    ref = svm.Runtime.CpiImage.cpiDb-invoke-ref S (liftC cuse (checked e)) (checked e) tx stack e.ix (λ k. length (db k).bytes) v.hs.hs.cu v.hs.hs.retProg v.hs.hs.ret r.0
+      q.prog q.metas q.dat q.seeds V (denproof.Lift.callRef-lift cuse (checked e)) (λ post k. denproof.Calls.rules e ob q.prog q.metas q.dat r.0 post k) ey
+    said : e.callee (cixOf e.ix q.prog q.metas q.dat) r.0 ≡ ok V.live
+    said =
+      let i = svm.Cpi.invoke-ok (checked e) e.ix.prog (cixOf e.ix q.prog q.metas q.dat) r.0 V.live ref in
+      let same : i.0 ≡ V.live = sym (denproof.Calls.rules e ob q.prog q.metas q.dat r.0 i.0 i.1).1 ∙ i.3 in
+      std.Path.subst (λ z. e.callee (cixOf e.ix q.prog q.metas q.dat) r.0 ≡ ok z) same (denproof.Calls.under e _ _ _ i.1)
+    heads : (k : ℕ) → mem k (wKeys q.metas) ≡ true → HdrOk V.live V k × (length (V.live k).bytes ≤ length (db k).bytes + 10240)
+    heads k mw =
+      let o = svm.Runtime.CpiImage.cpiDb-out S (liftC cuse (checked e)) tx stack e.ix (λ k. length (db k).bytes) v.hs.hs.cu v.hs.hs.retProg v.hs.hs.ret r.0 q.prog q.metas q.dat q.seeds V ey in
+      let lv : V.live ≡ o.0.0 = svm.Runtime.CpiStep.syncOut-live _ _ _ _ _ _ o.1 in
+      let mk : mem k (uniq [] (keysOf q.metas)) ≡ true = svm.Runtime.CpiImage.mem-uniq0 (keysOf q.metas) k ∙ w-in-k q.metas k mw in
+      let z = sync-says (λ k. length (db k).bytes) (wKeys q.metas) o.0.0 _ V (uniq [] (keysOf q.metas)) (λ j. refl) o.1 k mw (inr mk) in
+      rw lv (z.0, z.1 mk)
+
+pub sys-out : RAYMEM → (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) (db : Db) → Input e db → Obeys e.ix.prog e.callee
+  → (r : PS) → svm.sBPF.Sim.Same db r.0 → length (image e.ix r.0) < 4294967296 → ((k : ℕ) → mem k e.ix.accs ≡ true → svm.Serial.Fits (r.0 k))
+  → (v : StH RtH) → Laid S e cuse tx stack ro db r v → Out S e db ro r v
+sys-out rm S e cuse tx stack ro db inp ob r sm small fi v l =
+  dec (decodeC (isaMem ro v.hs.inOk) v.mem (v.regs 1) (v.regs 2) (v.regs 3) (v.regs 4) (v.regs 5)) refl
+  where
+    bad : (c : ℕ) → CPr S e cuse tx stack ro db v.regs v.mem v.hs.hs r.0 v.hs.inOk ≡ svm.Runtime.sBPFHost.cerr c → Out S e db ro r v
+    bad c h = (broke v c, (1, one-step S e cuse tx stack ro db r v l _ (sys-table S e cuse tx stack ro db r v l ∙ h)), inr (fault-dead e db v c))
+    well : (q : CReq) → Asks ro v q → (y : Res View) → Gives S e cuse tx stack db r v q ≡ y → Out S e db ro r v
+    well q h (err c) ey = bad c (sys-is S e cuse tx stack ro db r (sm, small, fi) v l q h ∙ (rw ey refl))
+    well q h (ok V) ey = back q h V ey (Wrote e ro db r v q V) refl
+      where
+        back : (q : CReq) → Asks ro v q → (V : View) → Gives S e cuse tx stack db r v q ≡ ok V → (m : Res Mem) → Wrote e ro db r v q V ≡ m → Out S e db ro r v
+        back q h V ey (err c) el = bad c (sys-is S e cuse tx stack ro db r (sm, small, fi) v l q h ∙ (rw (ey, el) refl))
+        back q h V ey (ok m2) el =
+          let w = sys-well rm S e cuse tx stack ro db inp ob r (sm, small, fi) v l q h V ey m2 el in
+          (w.0, (1, w.1), inl (w.2.0, w.2.1, w.2.2, (V.live, w.3, w.4)))
+    dec : (d : Res CReq) → decodeC (isaMem ro v.hs.inOk) v.mem (v.regs 1) (v.regs 2) (v.regs 3) (v.regs 4) (v.regs 5) ≡ d → Out S e db ro r v
+    dec (err c) h = bad c (svm.sBPF.CpiRun.rtCpi-dec-err S (liftC cuse (checked e)) tx stack ro e.ix db r.0 v.regs v.mem v.hs.hs v.hs.inOk c h)
+    dec (ok q) h = well q h (Gives S e cuse tx stack db r v q) refl
+
+-- ==== THE BLOCK, from its two parts
+pub raycall-from : RAYLAY → RAYMEM → RAYCALL
+raycall-from rl rm S e db cuse tx stack ro inp ob r t a six =
+  let w = rl S e db cuse tx stack ro inp r t a six in
+  let X = ctx e cuse db in
+  let wx = denproof.Begin.wf-in e cuse db inp in
+  let small : length (image e.ix r.0) < 4294967296 = rw (svm.sBPF.Correct.len-image-eq X r.0 a.rep.5) inp.small in
+  elim w.2
+  [ inl l ↦ let o = sys-out rm S e cuse tx stack ro db inp ob r a.rep.5 small (svm.sBPF.CpiRun.fits-ix X r.0 wx a.rep.5) w.0 l in
+      (o.0, reach-trans (cfg S ro) t w.0 o.0 w.1 o.1, o.2)
+  | inr d ↦ (w.0, w.1, inr d) ]

@@ -1,0 +1,70 @@
+-- The call to Raydium. svm-antt's `invoke` has room for 8 accounts, and Raydium's `initialize` needs 20, so this is the
+-- same code as svm-antt's cpInvoke (Apache-2.0, https://github.com/aeyakovenko/svm-antt) with other places in the frame.
+-- It runs after every check of `poolP`, as the last thing in the program, and only for instruction 6.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, suc
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length
+from svm.sBPF.Isa use Insn, reg, imm, ldx, stx, st, alu64, jmp, exit, syscall, aadd, amov, jne
+from svm.sBPF.Host use H_INVOKE
+from svm.sBPF.Prog use loc
+from svm.sBPF.Compile use prologue, cp, cv, ldi, fo, offL, accAddr, faddr
+from den.Config use POOLT
+from den.Program use denP
+
+-- the frame: SolInstruction (40 bytes), 20 infos (56 each), the data (32), two seeds (16 each), the signer (16);
+-- the 20 metas (16 each) lie among the locals, of which the program uses the first 20
+abbrev pub IXB : ℕ
+IXB = 2384
+abbrev pub IB : ℕ
+IB = 2424
+abbrev pub DB : ℕ
+DB = 3544
+abbrev pub SB : ℕ
+SB = 3576
+abbrev pub GB : ℕ
+GB = 3608
+abbrev pub MB : ℕ
+MB = 1200
+
+-- meta j and info j are account j + 2 of our instruction. It's writable for Raydium if w is 1.
+-- It signs if it signed our own instruction; the authority also signs, through the seeds.
+abbrev pub meta : ℕ → ℕ → List Insn
+meta j w = accAddr (j + 2) ++
+  [ alu64 amov 3 (reg 2), alu64 aadd 3 (imm 8)
+  , stx 8 10 3 (fo (MB + 16 * j)), st 1 10 (fo (MB + 16 * j + 8)) w
+  , ldx 1 4 2 1, stx 1 10 4 (fo (MB + 16 * j + 9))
+  , stx 8 10 3 (fo (IB + 56 * j)), stx 1 10 4 (fo (IB + 56 * j + 48))
+  , alu64 amov 4 (reg 2), alu64 aadd 4 (imm 72), stx 8 10 4 (fo (IB + 56 * j + 8))
+  , ldx 8 4 2 80, stx 8 10 4 (fo (IB + 56 * j + 16))
+  , alu64 amov 4 (reg 2), alu64 aadd 4 (imm 88), stx 8 10 4 (fo (IB + 56 * j + 24))
+  , alu64 amov 4 (reg 2), alu64 aadd 4 (imm 40), stx 8 10 4 (fo (IB + 56 * j + 32))
+  , st 8 10 (fo (IB + 56 * j + 40)) 0
+  , ldx 1 4 2 2, stx 1 10 4 (fo (IB + 56 * j + 49))
+  , ldx 1 4 2 3, stx 1 10 4 (fo (IB + 56 * j + 50)) ]
+unfoldable pub metas : ℕ → List ℕ → List Insn
+metas j [] = []
+metas j (w ∷ ws) = meta j w ++ metas (suc j) ws
+
+-- creator, fee config, Raydium's authority, pool, wrapped SOL, the coin, pool shares, the authority's SOL, the vault, its
+-- shares, the pool's two vaults, the fee's receiver, observations, Token three times, Associated Token, System, Rent
+abbrev pub WS : List ℕ
+WS = [ 1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0 ]
+
+unfoldable pub raydium : List Insn
+raydium = metas 0 WS
+  ++ ([ st 1 10 (fo (MB + 9)) 1 ]                                          -- the authority signs
+  -- the data: "initialize", the SOL, the tokens, and trading may start at once
+  ++ (ldi 1 17121445590508351407 ++ ([ stx 8 10 1 (fo DB), ldx 8 1 10 (offL 0), stx 8 10 1 (fo (DB + 8)) ]
+  ++ (ldi 1 POOLT ++ ([ stx 8 10 1 (fo (DB + 16)), st 8 10 (fo (DB + 24)) 0 ]
+  ++ (accAddr 1 ++ ([ alu64 aadd 2 (imm 8), stx 8 10 2 (fo IXB) ]
+  ++ (faddr 3 MB ++ ([ stx 8 10 3 (fo (IXB + 8)), st 8 10 (fo (IXB + 16)) 20 ]
+  ++ (faddr 3 DB ++ ([ stx 8 10 3 (fo (IXB + 24)), st 8 10 (fo (IXB + 32)) 32 ]
+  -- the seeds of the authority: the pot's address and its bump
+  ++ (accAddr 0 ++ ([ alu64 aadd 2 (imm 8), stx 8 10 2 (fo SB), st 8 10 (fo (SB + 8)) 32
+                    , alu64 aadd 2 (imm 160), stx 8 10 2 (fo (SB + 16)), st 8 10 (fo (SB + 24)) 1 ]
+  ++ (faddr 3 SB ++ ([ stx 8 10 3 (fo GB), st 8 10 (fo (GB + 8)) 2 ]
+  ++ (faddr 1 IXB ++ (faddr 2 IB ++ ([ alu64 amov 3 (imm 20) ] ++ (faddr 4 GB ++ [ alu64 amov 5 (imm 1), syscall H_INVOKE ])))))))))))))))))))
+
+-- ==== THE CODE ==== `compile denP` with the call in front of its end
+unfoldable pub code : List Insn
+code = prologue ++ (cp denP ++ (cv (loc 19) 0 ++ (jmp jne 1 (imm 6) (length raydium) ∷ (raydium ++ [ alu64 amov 0 (imm 0), exit ]))))

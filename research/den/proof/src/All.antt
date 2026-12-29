@@ -1,0 +1,229 @@
+-- THE WHOLE PROGRAM. From the seven instructions (the `…-run` theorems of the other files) follows what every instruction of the Den does
+-- (`den-does`), and from this A (`den-out`) and B for one instruction (`den-keeps`). At the end C (`den-pays`, `all-paid`), from Curve.antt.
+from Prim use tt
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.Bool use Bool, true, false, cond
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from svm.Bytes use rd
+from svm.Account use Db, key, mem, ok, bind-ok
+from svm.sBPF.Prog use Prog, Env, Loc, PS, exec, setL, b2n, binop, seq, skip, ite, fail, bin, ceq, loc, lit
+from svm.sBPF.ProgSpec use evL
+from svm.sBPF.Examples use seqs
+from svm.sBPF.CorrectP use assigns, exec-keeps
+from svm.Trace use rd-zeros-of
+from den.Program use denP, buyP, sellP, openP, creatorP, rewardsP, moveP, poolP, potP, loadP, feesP, storeP, pointP, payP, tokenP, isP, wsolP, E_OP
+from denproof.Spec use Solana, env, checked, Called, bareRun, rayIx, AllGood, Pot, magic, Leaves, opcode, Did, opens, buys, sells, paysCreator, paysRewards, moves, pools, Out, sold, toCreator, toRewards, moved, change, X, Y, total, EachFinds, DEN-DOES, DEN-OUT, DEN-KEEPS, DEN-PAYS, ALL-PAID, BUY-STEP, SELL-STEP
+from denproof.Ev use i-seq, i-skip, i-le, i-set, i-ite, ok-inj, eq-or, pot-more, mem-non, mem-nil, when-open
+from den.Config use V, T
+from denproof.Curve use pays, sell-keeps
+from denproof.Pay use creator-run, rewards-run
+from denproof.Sell use sell-run
+from denproof.Buy use buy-run
+from denproof.Open use open-run
+from denproof.Move use move-run
+from denproof.Pool use pool-run
+
+-- ---- the dispatcher: a run of the program is a run of exactly one handler, the one with the number in the first byte
+pub i-last : {e : Env} {p : Prog} {a s : PS} → exec e (seq p skip) a ≡ ok s → exec e p a ≡ ok s
+i-last {e} {p} {a} {s} h = let r = i-seq {p = p} h in r.1 ∙ ap (λ t. ok t) (i-skip r.2)
+
+pub data Ran (e : Env) (db : Db) (L : Loc) (s : PS) : Type 0 where
+  ran0 : rd 1 e.ix.ixd 0 ≡ 0 → exec e openP (db, L) ≡ ok s → Ran e db L s
+  ran1 : rd 1 e.ix.ixd 0 ≡ 1 → exec e buyP (db, L) ≡ ok s → Ran e db L s
+  ran2 : rd 1 e.ix.ixd 0 ≡ 2 → exec e sellP (db, L) ≡ ok s → Ran e db L s
+  ran3 : rd 1 e.ix.ixd 0 ≡ 3 → exec e creatorP (db, L) ≡ ok s → Ran e db L s
+  ran4 : rd 1 e.ix.ixd 0 ≡ 4 → exec e rewardsP (db, L) ≡ ok s → Ran e db L s
+  ran5 : rd 1 e.ix.ixd 0 ≡ 5 → exec e moveP (db, L) ≡ ok s → Ran e db L s
+  ran6 : rd 1 e.ix.ixd 0 ≡ 6 → exec e poolP (db, L) ≡ ok s → Ran e db L s
+
+-- the locals at the beginning of a handler: only local 19 is set, to the instruction's number
+unfoldable pub L0 : Env → Loc
+L0 e = setL (λ j. 0) 19 (rd 1 e.ix.ixd 0)
+
+pub at19 : (e : Env) → L0 e 19 ≡ rd 1 e.ix.ixd 0
+unfolding L0 setL
+at19 e = refl
+
+i-pick : {e : Env} {n : ℕ} {p q : Prog} {db : Db} {L : Loc} {s : PS}
+  → exec e (seq (ite (bin ceq (loc 19) (lit n)) p q) skip) (db, L) ≡ ok s → ((L 19 ≡ n) × (exec e p (db, L) ≡ ok s)) ⊎ (exec e (seq q skip) (db, L) ≡ ok s)
+unfolding evL binop
+i-pick {e} {n} {p} {q} {db} {L} {s} h = go (eqb (L 19) n) refl (i-ite h)
+  where
+    go : (t : Bool) → eqb (L 19) n ≡ t → ((b2n t ≡ 0 → ⊥) × (exec e (seq p skip) (db, L) ≡ ok s)) ⊎ ((b2n t ≡ 0) × (exec e (seq q skip) (db, L) ≡ ok s))
+      → ((L 19 ≡ n) × (exec e p (db, L) ≡ ok s)) ⊎ (exec e (seq q skip) (db, L) ≡ ok s)
+    go t u (inr x) = inr x.1
+    go true u (inl x) = inl ((eqb-eq-true_iff _ _).0 u, i-last x.1)
+    go false u (inl x) = absurd (x.0 (unfold b2n in refl))
+
+i-fail : {e : Env} {c : ℕ} {R : Prog} {a s : PS} → exec e (seq (fail c) R) a ≡ ok s → ⊥
+unfolding exec
+i-fail h = absurd cc
+
+pub den-ran : (e : Env) (db : Db) (s : PS) → exec e denP (db, λ j. 0) ≡ ok s → Ran e db (L0 e) s
+unfolding denP seqs evL L0
+den-ran e db s h = d1 (i-pick (i-set (i-le h).1))
+  where
+    P : ℕ → Prog → Prog → Type 0
+    P n p q = ((L0 e 19 ≡ n) × (exec e p (db, L0 e) ≡ ok s)) ⊎ (exec e (seq q skip) (db, L0 e) ≡ ok s)
+    d7 : P 6 poolP (fail E_OP) → Ran e db (L0 e) s
+    d7 (inl x) = ran6 (sym (at19 e) ∙ x.0) x.1
+    d7 (inr y) = absurd (i-fail y)
+    d6 : P 5 moveP (ite (bin ceq (loc 19) (lit 6)) poolP (fail E_OP)) → Ran e db (L0 e) s
+    d6 (inl x) = ran5 (sym (at19 e) ∙ x.0) x.1
+    d6 (inr y) = d7 (i-pick y)
+    d5 : P 4 rewardsP (ite (bin ceq (loc 19) (lit 5)) moveP (ite (bin ceq (loc 19) (lit 6)) poolP (fail E_OP))) → Ran e db (L0 e) s
+    d5 (inl x) = ran4 (sym (at19 e) ∙ x.0) x.1
+    d5 (inr y) = d6 (i-pick y)
+    d4 : P 3 creatorP (ite (bin ceq (loc 19) (lit 4)) rewardsP (ite (bin ceq (loc 19) (lit 5)) moveP (ite (bin ceq (loc 19) (lit 6)) poolP (fail E_OP)))) → Ran e db (L0 e) s
+    d4 (inl x) = ran3 (sym (at19 e) ∙ x.0) x.1
+    d4 (inr y) = d5 (i-pick y)
+    d3 : P 0 openP (ite (bin ceq (loc 19) (lit 3)) creatorP (ite (bin ceq (loc 19) (lit 4)) rewardsP (ite (bin ceq (loc 19) (lit 5)) moveP (ite (bin ceq (loc 19) (lit 6)) poolP (fail E_OP))))) → Ran e db (L0 e) s
+    d3 (inl x) = ran0 (sym (at19 e) ∙ x.0) x.1
+    d3 (inr y) = d4 (i-pick y)
+    d2 : P 2 sellP (ite (bin ceq (loc 19) (lit 0)) openP (ite (bin ceq (loc 19) (lit 3)) creatorP (ite (bin ceq (loc 19) (lit 4)) rewardsP (ite (bin ceq (loc 19) (lit 5)) moveP (ite (bin ceq (loc 19) (lit 6)) poolP (fail E_OP)))))) → Ran e db (L0 e) s
+    d2 (inl x) = ran2 (sym (at19 e) ∙ x.0) x.1
+    d2 (inr y) = d3 (i-pick y)
+    d1 : P 1 buyP (ite (bin ceq (loc 19) (lit 2)) sellP (ite (bin ceq (loc 19) (lit 0)) openP (ite (bin ceq (loc 19) (lit 3)) creatorP (ite (bin ceq (loc 19) (lit 4)) rewardsP (ite (bin ceq (loc 19) (lit 5)) moveP (ite (bin ceq (loc 19) (lit 6)) poolP (fail E_OP))))))) → Ran e db (L0 e) s
+    d1 (inl x) = ran1 (sym (at19 e) ∙ x.0) x.1
+    d1 (inr y) = d2 (i-pick y)
+
+-- ---- no handler writes to local 19, where the instruction's number is
+pub k0 : assigns openP 19 ≡ false
+unfolding assigns openP seqs tokenP isP
+k0 = refl
+pub k1 : assigns buyP 19 ≡ false
+unfolding assigns buyP seqs potP tokenP isP loadP feesP storeP pointP svm.sBPF.MulDivF.mulDivF
+k1 = refl
+pub k2 : assigns sellP 19 ≡ false
+unfolding assigns sellP seqs potP loadP feesP storeP pointP svm.sBPF.MulDivF.mulDivF
+k2 = refl
+pub k3 : assigns creatorP 19 ≡ false
+unfolding assigns creatorP seqs potP payP
+k3 = refl
+pub k4 : assigns rewardsP 19 ≡ false
+unfolding assigns rewardsP seqs potP payP
+k4 = refl
+pub k5 : assigns moveP 19 ≡ false
+unfolding assigns moveP seqs potP wsolP
+k5 = refl
+pub k6 : assigns poolP 19 ≡ false
+unfolding assigns poolP seqs potP isP
+k6 = refl
+
+-- What comes behind the handler, which has ended in s. Only for number 6 it is the call to Raydium, otherwise nothing.
+abbrev pub After : Env → PS → Db → Type 0
+After e s db' = cond (eqb (s.1 19) 6) (svm.Cpi.invoke e.callee e.ix.prog (rayIx e.ix (s.1 0)) s.0) (ok s.0) ≡ ok db'
+
+pub behind : (e : Env) (db' : Db) (s : PS) (p : Prog) (db : Db) → exec e p (db, L0 e) ≡ ok s → assigns p 19 ≡ false → After e s db'
+  → ((rd 1 e.ix.ixd 0 ≡ 6) × (svm.Cpi.invoke e.callee e.ix.prog (rayIx e.ix (s.1 0)) s.0 ≡ ok db')) ⊎ ((rd 1 e.ix.ixd 0 ≡ 6 → ⊥) × (s.0 ≡ db'))
+behind e db' s p db x k h = go (eqb (s.1 19) 6) refl h
+  where
+    n : s.1 19 ≡ rd 1 e.ix.ixd 0
+    n = exec-keeps e p 19 k (db, L0 e) s x ∙ at19 e
+    go : (t : Bool) → eqb (s.1 19) 6 ≡ t → cond t (svm.Cpi.invoke e.callee e.ix.prog (rayIx e.ix (s.1 0)) s.0) (ok s.0) ≡ ok db'
+      → ((rd 1 e.ix.ixd 0 ≡ 6) × (svm.Cpi.invoke e.callee e.ix.prog (rayIx e.ix (s.1 0)) s.0 ≡ ok db')) ⊎ ((rd 1 e.ix.ixd 0 ≡ 6 → ⊥) × (s.0 ≡ db'))
+    go true u r = inl (sym n ∙ (eqb-eq-true_iff _ _).0 u, r)
+    go false u r = inr ((λ z. (eqb-eq-false_iff _ _).0 u (n ∙ z)), ok-inj _ _ r)
+
+-- a handler with another number than 6: where it ends is the end
+pub ends : (e : Env) (db' : Db) (s : PS) (p : Prog) (db : Db) (n : ℕ) → rd 1 e.ix.ixd 0 ≡ n → (n ≡ 6 → ⊥) → exec e p (db, L0 e) ≡ ok s → assigns p 19 ≡ false
+  → After e s db' → s.0 ≡ db'
+ends e db' s p db n o ne x k r = go (behind e db' s p db x k r)
+  where
+    go : ((rd 1 e.ix.ixd 0 ≡ 6) × (svm.Cpi.invoke e.callee e.ix.prog (rayIx e.ix (s.1 0)) s.0 ≡ ok db')) ⊎ ((rd 1 e.ix.ixd 0 ≡ 6 → ⊥) × (s.0 ≡ db')) → s.0 ≡ db'
+    go (inl z) = absurd (ne (sym o ∙ z.0))
+    go (inr z) = z.1
+
+-- WHAT EVERY INSTRUCTION OF THE DEN DOES
+pub den-does : DEN-DOES
+unfolding bareRun
+den-does e db db' F G h =
+  let a = bind-ok (exec (env e) denP (db, λ j. 0)) (λ s. cond (eqb (s.1 19) 6) (svm.Cpi.invoke (checked e) e.ix.prog (rayIx e.ix (s.1 0)) s.0) (ok s.0)) db' h in
+  go a.0 (den-ran (env e) db a.0 a.1) a.2
+  where
+    All : Db → Type 0
+    All d = Did e db d × Leaves e.ix.prog [ key e.ix 0 ] db d
+    go : (s : PS) → Ran (env e) db (L0 (env e)) s → After (env e) s db' → All db'
+    go s (ran0 o x) r = let d = open-run e db (L0 (env e)) s F G x in rw (← ends (env e) db' s openP db 0 o (λ z. absurd cc) x k0 r) (opens o d.0, d.1)
+    go s (ran1 o x) r = let d = buy-run e db (L0 (env e)) s F G x in rw (← ends (env e) db' s buyP db 1 o (λ z. absurd cc) x k1 r) (buys o d.0, d.1)
+    go s (ran2 o x) r = let d = sell-run e db (L0 (env e)) s F G x in rw (← ends (env e) db' s sellP db 2 o (λ z. absurd cc) x k2 r) (sells o d.0, d.1)
+    go s (ran3 o x) r = let d = creator-run e db (L0 (env e)) s F G x in rw (← ends (env e) db' s creatorP db 3 o (λ z. absurd cc) x k3 r) (paysCreator o d.0, d.1)
+    go s (ran4 o x) r = let d = rewards-run e db (L0 (env e)) s F G x in rw (← ends (env e) db' s rewardsP db 4 o (λ z. absurd cc) x k4 r) (paysRewards o d.0, d.1)
+    go s (ran5 o x) r = let d = move-run e db (L0 (env e)) s F G x in rw (← ends (env e) db' s moveP db 5 o (λ z. absurd cc) x k5 r) (moves o d.0, d.1)
+    go s (ran6 o x) r = pool (behind (env e) db' s poolP db x k6 r)
+      where
+        pool : ((opcode e ≡ 6) × (Called e (rayIx e.ix (s.1 0)) s.0 db')) ⊎ ((opcode e ≡ 6 → ⊥) × (s.0 ≡ db')) → All db'
+        pool (inl z) = let d = pool-run e db (L0 (env e)) s db' F G x z.1 in (pools o d.0, d.1)
+        pool (inr z) = absurd (z.0 o)
+
+-- ---- A: opening a pot and making the pool take nothing out of it, the other five are the ways out
+pub ways-out : {e : Solana} {db db' : Db} → Did e db db' → (db' (key e.ix 0)).lamports < (db (key e.ix 0)).lamports → Out e db db'
+ways-out (opens o d) less = absurd (omega (d.more, less))
+ways-out (buys o d) less = change o d
+ways-out (sells o d) less = sold o d
+ways-out (paysCreator o d) less = toCreator o d
+ways-out (paysRewards o d) less = toRewards o d
+ways-out (moves o d) less = moved o d
+ways-out (pools o d) less = absurd (omega (d.more, less))
+
+pub den-out : DEN-OUT
+den-out e db db' F G h k own less = go (eq-or k (key e.ix 0))
+  where
+    d : Did e db db' × Leaves e.ix.prog [ key e.ix 0 ] db db'
+    d = den-does e db db' F G h
+    go : (k ≡ key e.ix 0) ⊎ (k ≡ key e.ix 0 → ⊥) → (k ≡ key e.ix 0) × Out e db db'
+    go (inl z) = (z, ways-out d.0 (rw z at less))
+    go (inr n) = absurd (let m : (db k).lamports ≤ (db' k).lamports = (d.1.kept k (mem-non n (mem-nil k)) own).2 in omega (m, less))
+
+-- ---- B: account 0 is a pot in order after each of the seven, and all others are as good as before
+pub pot-after : {e : Solana} {db db' : Db} → Did e db db' → Pot (db' (key e.ix 0))
+pot-after (opens o d) = d.after
+pot-after (buys o d) = d.pot.after
+pot-after (sells o d) = d.pot.after
+pot-after (paysCreator o d) = d.pot.after
+pot-after (paysRewards o d) = d.pot.after
+pot-after (moves o d) = d.pot.after
+pot-after (pools o d) = d.pot.after
+
+-- an account that isn't in the list
+pub left-good : {q : ℕ} {but : List ℕ} {db db' : Db} → AllGood q db → Leaves q but db db' → (k : ℕ) → mem k but ≡ false → (db' k).owner ≡ q
+  → (magic (db' k) ≡ 0) ⊎ Pot (db' k)
+left-good {q} {but} {db} {db'} G l k m own = go (eq-or (db k).owner q)
+  where
+    still : (magic (db k) ≡ 0) ⊎ Pot (db k) → (db' k).bytes ≡ (db k).bytes → (db k).lamports ≤ (db' k).lamports → (magic (db' k) ≡ 0) ⊎ Pot (db' k)
+    still (inl z) b le = inl (ap (λ x. rd 8 x 0) b ∙ z)
+    still (inr p) b le = inr (pot-more p b le)
+    go : ((db k).owner ≡ q) ⊎ ((db k).owner ≡ q → ⊥) → (magic (db' k) ≡ 0) ⊎ Pot (db' k)
+    go (inl o) = let t = l.kept k m o in still (G k o) t.0 t.2
+    go (inr n) = inl (rd-zeros-of 8 _ 0 (l.new k n own))
+
+pub den-keeps : DEN-KEEPS
+den-keeps e db db' F G h k own = go (eq-or k (key e.ix 0))
+  where
+    d : Did e db db' × Leaves e.ix.prog [ key e.ix 0 ] db db'
+    d = den-does e db db' F G h
+    go : (k ≡ key e.ix 0) ⊎ (k ≡ key e.ix 0 → ⊥) → (magic (db' k) ≡ 0) ⊎ Pot (db' k)
+    go (inl z) = inr (rw z (pot-after d.0))
+    go (inr n) = left-good G d.1 k (mem-non n (mem-nil k)) own
+
+-- ---- C: the arithmetic is in Curve.antt; a pot in order that is open has what it needs
+pub den-pays : DEN-PAYS
+den-pays a p open1 t h = let o = when-open p.inPhase open1 in pays (X a) (Y a) t o.2 o.1 h
+
+pub finds : (ts : List ℕ) (x y : ℕ) → V * T ≤ x * y → y ≤ T → total ts ≤ T - y → EachFinds x y ts
+unfolding total EachFinds
+finds [] x y h l m = tt
+finds (t ∷ ts) x y h l m =
+  let ht : t ≤ T - y = omega m in let k = sell-keeps x y t h l ht in
+  (pays x y t h l ht, finds ts (x - x * t / (y + t)) (y + t) k.0 k.2 omega)
+
+pub all-paid : ALL-PAID
+all-paid a p open1 ts h = let o = when-open p.inPhase open1 in finds ts (X a) (Y a) o.2 o.1 h
+
+pub buy-step : BUY-STEP
+buy-step = denproof.Curve.buy-step
+pub sell-step : SELL-STEP
+sell-step = denproof.Curve.sell-step

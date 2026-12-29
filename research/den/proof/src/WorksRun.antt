@@ -1,0 +1,212 @@
+-- A RUN OF `denP` WITH ITS CALL GOES THROUGH ON THE FILE, for every instruction but number 6: `through` and `ends-well`. As `calls-through` and
+-- `ends-calls` of Walk1.antt, but for what Spec.antt speaks about: the called program with the runtime's checks for the signers around it
+-- (`checked e`). So a purchase and an opening can use what is known about `denRun` (WorksBuy.antt).
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Serial use image
+from svm.Account use Db, Ix, ok, key, nAccs, isWritable, mem, eqb-refl
+from svm.sBPF.Prog use Prog, PS, Loc, exec
+from svm.sBPF.Sim use Ctx, Same
+from svm.sBPF.Isa use StH, halted, run
+from svm.sBPF.CorrectI use costP, noInv
+from svm.sBPF.Lift use up
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Ixn use lsum
+from svm.Runtime.Machine use Code, runCodeM, endM, rtCfgM
+from svm.Runtime.CpiStep use liftC
+from svm.Runtime.CpiGlue use rtCpi
+from svm.Runtime.sBPFHost use RtH
+from den.Program use denP
+from den.Pool use code
+from denproof.Spec use Solana, env, bareRun, denRun, opcode
+from denproof.FileSpec use Loaded, Clock, Input, Obeys, Derived, Sizes, EndsWell, ctx, cfg, hook, start
+from denproof.Clk use Five
+from denproof.Steps use PreI
+from denproof.Shape use den-okS, den-cost, den-insn
+from denproof.Begin use begins, at-den, wf-in, the19
+from denproof.Works use tail-out, metered, pro-short
+from denproof.Join use the-code, same-hook
+from denproof.Back use Shown, reads-ok
+from denproof.Walk1 use OkAtJ, Old, old-keep, same-sum, cpT-ok
+
+-- a piece without a call
+take-one : (b : Bool) {P Q : Type 0} → P → Q → cond b P Q
+take-one true x y = x
+take-one false x y = y
+
+pub quiet : (J : Ctx → Db → Db → Type 0) (X : Ctx) (S : Sha) (tx stack : List ℕ) (p : Prog) → noInv p ≡ true → (d : Db) (L : Loc) → OkAtJ J X S tx stack p d L
+unfolding noInv OkAtJ
+quiet J X S tx stack (svm.sBPF.Prog.seq a b) h d L = (quiet J X S tx stack a (svm.sBPF.Correct.and-l h) d L, λ r x. quiet J X S tx stack b (svm.sBPF.Correct.and-r {a = noInv a} h) r.0 r.1)
+quiet J X S tx stack (svm.sBPF.Prog.ite v a b) h d L =
+  λ x q. take-one (eqb x 0) (quiet J X S tx stack b (svm.sBPF.Correct.and-r {a = noInv a} h) d L) (quiet J X S tx stack a (svm.sBPF.Correct.and-l h) d L)
+quiet J X S tx stack (svm.sBPF.Prog.invoke pid ms ds sd) h d L = svm.sBPF.CorrectI.ff h
+quiet J X S tx stack p h d L = svm.sBPF.Isa.u0
+
+-- IF `denP` GOES THROUGH, THE MACHINE WITH THE METER GETS TO `exit` WITH r0 = 0, its call included. 30,000 units are enough: 10,240 for the system
+-- calls, with what the called program uses, and fewer than 16,000 instructions.
+pub through : (S : Sha) (e : Solana) (db : Db) (clk : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ)
+  → Clock e clk → Input e db → Obeys e.ix.prog e.callee → Derived S e.ix.prog e.derived → 30000 ≤ units → (opcode e ≡ 6 → ⊥)
+  → OkAtJ Old (ctx e cuse db) S tx stack denP db (λ j. 0)
+  → (r : PS) → exec (env e) denP (db, λ j. 0) ≡ ok r
+  → (N : ℕ) × (u : StH RtH)
+    × (run (rtCfgM S code ro) N (start e clk units (rtCpi S (liftC cuse e.callee) tx stack ro e.ix db) db) ≡ u)
+    × (u.stat ≡ halted) × (u.regs 0 ≡ 0) × (u.mem.input ≡ image e.ix r.0) × Old (ctx e cuse db) u.hs.acc r.0 × Same db r.0
+unfolding svm.sBPF.Isa.startH
+through S e db clk units cuse tx stack ro ck inp ob dv en six ca r ran =
+  let X = ctx e cuse db in
+  let fv : Five = record { start = ck.start; epoch = ck.epoch; leaders = ck.leaders } in
+  let CP = hook S e cuse tx stack ro db in
+  let h0 : RtH = (start e clk units CP db).hs in
+  let reg = svm.sBPF.RtLift.regions-inOk e.ix db inp.noCode in
+  let b = begins S e cuse db ro h0 inp reg in
+  let u1 : StH RtH = up b.0 h0 in
+  let pre : PreI fv Old old-keep true units X CP true db (λ m. 0) u1 =
+    (b.5, (reg, ck.is), refl, (λ z. svm.sBPF.RtLift.agb-refl e.ix db), (λ z. omega), ((λ k. (refl, refl, refl, λ m. refl)), λ k. refl)) in
+  let kb : costP denP ≤ units = rw den-cost (omega en) in
+  let body = cpT-ok fv Old old-keep {K = units} S ro X code tx stack denP 38 true db (λ m. 0) (wf-in e cuse db inp) inp.noCode ca den-okS kb (at-den S ro) u1 b.4 pre in
+  let C = cfg S ro in
+  let s0 = start e clk units CP db in
+  elim body.4
+  [ inl p ↦
+      let q = p.1 in
+      let er : q.0 ≡ r = svm.sBPF.CpiDec.ok-inj _ _ (sym q.1 ∙ ran) in
+      let n19 : eqb (q.0.1 19) 6 ≡ false = (eqb-eq-false_iff _ _).1 (λ z. six (sym (the19 (env e) db q.0 q.1) ∙ z)) in
+      let t = tail-out S e cuse ro db q.0 body.0 p.0 q.2 n19 in
+      let N = b.1 + body.1 + 4 in
+      let re : run C N s0 ≡ t.0 = svm.sBPF.Hoare.run-add C (b.1 + body.1) 4 s0 ∙ ap (run C 4) (svm.sBPF.Hoare.run-add C b.1 body.1 s0 ∙ ap (run C body.1) b.3 ∙ body.3) ∙ t.1 in
+      let re2 : run C N (start e clk units (rtCpi S (liftC cuse e.callee) tx stack ro e.ix db) db) ≡ t.0 =
+        std.Path.subst (λ h. run C N (start e clk units h db) ≡ t.0) (sym (same-hook S e cuse tx stack ro db ob dv)) re in
+      let c1 : units - 10240 ≤ body.0.hs.hs.cu = rw den-cost at (q.6 refl) in
+      let c2 : body.1 ≤ 8661 = rw den-insn at body.2 in
+      let c3 = pro-short (nAccs e.ix) inp.few in
+      let c4 : b.1 ≤ svm.sBPF.Prologue.prologueB (nAccs e.ix) = b.2 in
+      let cu : N ≤ t.0.hs.hs.cu = rw t.5 (omega (c1, c2, c3, c4, en)) in
+      let m = metered S e db clk units cuse tx stack ro N t.0 re2 t.2 cu in
+      (N, m.0, m.1, m.2 ∙ t.2, m.3 ∙ t.3, ap (λ x. x.input) (m.4 ∙ t.4) ∙ q.2.3 ∙ ap (λ x. image e.ix x.0) er
+        , rw (m.5 ∙ ap (λ h. h.acc) t.5) (rw er at q.7), rw er at q.2.5)
+  | inr f ↦ absurd (elim f [ inl z ↦ svm.sBPF.CpiDec.err-ok _ r (sym z.1 ∙ ran) | inr z ↦ svm.sBPF.CpiDec.err-ok z.1.0 r (sym z.1.1 ∙ ran) ]) ]
+
+-- AND THE INSTRUCTION ENDS WELL, with the accounts of `denP`, if the runtime lets the Den do what it has done to the lamports: it takes some only
+-- from its own accounts, only accounts that are writable get other lamports, and there are as many as before.
+pub ends-well : (S : Sha) (c : Code) → Loaded c → (e : Solana) (db : Db) (clk : List ℕ) → Clock e clk → Input e db → Sizes db
+  → Obeys e.ix.prog e.callee → Derived S e.ix.prog e.derived
+  → (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) → 30000 ≤ units → (opcode e ≡ 6 → ⊥)
+  → OkAtJ Old (ctx e cuse db) S tx stack denP db (λ j. 0)
+  → (r : PS) → exec (env e) denP (db, λ j. 0) ≡ ok r
+  → ((k : ℕ) → mem k e.ix.accs ≡ true
+      → ((db k).lamports ≡ (r.0 k).lamports) ⊎ ((mem k e.ix.writable ≡ true) × (((db k).owner ≡ e.ix.prog) ⊎ ((db k).lamports ≤ (r.0 k).lamports))))
+  → lsum r.0 [] e.ix.accs ≡ lsum db [] e.ix.accs
+  → EndsWell S e clk c tx stack units cuse db r.0
+unfolding runCodeM svm.sBPF.Isa.startH
+ends-well S c l e db clk ck inp sz ob dv tx stack units cuse hu six ca r x allow bal =
+  let co = the-code c l in
+  let m = through S e db clk units cuse tx stack c.ro ck inp ob dv hu six ca r x in
+  let u = m.1 in
+  let C = rtCfgM S code c.ro in
+  let s0 = start e clk units (rtCpi S (liftC cuse e.callee) tx stack c.ro e.ix db) db in
+  let shown : Shown e.ix db r.0 u =
+    ( rw m.5 (svm.Runtime.CpiImage.imgOk-image e.ix db r.0 (λ k. (m.7 k).0)
+        (λ k h. ((m.7 k).3, rw (m.7 k).1 (inp.owners k), let a = (m.7 k).0 in let b = sz k in omega (a, b))))
+    , (λ k h. ((m.6.0 k).2, (m.6.0 k).1))
+    , (λ k h. (m.6.0 k).3 h) ) in
+  let ok1 : endM e.ix db u ≡ ok (r.0, u.hs.hs.retProg, u.hs.hs.ret, u.hs.hs.cu) =
+    reads-ok e.ix db r.0 u shown
+      (λ k h. record { grown = let a = (m.7 k).0 in omega a; small = let a = (m.7 k).0 in let b = sz k in omega (a, b); owner = (m.6.0 k).0
+                     ; lam = rw (m.6.1 k, (m.6.0 k).0, (m.7 k).1) (allow k h) })
+      (bal ∙ same-sum u.hs.acc db [] e.ix.accs m.6.1) m.3 m.4 in
+  let stops : svm.sBPF.Lift.isRunning (run C m.0 s0).stat ≡ false = rw (m.2, m.3) (unfold svm.sBPF.Lift.isRunning in refl) in
+  (m.0, λ k. (u.hs.hs.retProg, u.hs.hs.ret, u.hs.hs.cu, rw (co.0, co.1, svm.sBPF.Lift.run-past C m.0 k s0 stops, m.2) ok1))
+
+-- ==== WHAT THE FOUR INSTRUCTIONS OF WorksBuy.antt AND WorksFees.antt NEED BESIDES ====
+-- if `denRun` goes through, `denP` has, and with these accounts (for every instruction but number 6)
+pub ran-out : (e : Solana) (db db' : Db) → (opcode e ≡ 6 → ⊥) → denRun e db ≡ ok db' → (r : PS) × (exec (env e) denP (db, λ j. 0) ≡ ok r) × (r.0 ≡ db')
+unfolding bareRun
+ran-out e db db' six h =
+  let a = svm.sBPF.CpiDec.bind-inv (exec (env e) denP (db, λ j. 0)) _ db' h in
+  let n19 : eqb (a.0.1 19) 6 ≡ false = (eqb-eq-false_iff _ _).1 (λ z. six (sym (the19 (env e) db a.0 a.1) ∙ z)) in
+  (a.0, a.1, svm.sBPF.CpiDec.ok-inj _ _ (rw n19 at a.2))
+
+-- (as in Ends.antt)
+abbrev Of : (ℕ → ℕ) → Db
+Of f = λ k. record { lamports = f k; owner = 0; executable = false; bytes = [] }
+
+lsum-move : (d c a b : Db) → ((k : ℕ) → (d k).lamports + (a k).lamports ≡ (c k).lamports + (b k).lamports)
+  → (seen ks : List ℕ) → lsum d seen ks + lsum a seen ks ≡ lsum c seen ks + lsum b seen ks
+unfolding lsum
+lsum-move d c a b h seen [] = refl
+lsum-move d c a b h seen (x ∷ ks) = go (mem x seen) refl (lsum-move d c a b h seen ks) (lsum-move d c a b h (x ∷ seen) ks)
+  where
+    go : (t : Bool) → mem x seen ≡ t → lsum d seen ks + lsum a seen ks ≡ lsum c seen ks + lsum b seen ks
+      → lsum d (x ∷ seen) ks + lsum a (x ∷ seen) ks ≡ lsum c (x ∷ seen) ks + lsum b (x ∷ seen) ks
+      → lsum d seen (x ∷ ks) + lsum a seen (x ∷ ks) ≡ lsum c seen (x ∷ ks) + lsum b seen (x ∷ ks)
+    go true e i1 i2 = rw e i1
+    go false e i1 i2 = rw e (omega (h x, i2))
+
+-- p lamports for account j alone
+lsum-one : (j p : ℕ) (seen ks : List ℕ) → lsum (Of (λ k. cond (eqb k j) p 0)) seen ks ≡ cond (mem j ks && not (mem j seen)) p 0
+unfolding lsum mem
+lsum-one j p seen [] = refl
+lsum-one j p seen (x ∷ ks) = go (mem x seen) refl (eqb j x) refl (lsum-one j p seen ks) (lsum-one j p (x ∷ seen) ks)
+  where
+    go : (t : Bool) → mem x seen ≡ t → (u : Bool) → eqb j x ≡ u → lsum (Of (λ k. cond (eqb k j) p 0)) seen ks ≡ cond (mem j ks && not (mem j seen)) p 0
+      → lsum (Of (λ k. cond (eqb k j) p 0)) (x ∷ seen) ks ≡ cond (mem j ks && not (eqb j x || mem j seen)) p 0
+      → lsum (Of (λ k. cond (eqb k j) p 0)) seen (x ∷ ks) ≡ cond ((eqb j x || mem j ks) && not (mem j seen)) p 0
+    go true e true eu i1 i2 = let q = (eqb-eq-true_iff j x).0 eu in let z : mem j seen ≡ true = rw (← q) at e in
+      rw (e, eu, z) (i1 ∙ rw (z, std.Bool.and-false (mem j ks)) refl)
+    go true e false eu i1 i2 = rw (e, eu) i1
+    go false e true eu i1 i2 = let q = (eqb-eq-true_iff j x).0 eu in let z : mem j seen ≡ false = rw (← q) at e in
+      let w : eqb x j ≡ true = rw q (eqb-refl x) in
+      let i3 : lsum (Of (λ k. cond (eqb k j) p 0)) (x ∷ seen) ks ≡ 0 = i2 ∙ rw (eu, std.Bool.and-false (mem j ks)) refl in
+      rw (e, eu, z, w, i3) (let g : p + 0 ≡ p = omega in g)
+    go false e false eu i1 i2 =
+      let w : eqb x j ≡ false = (eqb-eq-false_iff x j).1 (λ z. (eqb-eq-false_iff j x).0 eu (sym z)) in
+      let i3 : lsum (Of (λ k. cond (eqb k j) p 0)) (x ∷ seen) ks ≡ cond (mem j ks && not (mem j seen)) p 0 = rw eu at i2 in
+      rw (e, eu, w) (let g : 0 + lsum (Of (λ k. cond (eqb k j) p 0)) (x ∷ seen) ks ≡ cond (mem j ks && not (mem j seen)) p 0 = omega i3 in g)
+
+-- account number i of the instruction is one of its accounts
+is-there : (ix : Ix) (i : ℕ) → i < nAccs ix → mem (key ix i) ix.accs ≡ true
+unfolding key
+is-there ix i h = svm.Serial.mem-get ix.accs i h
+
+writes : (ix : Ix) (i : ℕ) → isWritable ix i ≡ true → mem (key ix i) ix.writable ≡ true
+unfolding isWritable
+writes ix i h = h
+
+one-there : (j p : ℕ) (ks : List ℕ) → mem j ks ≡ true → lsum (Of (λ k. cond (eqb k j) p 0)) [] ks ≡ p
+unfolding mem
+one-there j p ks h = let z = lsum-one j p [] ks in rw h at z
+
+-- x lamports go from account i to account j, nobody else has other lamports than before
+pub record Pays (ix : Ix) (db d : Db) (i j x : ℕ) : Type 0 where
+  pub two : key ix j ≡ key ix i → ⊥
+  pub loses : (d (key ix i)).lamports + x ≡ (db (key ix i)).lamports
+  pub gets : (d (key ix j)).lamports ≡ (db (key ix j)).lamports + x
+  pub rest : (k : ℕ) → (k ≡ key ix i → ⊥) → (k ≡ key ix j → ⊥) → (d k).lamports ≡ (db k).lamports
+
+-- then all accounts together have as many as before
+pub as-many : (ix : Ix) (db d : Db) (i j x : ℕ) → i < nAccs ix → j < nAccs ix → Pays ix db d i j x → lsum d [] ix.accs ≡ lsum db [] ix.accs
+as-many ix db d i j x hi hj p =
+  let m = lsum-move d db (Of (λ k. cond (eqb k (key ix i)) x 0)) (Of (λ k. cond (eqb k (key ix j)) x 0)) (λ k. at-k k (eqb k (key ix i)) refl (eqb k (key ix j)) refl) [] ix.accs in
+  omega (m, one-there (key ix i) x ix.accs (is-there ix i hi), one-there (key ix j) x ix.accs (is-there ix j hj))
+  where
+    at-k : (k : ℕ) (a : Bool) → eqb k (key ix i) ≡ a → (b : Bool) → eqb k (key ix j) ≡ b
+      → (d k).lamports + cond (eqb k (key ix i)) x 0 ≡ (db k).lamports + cond (eqb k (key ix j)) x 0
+    at-k k true ea true eb = absurd (p.two (sym ((eqb-eq-true_iff k (key ix j)).0 eb) ∙ (eqb-eq-true_iff k (key ix i)).0 ea))
+    at-k k true ea false eb = rw (ea, eb, (eqb-eq-true_iff k (key ix i)).0 ea) (let z = p.loses in omega z)
+    at-k k false ea true eb = rw (ea, eb, (eqb-eq-true_iff k (key ix j)).0 eb) (let z = p.gets in omega z)
+    at-k k false ea false eb = rw (ea, eb, p.rest k ((eqb-eq-false_iff k (key ix i)).0 ea) ((eqb-eq-false_iff k (key ix j)).0 eb)) refl
+
+-- and the runtime permits it if both are writable and account i is the program's own
+pub may-pay : (ix : Ix) (db d : Db) (i j x : ℕ) → isWritable ix i ≡ true → isWritable ix j ≡ true → (db (key ix i)).owner ≡ ix.prog → Pays ix db d i j x
+  → (k : ℕ) → mem k ix.accs ≡ true → ((db k).lamports ≡ (d k).lamports) ⊎ ((mem k ix.writable ≡ true) × (((db k).owner ≡ ix.prog) ⊎ ((db k).lamports ≤ (d k).lamports)))
+may-pay ix db d i j x wi wj own p k h = go (eqb k (key ix i)) refl (eqb k (key ix j)) refl
+  where
+    go : (a : Bool) → eqb k (key ix i) ≡ a → (b : Bool) → eqb k (key ix j) ≡ b
+      → ((db k).lamports ≡ (d k).lamports) ⊎ ((mem k ix.writable ≡ true) × (((db k).owner ≡ ix.prog) ⊎ ((db k).lamports ≤ (d k).lamports)))
+    go true ea b eb = rw ((eqb-eq-true_iff k (key ix i)).0 ea) (inr (writes ix i wi, inl own))
+    go false ea true eb = rw ((eqb-eq-true_iff k (key ix j)).0 eb) (inr (writes ix j wj, inr (let z = p.gets in omega z)))
+    go false ea false eb = inl (sym (p.rest k ((eqb-eq-false_iff k (key ix i)).0 ea) ((eqb-eq-false_iff k (key ix j)).0 eb)))

@@ -1,0 +1,255 @@
+-- THE CLOCK WITH ALL ITS FIVE NUMBERS. svm-antt proves its compiler for a Clock account whose three middle numbers are 0 (slot, 0, 0, 0,
+-- time). On Solana they aren't 0. The program writes all 40 bytes into a corner of its frame and reads only the first and the last number,
+-- so the compiler theorem holds for every Clock. This file proves that part again without the zeros. (After svm-antt's sBPF/CorrectP.antt,
+-- sBPF/RtLift.antt and Runtime/sBPFHost.antt, Apache-2.0, https://github.com/aeyakovenko/svm-antt.)
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb, eqb-eq-true_iff, ltb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd, wr, le
+from svm.Account use Db
+from svm.sBPF.Isa use Cfg, One, u0, Mem, SysRes, sysOk, sysErr, Insn, STACK_SIZE, jmp, imm, ja, ldx
+from svm.sBPF.Sim use Ctx, Rep
+from svm.sBPF.Prog use Prog, Val, Loc, skip, seq, set, ite, fail, wfld, wkey, wlam, loop, clock, log5, invoke
+from svm.sBPF.Hoare use In, Spec, spec-seq, in-l, in-r, in-eq
+from svm.sBPF.Compile use cp, cv, SCRB
+from svm.sBPF.Host use H_CLOCK, H_LOG64
+from svm.sBPF.Correct use WfX, CfgOk
+from svm.sBPF.CorrectP use PostS, FailS, wfP, hasSys, insnP, clkQ, CLKA, spec-sys, clk-pre, clk-post, lgPre, log-pre, wf-seq, wf-ite, wf-loop, cp-seq, cp-ite, cp-loop, lpT
+from svm.sBPF.StepB use SpecB
+from svm.Runtime.sBPFHost use RtH, rtCfg, rtHost, rtHostC
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Sys use les
+
+-- ---- the 40 bytes as one number
+abbrev pub V5 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+V5 s a b c t = rd 40 (les (s ∷ a ∷ b ∷ c ∷ t ∷ [])) 0
+
+-- the first eight bytes are the slot, the last eight the time
+abbrev L5 : ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+L5 s a b c t = le 8 s ++ (le 8 a ++ (le 8 b ++ (le 8 c ++ (le 8 t ++ []))))
+
+past : (x p : ℕ) (r : List ℕ) → rd 8 (le 8 x ++ r) (8 + p) ≡ rd 8 r p
+past x p r = rw (svm.Bytes.length-le 8 x) at (svm.Bytes.rd-app-r 8 (le 8 x) r p)
+
+here : (x : ℕ) (r : List ℕ) → x < 2 ^ 64 → rd 8 (le 8 x ++ r) 0 ≡ x
+here x r h = svm.Bytes.rd-app-l 8 (le 8 x) r 0 (rw (svm.Bytes.length-le 8 x) omega) ∙ svm.Bytes.rd-le 8 x h
+
+v5-first : (s a b c t : ℕ) → s < 2 ^ 64 → V5 s a b c t ≡ s + 256 ^ 8 * rd 32 (L5 s a b c t) 8
+unfolding les
+v5-first s a b c t h =
+  let q : rd 40 (L5 s a b c t) 0 ≡ rd 8 (L5 s a b c t) 0 + 256 ^ 8 * rd 32 (L5 s a b c t) 8 = svm.sBPF.Words.rd-split 8 32 (L5 s a b c t) 0 in
+  q ∙ rw (here s (le 8 a ++ (le 8 b ++ (le 8 c ++ (le 8 t ++ [])))) h) refl
+
+v5-last : (s a b c t : ℕ) → t < 2 ^ 64 → V5 s a b c t / 256 ^ 32 ≡ t
+unfolding les
+v5-last s a b c t h =
+  let q : rd 40 (L5 s a b c t) 0 ≡ rd 32 (L5 s a b c t) 0 + 256 ^ 32 * rd 8 (L5 s a b c t) 32 = svm.sBPF.Words.rd-split 32 8 (L5 s a b c t) 0 in
+  let l : rd 8 (L5 s a b c t) 32 ≡ t = past s 24 _ ∙ past a 16 _ ∙ past b 8 _ ∙ past c 0 _ ∙ here t [] h in
+  let b1 : rd 32 (L5 s a b c t) 0 < 256 ^ 32 = svm.Bytes.rd-lt 32 (L5 s a b c t) 0 in
+  rw (q, l) (omega b1)
+
+-- the slot and the time, read from the frame after the 40 bytes have been written
+pub clk-slot : (st : List ℕ) (o s a b c t : ℕ) → o + 40 ≤ length st → s < 2 ^ 64 → rd 8 (wr 40 st o (V5 s a b c t)) o ≡ s
+clk-slot st o s a b c t h hs =
+  rw (svm.sBPF.Words.wr-split 8 32 st o (V5 s a b c t), v5-first s a b c t hs, svm.sBPF.Words.wr-low 8 st o s (rd 32 (L5 s a b c t) 8),
+      svm.Bytes.rd-wr_other 8 32 (wr 8 st o s) (o + 8) _ o (inl omega)) (svm.Bytes.rd-wr_same 8 st o s (omega h) hs)
+
+pub clk-ts : (st : List ℕ) (o s a b c t : ℕ) → o + 40 ≤ length st → t < 2 ^ 64 → rd 8 (wr 40 st o (V5 s a b c t)) (o + 32) ≡ t
+clk-ts st o s a b c t h ht =
+  rw (svm.sBPF.Words.wr-split 32 8 st o (V5 s a b c t), v5-last s a b c t ht)
+    (svm.Bytes.rd-wr_same 8 (wr 32 st o (V5 s a b c t)) (o + 32) t (rw (svm.Bytes.length-wr 32 st o (V5 s a b c t)) omega) ht)
+
+-- ---- A REFERENCE MACHINE whose clock has all five numbers (s, a, b, c, t)
+pub record Five : Type 0 where
+  pub start : ℕ
+  pub epoch : ℕ
+  pub leaders : ℕ
+
+abbrev pub VG : Ctx → Five → ℕ
+VG X f = V5 X.ix.slot f.start f.epoch f.leaders X.ts
+
+abbrev pub HostClkG : Ctx → Five → Cfg → Type 0
+HostClkG X f C = (rs : ℕ → ℕ) (m : Mem) → rs 1 ≡ 8589934592 + SCRB → length m.stack ≡ STACK_SIZE
+  → C.host H_CLOCK rs m u0 ≡ sysOk 0 (record m { stack = wr 40 m.stack SCRB (VG X f) }) u0
+
+abbrev pub HostG : Ctx → Five → Cfg → Type 0
+HostG X f C = HostClkG X f C × svm.sBPF.CorrectP.HostLog C × svm.sBPF.Hoare.NT C
+
+pub cpG-clock : (X : Ctx) (f : Five) (C : Cfg) (a b o : ℕ) → WfX X → HostG X f C → wfP (clock a b) ≡ true → In C o (cp (clock a b))
+  → (db : Db) (L : Loc) → Spec C o (cp (clock a b)) (Rep X db L) (PostS X (clock a b) db L) (FailS X (clock a b) db L)
+unfolding cp svm.sBPF.Isa.setR
+cpG-clock X f C a b o wx ho wf h db L =
+  let SC = SCRB in
+  let sl : X.ix.slot < 2 ^ 64 = X.ix.slot_ok in
+  let A : List Insn = [ svm.sBPF.Isa.alu64 svm.sBPF.Isa.amov 1 (svm.sBPF.Isa.reg 10), svm.sBPF.Isa.alu64 svm.sBPF.Isa.asub 1 (svm.sBPF.Isa.imm (4096 - SC)) ] in
+  let c2 : List Insn = [ svm.sBPF.Isa.syscall H_CLOCK ] in
+  let B : List Insn = [ svm.sBPF.Isa.ldx 8 1 10 (61440 + SC), svm.sBPF.Isa.stx 8 10 1 (61440 + 8 * a), svm.sBPF.Isa.ldx 8 1 10 (61440 + (SC + 32)), svm.sBPF.Isa.stx 8 10 1 (61440 + 8 * b) ] in
+  let hB = in-r C o A (c2 ++ B) h in
+  spec-seq C o A (c2 ++ B) _ (λ t. Rep X db L t × (t.regs 1 ≡ CLKA)) _ _ (clk-pre X C o _ (in-l C o A (c2 ++ B) h) db L)
+  (spec-seq C (o + 2) c2 B _ (clkQ X db L) _ _
+    (spec-sys C (o + 2) H_CLOCK _ _ _ (in-l C (o + 2) c2 B hB) (λ s z.
+       let ln : length s.mem.stack ≡ STACK_SIZE = z.0.4.0 in
+       (z.0.0, 0, record s.mem { stack = wr 40 s.mem.stack SC (VG X f) }, ho.0 s.regs s.mem z.1 ln,
+        ((z.0.0, z.0.1, z.0.2, z.0.3, svm.sBPF.Sim.frm-wr X L s.mem.stack 40 SC (VG X f) (inr omega) z.0.4, z.0.5, z.0.6),
+         clk-slot s.mem.stack SC X.ix.slot f.start f.epoch f.leaders X.ts (rw ln omega) sl,
+         clk-ts s.mem.stack SC X.ix.slot f.start f.epoch f.leaders X.ts (rw ln omega) wx.5))))
+    (clk-post X C a b (o + 2 + 1) _ wx wf (in-r C (o + 2) c2 B hB) db L))
+
+pub cpG-log : (X : Ctx) (C : Cfg) (a b c d g : Val) (o : ℕ) → svm.sBPF.CorrectP.HostLog C → wfP (log5 a b c d g) ≡ true → In C o (cp (log5 a b c d g))
+  → (db : Db) (L : Loc) → Spec C o (cp (log5 a b c d g)) (Rep X db L) (PostS X (log5 a b c d g) db L) (FailS X (log5 a b c d g) db L)
+unfolding cp
+cpG-log X C a b c d g o ho wf h db L =
+  let sy : List Insn = [ svm.sBPF.Isa.syscall H_LOG64 ] in
+  spec-seq C o (lgPre a b c d g) sy (Rep X db L) (Rep X db L) _ _ (log-pre X C a b c d g o _ wf (in-l C o (lgPre a b c d g) sy h) db L)
+    (spec-sys C (o + 5) H_LOG64 _ _ _ (in-r C o (lgPre a b c d g) sy h) (λ s p.
+       (p.0, 0, s.mem, ho s.regs s.mem, ((db, L), unfold svm.sBPF.Prog.exec in refl, svm.sBPF.Sim.rep-reg X db L s (suc s.pc) 0 0 (λ q. absurd omega) p))))
+
+-- one statement, in as many steps as it has instructions
+cpG-one : (X : Ctx) (f : Five) (C : Cfg) → WfX X → CfgOk X C → HostG X f C → (p : Prog) (o : ℕ) → wfP p ≡ true → In C o (cp p)
+  → (db : Db) (L : Loc) → svm.sBPF.CorrectP.leafP p ≡ true → SpecB C o (cp p) (length (cp p)) (Rep X db L) (PostS X p db L) (FailS X p db L)
+unfolding hasSys svm.sBPF.CorrectP.leafP
+cpG-one X f C wx co ho skip o wf h db L e = svm.sBPF.CorrectP.cp-leafB X C wx co skip (λ z. absurd cc) o wf h db L refl
+cpG-one X f C wx co ho (set n v) o wf h db L e = svm.sBPF.CorrectP.cp-leafB X C wx co (set n v) (λ z. absurd cc) o wf h db L refl
+cpG-one X f C wx co ho (fail c) o wf h db L e = svm.sBPF.CorrectP.cp-leafB X C wx co (fail c) (λ z. absurd cc) o wf h db L refl
+cpG-one X f C wx co ho (wfld i w ofs v) o wf h db L e = svm.sBPF.CorrectP.cp-leafB X C wx co (wfld i w ofs v) (λ z. absurd cc) o wf h db L refl
+cpG-one X f C wx co ho (wkey i ofs r) o wf h db L e = svm.sBPF.CorrectP.cp-leafB X C wx co (wkey i ofs r) (λ z. absurd cc) o wf h db L refl
+cpG-one X f C wx co ho (wlam i v) o wf h db L e = svm.sBPF.CorrectP.cp-leafB X C wx co (wlam i v) (λ z. absurd cc) o wf h db L refl
+cpG-one X f C wx co ho (clock a b) o wf h db L e =
+  svm.sBPF.CorrectP.specB-rep X C o (cp (clock a b)) db L _ _ h (svm.sBPF.CorrectP.fwd-leaf (clock a b) refl) (λ t z. z.2.0) (λ t z. z.0)
+    (cpG-clock X f (record C { code = native.List.take (o + length (cp (clock a b))) C.code }) a b o wx ho wf (svm.sBPF.StepB.in-take C o (cp (clock a b)) h) db L)
+cpG-one X f C wx co ho (log5 a b c d g) o wf h db L e =
+  svm.sBPF.CorrectP.specB-rep X C o (cp (log5 a b c d g)) db L _ _ h (svm.sBPF.CorrectP.fwd-leaf (log5 a b c d g) refl) (λ t z. z.2.0) (λ t z. z.0)
+    (cpG-log X (record C { code = native.List.take (o + length (cp (log5 a b c d g))) C.code }) a b c d g o ho.1 wf (svm.sBPF.StepB.in-take C o (cp (log5 a b c d g)) h) db L)
+cpG-one X f C wx co ho (seq a b) o wf h db L e = absurd cc
+cpG-one X f C wx co ho (ite v a b) o wf h db L e = absurd cc
+cpG-one X f C wx co ho (loop n k b) o wf h db L e = absurd cc
+cpG-one X f C wx co ho (invoke a ms ds sd) o wf h db L e = absurd cc
+
+-- THE COMPILER THEOREM FOR EVERY CLOCK (code without calls), with the number of steps
+pub cpG-okB : (X : Ctx) (f : Five) (C : Cfg) → WfX X → CfgOk X C → HostG X f C → (p : Prog) (o : ℕ) → wfP p ≡ true → In C o (cp p)
+  → (db : Db) (L : Loc) → SpecB C o (cp p) (insnP p) (Rep X db L) (PostS X p db L) (FailS X p db L)
+unfolding cp insnP svm.sBPF.CorrectP.leafP
+cpG-okB X f C wx co ho (seq p q) o wf h db L =
+  let w = wf-seq p q wf in
+  cp-seq X C p q o (insnP p) (insnP q) db L (cpG-okB X f C wx co ho p  o w.0 (in-l C o (cp p) (cp q) h) db L)
+    (λ r. cpG-okB X f C wx co ho q  (o + length (cp p)) w.1 (in-r C o (cp p) (cp q) h) r.0 r.1)
+cpG-okB X f C wx co ho (ite v p q) o wf h db L =
+  let w = wf-ite v p q wf in
+  let A : List Insn = cv v 0 in
+  let J : List Insn = [ jmp svm.sBPF.Isa.jeq 1 (imm 0) (suc (length (cp p))) ] in
+  let rest : List Insn = cp p ++ (ja (length (cp q)) ∷ cp q) in
+  let hJ : In C (o + length A) (J ++ rest) = in-r C o A (J ++ rest) h in
+  let hR : In C (o + length A + 1) rest = in-r C (o + length A) J rest hJ in
+  cp-ite X C v p q o (insnP p) (insnP q) wx co wf h db L
+    (cpG-okB X f C wx co ho p  (o + length A + 1) w.0 (in-l C (o + length A + 1) (cp p) _ hR) db L)
+    (cpG-okB X f C wx co ho q  (o + length A + 1 + length (cp p) + 1) w.1
+       (in-r C (o + length A + 1 + length (cp p)) [ ja (length (cp q)) ] (cp q) (in-r C (o + length A + 1) (cp p) _ hR)) db L)
+cpG-okB X f C wx co ho (loop n k b) o wf h db L =
+  let ws = wf-loop n k b wf in
+  let H3 : List Insn = [ svm.sBPF.Isa.st 8 10 (61440 + 8 * k) 0, ldx 8 1 10 (61440 + 8 * k), jmp svm.sBPF.Isa.jge 1 (imm n) (length (cp b) + 4) ] in
+  cp-loop X C n k b (insnP b) o wf h
+    (λ db' L'. cpG-okB X f C wx co ho b (o + 3) ws.4 (in-eq C _ (o + 3) (cp b) (in-l C (o + length H3) (cp b) (lpT k (length (cp b))) (in-r C o H3 _ h)) omega) db' L')
+    db L
+cpG-okB X f C wx co ho (invoke a ms ds sd) o wf h db L = absurd (unfold wfP in cc)
+cpG-okB X f C wx co ho skip o wf h db L = cpG-one X f C wx co ho skip o wf h db L refl
+cpG-okB X f C wx co ho (set n v) o wf h db L = cpG-one X f C wx co ho (set n v) o wf h db L refl
+cpG-okB X f C wx co ho (fail c) o wf h db L = cpG-one X f C wx co ho (fail c) o wf h db L refl
+cpG-okB X f C wx co ho (wfld i w ofs v) o wf h db L = cpG-one X f C wx co ho (wfld i w ofs v) o wf h db L refl
+cpG-okB X f C wx co ho (wkey i ofs r) o wf h db L = cpG-one X f C wx co ho (wkey i ofs r) o wf h db L refl
+cpG-okB X f C wx co ho (wlam i v) o wf h db L = cpG-one X f C wx co ho (wlam i v) o wf h db L refl
+cpG-okB X f C wx co ho (clock a b) o wf h db L = cpG-one X f C wx co ho (clock a b) o wf h db L refl
+cpG-okB X f C wx co ho (log5 a b c d g) o wf h db L = cpG-one X f C wx co ho (log5 a b c d g) o wf h db L refl
+
+pub cpG-ok : (X : Ctx) (f : Five) (C : Cfg) → WfX X → CfgOk X C → HostG X f C → (p : Prog) (o : ℕ) → wfP p ≡ true → In C o (cp p)
+  → (db : Db) (L : Loc) → Spec C o (cp p) (Rep X db L) (PostS X p db L) (FailS X p db L)
+cpG-ok X f C wx co ho p o wf h db L = svm.sBPF.StepB.specB-spec C o (cp p) (insnP p) _ _ _ (cpG-okB X f C wx co ho p o wf h db L)
+
+-- ---- the reference host: `sol_log_64_` and the clock with its five numbers
+unfoldable pub refHostG : Ctx → Five → ℕ → (ℕ → ℕ) → Mem → One → SysRes One
+refHostG X f n rs m u = cond (eqb n H_LOG64) (sysOk 0 m u0)
+  (cond (eqb n H_CLOCK && eqb (rs 1) CLKA && eqb (length m.stack) STACK_SIZE)
+    (sysOk 0 (record m { stack = wr 40 m.stack SCRB (VG X f) }) u0)
+    (sysErr svm.Runtime.Err.PROGRAM_FAILED_TO_COMPLETE))
+
+abbrev pub refCfgG : Ctx → Five → List Insn → List ℕ → Cfg
+refCfgG X f code ro = record { code = code; ro = ro; tick = λ u. std.Option.some u; inOk = λ u. svm.sBPF.Load.inOk X.ix X.db0 X.ix.prog; host = refHostG X f; faultCode = λ u a w st. 0 }
+
+pub refCfgG-ok : (X : Ctx) (f : Five) (code : List Insn) (ro : List ℕ) → CfgOk X (refCfgG X f code ro)
+refCfgG-ok X f code ro o w st = refl
+
+pub refHostG-ok : (X : Ctx) (f : Five) (code : List Insn) (ro : List ℕ) → HostG X f (refCfgG X f code ro)
+unfolding refHostG
+refHostG-ok X f code ro = (λ rs m r1 ls. rw (r1, ls) refl, λ rs m. refl, λ h. refl)
+
+-- ---- THE RUNTIME'S HOST answers alike, or it refuses because the units are used up
+pub rtHost-clockG : (S : Sha) (ro : List ℕ) (rs : ℕ → ℕ) (m : Mem) (st : RtH) (s a b c t : ℕ) → st.hs.clock ≡ (s ∷ a ∷ b ∷ c ∷ t ∷ []) → 140 ≤ st.hs.cu
+  → rs 1 ≡ CLKA → length m.stack ≡ STACK_SIZE
+  → rtHost S ro H_CLOCK rs m st ≡ sysOk 0 (record m { stack = wr 40 m.stack SCRB (V5 s a b c t) }) (record st { hs = record st.hs { cu = st.hs.cu - 140 } })
+unfolding rtHost svm.Runtime.sBPFHost.toRes svm.Runtime.Sys.clockSys svm.Runtime.Budget.charge svm.Runtime.sBPFHost.rdV svm.Runtime.sBPFHost.wrV
+rtHost-clockG S ro rs m st s a b c t ec cu r1 ls =
+  let lt : ltb st.hs.cu 140 ≡ false = (ltb-eq-false_iff _ _).1 cu in
+  rw (r1, lt, ls, ec, svm.Runtime.sBPFHost.length-les5 s a b c t) refl
+
+-- the invariant of the host's state (`RtI` of svm-antt with the five numbers)
+abbrev pub RtG : Ctx → Five → RtH → Type 0
+RtG X f h = ((o w : ℕ) (st : Bool) → h.inOk o w st ≡ svm.sBPF.Load.inOk X.ix X.db0 X.ix.prog o w st)
+  × (h.hs.clock ≡ (X.ix.slot ∷ f.start ∷ f.epoch ∷ f.leaders ∷ X.ts ∷ []))
+
+abbrev pub HookG : Type 0
+HookG = (ℕ → ℕ) → Mem → svm.Runtime.Sys.HS → Db → (ℕ → ℕ → Bool → Bool) → svm.Runtime.sBPFHost.CpiR
+
+-- and along code without calls: the hook and the host's table stay as they are
+abbrev pub RtGA : Ctx → Five → HookG → Db → RtH → Type 0
+RtGA X f cp A h = RtG X f h × (h.cpi ≡ cp) × (h.acc ≡ A)
+
+abbrev pub AnsG : Ctx → Five → HookG → Db → Sha → List ℕ → ℕ → (ℕ → ℕ) → Mem → RtH → ℕ → Mem → Type 0
+AnsG X f cp A S ro n rs m h r m' = ((h' : RtH) × (rtHostC S ro n rs m h ≡ sysOk r m' h') × RtGA X f cp A h') ⊎ ((e : ℕ) × (rtHostC S ro n rs m h ≡ sysErr e) × One)
+
+pub hqG-log : (S : Sha) (X : Ctx) (f : Five) (cp : HookG) (A : Db) (ro : List ℕ) (h : RtH) → RtGA X f cp A h → (rs : ℕ → ℕ) (m : Mem) → AnsG X f cp A S ro H_LOG64 rs m h 0 m
+unfolding rtHostC
+hqG-log S X f cp A ro h i rs m = svm.sBPF.Tail.by-cases (ltb h.hs.cu 100)
+  (λ lt. inr (svm.Runtime.Err.COMPUTATIONAL_BUDGET_EXCEEDED, svm.sBPF.RtLift.log-low S ro rs m h lt, u0))
+  (λ lt. inl (_, svm.Runtime.sBPFHost.rtHost-log64 S ro rs m h ((ltb-eq-false_iff _ _).0 lt), i))
+
+pub hqG-clk : (S : Sha) (X : Ctx) (f : Five) (cp : HookG) (A : Db) (ro : List ℕ) (h : RtH) → RtGA X f cp A h → (rs : ℕ → ℕ) (m : Mem)
+  → rs 1 ≡ CLKA → length m.stack ≡ STACK_SIZE → AnsG X f cp A S ro H_CLOCK rs m h 0 (record m { stack = wr 40 m.stack SCRB (VG X f) })
+unfolding rtHostC
+hqG-clk S X f cp A ro h i rs m r1 ls = svm.sBPF.Tail.by-cases (ltb h.hs.cu 140)
+  (λ lt. inr (svm.Runtime.Err.COMPUTATIONAL_BUDGET_EXCEEDED, svm.sBPF.RtLift.clk-low S ro rs m h lt, u0))
+  (λ lt. inl (_, rtHost-clockG S ro rs m h X.ix.slot f.start f.epoch f.leaders X.ts i.0.1 ((ltb-eq-false_iff _ _).0 lt) r1 ls, i))
+
+refG-log : (X : Ctx) (f : Five) (n : ℕ) (rs : ℕ → ℕ) (m : Mem) → eqb n H_LOG64 ≡ true → refHostG X f n rs m u0 ≡ sysOk 0 m u0
+unfolding refHostG
+refG-log X f n rs m q = rw q refl
+
+refG-clk : (X : Ctx) (f : Five) (n : ℕ) (rs : ℕ → ℕ) (m : Mem) → eqb n H_LOG64 ≡ false
+  → (eqb n H_CLOCK && eqb (rs 1) CLKA && eqb (length m.stack) STACK_SIZE) ≡ true
+  → refHostG X f n rs m u0 ≡ sysOk 0 (record m { stack = wr 40 m.stack SCRB (VG X f) }) u0
+unfolding refHostG
+refG-clk X f n rs m q q2 = rw (q, q2) refl
+
+refG-err : (X : Ctx) (f : Five) (n : ℕ) (rs : ℕ → ℕ) (m : Mem) → eqb n H_LOG64 ≡ false
+  → (eqb n H_CLOCK && eqb (rs 1) CLKA && eqb (length m.stack) STACK_SIZE) ≡ false → svm.sBPF.RtLift.isOk (refHostG X f n rs m u0) ≡ false
+unfolding refHostG svm.sBPF.RtLift.isOk
+refG-err X f n rs m q q2 = rw (q, q2) refl
+
+pub iqG : (S : Sha) (X : Ctx) (f : Five) (code : List Insn) (ro : List ℕ) (cp : HookG) (A : Db) → svm.sBPF.Lift.IQ (refCfgG X f code ro) (rtCfg S code ro) (RtGA X f cp A)
+iqG S X f code ro cp A h i o w st = i.0.0 o w st
+
+-- `rt-hqA` of svm-antt for every clock
+pub hqG : (S : Sha) (X : Ctx) (f : Five) (code : List Insn) (ro : List ℕ) (cp : HookG) (A : Db)
+  → svm.sBPF.Lift.HQ (refCfgG X f code ro) (rtCfg S code ro) (RtGA X f cp A) One
+unfolding svm.sBPF.RtLift.okR svm.sBPF.RtLift.okM svm.sBPF.RtLift.isOk
+hqG S X f code ro cp A h i n rs m r m' e = svm.sBPF.Tail.by-cases (eqb n H_LOG64)
+  (λ q. let e2 = sym (refG-log X f n rs m q) ∙ e in
+    rw ((eqb-eq-true_iff n H_LOG64).0 q, sym (ap svm.sBPF.RtLift.okR e2), sym (ap (svm.sBPF.RtLift.okM m) e2)) (hqG-log S X f cp A ro h i rs m))
+  (λ q. svm.sBPF.Tail.by-cases (eqb n H_CLOCK && eqb (rs 1) CLKA && eqb (length m.stack) STACK_SIZE)
+    (λ q2. let e2 = sym (refG-clk X f n rs m q q2) ∙ e in
+      rw ((eqb-eq-true_iff n H_CLOCK).0 (svm.sBPF.Correct.and-l (svm.sBPF.Correct.and-l q2)), sym (ap svm.sBPF.RtLift.okR e2), sym (ap (svm.sBPF.RtLift.okM m) e2))
+        (hqG-clk S X f cp A ro h i rs m ((eqb-eq-true_iff _ _).0 (svm.sBPF.Correct.and-r (svm.sBPF.Correct.and-l q2)))
+          ((eqb-eq-true_iff _ _).0 (svm.sBPF.Correct.and-r q2))))
+    (λ q2. let z : true ≡ false = ap svm.sBPF.RtLift.isOk (sym e) ∙ refG-err X f n rs m q q2 in absurd (std.Path.subst (λ b. cond b One ⊥) z u0)))

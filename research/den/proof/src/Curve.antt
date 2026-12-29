@@ -1,0 +1,550 @@
+-- THE ARITHMETIC OF A POT. Everything here is about plain natural numbers and the constants of den.Config; no accounts and no
+-- instructions, except in section 7, which says what the program's multiply-divide does.
+--   1, 2  A purchase and a sale never make X * Y smaller (`buy-grows`, `sell-grows`), and X never falls below V (`buy-keeps`,
+--         `sell-keeps`). So what a sale brings is always there: `pays`.
+--   3     The fees, and the pot's books: what it has to hold changes by exactly what it pays or gets.
+--   4     Any sales, one after the other, of all tokens that are out: every single one is paid (`all-paid`).
+--   5     The same after any purchases and sales in any order (`always-paid`).
+--   6     The largest X that a pot can reach (`largest-x`), and why nothing wraps at 2^64: the program's u64 numbers are the numbers
+--         of 1 to 3 (`known64`, `buy64`, `bought64`, `count64`, `sent64`, `sell64`, `move64`).
+--   7     mulDivF in the Den: `md-run`, `md-seq` for a run that succeeded, `md-live`, `md-seq-live` to show that it does.
+-- X is the SOL side of the price, Y the token side, t the tokens of one trade: see den.Program. SOL is counted in lamports, tokens in
+-- millionths.
+from Prim use Unit, tt
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Nat use mul-le-mul_left, div-mul-le_self, lt-div-mul-add, div-le_of_le-mul, le_of_mul-le-mul_right, sub-add_cancel, le_trans, le_of_lt, mod-eq_of_lt, le-div_iff_mul-le
+from native.Bool use ltb, ltb-eq-true_iff
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Account use Db, Res, ok, err, bind-ok
+from svm.sBPF.Isa use wadd, wsub
+from svm.sBPF.Prog use Prog, Env, Loc, PS, exec, seq
+from svm.sBPF.MulDiv use U, ex-seq
+from svm.sBPF.MulDivF use mulDivF, mulDivF-ok, MDResF, wsub-le
+from den.Config use V, T, D, YMIN, RDIV, CDIV, MOST, DEPOSIT
+
+-- ==== THE WORDS ====
+
+-- the price of t tokens before the fees: X * t / (Y - t), and always one lamport more
+abbrev pub price : ℕ → ℕ → ℕ → ℕ
+price X Y t = X * t / (Y - t) + 1
+-- what t tokens bring before the fees: X * t / (Y + t), rounded down
+abbrev pub gross : ℕ → ℕ → ℕ → ℕ
+gross X Y t = X * t / (Y + t)
+-- the two fees on an amount: 1/100 for the rewards and 1/400 for the creator, each rounded down
+abbrev pub fees : ℕ → ℕ
+fees g = g / RDIV + g / CDIV
+-- what a seller gets, and what a buyer pays
+abbrev pub out : ℕ → ℕ
+out g = g - fees g
+abbrev pub due : ℕ → ℕ
+due q = q + fees q
+-- what a pot has to hold: its deposit, the SOL for everybody who sells, and the fees that aren't paid yet
+abbrev pub needN : ℕ → ℕ → ℕ → ℕ → ℕ
+needN rent X fR fC = rent + (X - V) + fR + fC
+-- the change of a purchase for q: all that lies in the pot (lam) above what it has to hold and what the buyer pays
+abbrev pub change : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+change rent X fR fC lam q = lam - needN rent X fR fC - due q
+
+-- ==== 1. A PURCHASE ====
+
+-- (over atoms: Z tokens are left, p is the price without the extra lamport)
+buy-core : (X Z t p : ℕ) → X * t < p * Z + Z → X * (Z + t) < (X + (p + 1)) * Z
+buy-core X Z t p h = omega
+
+-- X * Y grows. Without the extra lamport it could shrink, by rounding.
+pub buy-grows : (X Y t : ℕ) → t < Y → X * Y < (X + price X Y t) * (Y - t)
+buy-grows X Y t h =
+  let z : 0 < Y - t = omega in
+  let e : Y - t + t ≡ Y = omega in
+  rw e at (buy-core X (Y - t) t (X * t / (Y - t)) (lt-div-mul-add z))
+
+-- (as Spec states it: BUY-STEP)
+pub buy-step : (x y t : ℕ) → t < y → x * y ≤ (x + (x * t / (y - t) + 1)) * (y - t)
+buy-step x y t h = le_of_lt (buy-grows x y t h)
+
+-- the pot's numbers after a purchase are in order again
+pub buy-keeps : (X Y t : ℕ) → V ≤ X → V * T ≤ X * Y → YMIN ≤ Y → Y ≤ T → t ≤ Y - YMIN
+  → (V * T ≤ (X + price X Y t) * (Y - t)) × (V ≤ X + price X Y t) × (YMIN ≤ Y - t) × (Y - t ≤ T)
+buy-keeps X Y t hx h hm hy ht = (le_trans h (le_of_lt (buy-grows X Y t omega)), omega, omega, omega)
+
+-- ==== 2. A SALE ====
+
+-- (over atoms: g is paid, r is left of X)
+sell-core : (r g Y t : ℕ) → g * (Y + t) ≤ (r + g) * t → (r + g) * Y ≤ r * (Y + t)
+sell-core r g Y t h = omega
+
+pub gross-le : (X Y t : ℕ) → gross X Y t ≤ X
+gross-le X Y t = div-le_of_le-mul (Y + t) (let a : X * t ≤ X * (Y + t) = mul-le-mul_left X omega in omega a)
+
+-- X * Y doesn't get smaller, because what is paid is rounded down
+pub sell-grows : (X Y t : ℕ) → X * Y ≤ (X - gross X Y t) * (Y + t)
+sell-grows X Y t =
+  let g = gross X Y t in
+  let e : X - g + g ≡ X = sub-add_cancel (gross-le X Y t) in
+  let m : g * (Y + t) ≤ X * t = div-mul-le_self (X * t) (Y + t) in
+  let m' : g * (Y + t) ≤ (X - g + g) * t = rw e m in
+  rw e at (sell-core (X - g) g Y t m')
+
+-- (as Spec states it: SELL-STEP)
+pub sell-step : (x y t : ℕ) → 0 < y → x * y ≤ (x - x * t / (y + t)) * (y + t)
+sell-step x y t h = sell-grows x y t
+
+-- with the product at V * T or more, X is at V or more, because Y is never above T
+pub least : (X Y : ℕ) → V * T ≤ X * Y → Y ≤ T → V ≤ X
+least X Y h hy = let a : V * T ≤ X * T = le_trans h (mul-le-mul_left X hy) in le_of_mul-le-mul_right a omega
+
+pub sell-keeps : (X Y t : ℕ) → V * T ≤ X * Y → Y ≤ T → t ≤ T - Y
+  → (V * T ≤ (X - gross X Y t) * (Y + t)) × (V ≤ X - gross X Y t) × (Y + t ≤ T)
+sell-keeps X Y t h hy ht =
+  let a : V * T ≤ (X - gross X Y t) * (Y + t) = le_trans h (sell-grows X Y t) in
+  let b : Y + t ≤ T = omega in
+  (a, least (X - gross X Y t) (Y + t) a b, b)
+
+-- THE POT CAN PAY: T - Y tokens are out; whatever part of them somebody sells, it brings at most X - V, the buyers' SOL in the pot
+pub pays : (X Y t : ℕ) → V * T ≤ X * Y → Y ≤ T → t ≤ T - Y → gross X Y t ≤ X - V
+pays X Y t h hy ht = omega ((sell-keeps X Y t h hy ht).1, gross-le X Y t)
+
+-- a coin that is sold out has at least 85.005359057 SOL of the buyers, far more than the pool may cost
+pub sold-out : (X : ℕ) → V * T ≤ X * YMIN → 85005359057 ≤ X - V
+sold-out X h = omega
+
+-- ==== 3. THE FEES AND THE POT'S BOOKS ====
+
+pub fees-le : (g : ℕ) → fees g ≤ g
+fees-le g = omega
+
+-- (written the other way: one fee after the other)
+pub out-eq : (g : ℕ) → out g ≡ g - g / RDIV - g / CDIV
+out-eq g = omega
+
+-- A sale of g before the fees: X falls by g, the fees grow, and what the pot has to hold falls by exactly what it pays out. So it
+-- still holds enough. And the SOL was there: even the deposit and all the fees that it owed before are on top of it.
+pub sell-books : (rent X fR fC lam g : ℕ) → V ≤ X - g → needN rent X fR fC ≤ lam
+  → (needN rent (X - g) (fR + g / RDIV) (fC + g / CDIV) + out g ≡ needN rent X fR fC)
+  × (needN rent (X - g) (fR + g / RDIV) (fC + g / CDIV) ≤ lam - out g)
+  × (out g + (rent + fR + fC) ≤ lam)
+sell-books rent X fR fC lam g h c = (omega, omega, omega)
+
+-- A purchase for q before the fees: what the pot has to hold grows by exactly the price and the fees. The change is all that lies
+-- in the pot above that; when it has gone back, the pot holds exactly what it has to hold.
+pub buy-books : (rent X fR fC lam q : ℕ) → V ≤ X → needN rent X fR fC ≤ lam → due q ≤ lam - needN rent X fR fC
+  → (needN rent (X + q) (fR + q / RDIV) (fC + q / CDIV) ≡ needN rent X fR fC + due q)
+  × (lam - change rent X fR fC lam q ≡ needN rent (X + q) (fR + q / RDIV) (fC + q / CDIV))
+buy-books rent X fR fC lam q h c p = (omega, omega)
+
+-- a fee is paid out: the creator's, or the rewards'
+pub paid-books : (rent X fR fC lam : ℕ) → needN rent X fR fC ≤ lam
+  → (fC ≤ lam) × (needN rent X fR 0 ≤ lam - fC) × (fR ≤ lam) × (needN rent X 0 fC ≤ lam - fR)
+paid-books rent X fR fC lam c = (omega, omega, omega, omega)
+
+-- the buyers' SOL moves on to Raydium
+pub move-books : (rent X fR fC lam : ℕ) → needN rent X fR fC ≤ lam → (X - V ≤ lam) × (needN rent V fR fC ≤ lam - (X - V))
+move-books rent X fR fC lam c = (omega, omega)
+
+-- ==== 4. SEVERAL SALES, ONE AFTER THE OTHER ====
+
+-- the numbers of a pot: the SOL that is really in the account, and what the program has written down
+pub record Books : Type 0 where
+  pub lam : ℕ
+  pub rent : ℕ
+  pub x : ℕ
+  pub y : ℕ
+  pub fr : ℕ
+  pub fc : ℕ
+
+pub record InOrder (p : Books) : Type 0 where
+  pub covered : needN p.rent p.x p.fr p.fc ≤ p.lam
+  pub least_x : V ≤ p.x
+  pub product : V * T ≤ p.x * p.y
+  pub least_y : YMIN ≤ p.y
+  pub most_y : p.y ≤ T
+
+-- the numbers after a sale of t tokens
+abbrev pub sale : Books → ℕ → Books
+sale p t = record
+  { lam = p.lam - out (gross p.x p.y t); rent = p.rent; x = p.x - gross p.x p.y t; y = p.y + t
+  ; fr = p.fr + gross p.x p.y t / RDIV; fc = p.fc + gross p.x p.y t / CDIV }
+
+pub sale-order : (p : Books) (t : ℕ) → InOrder p → t ≤ T - p.y → InOrder (sale p t)
+sale-order p t s ht =
+  let k = sell-keeps p.x p.y t s.product s.most_y ht in
+  let b = sell-books p.rent p.x p.fr p.fc p.lam (gross p.x p.y t) k.1 s.covered in
+  record { covered = b.1; least_x = k.1; product = k.0; least_y = omega (s.least_y); most_y = k.2 }
+
+abbrev pub total : List ℕ → ℕ
+total [] = 0
+total (t ∷ ts) = t + total ts
+
+-- each sale of the list finds its SOL in the pot, and the deposit and the fees on top of it
+abbrev pub EachPaid : Books → List ℕ → Type 0
+EachPaid p [] = Unit {0}
+EachPaid p (t ∷ ts) = (out (gross p.x p.y t) + (p.rent + p.fr + p.fc) ≤ p.lam) × EachPaid (sale p t) ts
+
+-- EVERYBODY IS PAID: T - y tokens are out. Whoever sells them, in whatever pieces and in whatever order (the list is any list), as
+-- long as together it isn't more than what is out: every one of these sales is paid in full.
+pub all-paid : (ts : List ℕ) (p : Books) → InOrder p → total ts ≤ T - p.y → EachPaid p ts
+all-paid [] p s h = tt
+all-paid (t ∷ ts) p s h =
+  let a : t ≤ T - p.y = omega h in
+  let k = sell-keeps p.x p.y t s.product s.most_y a in
+  let b = sell-books p.rent p.x p.fr p.fc p.lam (gross p.x p.y t) k.1 s.covered in
+  (b.2, all-paid ts (sale p t) (sale-order p t s a) (omega (h, k.2)))
+
+-- ==== 5. PURCHASES AND SALES IN ANY ORDER ====
+
+-- the numbers after a purchase of t tokens: the pot holds exactly what it has to hold
+abbrev pub purchase : Books → ℕ → Books
+purchase p t = record
+  { lam = needN p.rent p.x p.fr p.fc + due (price p.x p.y t); rent = p.rent; x = p.x + price p.x p.y t; y = p.y - t
+  ; fr = p.fr + price p.x p.y t / RDIV; fc = p.fc + price p.x p.y t / CDIV }
+
+pub purchase-order : (p : Books) (t : ℕ) → InOrder p → t ≤ p.y - YMIN → InOrder (purchase p t)
+purchase-order p t s ht =
+  let k = buy-keeps p.x p.y t s.least_x s.product s.least_y s.most_y ht in
+  record { covered = omega (s.least_x); least_x = k.1; product = k.0; least_y = k.2; most_y = k.3 }
+
+pub data Trade : Type 0 where
+  buys sells : ℕ → Trade
+
+-- what the program allows: nobody buys more than what is left for sale, and nobody sells more than what is out
+abbrev pub Fair : Books → Trade → Type 0
+Fair p (buys t) = t ≤ p.y - YMIN
+Fair p (sells t) = t ≤ T - p.y
+
+abbrev pub after : Books → Trade → Books
+after p (buys t) = purchase p t
+after p (sells t) = sale p t
+
+abbrev pub AllFair : Books → List Trade → Type 0
+AllFair p [] = Unit {0}
+AllFair p (a ∷ l) = Fair p a × AllFair (after p a) l
+
+abbrev pub afterAll : Books → List Trade → Books
+afterAll p [] = p
+afterAll p (a ∷ l) = afterAll (after p a) l
+
+abbrev pub count : List Trade → ℕ
+count [] = 0
+count (a ∷ l) = 1 + count l
+
+pub trade-order : (p : Books) (a : Trade) → InOrder p → Fair p a → InOrder (after p a)
+trade-order p (buys t) s h = purchase-order p t s h
+trade-order p (sells t) s h = sale-order p t s h
+
+pub trades-order : (l : List Trade) (p : Books) → InOrder p → AllFair p l → InOrder (afterAll p l)
+trades-order [] p s h = s
+trades-order (a ∷ l) p s h = trades-order l (after p a) (trade-order p a s h.0) h.1
+
+-- a pot that has just been opened with r lamports in it, all of them its deposit
+abbrev pub newBooks : ℕ → Books
+newBooks r = record { lam = r; rent = r; x = V; y = T; fr = 0; fc = 0 }
+
+pub new-order : (r : ℕ) → InOrder (newBooks r)
+new-order r = record { covered = omega; least_x = omega; product = omega; least_y = omega; most_y = omega }
+
+-- a new pot, any purchases and sales, and then everybody who has tokens sells them, in any pieces and in any order: all are paid
+pub always-paid : (r : ℕ) (l : List Trade) (ts : List ℕ) → AllFair (newBooks r) l
+  → total ts ≤ T - (afterAll (newBooks r) l).y → EachPaid (afterAll (newBooks r) l) ts
+always-paid r l ts h k = all-paid ts (afterAll (newBooks r) l) (trades-order l (newBooks r) (new-order r) h) k
+
+-- ==== 6. THE LARGEST X, AND WHY NOTHING WRAPS AT 2^64 ====
+-- A new pot has X = V = 30 SOL and Y = T. If nothing were rounded, X * Y would stay V * T, and X would be largest when all the tokens
+-- that are for sale are gone: V * T / YMIN = 115,005,359,056 lamports, 115.005 SOL. (One purchase of everything leads to one lamport
+-- more: `all-at-once`.) Rounding is always in favour of the pot, and adds less than 4 lamports with each trade: after n trades X is at most
+-- (V + n) * T / YMIN (`largest-x`). Even after 10^18 trades (more than 300,000 years with 100,000 trades a second) that is below 2^62
+-- (`x-in-range`).
+-- The proof about the program doesn't count trades. There the limit comes from the money: a pot in order holds what it has to hold, so
+-- X ≤ V + lam (`x-by-money`), where lam is the pot's lamports; and lam is below 2^62, because all the SOL that exists is less than 2^60
+-- lamports. With that:
+--   buy    X * t is mostly above 2^64. But mulDivF multiplies in 128 bits, and it refuses if the quotient doesn't fit into 64 bits. The
+--          quotient is at most 3 * X, because at least YMIN tokens stay in the pot; with the extra lamport and the fees that is less than
+--          0.76 * 2^64 (`buy64`). Once the program has seen that all of this is paid, the new X is at most V + lam, and the fees that
+--          the pot owes are at most lam (`bought64`).
+--   sell   Y + t ≤ T, the quotient is at most X, X only falls, and the fees that the pot owes are at most lam (`count64`, `sell64`).
+--   move   All sums are at most lam, and X - V is more than the pool may cost (`move64`).
+-- What an account gets on top of its own lamports fits too, because any two accounts together have less than 2^62 (Spec's Fits). The
+-- number of trades, the volume and the chart in the pot are only for show: no lamport depends on them.
+
+-- rounding makes X * Y grow with each trade by at most the tokens that are there afterwards, so never by more than T
+buy-core-up : (X Z t p : ℕ) → p * Z ≤ X * t → (X + (p + 1)) * Z ≤ X * (Z + t) + Z
+buy-core-up X Z t p h = omega
+
+pub buy-most : (X Y t : ℕ) → t ≤ Y → (X + price X Y t) * (Y - t) ≤ X * Y + (Y - t)
+buy-most X Y t h =
+  let e : Y - t + t ≡ Y = omega in
+  let a : (X + (X * t / (Y - t) + 1)) * (Y - t) ≤ X * (Y - t + t) + (Y - t) = buy-core-up X (Y - t) t (X * t / (Y - t)) (div-mul-le_self (X * t) (Y - t)) in
+  omega (a, ap (λ y. X * y) e)
+
+sell-core-up : (r g Y t : ℕ) → (r + g) * t < g * (Y + t) + (Y + t) → r * (Y + t) ≤ (r + g) * Y + (Y + t)
+sell-core-up r g Y t h = omega
+
+pub sell-most : (X Y t : ℕ) → 0 < Y → (X - gross X Y t) * (Y + t) ≤ X * Y + (Y + t)
+sell-most X Y t h =
+  let g = gross X Y t in
+  let e : X - g + g ≡ X = sub-add_cancel (gross-le X Y t) in
+  let m : X * t < g * (Y + t) + (Y + t) = lt-div-mul-add omega in
+  let m' : (X - g + g) * t < g * (Y + t) + (Y + t) = rw e m in
+  let a : (X - g) * (Y + t) ≤ (X - g + g) * Y + (Y + t) = sell-core-up (X - g) g Y t m' in
+  omega (a, ap (λ x. x * Y) e)
+
+pub trade-most : (p : Books) (a : Trade) (n : ℕ) → InOrder p → Fair p a → p.x * p.y ≤ (V + n) * T
+  → (after p a).x * (after p a).y ≤ (V + (n + 1)) * T
+trade-most p (buys t) n s h k = omega (buy-most p.x p.y t (omega (h, s.least_y)), s.most_y, k)
+trade-most p (sells t) n s h k = omega (sell-most p.x p.y t (omega s.least_y), s.most_y, h, k)
+
+pub trades-most : (l : List Trade) (p : Books) (n : ℕ) → InOrder p → AllFair p l → p.x * p.y ≤ (V + n) * T
+  → (afterAll p l).x * (afterAll p l).y ≤ (V + (n + count l)) * T
+trades-most [] p n s h k = omega k
+trades-most (a ∷ l) p n s h k = omega (trades-most l (after p a) (n + 1) (trade-order p a s h.0) h.1 (trade-most p a n s h.0 k))
+
+-- THE LARGEST X after any purchases and sales
+pub largest-x : (r : ℕ) (l : List Trade) → AllFair (newBooks r) l → (afterAll (newBooks r) l).x ≤ (V + count l) * T / YMIN
+largest-x r l h =
+  let p = afterAll (newBooks r) l in
+  let a : p.x * p.y ≤ (V + (0 + count l)) * T = trades-most l (newBooks r) 0 (new-order r) h omega in
+  let b : p.x * YMIN ≤ p.x * p.y = mul-le-mul_left p.x ((trades-order l (newBooks r) (new-order r) h).least_y) in
+  (le-div_iff_mul-le omega).1 (omega (a, b))
+
+pub all-at-once : V + price V T (T - YMIN) ≡ 115005359057
+all-at-once = refl
+
+-- 2^62 lamports are more than four times all the SOL that exists
+abbrev pub MANY : ℕ
+MANY = 4611686018427387904
+
+pub x-in-range : (r : ℕ) (l : List Trade) → AllFair (newBooks r) l → count l ≤ 1000000000000000000 → (afterAll (newBooks r) l).x < MANY
+x-in-range r l h c = omega (largest-x r l h)
+
+pub x-by-money : (rent X fR fC lam : ℕ) → needN rent X fR fC ≤ lam → X ≤ V + lam
+x-by-money rent X fR fC lam c = omega
+
+pub add64 : (a b : ℕ) → a + b < U → wadd a b ≡ a + b
+unfolding wadd
+add64 a b h = mod-eq_of_lt h
+
+pub sub64 : (a b : ℕ) → b ≤ a → a < U → wsub a b ≡ a - b
+sub64 a b h k = wsub-le a b h k
+
+-- the program's sum of what the pot has to hold (local 14 of `buy`)
+pub need64 : (rent X fR fC lam : ℕ) → V ≤ X → X < U → lam < U → needN rent X fR fC ≤ lam
+  → wadd (wadd rent (wsub X V)) (wadd fR fC) ≡ needN rent X fR fC
+need64 rent X fR fC lam hv hx hl c =
+  let a = sub64 X V hv hx in
+  let b : wadd rent (X - V) ≡ rent + (X - V) = add64 rent (X - V) omega in
+  let d : wadd fR fC ≡ fR + fC = add64 fR fC omega in
+  let e : wadd (rent + (X - V)) (fR + fC) ≡ rent + (X - V) + (fR + fC) = add64 (rent + (X - V)) (fR + fC) omega in
+  rw (a, b, d, e) omega
+
+pub price-most : (X Y t : ℕ) → YMIN ≤ Y → Y ≤ T → t ≤ Y - YMIN → X * t / (Y - t) ≤ 3 * X
+price-most X Y t hm hy ht =
+  let a : t ≤ 3 * (Y - t) = omega in
+  div-le_of_le-mul (Y - t) (let b : X * t ≤ X * (3 * (Y - t)) = mul-le-mul_left X a in omega b)
+
+-- `buy` up to the check of the payment. The left sides are the program's expressions, in its order: rewrite with them from the top
+-- (`rw (b.z, b.q, b.need, b.over, b.pay)`), and a line of the program turns into the numbers of sections 1 and 3.
+pub record Buy64 (rent X Y fR fC lam t : ℕ) : Type 0 where
+  pub z : wsub Y t ≡ Y - t
+  pub q : wadd (X * t / (Y - t)) 1 ≡ price X Y t
+  pub need : wadd (wadd rent (wsub X V)) (wadd fR fC) ≡ needN rent X fR fC
+  pub over : wsub lam (needN rent X fR fC) ≡ lam - needN rent X fR fC
+  pub pay : wadd (price X Y t) (wadd (price X Y t / RDIV) (price X Y t / CDIV)) ≡ due (price X Y t)
+  -- and what mulDivF asks for (section 7)
+  pub z_pos : 0 < Y - t
+  pub z_64 : Y - t < U
+  pub fits : X * t / (Y - t) < U
+
+pub buy64 : (rent X Y fR fC lam t : ℕ) → V ≤ X → YMIN ≤ Y → Y ≤ T → t ≤ Y - YMIN → needN rent X fR fC ≤ lam → lam < MANY
+  → Buy64 rent X Y fR fC lam t
+buy64 rent X Y fR fC lam t hv hm hy ht c hl =
+  let p = price-most X Y t hm hy ht in
+  let f : wadd (price X Y t / RDIV) (price X Y t / CDIV) ≡ fees (price X Y t) = add64 _ _ (omega p) in
+  record
+  { z = sub64 Y t omega omega
+  ; q = add64 (X * t / (Y - t)) 1 (omega p)
+  ; need = need64 rent X fR fC lam hv omega omega c
+  ; over = sub64 lam (needN rent X fR fC) c omega
+  ; pay = rw f (add64 (price X Y t) (fees (price X Y t)) (omega p))
+  ; z_pos = omega; z_64 = omega; fits = omega p }
+
+-- `buy` after the check of the payment, for any price q
+pub record Bought64 (rent X fR fC lam q : ℕ) : Type 0 where
+  pub back : wsub (lam - needN rent X fR fC) (due q) ≡ change rent X fR fC lam q
+  pub x : wadd X q ≡ X + q
+  pub fr : wadd fR (q / RDIV) ≡ fR + q / RDIV
+  pub fc : wadd fC (q / CDIV) ≡ fC + q / CDIV
+  -- The change leaves last, after the call to the Token program. l is what the pot has then: at least lam, because nobody can take
+  -- lamports from an account of the Den. What the pot has to hold is still there afterwards; and nothing else is, if l is lam.
+  pub left : (l : ℕ) → lam ≤ l → l < U → wsub l (change rent X fR fC lam q) ≡ l - change rent X fR fC lam q
+  pub still : (l : ℕ) → lam ≤ l → needN rent (X + q) (fR + q / RDIV) (fC + q / CDIV) + change rent X fR fC lam q ≤ l
+  pub exact : lam - change rent X fR fC lam q ≡ needN rent (X + q) (fR + q / RDIV) (fC + q / CDIV)
+
+pub bought64 : (rent X fR fC lam q : ℕ) → V ≤ X → needN rent X fR fC ≤ lam → lam < MANY → due q ≤ lam - needN rent X fR fC
+  → Bought64 rent X fR fC lam q
+bought64 rent X fR fC lam q hv c hl p = record
+  { back = sub64 _ _ p omega
+  ; x = add64 X q omega
+  ; fr = add64 fR (q / RDIV) omega
+  ; fc = add64 fC (q / CDIV) omega
+  ; left = λ l h k. sub64 l (change rent X fR fC lam q) omega k
+  ; still = λ l h. omega
+  ; exact = (buy-books rent X fR fC lam q hv c p).1 }
+
+-- what the checks before a trade work out from Y alone: the tokens that are still for sale, those that the pot knows to be in the
+-- vault, and those that are out
+pub known64 : (Y : ℕ) → YMIN ≤ Y → Y ≤ T → (wsub Y YMIN ≡ Y - YMIN) × (wsub Y D ≡ Y - D) × (wsub T Y ≡ T - Y)
+known64 Y hm hy = (sub64 Y YMIN hm omega, sub64 Y D omega omega, sub64 T Y hy omega)
+
+-- `sell` finds t by counting: the vault has b tokens, and the pot knows of Y - D
+pub count64 : (Y b : ℕ) → YMIN ≤ Y → Y ≤ T → b < U → wsub Y D ≤ b
+  → (wsub Y D ≡ Y - D) × (wsub b (wsub Y D) ≡ b - (Y - D)) × (b ≡ Y - D + (b - (Y - D))) × (wsub T Y ≡ T - Y)
+count64 Y b hm hy hb h =
+  let a : wsub Y D ≡ Y - D = sub64 Y D omega omega in
+  let k : Y - D ≤ b = rw a at h in
+  (a, rw a (sub64 b (Y - D) k hb), omega k, sub64 T Y hy omega)
+-- and the other way round: when t tokens have been sent there, it finds t
+pub sent64 : (Y t : ℕ) → YMIN ≤ Y → Y ≤ T → t ≤ T - Y → (wsub Y D ≤ Y - D + t) × (wsub (Y - D + t) (wsub Y D) ≡ t)
+sent64 Y t hm hy ht =
+  let a : wsub Y D ≡ Y - D = sub64 Y D omega omega in
+  let b : wsub (Y - D + t) (Y - D) ≡ Y - D + t - (Y - D) = sub64 (Y - D + t) (Y - D) omega omega in
+  (rw a omega, rw a (omega b))
+
+-- `sell`. Here lam < 2^64 is enough.
+pub record Sell64 (rent X Y fR fC lam t : ℕ) : Type 0 where
+  pub z : wadd Y t ≡ Y + t
+  pub fee : wadd (gross X Y t / RDIV) (gross X Y t / CDIV) ≡ fees (gross X Y t)
+  pub get : wsub (gross X Y t) (fees (gross X Y t)) ≡ out (gross X Y t)
+  pub x : wsub X (gross X Y t) ≡ X - gross X Y t
+  pub fr : wadd fR (gross X Y t / RDIV) ≡ fR + gross X Y t / RDIV
+  pub fc : wadd fC (gross X Y t / CDIV) ≡ fC + gross X Y t / CDIV
+  pub left : wsub lam (out (gross X Y t)) ≡ lam - out (gross X Y t)
+  -- and what mulDivF asks for (section 7): with these a sale can't fail there
+  pub z_pos : 0 < Y + t
+  pub z_64 : Y + t < U
+  pub fits : gross X Y t < U
+
+pub sell64 : (rent X Y fR fC lam t : ℕ) → V * T ≤ X * Y → YMIN ≤ Y → Y ≤ T → t ≤ T - Y → X < U → needN rent X fR fC ≤ lam → lam < U
+  → Sell64 rent X Y fR fC lam t
+sell64 rent X Y fR fC lam t h hm hy ht hx c hl =
+  let g = gross X Y t in
+  let k = sell-keeps X Y t h hy ht in
+  let gl : g ≤ X = gross-le X Y t in
+  let b = sell-books rent X fR fC lam g k.1 c in
+  let gu : g < U = omega (gl, hx) in
+  record
+  { z = add64 Y t omega
+  ; fee = add64 (g / RDIV) (g / CDIV) (omega gu)
+  ; get = sub64 g (fees g) (fees-le g) gu
+  ; x = sub64 X g gl hx
+  ; fr = add64 fR (g / RDIV) (omega (b.0, c, hl))
+  ; fc = add64 fC (g / CDIV) (omega (b.0, c, hl))
+  ; left = sub64 lam (out g) (omega b.2) hl
+  ; z_pos = omega; z_64 = omega; fits = gu }
+
+-- `move`, for a coin that is sold out (Y = YMIN). c is what the pool costs.
+pub record Move64 (rent X fR fC lam c : ℕ) : Type 0 where
+  pub all : wsub X V ≡ X - V
+  pub sum : wadd (wadd (wadd (X - V) fR) fC) DEPOSIT ≡ X - V + fR + fC + DEPOSIT
+  pub pool : wsub (X - V) c ≡ X - V - c
+  pub left : wsub lam (X - V) ≡ lam - (X - V)
+  -- nothing is lost on the way: the two parts are all of it
+  pub parts : c + (X - V - c) ≡ X - V
+
+pub move64 : (rent X fR fC lam c : ℕ) → V * T ≤ X * YMIN → X < U → DEPOSIT ≤ rent → c ≤ MOST → needN rent X fR fC ≤ lam → lam < U
+  → Move64 rent X fR fC lam c
+move64 rent X fR fC lam c h hx hd hc n hl =
+  let s = sold-out X h in
+  let a : wadd (X - V) fR ≡ X - V + fR = add64 (X - V) fR omega in
+  let b : wadd (X - V + fR) fC ≡ X - V + fR + fC = add64 (X - V + fR) fC omega in
+  record
+  { all = sub64 X V omega hx
+  ; sum = rw (a, b) (add64 (X - V + fR + fC) DEPOSIT omega)
+  ; pool = sub64 (X - V) c (omega s) omega
+  ; left = sub64 lam (X - V) omega hl
+  ; parts = omega s }
+
+-- WHY `buy` NEEDS lam < 2^62, and lam < 2^64 isn't enough. If a pot could hold almost 2^64 lamports (it can't, there isn't that much
+-- SOL), then with X = 2^64 - 10^10 and Y = T a purchase of 0.87251 tokens would pass every check, and still the new X, which is X + q,
+-- would be above 2^64: the program would write down 4,999,970,808, and that is less than V.
+abbrev pub bigX : ℕ
+bigX = 18446744063709551616
+abbrev pub bigLam : ℕ
+bigLam = 18446744073709551615
+pub why-not-64 : (V * T ≤ bigX * T) × (bigLam < U) × (needN DEPOSIT bigX 0 0 ≤ bigLam) × (872510 ≤ T - YMIN)
+  × (due (price bigX T 872510) ≤ bigLam - needN DEPOSIT bigX 0 0) × (wadd bigX (price bigX T 872510) ≡ 4999970808) × (4999970808 < V)
+unfolding wadd
+why-not-64 = (omega, omega, omega, omega, omega, refl, omega)
+
+-- ==== 7. THE PROGRAM'S DIVISION ====
+-- `buy` and `sell` both run mulDivF 3 0 17 9 E_MATH: local 9 becomes local 3 * local 0 / local 17, that is X * t / z. mulDivF works in
+-- the locals 20 to 59 (its body in 20 to 55, its arguments and result in 56 to 59), and of the first 20 it writes only local 9. What the
+-- Den has in 0 (t), 3 (X), 4 (Y), 12 and 13 (the fees so far), 17 (z) and 19 (the instruction's number) is still there; local 20, which
+-- the Den uses for the chart, is written again before it is read.
+pub record AfterMd (L L' : Loc) (x t z : ℕ) : Type 0 where
+  pub l9 : L' 9 ≡ x * t / z
+  pub l0 : L' 0 ≡ t
+  pub l3 : L' 3 ≡ x
+  pub l17 : L' 17 ≡ z
+  pub l1 : L' 1 ≡ L 1
+  pub l2 : L' 2 ≡ L 2
+  pub l4 : L' 4 ≡ L 4
+  pub l12 : L' 12 ≡ L 12
+  pub l13 : L' 13 ≡ L 13
+  pub l14 : L' 14 ≡ L 14
+  pub l15 : L' 15 ≡ L 15
+  pub l19 : L' 19 ≡ L 19
+  pub rest : (m : ℕ) → m < 20 → (m ≡ 9 → ⊥) → L' m ≡ L m
+  -- it has divided by something, and the result fits into 64 bits
+  pub z_pos : 0 < z
+  pub fits : x * t / z < U
+
+after-md : (L L' : Loc) (x t z : ℕ) → L 3 ≡ x → L 0 ≡ t → L 17 ≡ z → 0 < z → x * t / z < U
+  → L' 9 ≡ L 3 * L 0 / L 17 → ((m : ℕ) → m < 20 → (m ≡ 9 → ⊥) → L' m ≡ L m) → AfterMd L L' x t z
+after-md L L' x t z e3 e0 e17 hz hf h9 k = record
+  { l9 = h9 ∙ rw (e3, e0, e17) refl
+  ; l0 = k 0 omega (λ q. absurd omega) ∙ e0; l3 = k 3 omega (λ q. absurd omega) ∙ e3; l17 = k 17 omega (λ q. absurd omega) ∙ e17
+  ; l1 = k 1 omega (λ q. absurd omega); l2 = k 2 omega (λ q. absurd omega); l4 = k 4 omega (λ q. absurd omega)
+  ; l12 = k 12 omega (λ q. absurd omega); l13 = k 13 omega (λ q. absurd omega); l14 = k 14 omega (λ q. absurd omega)
+  ; l15 = k 15 omega (λ q. absurd omega); l19 = k 19 omega (λ q. absurd omega); rest = k; z_pos = hz; fits = hf }
+
+-- IF IT WENT WELL, then local 9 is x * t / z, and the accounts and the other locals below 20 are as before
+pub md-run : (e : Env) (db : Db) (L : Loc) (ec x t z : ℕ) (s : PS) → L 3 ≡ x → L 0 ≡ t → L 17 ≡ z → x < U → t < U → z < U
+  → exec e (mulDivF 3 0 17 9 ec) (db, L) ≡ ok s → (s.0 ≡ db) × AfterMd L s.1 x t z
+md-run e db L ec x t z s e3 e0 e17 hx ht hz ex =
+  let r : MDResF e db L 3 0 17 9 ec = mulDivF-ok e db L 3 0 17 9 ec omega omega omega omega (rw e3 hx) (rw e0 ht) (rw e17 hz) in
+  go r (ltb 0 z) refl (ltb (x * t / z) U) refl (sym r.1 ∙ ex)
+  where
+    go : (r : MDResF e db L 3 0 17 9 ec) (a : Bool) → ltb 0 z ≡ a → (b : Bool) → ltb (x * t / z) U ≡ b
+      → cond (ltb 0 (L 17) && ltb (L 3 * L 0 / L 17) U) (ok (db, r.0)) (err ec) ≡ ok s → (s.0 ≡ db) × AfterMd L s.1 x t z
+    go r true ea true eb q =
+      let q1 : ok (db, r.0) ≡ ok s = rw (e3, e0, e17, ea, eb) at q in
+      let q2 : s ≡ (db, r.0) = cc in
+      rw q2 (refl, after-md L r.0 x t z e3 e0 e17 ((ltb-eq-true_iff 0 z).0 ea) ((ltb-eq-true_iff (x * t / z) U).0 eb) r.2 r.3)
+    go r true ea false eb q = absurd (let q1 : ◌≡◌ {A = Res PS} (err ec) (ok s) = rw (e3, e0, e17, ea, eb) at q in cc)
+    go r false ea b eb q = absurd (let q1 : ◌≡◌ {A = Res PS} (err ec) (ok s) = rw (e3, e0, e17, ea) at q in cc)
+
+-- IT DOES GO WELL when z isn't 0 and the result is below 2^64
+pub md-live : (e : Env) (db : Db) (L : Loc) (ec x t z : ℕ) → L 3 ≡ x → L 0 ≡ t → L 17 ≡ z → x < U → t < U → z < U
+  → 0 < z → x * t / z < U → (L' : Loc) × (exec e (mulDivF 3 0 17 9 ec) (db, L) ≡ ok (db, L')) × AfterMd L L' x t z
+md-live e db L ec x t z e3 e0 e17 hx ht hz p f =
+  let r : MDResF e db L 3 0 17 9 ec = mulDivF-ok e db L 3 0 17 9 ec omega omega omega omega (rw e3 hx) (rw e0 ht) (rw e17 hz) in
+  let c : (ltb 0 (L 17) && ltb (L 3 * L 0 / L 17) U) ≡ true = rw (e3, e0, e17, (ltb-eq-true_iff 0 z).1 p, (ltb-eq-true_iff (x * t / z) U).1 f) refl in
+  (r.0, r.1 ∙ ap (λ b. cond b (ok (db, r.0)) (err ec)) c, after-md L r.0 x t z e3 e0 e17 p f r.2 r.3)
+
+-- Both once more with the rest R of the program behind it. The first has the shape of the lemmas in Ev: it takes the run and gives the
+-- same run from after the division on.
+pub md-seq : {e : Env} {ec : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} (x t z : ℕ) → L 3 ≡ x → L 0 ≡ t → L 17 ≡ z → x < U → t < U → z < U
+  → exec e (seq (mulDivF 3 0 17 9 ec) R) (db, L) ≡ ok s → (L' : Loc) × AfterMd L L' x t z × (exec e R (db, L') ≡ ok s)
+unfolding exec
+md-seq {e} {ec} {R} {db} {L} {s} x t z e3 e0 e17 hx ht hz ex =
+  let b = bind-ok (exec e (mulDivF 3 0 17 9 ec) (db, L)) (λ u. exec e R u) s ex in
+  let r = md-run e db L ec x t z b.0 e3 e0 e17 hx ht hz b.1 in
+  let q : ◌≡◌ {A = PS} (db, b.0.1) b.0 = λ i. (sym r.0 i, b.0.1) in
+  (b.0.1, r.1, ap (λ u. exec e R u) q ∙ b.2)
+
+pub md-seq-live : (e : Env) (db : Db) (L : Loc) (ec x t z : ℕ) (R : Prog) → L 3 ≡ x → L 0 ≡ t → L 17 ≡ z → x < U → t < U → z < U
+  → 0 < z → x * t / z < U → (L' : Loc) × AfterMd L L' x t z × (exec e (seq (mulDivF 3 0 17 9 ec) R) (db, L) ≡ exec e R (db, L'))
+md-seq-live e db L ec x t z R e3 e0 e17 hx ht hz p f =
+  let r = md-live e db L ec x t z e3 e0 e17 hx ht hz p f in
+  (r.0, r.2, ex-seq e (mulDivF 3 0 17 9 ec) R (db, L) (db, r.0) r.1)

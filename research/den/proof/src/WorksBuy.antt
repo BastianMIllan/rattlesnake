@@ -1,0 +1,464 @@
+-- A PURCHASE AND AN OPENING GO THROUGH ON THE FILE'S OWN MACHINE CODE, when they are sent right (`Buying` and `Opening` of Live2.antt), and the
+-- runtime and the Token program do their part (`Sends`): `file-buys` and `file-opens`. What they say is in WorksSpec.antt.
+-- The way: `ends-well` (WorksRun.antt) wants to know that the runtime lets the call through at the moment when the program comes to it (`OkAtJ`,
+-- Walk1.antt). So first: what the accounts and the locals are at that moment.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌≤◌, ◌<◌, bit_and
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, leb-eq-true_iff
+from native.List use length, take, drop
+from std.Bool use Bool, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use byte, rd, wr, le
+from svm.Account use Db, Ix, ok, key, nAccs, ixLen, mem, upd-same, put, setData
+from svm.sBPF.Prog use Prog, PS, Loc, Env, Val, exec, seq, ite, set, wfld, wkey, wlam, loop, invoke, skip, bin, oadd, omul, oand, lit, loc, ixd, setL, dv, sKey, sFld
+from svm.sBPF.ProgSpec use evL
+from svm.sBPF.Sim use Ctx, envOf
+from svm.sBPF.CorrectI use noInv
+from svm.sBPF.CorrectP use assigns, exec-keeps
+from svm.sBPF.CorrectS use and-l2, and-r2
+from svm.sBPF.CpiDec use bind-inv, ok-inj, err-ok, expMetas, win-wr-out, win-wr-same
+from svm.sBPF.Tail use by-cases
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Ixn use lsum
+from svm.Runtime.Budget use INVOKE_UNITS
+from svm.Runtime.Invoke use keysOf, wKeys
+from svm.Runtime.CpiStep use accCost, uniq, cixOf
+from den.Program use denP, buyP, openP, sellP, creatorP, rewardsP, moveP, poolP, E_DATA, E_OP, vadd, vsub
+from denproof.Spec use Solana, env, opcode, acc, Called, transferIx, IsToken, Wrote, Did, Opened, Bought, opens, buys, sells, paysCreator, paysRewards, moves, pools
+from denproof.FileSpec use Obeys, ctx
+from denproof.All use L0, at19, Ran, ran0, ran1, ran2, ran3, ran4, ran5, ran6, den-ran, den-does
+from denproof.Live2 use Opening, Buying, open-live, buy-live
+from denproof.Ev use wrote-none, wrote-trans, puts, puts-wrote, i-transfer, i-wfld
+from denproof.Calls use token-call
+from denproof.Walk1 use OkAtJ, Old, same-sum
+from denproof.WorksSpec use byte80, tokMs, tokMt, tokCost, Sends, FILE-BUYS, FILE-OPENS
+from denproof.WorksRun use quiet, ends-well, ran-out, Pays, as-many, may-pay
+from denproof.WorksPool use charge-goes, trans-goes
+
+-- ==== WHERE THE PROGRAM CHOOSES (X is the instruction with its accounts and the program that is called) ====
+abbrev isNo : ℕ → Val
+isNo k = den.Program.veq (loc 19) (lit k)
+
+pick : (X : Ctx) (S : Sha) (tx stack : List ℕ) (n : ℕ) (a b : Prog) (d : Db) (L : Loc)
+  → (L 19 ≡ n → OkAtJ Old X S tx stack a d L) → OkAtJ Old X S tx stack b d L → OkAtJ Old X S tx stack (ite (isNo n) a b) d L
+unfolding OkAtJ svm.sBPF.Prog.ev svm.sBPF.Prog.binop svm.sBPF.Prog.b2n
+pick X S tx stack n a b d L f g x ex = by-cases (eqb (L 19) n)
+  (λ q. let z : 1 ≡ x = ok-inj _ _ (rw q at ex) in rw (← z) (f ((eqb-eq-true_iff _ _).0 q)))
+  (λ q. let z : 0 ≡ x = ok-inj _ _ (rw q at ex) in rw (← z) g)
+
+abbrev reqP : Prog
+reqP = svm.sBPF.Examples.req (den.Program.vle (lit 1) svm.sBPF.Prog.ixlen) E_DATA
+abbrev setP : Prog
+setP = set 19 (ixd 1 (lit 0))
+
+-- the two statements before the choice leave the accounts alone, and then local 19 is the number of the instruction
+first-one : (E : Env) (db : Db) (r : PS) → exec E reqP (db, λ j. 0) ≡ ok r → (r ≡ (db, λ j. 0)) × (leb 1 (ixLen E.ix) ≡ true)
+unfolding exec svm.sBPF.Prog.ev svm.sBPF.Prog.binop svm.sBPF.Prog.b2n
+first-one E db r h = by-cases (leb 1 (ixLen E.ix))
+  (λ q. (sym (ok-inj _ _ (let z = rw q at h in z)), q))
+  (λ q. absurd (err-ok _ r (let z = rw q at h in z)))
+first-two : (E : Env) (db : Db) (s : PS) → leb 1 (ixLen E.ix) ≡ true → exec E setP (db, λ j. 0) ≡ ok s → s ≡ (db, L0 E)
+unfolding exec svm.sBPF.Prog.ev svm.sBPF.Prog.fits L0
+first-two E db s q h = sym (ok-inj _ _ (let z = rw q at h in z))
+
+-- only the purchase and the opening have a call (inside `denP`; that of instruction 6 comes behind it)
+pub den-at : (X : Ctx) (S : Sha) (tx stack : List ℕ) (db : Db)
+  → (rd 1 X.ix.ixd 0 ≡ 1 → OkAtJ Old X S tx stack buyP db (L0 (envOf X))) → (rd 1 X.ix.ixd 0 ≡ 0 → OkAtJ Old X S tx stack openP db (L0 (envOf X)))
+  → OkAtJ Old X S tx stack denP db (λ j. 0)
+unfolding denP svm.sBPF.Examples.seqs OkAtJ
+den-at X S tx stack db one-is zero-is =
+  let q = λ (p : Prog) (h : noInv p ≡ true). quiet Old X S tx stack p h db (L0 (envOf X)) in
+  let c = λ (n : ℕ) (a b : Prog). pick X S tx stack n a b db (L0 (envOf X)) in
+  let R6 : Prog = ite (isNo 6) poolP (svm.sBPF.Prog.fail E_OP) in let R5 : Prog = ite (isNo 5) moveP R6 in let R4 : Prog = ite (isNo 4) rewardsP R5 in
+  let R3 : Prog = ite (isNo 3) creatorP R4 in let R0 : Prog = ite (isNo 0) openP R3 in let R2 : Prog = ite (isNo 2) sellP R0 in
+  let all : OkAtJ Old X S tx stack (ite (isNo 1) buyP R2) db (L0 (envOf X)) =
+    c 1 buyP R2 (λ z. one-is (sym (at19 (envOf X)) ∙ z)) (c 2 sellP R0 (λ z. q sellP den-no2) (c 0 openP R3 (λ z. zero-is (sym (at19 (envOf X)) ∙ z))
+      (c 3 creatorP R4 (λ z. q creatorP den-no3) (c 4 rewardsP R5 (λ z. q rewardsP den-no4) (c 5 moveP R6 (λ z. q moveP den-no5)
+      (c 6 poolP (svm.sBPF.Prog.fail E_OP) (λ z. q poolP den-no6) svm.sBPF.Isa.u0)))))) in
+  ( quiet Old X S tx stack reqP (unfold noInv in refl) db (λ j. 0)
+  , λ r x. (svm.sBPF.Isa.u0, λ s y.
+      let a = first-one (envOf X) db r x in
+      let b : s ≡ (db, L0 (envOf X)) = first-two (envOf X) db s a.1 (rw a.0 at y) in
+      rw b (all, λ t z. svm.sBPF.Isa.u0)) )
+  where
+    den-no2 : noInv sellP ≡ true
+    den-no2 = unfold noInv sellP svm.sBPF.Examples.seqs den.Program.potP den.Program.loadP den.Program.feesP den.Program.storeP den.Program.pointP svm.sBPF.MulDivF.mulDivF in refl
+    den-no3 : noInv creatorP ≡ true
+    den-no3 = unfold noInv creatorP svm.sBPF.Examples.seqs den.Program.potP den.Program.payP in refl
+    den-no4 : noInv rewardsP ≡ true
+    den-no4 = unfold noInv rewardsP svm.sBPF.Examples.seqs den.Program.potP den.Program.payP in refl
+    den-no5 : noInv moveP ≡ true
+    den-no5 = unfold noInv moveP svm.sBPF.Examples.seqs den.Program.potP den.Program.payP den.Program.wsolP den.Program.isP in refl
+    den-no6 : noInv poolP ≡ true
+    den-no6 = denproof.Steps.wf-ni _ den.Checks.pool-wf
+
+-- ==== WHAT THE STATEMENTS BEFORE THE CALL DO TO THE ACCOUNTS: only data of the pot changes, and not its byte 80 ====
+-- w bytes from the place v on are before byte 80 or behind it: a fixed place, or one of the 128 places of the chart
+unfoldable far : ℕ → Val → Bool
+far w (lit o) = leb (o + w) 80 || leb 81 o
+far w (bin oadd (lit a) (bin omul (bin oand v (lit m)) (lit k))) = (leb 81 a && leb a 1280) && (eqb m 127 && eqb k 8)
+far w v = false
+
+or-ok : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+or-ok true b h = inl refl
+or-ok false b h = inr h
+
+far-ok : (E : Env) (db : Db) (L : Loc) (w : ℕ) (v : Val) (x : ℕ) → far w v ≡ true → svm.sBPF.Prog.ev E db L v ≡ ok x → (x + w ≤ 80) ⊎ (81 ≤ x)
+unfolding far svm.sBPF.Prog.ev svm.sBPF.Prog.binop
+far-ok E db L w (lit o) x f h = rw (← ok-inj _ _ h) (elim (or-ok _ _ f) [ inl a ↦ inl ((leb-eq-true_iff _ _).0 a) | inr a ↦ inr ((leb-eq-true_iff _ _).0 a) ])
+far-ok E db L w (bin oadd (lit a) (bin omul (bin oand v (lit m)) (lit k))) x f h =
+  let p = and-l2 f in let q = and-r2 {a = leb 81 a && leb a 1280} f in
+  let lo : 81 ≤ a = (leb-eq-true_iff _ _).0 (and-l2 p) in let hi : a ≤ 1280 = (leb-eq-true_iff _ _).0 (and-r2 {a = leb 81 a} p) in
+  let em : m ≡ 127 = (eqb-eq-true_iff _ _).0 (and-l2 q) in let ek : k ≡ 8 = (eqb-eq-true_iff _ _).0 (and-r2 {a = eqb m 127} q) in
+  let b = bind-inv (svm.sBPF.Prog.ev E db L (bin omul (bin oand v (lit m)) (lit k))) (λ y. ok (svm.sBPF.Isa.wadd a y)) x h in
+  let c = bind-inv (svm.sBPF.Prog.ev E db L (bin oand v (lit m))) (λ y. ok (svm.sBPF.Isa.wmul y k)) b.0 b.1 in
+  let d = bind-inv (svm.sBPF.Prog.ev E db L v) (λ y. ok (bit_and y m)) c.0 c.1 in
+  let big : bit_and d.0 127 ≤ 127 = native.Bits.bit_and-le_right d.0 127 in
+  let e1 : bit_and d.0 m ≡ c.0 = ok-inj _ _ d.2 in
+  let e2 : svm.sBPF.Isa.wmul c.0 k ≡ b.0 = ok-inj _ _ c.2 in
+  let e3 : svm.sBPF.Isa.wadd a b.0 ≡ x = ok-inj _ _ b.2 in
+  inr (rw (← e3, ← e2, ← e1, em, ek) (unfold svm.sBPF.Isa.wadd svm.sBPF.Isa.wmul in omega (big, lo, hi)))
+far-ok E db L w v x f h = svm.sBPF.CorrectI.ff f
+
+-- from d to d' only data of account 0 changes, and not its byte 80
+abbrev Kept : Env → Db → Db → Type 0
+Kept E d d' = Wrote d d' (key E.ix 0) × (byte80 (key E.ix 0) d' ≡ byte80 (key E.ix 0) d)
+kept-none : (E : Env) (d : Db) → Kept E d d
+kept-none E d = (wrote-none d (key E.ix 0), refl)
+kept-trans : (E : Env) (a b c : Db) → Kept E a b → Kept E b c → Kept E a c
+kept-trans E a b c v w = (wrote-trans v.0 w.0, w.1 ∙ v.1)
+
+put-80 : (w : ℕ) (d : Db) (k o v : ℕ) → (o + w ≤ 80) ⊎ (81 ≤ o) → byte80 k (put w d k o v) ≡ byte80 k d
+unfolding put setData
+put-80 w d k o v h = ap (λ a. take 1 (drop 80 a.bytes)) (upd-same d k (record (d k) { bytes = wr w (d k).bytes o v })) ∙ win-wr-out w 1 80 o v (d k).bytes h
+
+put-kept : (E : Env) (w : ℕ) (d : Db) (o v : ℕ) → (o + w ≤ 80) ⊎ (81 ≤ o) → Kept E d (put w d (key E.ix 0) o v)
+unfolding puts
+put-kept E w d o v h = (puts-wrote [ (w, o, v) ] d (key E.ix 0), put-80 w d (key E.ix 0) o v h)
+
+unfoldable pot-only : Prog → Bool
+pot-only (seq a b) = pot-only a && pot-only b
+pot-only (ite v a b) = pot-only a && pot-only b
+pot-only (wfld i w o v) = eqb i 0 && far w o
+pot-only (wkey i o r) = eqb i 0 && (leb (o + 32) 80 || leb 81 o)
+pot-only (wlam i v) = false
+pot-only (loop n k b) = pot-only b
+pot-only (invoke p m d s) = false
+pot-only p = true
+
+iter-kept : (E : Env) (b : Prog) (n k f : ℕ) (t r : PS) → ((u u' : PS) → exec E b u ≡ ok u' → Kept E u.0 u'.0)
+  → svm.sBPF.Prog.iterL (λ x. exec E b x) n k f t ≡ ok r → Kept E t.0 r.0
+unfolding svm.sBPF.Prog.iterL
+iter-kept E b n k zero t r hb h = std.Path.subst (λ z. Kept E t.0 z.0) (ok-inj _ _ h) (kept-none E t.0)
+iter-kept E b n k (suc f) t r hb h = by-cases (ltb (t.1 k) n)
+  (λ q. let r1 = bind-inv _ _ r (svm.sBPF.CorrectI.cond-t _ _ _ _ q h) in
+    kept-trans E t.0 r1.0.0 r.0 (hb t r1.0 r1.1) (iter-kept E b n k f (r1.0.0, setL r1.0.1 k (svm.sBPF.Isa.wadd (r1.0.1 k) 1)) r hb r1.2))
+  (λ q. std.Path.subst (λ z. Kept E t.0 z.0) (ok-inj _ _ (svm.sBPF.CorrectI.cond-f _ _ _ _ q h)) (kept-none E t.0))
+
+pot-kept : (E : Env) (p : Prog) (s r : PS) → pot-only p ≡ true → exec E p s ≡ ok r → Kept E s.0 r.0
+unfolding pot-only exec
+pot-kept E skip s r pp h = std.Path.subst (λ z. Kept E s.0 z.0) (ok-inj _ _ h) (kept-none E s.0)
+pot-kept E (seq p q) s r pp h =
+  let r1 = bind-inv _ _ r h in
+  kept-trans E s.0 r1.0.0 r.0 (pot-kept E p s r1.0 (and-l2 pp) r1.1) (pot-kept E q r1.0 r (and-r2 {a = pot-only p} pp) r1.2)
+pot-kept E (set n v) s r pp h = let r1 = bind-inv (svm.sBPF.Prog.ev E s.0 s.1 v) _ r h in std.Path.subst (λ z. Kept E s.0 z.0) (ok-inj _ _ r1.2) (kept-none E s.0)
+pot-kept E (ite v p q) s r pp h =
+  let r1 = bind-inv (svm.sBPF.Prog.ev E s.0 s.1 v) _ r h in
+  by-cases (eqb r1.0 0)
+    (λ z. pot-kept E q s r (and-r2 {a = pot-only p} pp) (svm.sBPF.CorrectI.cond-t (eqb r1.0 0) (exec E q s) (exec E p s) (ok r) z r1.2))
+    (λ z. pot-kept E p s r (and-l2 pp) (svm.sBPF.CorrectI.cond-f (eqb r1.0 0) (exec E q s) (exec E p s) (ok r) z r1.2))
+pot-kept E (svm.sBPF.Prog.fail c) s r pp h = absurd (err-ok c r h)
+pot-kept E (wfld i w o v) s r pp h =
+  let r1 = bind-inv (svm.sBPF.Prog.ev E s.0 s.1 o) _ r h in let r2 = bind-inv (svm.sBPF.Prog.ev E s.0 s.1 v) _ r r1.2 in
+  let wd = svm.sBPF.CorrectI.withDb-inv s.1 _ r r2.2 in let wi = svm.sBPF.CorrectI.wdata-inv E s.0 i w r1.0 r2.0 wd.0 wd.1 in
+  let i0 : i ≡ 0 = (eqb-eq-true_iff i 0).0 (and-l2 pp) in
+  std.Path.subst (λ z. Kept E s.0 z) (sym (wd.2 ∙ wi.1 ∙ ap (λ j. put w s.0 (key E.ix j) r1.0 r2.0) i0))
+    (put-kept E w s.0 r1.0 r2.0 (far-ok E s.0 s.1 w o r1.0 (and-r2 {a = eqb i 0} pp) r1.1))
+pot-kept E (wkey i o kr) s r pp h =
+  let r1 = bind-inv (svm.sBPF.Prog.kref E s.0 kr) _ r h in
+  let wd = svm.sBPF.CorrectI.withDb-inv s.1 _ r r1.2 in let wi = svm.sBPF.CorrectI.wdata-inv E s.0 i 32 o r1.0 wd.0 wd.1 in
+  let i0 : i ≡ 0 = (eqb-eq-true_iff i 0).0 (and-l2 pp) in
+  std.Path.subst (λ z. Kept E s.0 z) (sym (wd.2 ∙ wi.1 ∙ ap (λ j. put 32 s.0 (key E.ix j) o r1.0) i0))
+    (put-kept E 32 s.0 o r1.0 (elim (or-ok _ _ (and-r2 {a = eqb i 0} pp)) [ inl a ↦ inl ((leb-eq-true_iff _ _).0 a) | inr a ↦ inr ((leb-eq-true_iff _ _).0 a) ]))
+pot-kept E (svm.sBPF.Prog.clock a b) s r pp h = std.Path.subst (λ z. Kept E s.0 z.0) (ok-inj _ _ h) (kept-none E s.0)
+pot-kept E (svm.sBPF.Prog.log5 a b c d f) s r pp h = std.Path.subst (λ z. Kept E s.0 z.0) (ok-inj _ _ h) (kept-none E s.0)
+pot-kept E (loop n k b) s r pp h = iter-kept E b n k n (s.0, setL s.1 k 0) r (λ u u' x. pot-kept E b u u' pp x) h
+pot-kept E (wlam i v) s r pp h = svm.sBPF.CorrectI.ff pp
+pot-kept E (invoke p m d q) s r pp h = svm.sBPF.CorrectI.ff pp
+
+-- ==== THE WAY TO THE CALL: t is where the whole program ends ====
+abbrev At : Sha → Solana → (Ix → Db → ℕ) → List ℕ → List ℕ → Db → Prog → Db → Loc → Type 0
+At S e cuse tx stack db0 p d L = OkAtJ Old (ctx e cuse db0) S tx stack p d L
+
+-- a statement without a call that writes nothing but data of the pot, not its byte 80 and not local 0
+abbrev calm : Prog → Bool
+calm a = noInv a && (pot-only a && not (assigns a 0))
+-- p is n such statements, and then q
+unfoldable Pre : ℕ → Prog → Prog → Type 0
+Pre zero p q = p ≡ q
+Pre (suc n) (seq a b) q = (calm a ≡ true) × Pre n b q
+Pre (suc n) p q = ⊥
+
+not-ok : (b : Bool) → not b ≡ true → b ≡ false
+not-ok true h = svm.sBPF.CorrectI.ff h
+not-ok false h = refl
+
+-- one statement without a call: what comes behind it is asked only for where it leads, and there it still leads to t
+step : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (db0 : Db) (t : PS) (a b : Prog) (d : Db) (L : Loc) → noInv a ≡ true
+  → exec (env e) (seq a b) (d, L) ≡ ok t
+  → ((r : PS) → exec (env e) a (d, L) ≡ ok r → exec (env e) b (r.0, r.1) ≡ ok t → At S e cuse tx stack db0 b r.0 r.1)
+  → At S e cuse tx stack db0 (seq a b) d L
+unfolding OkAtJ exec
+step S e cuse tx stack db0 t a b d L ni x f =
+  ( quiet Old (ctx e cuse db0) S tx stack a ni d L
+  , λ r y. f r y (let z = bind-inv (exec (env e) a (d, L)) (λ s. exec (env e) b s) t x in let same : z.0 ≡ r = ok-inj _ _ (sym z.1 ∙ y) in rw same at z.2) )
+
+-- what the accounts d and the locals L are on the way: only the pot's data is new since db0, its byte 80 is sb, and local 0 is m
+abbrev Way : Solana → Db → List ℕ → ℕ → Db → Loc → Type 0
+Way e db0 sb m d L = Wrote db0 d (key e.ix 0) × (byte80 (key e.ix 0) d ≡ sb) × (L 0 ≡ m)
+
+up-to : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (db0 : Db) (t : PS) (sb : List ℕ) (m : ℕ) (n : ℕ) (p q : Prog) → Pre n p q
+  → ((d : Db) (L : Loc) → Way e db0 sb m d L → exec (env e) q (d, L) ≡ ok t → At S e cuse tx stack db0 q d L)
+  → (d : Db) (L : Loc) → Way e db0 sb m d L → exec (env e) p (d, L) ≡ ok t → At S e cuse tx stack db0 p d L
+unfolding Pre
+up-to S e cuse tx stack db0 t sb m zero p q h g d L w x = rw h (g d L w (rw h at x))
+up-to S e cuse tx stack db0 t sb m (suc n) (seq a b) q h g d L w x =
+  let c = and-r2 {a = noInv a} h.0 in
+  step S e cuse tx stack db0 t a b d L (and-l2 h.0) x (λ r y z.
+    let k = pot-kept (env e) a (d, L) r (and-l2 c) y in
+    up-to S e cuse tx stack db0 t sb m n b q h.1 g r.0 r.1
+      (wrote-trans w.0 k.0, k.1 ∙ w.1, exec-keeps (env e) a 0 (not-ok _ (and-r2 {a = pot-only a} c)) (d, L) r y ∙ w.2) z)
+up-to S e cuse tx stack db0 t sb m (suc n) p q h g d L w x = absurd h
+
+-- ==== THE CALL OF THE TOKEN PROGRAM: n tokens go from the vault (account 1) to account j, and account 3 signs ====
+
+abbrev callP : ℕ → Val → Prog
+callP j v = invoke 4 (tokMs j) [ dv 1 (lit 3), dv 8 v ] [ sKey 0, sFld 0 80 1 ]
+
+wrote-lam : {db d : Db} {p : ℕ} → Wrote db d p → (k : ℕ) → (d k).lamports ≡ (db k).lamports
+wrote-lam {db} {d} {p} w k = by-cases (eqb k p)
+  (λ q. rw ((eqb-eq-true_iff k p).0 q) w.lam) (λ q. ap (λ a. a.lamports) (w.same k ((eqb-eq-false_iff k p).0 q)))
+
+no-more : (xs : List ℕ) → xs ++ [] ≡ xs
+no-more [] = refl
+no-more (x ∷ xs) = ap (λ r. x ∷ r) (no-more xs)
+
+-- the instruction that the Token program gets is the transfer of Spec.antt
+is-transfer : (e : Solana) (cuse : Ix → Db → ℕ) (db0 : Db) (j n : ℕ) (v : Val) (d : Db) (L : Loc) → svm.sBPF.CpiEnc.svv L v ≡ n
+  → cixOf e.ix (key e.ix 4) (tokMt e j) (svm.sBPF.CpiEnc.datB (ctx e cuse db0) d L [ dv 1 (lit 3), dv 8 v ]) ≡ transferIx e.ix j n
+unfolding svm.sBPF.CpiEnc.datB expMetas keysOf wKeys svm.Runtime.Invoke.sKeys svm.sBPF.CpiEnc.svv
+is-transfer e cuse db0 j n v d L h = rw (h, no-more (le 8 n)) refl
+
+three-keys : (e : Solana) (j : ℕ) → 80 * length (keysOf (tokMt e j)) / 250 ≡ 0
+unfolding expMetas keysOf length
+three-keys e j = refl
+
+-- the runtime's tests go through, and there are enough units
+lets : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (j n : ℕ) (b : List ℕ) (db0 : Db) → Sends S e cuse tx stack j n b db0
+  → (v : Val) (d : Db) (L : Loc) → Wrote db0 d (key e.ix 0) → byte80 (key e.ix 0) d ≡ b → svm.sBPF.CpiEnc.svv L v ≡ n
+  → svm.sBPF.CorrectS.AccS (ctx e cuse db0) S tx stack 4 (tokMs j) [ dv 1 (lit 3), dv 8 v ] [ sKey 0, sFld 0 80 1 ] d L
+unfolding svm.sBPF.CpiSeeds.seedB
+lets S e cuse tx stack j n b db0 G v d L w bu sv sm cu kc =
+  let X = ctx e cuse db0 in let mt = tokMt e j in let ks = uniq [] (keysOf mt) in
+  let dat = svm.sBPF.CpiEnc.datB X d L [ dv 1 (lit 3), dv 8 v ] in
+  let A = length dat / 250 + 34 * length mt / 250 in
+  let B = 80 * length (keysOf mt) / 250 + accCost d (λ k. length (d k).bytes) ks in
+  let ic = is-transfer e cuse db0 j n v d L sv in
+  let U = cuse (cixOf e.ix (key e.ix 4) mt dat) d in
+  let en : tokCost e j db0 + U ≤ 10000 = rw ic (G.enough d w) in
+  let a0 : A ≡ 0 = rw (svm.sBPF.CorrectS.datB-len X d L [ dv 1 (lit 3), dv 8 v ]) (unfold svm.sBPF.Compile.dataLen expMetas length in refl) in
+  let b0 : B ≡ accCost db0 (λ k. length (db0 k).bytes) ks = rw (svm.sBPF.CorrectS.accCost-same db0 d ks sm) (omega (three-keys e j)) in
+  let c1 = cu - INVOKE_UNITS in let c2 = c1 - A in let c3 = c2 - B in
+  (c3, ( c1, charge-goes cu INVOKE_UNITS (omega (en, kc)), c2, charge-goes c1 A (omega (en, kc, a0)), G.signs, rw bu G.checks, charge-goes c2 B (omega (en, kc, a0, b0))
+       , 0, trans-goes d (λ k. length (db0 k).bytes) (keysOf mt) ks (λ k m. sym (svm.Runtime.CpiImage.mem-uniq0 (keysOf mt) k) ∙ m) (λ k. let z = (sm k).0 in omega z)
+       , 0, rw (svm.Account.eqb-refl (lsum d [] ks)) G.room )
+     , omega (en, kc, a0, b0))
+
+-- so the runtime lets the call through, whatever the Token program then says, and if that goes well, all have the lamports that they had
+at-tok : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (j n : ℕ) (b : List ℕ) (db0 : Db) → Sends S e cuse tx stack j n b db0
+  → Obeys e.ix.prog e.callee → IsToken (key e.ix 4) → 0 < nAccs e.ix → 81 ≤ length (acc e db0 0).bytes
+  → (v : Val) (d : Db) (L : Loc) → Wrote db0 d (key e.ix 0) → byte80 (key e.ix 0) d ≡ b → svm.sBPF.CpiEnc.svv L v ≡ n → (evL (env e) d L v).1 ≡ n
+  → At S e cuse tx stack db0 (callP j v) d L
+unfolding OkAtJ svm.sBPF.CpiSeeds.SdIn svm.sBPF.CpiEnc.wfSdX exec
+at-tok S e cuse tx stack j n b db0 G ob tok some long v d L w bu sv ev =
+  ( (some, (some, long, omega, omega, svm.sBPF.Isa.u0))
+  , refl
+  , token-call S e cuse db0 ob tx stack tok (tokMs j) [ dv 8 v ] d L
+  , lets S e cuse tx stack j n b db0 G v d L w bu sv
+  , λ d' x.
+      let iv = i-transfer {e = e} {j = j} {v = v} {sd = [ sKey 0, sFld 0 80 1 ]} {R = skip} {db = d} {L = L} {s = (d', L)} (rw x refl) in
+      let same : iv.0 ≡ d' = ap (λ t. t.0) (ok-inj _ _ iv.2) in
+      let call : Called e (transferIx e.ix j n) d d' = rw (← same, ← ev) iv.1 in
+      ((λ k. (refl, refl, refl, λ m. refl)), λ k. G.noSol d d' w call k ∙ wrote-lam w k) )
+
+-- ==== THE PURCHASE, FROM ITS FIRST STATEMENT TO THE CALL ====
+-- the program without its first n statements
+unfoldable behind : ℕ → Prog → Prog
+behind zero p = p
+behind (suc n) (seq a b) = behind n b
+behind (suc n) p = p
+
+abbrev restB : Prog
+restB = seq (wlam 0 (vsub (svm.sBPF.Prog.lam 0) (loc 15))) (seq (wlam 5 (vadd (svm.sBPF.Prog.lam 5) (loc 15))) skip)
+
+-- 8 statements, then local 0 becomes the number of tokens, 19 more, then the call
+buy-one : Pre 8 buyP (seq (set 0 (ixd 8 (lit 1))) (behind 9 buyP))
+unfolding behind Pre far noInv pot-only assigns buyP den.Program.potP den.Program.tokenP den.Program.isP svm.sBPF.Examples.seqs
+buy-one = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, refl))))))))
+buy-two : Pre 19 (behind 9 buyP) (seq (callP 2 (loc 0)) restB)
+unfolding behind Pre far noInv pot-only assigns buyP den.Program.loadP den.Program.feesP den.Program.storeP den.Program.pointP svm.sBPF.Examples.seqs svm.sBPF.MulDivF.mulDivF
+buy-two = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, refl)))))))))))))))))))
+
+-- `set 0 (ixd 8 (lit 1))`: local 0 is the number behind the instruction's first byte
+set-n : (E : Env) (d : Db) (M : Loc) (r : PS) → exec E (set 0 (ixd 8 (lit 1))) (d, M) ≡ ok r → (d, setL M 0 (rd 8 E.ix.ixd 1)) ≡ r
+unfolding exec svm.sBPF.Prog.ev svm.sBPF.Prog.fits
+set-n E d M r h = by-cases (leb (1 + 8) (ixLen E.ix))
+  (λ q. ok-inj _ _ (let z = rw q at h in z)) (λ q. absurd (err-ok _ r (let z = rw q at h in z)))
+
+buy-at : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (db : Db) (n : ℕ) → Buying e db n → Obeys e.ix.prog e.callee
+  → Sends S e cuse tx stack 2 n (byte80 (key e.ix 0) db) db
+  → (t : PS) (L : Loc) → exec (env e) buyP (db, L) ≡ ok t → At S e cuse tx stack db buyP db L
+unfolding setL OkAtJ
+buy-at S e cuse tx stack db n B ob G t L x =
+  let p = key e.ix 0 in let sb = byte80 p db in
+  let cnt = B.count in let size = B.ours.pot.size in
+  up-to S e cuse tx stack db t sb (L 0) 8 buyP (seq (set 0 (ixd 8 (lit 1))) (behind 9 buyP)) buy-one (λ d M w y.
+    step S e cuse tx stack db t (set 0 (ixd 8 (lit 1))) (behind 9 buyP) d M (unfold noInv in refl) y (λ r z u.
+      let is = set-n (env e) d M r z in
+      up-to S e cuse tx stack db t sb n 19 (behind 9 buyP) (seq (callP 2 (loc 0)) restB) buy-two (λ d2 M2 w2 y2.
+          ( at-tok S e cuse tx stack 2 n sb db G ob B.token (omega cnt) (rw size omega) (loc 0) d2 M2 w2.0 w2.1 (unfold svm.sBPF.CpiEnc.svv in w2.2) (unfold evL in w2.2)
+          , λ r3 z3. quiet Old (ctx e cuse db) S tx stack restB (unfold noInv in refl) r3.0 r3.1 ))
+        r.0 r.1 (rw (← is) (w.0, w.1, B.asks)) u))
+    db L (wrote-none db p, refl, refl) x
+
+-- ==== THE STATEMENT AND ITS PROOF: A PURCHASE GOES THROUGH ON THE FILE'S OWN MACHINE CODE ====
+
+not-both : (k a b : ℕ) → (k ≡ a → ⊥) → (k ≡ b → ⊥) → mem k [ a, b ] ≡ false
+unfolding mem
+not-both k a b h1 h2 = rw ((eqb-eq-false_iff k a).1 h1, (eqb-eq-false_iff k b).1 h2) refl
+
+-- who has what after a purchase: the change goes from the pot to account 5
+buy-pays : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (db d : Db) (n : ℕ) → Buying e db n
+  → Sends S e cuse tx stack 2 n (byte80 (key e.ix 0) db) db → (so : Bought e db d) → Pays e.ix db d 0 5 so.change
+buy-pays S e cuse tx stack db d n B G so =
+  let nn : so.n ≡ n = so.asked ∙ B.asks in
+  let lam : (k : ℕ) → (so.sent k).lamports ≡ (db k).lamports = λ k. G.noSol so.written so.sent so.wrote (rw (← nn) so.call) k ∙ wrote-lam so.wrote k in
+  record
+    { two = so.another
+    ; loses = so.loses ∙ lam (key e.ix 0)
+    ; gets = ap (λ a. a.lamports) so.back ∙ ap (λ m. m + so.change) (lam (key e.ix 5))
+    ; rest = λ k h0 h5. ap (λ a. a.lamports) (so.others k (not-both k (key e.ix 0) (key e.ix 5) h0 h5)) ∙ lam k }
+
+pub file-buys : FILE-BUYS
+file-buys S c l e db n clock ck inp ob der sz f a B tx stack units cuse hu G =
+  let six : opcode e ≡ 6 → ⊥ = λ z. other z (λ y. absurd cc) in
+  let live = buy-live e db n f B in
+  let r = ran-out e db live.0 six live.1 in
+  let x = in-buy (den-ran (env e) db r.0 r.1) in
+  let so : Bought e db r.0.0 = bought-of (den-does e db r.0.0 f a (rw r.2 live.1)).0 in
+  let at = den-at (ctx e cuse db) S tx stack db (λ o. buy-at S e cuse tx stack db n B ob G r.0 (L0 (env e)) x) (λ z. absurd (other z (λ y. absurd cc))) in
+  let p = buy-pays S e cuse tx stack db r.0.0 n B G so in
+  let cnt = B.count in
+  (r.0.0, so, ends-well S c l e db clock ck inp sz ob der tx stack units cuse hu six at r.0 r.1
+    (may-pay e.ix db r.0.0 0 5 so.change B.ours.writes0 B.writes5 B.ours.mine p) (as-many e.ix db r.0.0 0 5 so.change (omega cnt) (omega cnt) p))
+  where
+    other : {k : ℕ} → opcode e ≡ k → (1 ≡ k → ⊥) → ⊥
+    other o h = h (sym B.one ∙ o)
+    in-buy : {s : PS} → Ran (env e) db (L0 (env e)) s → exec (env e) buyP (db, L0 (env e)) ≡ ok s
+    in-buy (ran1 o y) = y
+    in-buy (ran0 o y) = absurd (other o (λ z. absurd cc))
+    in-buy (ran2 o y) = absurd (other o (λ z. absurd cc))
+    in-buy (ran3 o y) = absurd (other o (λ z. absurd cc))
+    in-buy (ran4 o y) = absurd (other o (λ z. absurd cc))
+    in-buy (ran5 o y) = absurd (other o (λ z. absurd cc))
+    in-buy (ran6 o y) = absurd (other o (λ z. absurd cc))
+    bought-of : {d : Db} → Did e db d → Bought e db d
+    bought-of (buys o y) = y
+    bought-of (opens o y) = absurd (other o (λ z. absurd cc))
+    bought-of (sells o y) = absurd (other o (λ z. absurd cc))
+    bought-of (paysCreator o y) = absurd (other o (λ z. absurd cc))
+    bought-of (paysRewards o y) = absurd (other o (λ z. absurd cc))
+    bought-of (moves o y) = absurd (other o (λ z. absurd cc))
+    bought-of (pools o y) = absurd (other o (λ z. absurd cc))
+
+-- ==== THE OPENING, FROM ITS FIRST STATEMENT TO THE CALL ====
+-- 34 statements, then byte 80 of the pot becomes the byte behind the instruction's first one, 8 more, then the call
+abbrev w80 : Prog
+w80 = wfld 0 8 (lit 80) (ixd 8 (lit 1))
+
+open-one : Pre 34 openP (seq w80 (behind 35 openP))
+unfolding behind Pre far noInv pot-only assigns openP den.Program.tokenP den.Program.isP svm.sBPF.Examples.seqs
+open-one = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, refl))))))))))))))))))))))))))))))))))
+open-two : Pre 8 (behind 35 openP) (seq (callP 1 (lit 0)) skip)
+unfolding behind Pre far noInv pot-only assigns openP svm.sBPF.Examples.seqs
+open-two = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, refl))))))))
+
+low-byte : (d : List ℕ) (o : ℕ) → rd 8 d o % 256 ≡ byte d o
+unfolding rd byte
+low-byte d o = omega
+
+wr-80 : (l : List ℕ) (v : ℕ) → 88 ≤ length l → take 1 (drop 80 (wr 8 l 80 v)) ≡ [ v % 256 ]
+unfolding wr le native.List.replicate native.List.set take
+wr-80 l v h = win-wr-out 7 1 80 81 (v / 256) (native.List.set l 80 (v % 256)) (inr omega) ∙ win-wr-same 1 80 v l (omega h)
+
+put-is : (E : Env) (d : Db) (M : Loc) (r : PS) → exec E w80 (d, M) ≡ ok r
+  → Wrote d r.0 (key E.ix 0) × (byte80 (key E.ix 0) r.0 ≡ [ byte E.ix.ixd 1 ]) × (r.1 ≡ M)
+unfolding exec evL puts put setData svm.sBPF.ProgSpec.kL
+put-is E d M r h =
+  let p = key E.ix 0 in let v = rd 8 E.ix.ixd 1 in
+  let w = i-wfld {e = E} {i = 0} {w = 8} {o = lit 80} {v = ixd 8 (lit 1)} {R = skip} {db = d} {L = M} {s = r} (rw h refl) in
+  let is : (put 8 d p 80 v, M) ≡ r = ok-inj _ _ w.3 in
+  let long : 88 ≤ length (d p).bytes = w.2 in
+  rw (← is) (puts-wrote [ (8, 80, v) ] d p, ap (λ a. take 1 (drop 80 a.bytes)) (upd-same d p (record (d p) { bytes = wr 8 (d p).bytes 80 v })) ∙ wr-80 (d p).bytes v long
+    ∙ ap (λ z. [ z ]) (low-byte E.ix.ixd 1), refl)
+
+open-at : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (db : Db) → Opening e db → Obeys e.ix.prog e.callee
+  → Sends S e cuse tx stack 1 0 [ byte e.ix.ixd 1 ] db
+  → (t : PS) (L : Loc) → exec (env e) openP (db, L) ≡ ok t → At S e cuse tx stack db openP db L
+unfolding OkAtJ
+open-at S e cuse tx stack db O ob G t L x =
+  let p = key e.ix 0 in let sb : List ℕ = [ byte e.ix.ixd 1 ] in
+  let cnt = O.count in let size = O.size in
+  up-to S e cuse tx stack db t (byte80 p db) (L 0) 34 openP (seq w80 (behind 35 openP)) open-one (λ d M w y.
+    step S e cuse tx stack db t w80 (behind 35 openP) d M (unfold noInv in refl) y (λ r z u.
+      let i = put-is (env e) d M r z in
+      up-to S e cuse tx stack db t sb (L 0) 8 (behind 35 openP) (seq (callP 1 (lit 0)) skip) open-two (λ d2 M2 w2 y2.
+          ( at-tok S e cuse tx stack 1 0 sb db G ob O.token (omega cnt) (rw size omega) (lit 0) d2 M2 w2.0 w2.1 (unfold svm.sBPF.CpiEnc.svv in refl) (unfold evL in refl)
+          , λ r3 z3. svm.sBPF.Isa.u0 ))
+        r.0 r.1 (wrote-trans w.0 i.0, i.1, ap (λ m. m 0) i.2 ∙ w.2) u))
+    db L (wrote-none db p, refl, refl) x
+
+-- ==== AN OPENING GOES THROUGH ON THE FILE'S OWN MACHINE CODE ====
+
+pub file-opens : FILE-OPENS
+file-opens S c l e db clock ck inp ob der sz f a O tx stack units cuse hu G =
+  let six : opcode e ≡ 6 → ⊥ = λ z. other z (λ y. absurd cc) in
+  let live = open-live e db O in
+  let r = ran-out e db live.0 six live.1 in
+  let x = in-open (den-ran (env e) db r.0 r.1) in
+  let so : Opened e db r.0.0 = opened-of (den-does e db r.0.0 f a (rw r.2 live.1)).0 in
+  let at = den-at (ctx e cuse db) S tx stack db (λ z. absurd (other z (λ y. absurd cc))) (λ o. open-at S e cuse tx stack db O ob G r.0 (L0 (env e)) x) in
+  -- nobody has other lamports than before
+  let lam : (k : ℕ) → (r.0.0 k).lamports ≡ (db k).lamports = λ k. G.noSol so.written r.0.0 so.wrote so.call k ∙ wrote-lam so.wrote k in
+  (r.0.0, so, ends-well S c l e db clock ck inp sz ob der tx stack units cuse hu six at r.0 r.1 (λ k h. inl (sym (lam k)))
+    (same-sum db r.0.0 [] e.ix.accs (λ k. sym (lam k))))
+  where
+    other : {k : ℕ} → opcode e ≡ k → (0 ≡ k → ⊥) → ⊥
+    other o h = h (sym O.zero ∙ o)
+    in-open : {s : PS} → Ran (env e) db (L0 (env e)) s → exec (env e) openP (db, L0 (env e)) ≡ ok s
+    in-open (ran0 o y) = y
+    in-open (ran1 o y) = absurd (other o (λ z. absurd cc))
+    in-open (ran2 o y) = absurd (other o (λ z. absurd cc))
+    in-open (ran3 o y) = absurd (other o (λ z. absurd cc))
+    in-open (ran4 o y) = absurd (other o (λ z. absurd cc))
+    in-open (ran5 o y) = absurd (other o (λ z. absurd cc))
+    in-open (ran6 o y) = absurd (other o (λ z. absurd cc))
+    opened-of : {d : Db} → Did e db d → Opened e db d
+    opened-of (opens o y) = y
+    opened-of (buys o y) = absurd (other o (λ z. absurd cc))
+    opened-of (sells o y) = absurd (other o (λ z. absurd cc))
+    opened-of (paysCreator o y) = absurd (other o (λ z. absurd cc))
+    opened-of (paysRewards o y) = absurd (other o (λ z. absurd cc))
+    opened-of (moves o y) = absurd (other o (λ z. absurd cc))
+    opened-of (pools o y) = absurd (other o (λ z. absurd cc))

@@ -1,0 +1,166 @@
+-- THE LAST INSTRUCTIONS OF THE FILE, but for the call to Raydium itself: the test for instruction 6, `mov64 r0, 0`, `exit`, and what the
+-- runtime reads back from the memory.
+--   `RAYCALL`   what this needs: the hand-written block that calls Raydium does what `svm.Cpi.invoke` does. (Proved in Ray.antt: `raycall`.)
+--   `ray-from`  RAYCALL gives `RAY` of FileSpec.antt.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length, length-append
+from std.Bool use Bool, true, false, not
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use some
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd, le
+from svm.Account use Db, Ix, ok, mem, key, nAccs, ixLen, isSigner, isWritable
+from svm.Serial use image, slots, slotTail, bit
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Machine use endM
+from svm.Runtime.sBPFHost use RtH
+from svm.sBPF.Isa use StH, Insn, running, halted, jmp, jne, alu64, amov, imm, exit, step, run, setR, fetch
+from svm.sBPF.Hoare use In, Reach, reach-trans, in-r, in-at, step-exec
+from svm.sBPF.Prog use PS, loc
+from svm.sBPF.Compile use prologue, cp, cv
+from den.Program use denP
+from den.Pool use raydium
+from denproof.Spec use Solana, checked, rayIx
+from denproof.FileSpec use Input, Obeys, AtTail, Dead, TAIL, RAY, ctx, cfg, after
+from denproof.Back use Shown, reads
+
+-- ---- WHAT THIS NEEDS: from the first instruction of the block to the one behind it. The machine has stopped with an error, or `r0` can be
+-- set to 0 and the memory shows the accounts that the call has left.
+abbrev pub RAYCALL : Type 0
+RAYCALL = (S : Sha) (e : Solana) (db : Db) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) → Input e db → Obeys e.ix.prog e.callee
+  → (r : PS) (t : StH RtH) → AtTail S e cuse tx stack ro db (TAIL + 2) r t → r.1 19 ≡ 6
+  → (u : StH RtH) × Reach (cfg S ro) t u
+    × (((u.pc ≡ TAIL + 2 + length raydium) × (u.stat ≡ running) × (u.frames ≡ [])
+        × ((d : Db) × (svm.Cpi.invoke (checked e) e.ix.prog (rayIx e.ix (r.1 0)) r.0 ≡ ok d) × Shown e.ix db d u)) ⊎ Dead e.ix db u)
+
+-- ---- an account's data is part of the image, so it is shorter
+pub data-small : (ix : Ix) (db : Db) (k : ℕ) → mem k ix.accs ≡ true → length (db k).bytes ≤ length (image ix db)
+data-small ix db k m =
+  let f = svm.Serial.firstIdx-key ix k m in
+  let i = svm.Serial.firstIdx k ix.accs in
+  let g : length (db (key ix i)).bytes ≤ length (image ix db) = rw (svm.Runtime.CpiImage.image-form ix db i f.0 f.2) (part (le 8 (nAccs ix) ++ (slots ix db 0 i ++ ([ 255, bit (isSigner ix i), bit (isWritable ix i), bit (db (key ix i)).executable, 0, 0, 0, 0 ] ++ le 32 (key ix i))))
+      (le 32 (db (key ix i)).owner) (le 8 (db (key ix i)).lamports) (le 8 (length (db (key ix i)).bytes)) (db (key ix i)).bytes
+      (slotTail (length (db (key ix i)).bytes) ++ (slots ix db (suc i) (nAccs ix - suc i) ++ (le 8 (ixLen ix) ++ (ix.ixd ++ le 32 ix.prog))))) in
+  rw f.1 at g
+  where
+    part : (a b c d x y : List ℕ) → length x ≤ length (a ++ (b ++ (c ++ (d ++ (x ++ y)))))
+    part a b c d x y = rw (length-append a (b ++ (c ++ (d ++ (x ++ y)))), length-append b (c ++ (d ++ (x ++ y))), length-append c (d ++ (x ++ y)), length-append d (x ++ y), length-append x y) omega
+
+-- ---- at the interface the memory shows r.0
+pub tail-shown : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) (db : Db) (pc : ℕ) (r : PS) (t : StH RtH) → Input e db
+  → AtTail S e cuse tx stack ro db pc r t → Shown e.ix db r.0 t
+tail-shown S e cuse tx stack ro db pc r t inp a =
+  let sm = a.rep.5 in
+  ( rw a.rep.3 (svm.Runtime.CpiImage.imgOk-image e.ix db r.0 (λ k. (sm k).0)
+      (λ k h. ((sm k).3, rw (sm k).1 (inp.owners k), let x = data-small e.ix db k h in let y = inp.small in let z = (sm k).0 in omega (x, y, z))))
+  , (λ k h. ((a.table k).2, (a.table k).1))
+  , (λ k h. (a.table k).3 h) )
+
+-- ---- the code from `TAIL` on
+abbrev pub FIN : List Insn
+FIN = [ alu64 amov 0 (imm 0), exit ]
+
+abbrev pub JNE : Insn
+JNE = jmp jne 1 (imm 6) (length raydium)
+
+pub at-tail : (S : Sha) (ro : List ℕ) → In (cfg S ro) TAIL (cv (loc 19) 0 ++ (JNE ∷ (raydium ++ FIN)))
+unfolding den.Pool.code
+at-tail S ro =
+  let C = cfg S ro in
+  let h : In C 0 (prologue ++ (cp denP ++ (cv (loc 19) 0 ++ (JNE ∷ (raydium ++ FIN))))) = (λ j jl. ap (fetch C.code) (native.Nat.zero-add j), λ u. refl) in
+  in-r C 38 (cp denP) (cv (loc 19) 0 ++ (JNE ∷ (raydium ++ FIN))) (in-r C 0 prologue (cp denP ++ (cv (loc 19) 0 ++ (JNE ∷ (raydium ++ FIN)))) h)
+
+pub at-ray : (S : Sha) (ro : List ℕ) → In (cfg S ro) (TAIL + 2) (raydium ++ FIN)
+unfolding cv
+at-ray S ro = in-r (cfg S ro) TAIL (cv (loc 19) 0 ++ [ JNE ]) (raydium ++ FIN) (at-tail S ro)
+
+pub at-fin : (S : Sha) (ro : List ℕ) → In (cfg S ro) (TAIL + 2 + length raydium) FIN
+at-fin S ro = in-r (cfg S ro) (TAIL + 2) raydium FIN (at-ray S ro)
+
+-- ---- `mov64 r0, 0` and `exit`
+abbrev pub done : StH RtH → StH RtH
+done u = record u { pc = suc u.pc; regs = setR u.regs 0 0; stat = halted }
+
+pub fin-two : (S : Sha) (ro : List ℕ) (u : StH RtH) → u.pc ≡ TAIL + 2 + length raydium → u.stat ≡ running → u.frames ≡ [] → run (cfg S ro) 2 u ≡ done u
+unfolding fetch run
+fin-two S ro u pc st fr =
+  let C = cfg S ro in let h = at-fin S ro in
+  let v1 = record u { pc = suc u.pc; regs = setR u.regs 0 0 } in
+  let f0 : fetch C.code u.pc ≡ some (alu64 amov 0 (imm 0)) = in-at C (TAIL + 2 + length raydium) FIN 0 u h (pc ∙ omega) omega in
+  let a1 : step C u ≡ v1 = step-exec C u _ h.1 st f0
+    ∙ svm.sBPF.Hoare.exec-alu64 C u amov 0 (imm 0) 0 (unfold svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.sext32 in refl) in
+  let f1 : fetch C.code v1.pc ≡ some exit = in-at C (TAIL + 2 + length raydium) FIN 1 v1 h (ap suc pc ∙ omega) omega in
+  let a2 : step C v1 ≡ record v1 { stat = halted } = step-exec C v1 _ h.1 st f1 ∙ svm.sBPF.Hoare.exec-exit C v1 fr in
+  rw (a1, a2) refl
+
+pub fin-steps : (S : Sha) (ro : List ℕ) (u : StH RtH) → u.pc ≡ TAIL + 2 + length raydium → u.stat ≡ running → u.frames ≡ [] → Reach (cfg S ro) u (done u)
+fin-steps S ro u pc st fr = (2, fin-two S ro u pc st fr)
+
+pub ray-short : length raydium < 32768
+unfolding den.Pool.raydium den.Pool.metas svm.sBPF.Compile.ldi svm.sBPF.Compile.accAddr svm.sBPF.Compile.faddr
+ray-short = (native.Bool.ltb-eq-true_iff (length raydium) 32768).0 refl
+
+-- ---- the instruction's number is loaded from the frame, and the test: r1 = 6 goes on with the block, everything else goes to the end
+abbrev pub loaded : StH RtH → StH RtH
+loaded t = record t { pc = suc t.pc; regs = setR t.regs 1 (rd 8 t.mem.stack 152) }
+
+pub step-load : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (ro : List ℕ) (db : Db) (r : PS) (t : StH RtH) → t.pc ≡ TAIL → svm.sBPF.Sim.Rep (ctx e cuse db) r.0 r.1 t
+  → step (cfg S ro) t ≡ loaded t
+unfolding fetch cv
+step-load S e cuse ro db r t at rep =
+  step-exec (cfg S ro) t _ (at-tail S ro).1 rep.0 (in-at (cfg S ro) TAIL (cv (loc 19) 0 ++ (JNE ∷ (raydium ++ FIN))) 0 t (at-tail S ro) (at ∙ omega) omega)
+    ∙ svm.sBPF.Sim.ld-frame (ctx e cuse db) (cfg S ro) r.0 r.1 t 1 152 omega rep
+
+pub is-jne : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (ro : List ℕ) (db : Db) (r : PS) (t : StH RtH) → t.pc ≡ TAIL → svm.sBPF.Sim.Rep (ctx e cuse db) r.0 r.1 t
+  → step (cfg S ro) (loaded t) ≡ svm.sBPF.Isa.exec (cfg S ro) (loaded t) JNE
+unfolding fetch cv
+is-jne S e cuse ro db r t at rep =
+  step-exec (cfg S ro) (loaded t) _ (at-tail S ro).1 rep.0 (in-at (cfg S ro) TAIL (cv (loc 19) 0 ++ (JNE ∷ (raydium ++ FIN))) 1 (loaded t) (at-tail S ro) (ap suc at ∙ omega) omega)
+
+pub test-is : (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (ro : List ℕ) (db : Db) (r : PS) (t : StH RtH) → t.pc ≡ TAIL → svm.sBPF.Sim.Rep (ctx e cuse db) r.0 r.1 t
+  → svm.sBPF.Isa.cnd jne ((loaded t).regs 1) (svm.sBPF.Isa.operand (loaded t).regs (imm 6)) ≡ not (eqb (r.1 19) 6)
+unfolding svm.sBPF.Isa.cnd svm.sBPF.Isa.operand svm.sBPF.Isa.sext32 setR
+test-is S e cuse ro db r t at rep = let q : rd 8 t.mem.stack 152 ≡ r.1 19 = rep.4.1 19 omega in rw q refl
+
+-- (`rc` is needed only if the block runs at all, so only for instruction 6)
+pub ray-at : (S : Sha) (e : Solana) (db : Db) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) → Input e db → (r : PS) (t : StH RtH) → AtTail S e cuse tx stack ro db TAIL r t
+  → ((t2 : StH RtH) → AtTail S e cuse tx stack ro db (TAIL + 2) r t2 → r.1 19 ≡ 6 → (u : StH RtH) × Reach (cfg S ro) t2 u
+       × (((u.pc ≡ TAIL + 2 + length raydium) × (u.stat ≡ running) × (u.frames ≡ [])
+           × ((d : Db) × (svm.Cpi.invoke (checked e) e.ix.prog (rayIx e.ix (r.1 0)) r.0 ≡ ok d) × Shown e.ix db d u)) ⊎ Dead e.ix db u))
+  → (u : StH RtH) × Reach (cfg S ro) t u × (svm.sBPF.Lift.isRunning u.stat ≡ false) × ((z : Db × ℕ × List ℕ × ℕ) → endM e.ix db u ≡ ok z → after e r ≡ ok z.0)
+unfolding run svm.sBPF.Lift.isRunning
+ray-at S e db cuse tx stack ro inp r t a rc = go (eqb (r.1 19) 6) refl
+  where
+    go : (b : Bool) → eqb (r.1 19) 6 ≡ b
+      → (u : StH RtH) × Reach (cfg S ro) t u × (svm.sBPF.Lift.isRunning u.stat ≡ false) × ((z : Db × ℕ × List ℕ × ℕ) → endM e.ix db u ≡ ok z → after e r ≡ ok z.0)
+    go true eb =
+      let C = cfg S ro in
+      let t2 : StH RtH = record (loaded t) { pc = suc (loaded t).pc } in
+      let s1 = step-load S e cuse ro db r t a.at a.rep in
+      let s2 : step C (loaded t) ≡ t2 = is-jne S e cuse ro db r t a.at a.rep
+        ∙ svm.sBPF.Hoare.exec-jmp-f C (loaded t) jne 1 (imm 6) (length raydium) (test-is S e cuse ro db r t a.at a.rep ∙ rw eb refl) in
+      let a2 : AtTail S e cuse tx stack ro db (TAIL + 2) r t2 = record
+        { ran = a.ran; at = ap (λ x. suc (suc x)) a.at ∙ omega
+        ; rep = (a.rep.0, a.rep.1, unfold setR in a.rep.2, a.rep.3, a.rep.4, a.rep.5, a.rep.6)
+        ; regions = a.regions; calls = a.calls; table = a.table; clean = a.clean } in
+      let w = rc t2 a2 ((eqb-eq-true_iff (r.1 19) 6).0 eb) in
+      let j : Reach C t w.0 = reach-trans C t t2 w.0 (2, rw (s1, s2) refl) w.1 in
+      elim w.2
+      [ inl x ↦ (done w.0, reach-trans C t w.0 (done w.0) j (fin-steps S ro w.0 x.0 x.1 x.2), refl,
+          λ z h. rw eb (x.3.1 ∙ ap (λ d. ok d) (sym (reads e.ix db x.3.0 (done w.0) x.3.2 z h))))
+      | inr d ↦ (w.0, j, d.0, λ z h. absurd (d.1 z h)) ]
+    go false eb =
+      let C = cfg S ro in
+      let t3 : StH RtH = record (loaded t) { pc = suc (suc t.pc) + length raydium } in
+      let s1 = step-load S e cuse ro db r t a.at a.rep in
+      let s2 : step C (loaded t) ≡ t3 = is-jne S e cuse ro db r t a.at a.rep
+        ∙ svm.sBPF.Hoare.exec-jmp-t C (loaded t) jne 1 (imm 6) (length raydium) (suc (suc t.pc) + length raydium) (test-is S e cuse ro db r t a.at a.rep ∙ rw eb refl)
+            (svm.sBPF.Hoare.jtgt-fwd (suc t.pc) (length raydium) ray-short) in
+      let j : Reach C t t3 = (2, rw (s1, s2) refl) in
+      (done t3, reach-trans C t t3 (done t3) j (fin-steps S ro t3 (rw a.at omega) a.rep.0 a.rep.1), refl,
+        λ z h. rw eb (ap (λ d. ok d) (sym (reads e.ix db r.0 (done t3) (tail-shown S e cuse tx stack ro db TAIL r t inp a) z h))))
+
+pub ray-from : RAYCALL → RAY
+ray-from rc S e db cuse tx stack ro inp ob r t a = ray-at S e db cuse tx stack ro inp r t a (λ t2 a2 x. rc S e db cuse tx stack ro inp ob r t2 a2 x)

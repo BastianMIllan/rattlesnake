@@ -1,0 +1,185 @@
+-- `Obeys` ASKS FOR NOTHING BUT THE RUNTIME'S CHECKS: whatever a called program does, with the checks around it it keeps the rules.
+--   f            any function at all from a call and all accounts before it to all accounts after it, or an error
+--   `lawful q f` the same with the checks of Solana's runtime around it; q is the Den's address. Only what f does to accounts that the call
+--                hands over as writable counts. If a check fails, the call fails. (And the Token program's transfer changes no length.)
+--   `obeys`      `lawful q f` keeps all rules of `Obeys` (FileSpec.antt), for every f and every q.
+-- So the theorems about the file hold for every program that the Den can call. Seven.antt runs the file with such programs.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, ltb-eq-true_iff, leb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd
+from svm.Account use Account, Db, Ix, Res, ok, err, mem
+from svm.Cpi use CPI_VIOLATION, beqL, beqL-eq, beqB, beqB-eq
+from svm.Trace use zeros
+from svm.sBPF.CorrectS use and-l2, and-r2
+from denproof.Spec use U64, together, IsToken
+from denproof.FileSpec use Obeys
+
+-- ==== THE CHECKS ====
+
+-- only accounts that the call hands over as writable can change
+unfoldable pub reach : Ix → Db → Db → Db
+reach c d p k = cond (mem k c.accs && mem k c.writable) (p k) (d k)
+
+-- One account, a before and b after the call. An account of the Den keeps its data and its owner and has no fewer lamports; one that becomes
+-- the Den's has only zeros as data; lamports have 8 bytes and an address has 32.
+unfoldable pub fair : ℕ → Account → Account → Bool
+fair q a b = cond (eqb a.owner q) (beqL b.bytes a.bytes && (eqb b.owner q && leb a.lamports b.lamports)) (not (eqb b.owner q) || zeros b.bytes)
+  && (ltb b.lamports U64 && ltb b.owner (2 ^ 256))
+
+-- a transfer of the Token program changes no length, owner or flag
+unfoldable pub isTok : ℕ → Bool
+isTok k = eqb (k / 2 ^ (64 * 0) % U64) 10637895772709248262 && (eqb (k / 2 ^ (64 * 1) % U64) 12428223917890587609
+  && (eqb (k / 2 ^ (64 * 2) % U64) 10463932726783620124 && eqb (k / 2 ^ (64 * 3) % U64) 12178014311288245306))
+unfoldable pub calm : Account → Account → Bool
+calm a b = eqb (length b.bytes) (length a.bytes) && (eqb b.owner a.owner && beqB b.executable a.executable)
+
+unfoldable pub each : (ℕ → Bool) → List ℕ → Bool
+each f [] = true
+each f (k ∷ ks) = f k && each f ks
+
+-- all of them, for a call that has left the accounts p. The first: nobody has made SOL.
+unfoldable pub checks : ℕ → Ix → Db → Db → Bool
+checks q c d p = eqb (together p c.accs) (together d c.accs) && (each (λ k. fair q (d k) (p k)) c.accs
+  && (not (isTok c.prog && eqb (rd 1 c.ixd 0) 3) || each (λ k. calm (d k) (p k)) c.accs))
+
+-- the end of a call: r is what the program has answered
+unfoldable pub ends : ℕ → Ix → Db → Res Db → Res Db
+ends q c d (ok p) = cond (checks q c d (reach c d p)) (ok (reach c d p)) (err CPI_VIOLATION)
+ends q c d (err n) = err (cond (eqb n 0) CPI_VIOLATION n)
+
+unfoldable pub lawful : ℕ → (Ix → Db → Res Db) → Ix → Db → Res Db
+lawful q f c d = cond (eqb c.prog q) (err CPI_VIOLATION) (ends q c d (f c d))
+
+-- ==== IT KEEPS THE RULES ====
+
+pub each-at : (f : ℕ → Bool) (ks : List ℕ) (k : ℕ) → each f ks ≡ true → mem k ks ≡ true → f k ≡ true
+unfolding each mem
+each-at f [] k h m = absurd cc
+each-at f (j ∷ ks) k h m = go (eqb k j) refl (each-at f ks k (and-r2 {a = f j} h))
+  where
+    go : (b : Bool) → eqb k j ≡ b → (mem k ks ≡ true → f k ≡ true) → f k ≡ true
+    go true e ih = rw ((eqb-eq-true_iff k j).0 e) (and-l2 h)
+    go false e ih = ih (rw e at m)
+
+-- a call that has gone through
+record Went (q : ℕ) (f : Ix → Db → Res Db) (c : Ix) (d p : Db) : Type 0 where
+  p0 : Db
+  is : reach c d p0 ≡ p
+  sum : together p c.accs ≡ together d c.accs
+  all : each (λ k. fair q (d k) (p k)) c.accs ≡ true
+  tok : (not (isTok c.prog && eqb (rd 1 c.ixd 0) 3) || each (λ k. calm (d k) (p k)) c.accs) ≡ true
+
+went : (q : ℕ) (f : Ix → Db → Res Db) (c : Ix) (d p : Db) → lawful q f c d ≡ ok p → Went q f c d p
+unfolding lawful ends checks
+went q f c d p h = go (eqb c.prog q) refl
+  where
+    go2 : (p0 : Db) (b : Bool) → checks q c d (reach c d p0) ≡ b → ends q c d (ok p0) ≡ ok p → Went q f c d p
+    go2 p0 false e k = absurd (let z = rw e at k in cc)
+    go2 p0 true e k =
+      let s : reach c d p0 ≡ p = svm.sBPF.CpiDec.ok-inj _ _ (rw e at k) in
+      let e2 : checks q c d p ≡ true = rw s at e in
+      let x = and-r2 {a = eqb (together p c.accs) (together d c.accs)} e2 in
+      record { p0 = p0; is = s; sum = (eqb-eq-true_iff _ _).0 (and-l2 e2); all = and-l2 x; tok = and-r2 {a = each (λ k. fair q (d k) (p k)) c.accs} x }
+    go1 : (r : Res Db) → ends q c d r ≡ ok p → Went q f c d p
+    go1 (ok p0) k = go2 p0 (checks q c d (reach c d p0)) refl k
+    go1 (err n) k = absurd cc
+    go : (b : Bool) → eqb c.prog q ≡ b → Went q f c d p
+    go true e = absurd (let z = rw e at h in cc)
+    go false e = go1 (f c d) (rw e at h)
+
+-- an account that the call doesn't hand over as writable is as before
+outside : (q : ℕ) (f : Ix → Db → Res Db) (c : Ix) (d p : Db) → Went q f c d p → (k : ℕ) → (mem k c.accs && mem k c.writable) ≡ false → p k ≡ d k
+unfolding reach
+outside q f c d p w k n = ap (λ g. g k) (sym w.is) ∙ (rw n refl)
+
+-- what holds for an account that is as before, and for each that the call hands over, holds for all
+by-call : (q : ℕ) (f : Ix → Db → Res Db) (c : Ix) (d p : Db) → Went q f c d p → (P : Account → Type 0) (k : ℕ)
+  → P (d k) → (fair q (d k) (p k) ≡ true → P (p k)) → P (p k)
+by-call q f c d p w P k same new = go (mem k c.accs) refl
+  where
+    go : (b : Bool) → mem k c.accs ≡ b → P (p k)
+    go true e = new (each-at (λ j. fair q (d j) (p j)) c.accs k w.all e)
+    go false e = rw (outside q f c d p w k (rw e refl)) same
+
+fair-ours : (q : ℕ) (a b : Account) → fair q a b ≡ true → a.owner ≡ q → (b.bytes ≡ a.bytes) × (b.owner ≡ q) × (a.lamports ≤ b.lamports)
+unfolding fair
+fair-ours q a b h o =
+  let e : eqb a.owner q ≡ true = (eqb-eq-true_iff _ _).1 o in
+  let x : (beqL b.bytes a.bytes && (eqb b.owner q && leb a.lamports b.lamports)) ≡ true =
+    (let y : cond (eqb a.owner q) (beqL b.bytes a.bytes && (eqb b.owner q && leb a.lamports b.lamports)) (not (eqb b.owner q) || zeros b.bytes) ≡ true = and-l2 h in rw e at y) in
+  let y = and-r2 {a = beqL b.bytes a.bytes} x in
+  (beqL-eq _ _ (and-l2 x), (eqb-eq-true_iff _ _).0 (and-l2 y), (leb-eq-true_iff _ _).0 (and-r2 {a = eqb b.owner q} y))
+
+fair-new : (q : ℕ) (a b : Account) → fair q a b ≡ true → (a.owner ≡ q → ⊥) → b.owner ≡ q → zeros b.bytes ≡ true
+unfolding fair
+fair-new q a b h n o =
+  let e : eqb a.owner q ≡ false = (native.Bool.eqb-eq-false_iff _ _).1 n in let e2 : eqb b.owner q ≡ true = (eqb-eq-true_iff _ _).1 o in
+  (let y : cond (eqb a.owner q) (beqL b.bytes a.bytes && (eqb b.owner q && leb a.lamports b.lamports)) (not (eqb b.owner q) || zeros b.bytes) ≡ true = and-l2 h in rw (e, e2) at y)
+
+fair-size : (q : ℕ) (a b : Account) → fair q a b ≡ true → (b.lamports < U64) × (b.owner < 2 ^ 256)
+unfolding fair
+fair-size q a b h =
+  let c : Bool = cond (eqb a.owner q) (beqL b.bytes a.bytes && (eqb b.owner q && leb a.lamports b.lamports)) (not (eqb b.owner q) || zeros b.bytes) in
+  let x = and-r2 {a = c} h in ((ltb-eq-true_iff _ _).0 (and-l2 x), (ltb-eq-true_iff _ _).0 (and-r2 {a = ltb b.lamports U64} x))
+
+is-tok : (k : ℕ) → IsToken k → isTok k ≡ true
+unfolding isTok
+is-tok k t = rw (t.0, t.1, t.2, t.3) refl
+
+pub obeys : (q : ℕ) (f : Ix → Db → Res Db) → Obeys q (lawful q f)
+obeys q f = record { itself = itself; fails = fails; only = only; balance = balance; ours = ours; given = given; fits = fits; token = token }
+  where
+    itself : (c : Ix) (d : Db) → c.prog ≡ q → lawful q f c d ≡ err CPI_VIOLATION
+    itself c d h = unfold lawful in rw ((eqb-eq-true_iff _ _).1 h) refl
+    no0 : (n : ℕ) → cond (eqb n 0) CPI_VIOLATION n ≡ 0 → ⊥
+    no0 n h = go (eqb n 0) refl
+      where
+        go : (b : Bool) → eqb n 0 ≡ b → ⊥
+        go true e = let z : CPI_VIOLATION ≡ 0 = rw e at h in cc
+        go false e = (native.Bool.eqb-eq-false_iff n 0).0 e (rw e at h)
+    code : Res Db → ℕ
+    code (ok p) = 1
+    code (err n) = n
+    fails : (c : Ix) (d : Db) (n : ℕ) → lawful q f c d ≡ err n → n ≡ 0 → ⊥
+    fails c d n h z = never (lawful q f c d) (unfold lawful in go (eqb c.prog q)) (h ∙ ap (λ m. (let x : Res Db = err m in x)) z)
+      where
+        never : (r : Res Db) → (code r ≡ 0 → ⊥) → r ≡ err 0 → ⊥
+        never r k e = k (ap code e)
+        go3 : (b : Bool) (p : Db) → code (cond b (ok p) (err CPI_VIOLATION)) ≡ 0 → ⊥
+        go3 true p e = let w : 1 ≡ 0 = e in cc
+        go3 false p e = let w : CPI_VIOLATION ≡ 0 = e in cc
+        go2 : (r : Res Db) → code (ends q c d r) ≡ 0 → ⊥
+        go2 (ok p) = unfold ends in go3 (checks q c d (reach c d p)) (reach c d p)
+        go2 (err m) = unfold ends in no0 m
+        go : (b : Bool) → code (cond b (err CPI_VIOLATION) (ends q c d (f c d))) ≡ 0 → ⊥
+        go true e = let w : CPI_VIOLATION ≡ 0 = e in cc
+        go false e = go2 (f c d) e
+    only : (c : Ix) (d p : Db) → lawful q f c d ≡ ok p → (k : ℕ) → (mem k c.accs && mem k c.writable) ≡ false → p k ≡ d k
+    only c d p h = outside q f c d p (went q f c d p h)
+    balance : (c : Ix) (d p : Db) → lawful q f c d ≡ ok p → together p c.accs ≡ together d c.accs
+    balance c d p h = (went q f c d p h).sum
+    ours : (c : Ix) (d p : Db) → lawful q f c d ≡ ok p → (k : ℕ) → (d k).owner ≡ q → ((p k).bytes ≡ (d k).bytes) × ((p k).owner ≡ q) × ((d k).lamports ≤ (p k).lamports)
+    ours c d p h k o = by-call q f c d p (went q f c d p h) (λ b. (b.bytes ≡ (d k).bytes) × (b.owner ≡ q) × ((d k).lamports ≤ b.lamports)) k (refl, o, omega) (λ g. fair-ours q (d k) (p k) g o)
+    given : (c : Ix) (d p : Db) → lawful q f c d ≡ ok p → (k : ℕ) → ((d k).owner ≡ q → ⊥) → (p k).owner ≡ q → zeros (p k).bytes ≡ true
+    given c d p h k n = by-call q f c d p (went q f c d p h) (λ b. b.owner ≡ q → zeros b.bytes ≡ true) k (λ o. absurd (n o)) (λ g. fair-new q (d k) (p k) g n)
+    fits : (c : Ix) (d p : Db) → lawful q f c d ≡ ok p → (k : ℕ) → ((d k).lamports < U64 → (p k).lamports < U64) × ((d k).owner < 2 ^ 256 → (p k).owner < 2 ^ 256)
+    fits c d p h k =
+      by-call q f c d p (went q f c d p h) (λ b. ((d k).lamports < U64 → b.lamports < U64) × ((d k).owner < 2 ^ 256 → b.owner < 2 ^ 256)) k ((λ l. l), (λ l. l))
+        (λ g. let s = fair-size q (d k) (p k) g in ((λ l. s.0), (λ l. s.1)))
+    token : (c : Ix) (d p : Db) → IsToken c.prog → rd 1 c.ixd 0 ≡ 3 → lawful q f c d ≡ ok p → (k : ℕ)
+      → (length (p k).bytes ≡ length (d k).bytes) × ((p k).owner ≡ (d k).owner) × ((p k).executable ≡ (d k).executable)
+    token c d p t three h k = go (mem k c.accs) refl
+      where
+        w : Went q f c d p
+        w = went q f c d p h
+        all : each (λ j. calm (d j) (p j)) c.accs ≡ true
+        all = (let x = w.tok in rw (is-tok c.prog t, three) at x)
+        go : (b : Bool) → mem k c.accs ≡ b → (length (p k).bytes ≡ length (d k).bytes) × ((p k).owner ≡ (d k).owner) × ((p k).executable ≡ (d k).executable)
+        go false e = rw (outside q f c d p w k (rw e refl)) (refl, refl, refl)
+        go true e = let x : calm (d k) (p k) ≡ true = each-at (λ j. calm (d j) (p j)) c.accs k all e in unfold calm in
+          let y = and-r2 {a = eqb (length (p k).bytes) (length (d k).bytes)} x in
+          ((eqb-eq-true_iff _ _).0 (and-l2 x), (eqb-eq-true_iff _ _).0 (and-l2 y), beqB-eq _ _ (and-r2 {a = eqb (p k).owner (d k).owner} y))

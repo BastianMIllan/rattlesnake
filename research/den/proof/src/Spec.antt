@@ -1,0 +1,720 @@
+-- THE DEN'S MONEY: what is proved about it. Whoever wants to know what the theorems say reads this file, and then FileSpec.antt, which is about
+-- the program file itself, byte for byte.
+--
+-- The Den is a launchpad on Solana. Every coin has a pot: an account with the coin's SOL that only the Den's program can take from.
+-- The program is `den.Program.denP`, with a call to Raydium behind it (`den.Pool`). In short:
+--   A. `DEN-DOES`   An instruction of the Den that goes through is one of seven, and for each of them there is a record that says all it
+--                   does: which bytes of the pot change and to what, who gets how much, and which other program is called with what.
+--      `DEN-OUT`    So a pot gets poorer in one of five ways only: somebody sells, the creator's fee is paid, the rewards' fee is paid,
+--                   the coin moves to Raydium, or a buyer gets back what is above the price. There is no other way.
+--   B. `DEN-KEEPS`  After every instruction every pot still holds everything that it has to hold.
+--      `DEN-TRACE`  And so it does forever, whatever anybody does with any programs in between. `NO-OTHER-WAY`: `DEN-DOES`, for all of that.
+--      `NO-SIXTH`   `DEN-OUT`, for all of that: whenever a pot gets poorer, it is in one of the five ways.
+--   C. `DEN-PAYS`   While a coin is open, what its pot has to hold is enough to buy back all tokens that are out; `ALL-PAID`: in whatever
+--                   order they are sold.
+--   D. `SELL-LIVE`  While a coin is open, the program can't refuse a sale that is sent right. `MOVE-LIVE`: when it is sold out, anybody can
+--                   send its SOL on the way to Raydium. The same for the other five instructions is in Live2.antt.
+-- A name in capitals is a statement. The theorem that proves it has the same name in small letters. All of them are proved, without a hole:
+-- in All.antt (A, B, C), Trace.antt (histories), Live.antt (D) and Live2.antt (the rest of D). Beside them stand
+--   Numbers.antt    all numbers of the program written out, and that they fit together. Here they are only names.
+--   Seeds.antt      in an opening and in a purchase the Den signs only for the address that is derived from the pot in account 0. So two pots
+--                   can't have the same vault, unless somebody finds two inputs with the same SHA-256. (The call to Raydium is signed in the
+--                   same way: `raySeeds` in Ray3.antt. For the file it follows from F in FileSpec.antt.)
+--   Examples.antt   a concrete run of each of the seven; Life.antt: the whole life of a coin, each instruction after the one before;
+--                   Story.antt: a history to which DEN-TRACE, NO-OTHER-WAY and NO-SIXTH are applied.
+--
+-- WHAT IS NOT COVERED: the program's log, a line of five numbers for websites and explorers. No lamport and no token depends on it. (What the
+-- program writes into a pot is covered to the last byte, also what is only for show: the chart, the number of trades and the volume.) And
+-- nothing is said about the website, about wallets, or about what a coin is worth.
+--
+-- WHAT IS TAKEN FOR GRANTED:
+--   1. The program file does what `denRun` says here. For the file den.so that is proved too: the statements are in FileSpec.antt, with a list
+--      of its own of what is taken for granted there, and the theorems are all in File.antt.
+--   2. The program isn't replaced. Version 1 has an update key, one wallet of the people who made it, because it needs an update for the
+--      payouts: no instruction of this version takes anything out of the address of the 1%. After an update the theorems hold for the new
+--      program only if they have been checked again with it.
+--   3. The rules of Solana's runtime as they are today. They stand in `svm.Cpi.invoke` and in `checked` below (what a called program can't
+--      do; one of them is that it can't call the Den back), and in `svm.Trace` (what all other programs can't do). Another program may call
+--      the Den: in a history of `svm.Trace` that is an instruction of the Den, between what the other program does before it and after it.
+--   4. `Fits`: there is less SOL than 2^62 lamports.
+--   5. The proof checker (antt) itself, with its built-in arithmetic for large numbers. There are no axioms.
+-- Of the Token program and of Raydium nothing is taken for granted: the theorems hold whatever they do. The other side of that is that
+-- nothing is said about what they do with the tokens, only which instruction the Den gives them. So for what C, D and `Moved` MEAN, one more
+-- thing is needed that isn't proved here: the Token program moves exactly the tokens that a transfer names, and it takes tokens from the
+-- vault, or gives the vault to somebody else, only when the vault's owner signs. Then T - Y is the number of tokens that are out, the vault
+-- of an open coin always has the Y - D tokens that `Selling.sent` asks for, and its owner is still the address without a key.
+-- Making the pool needs Raydium to accept the call; the Den itself can't refuse it (`POOL-LIVE` in Live2.antt). If Raydium never accepted
+-- it, the SOL of a sold-out coin would wait at the vault's owner until an update of the Den.
+--
+-- ONE THING TO KNOW WHEN YOU USE IT: the program finds out what a buyer has sent by looking at what lies in the pot above what has to be
+-- there, and what a seller has sent by looking at the vault. Who sends SOL or tokens and calls the Den in another transaction can be
+-- overtaken: they belong to whoever calls first. So both belong into one transaction (the website does it like this).
+--
+-- WHAT STAYS WHERE IT IS FOR GOOD: the pot's deposit, with any SOL that lay in the account before it was opened. SOL that is sent to a pot
+-- after its coin is sold out, and tokens that are sent to its vault then. What is left of the cost of the pool: whoever sends instruction 5
+-- names the cost, at most 0.25 SOL, and Raydium takes about 0.166. The creator's fee, if the creator opens the coin with the pot's own
+-- address as account 5 (`ToCreator.another` can never hold then).
+from Prim use Unit
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+from svm.Bytes use rd, le, byte
+from svm.Account use Account, Db, Ix, Res, ok, err, bind, key, mem, isSigner, isWritable, nAccs, ixLen
+from svm.Cpi use CPI_VIOLATION
+from svm.sBPF.Prog use Env, exec, b2n, cpiIx
+from svm.Trace use World, St, Tx, Step, Reach, tnil, tours, tforeign, step, here, next, zeros, nodupL
+from den.Config use MAGIC, SUPPLY, V, T, D, YMIN, SIZE, MOST, LEAST, DEPOSIT, POOLT, R0, R1, R2, R3
+from den.Program use denP
+from den.Pool use WS
+
+-- 2^64: every number in an account and all arithmetic of a program is below this
+abbrev pub U64 : ℕ
+U64 = 18446744073709551616
+
+-- ==== THE PROGRAM, AND WHAT IS AROUND IT ====
+
+-- everything that a run of the Den depends on besides the accounts
+pub record Solana : Type 0 where
+  -- the instruction: the Den's address, the accounts, who has signed, which accounts may be written to, the data
+  pub ix : Ix
+  -- the time on the chain's clock
+  pub ts : ℕ
+  -- what another program does when it is called: from the call and all accounts to all accounts afterwards, or an error. ANYTHING.
+  pub callee : Ix → Db → Res Db
+  -- the addresses that are derived from the Den's own ("PDAs"). Nobody has a key to them, and only the Den can sign for them.
+  pub derived : ℕ → Bool
+
+-- the lamports of some accounts together; one that stands there twice counts once
+unfoldable pub together : Db → List ℕ → ℕ
+together d [] = 0
+together d (k ∷ ks) = cond (mem k ks) 0 (d k).lamports + together d ks
+
+-- all of these have signed our instruction, or they are derived from the Den's address
+unfoldable pub maySign : Solana → List ℕ → Bool
+maySign e [] = true
+maySign e (k ∷ ks) = (mem k e.ix.signers || e.derived k) && maySign e ks
+
+-- those of the accounts that have become the program q's have only zeros as data
+unfoldable pub blank : ℕ → List ℕ → Db → Db → Bool
+blank q [] d p = true
+blank q (k ∷ ks) d p = (eqb (d k).owner q || not (eqb (p k).owner q) || zeros (p k).bytes) && blank q ks d p
+
+-- THE RULES OF A CALL. `svm.Cpi.invoke` has most of them: a called program changes only accounts that it got as writable, and of an
+-- account that the Den owns it can't change the data or the owner, nor take lamports. These are the others. A call that breaks a rule
+-- fails, and the whole instruction with it.
+--   - An address signs only if it has signed our own instruction, or if it is derived from the Den's address.
+--   - Nobody can make SOL: the accounts of the call together have as many lamports afterwards as before.
+--   - An account can be given to the Den only with zeros as data.
+--   - The Den doesn't call itself. (On Solana a program can do that. But the Den calls only the Token program and Raydium, and if one of
+--     their addresses were its own, it would refuse this instruction: `no-self` in Why.antt. So nothing is left out.)
+-- Without the second and the third A and B would be false: `why-no-mint` and `why-blank` in Why.antt.
+unfoldable pub checked : Solana → Ix → Db → Res Db
+checked e c d = cond (maySign e c.signers && not (eqb c.prog e.ix.prog))
+  (bind (e.callee c d) (λ p. cond (eqb (together p c.accs) (together d c.accs) && blank e.ix.prog c.accs d p) (ok p) (err CPI_VIOLATION)))
+  (err CPI_VIOLATION)
+
+-- the Den gives the instruction c to another program, and that takes the accounts from d to d'
+abbrev pub Called : Solana → Ix → Db → Db → Type 0
+Called e c d d' = svm.Cpi.invoke (checked e) e.ix.prog c d ≡ ok d'
+
+-- The accounts that Raydium gets: 2 to 21 of our instruction, in this order; j counts them from 0. For each: its number, whether
+-- Raydium may write to it (1 or 0; the list WS of den.Pool), and whether it signs: it does if it signed our own instruction, and
+-- account 2, the authority, signs in any case, through the pot's seeds.
+unfoldable pub rayMetas : Ix → ℕ → List ℕ → List (ℕ × ℕ × ℕ)
+rayMetas ix j [] = []
+rayMetas ix j (w ∷ ws) = (j + 2, w, cond (eqb j 0) 1 (b2n (isSigner ix (j + 2)))) ∷ rayMetas ix (suc j) ws
+
+unfoldable pub rayKeys : Ix → ℕ → List ℕ → List ℕ
+rayKeys ix j [] = []
+rayKeys ix j (w ∷ ws) = key ix (j + 2) ∷ rayKeys ix (suc j) ws
+
+-- The instruction that `den.Pool.raydium` builds: to the program in account 1, with the accounts above, and 32 bytes of data:
+-- Raydium's tag for "initialize", the SOL for the pool, the tokens for the pool, and 0 (trading may start at once).
+unfoldable pub rayIx : Ix → ℕ → Ix
+rayIx ix lamps = cpiIx ix (key ix 1) (rayMetas ix 0 WS) (rayKeys ix 0 WS) (le 8 17121445590508351407 ++ (le 8 lamps ++ (le 8 POOLT ++ le 8 0)))
+
+-- The instruction for the Token program (account 4) that the Den builds in `open` and `buy`: 3 is Transfer; n tokens go from account 1,
+-- the vault, to account j, and account 3, the vault's owner, signs.
+abbrev pub transferIx : Ix → ℕ → ℕ → Ix
+transferIx ix j n = record { prog = key ix 4; accs = [ key ix 1, key ix j, key ix 3 ]; signers = [ key ix 3 ]; writable = [ key ix 1, key ix j ]
+  ; ixd = le 1 3 ++ le 8 n; slot = ix.slot; slot_ok = ix.slot_ok }
+
+-- One instruction of the Den, as `den.Pool.code` runs it: `denP`; then, if local 19 (the instruction's number) is 6, the call to
+-- Raydium with the SOL in local 0
+unfoldable pub bareRun : Env → Db → Res Db
+bareRun e db = bind (exec e denP (db, λ j. 0))
+  (λ s. cond (eqb (s.1 19) 6) (svm.Cpi.invoke e.callee e.ix.prog (rayIx e.ix (s.1 0)) s.0) (ok s.0))
+
+abbrev pub env : Solana → Env
+env e = record { ix = e.ix; ts = e.ts; callee = checked e }
+
+abbrev pub denRun : Solana → Db → Res Db
+denRun e db = bareRun (env e) db
+
+-- the instruction's number: the first byte of its data
+abbrev pub opcode : Solana → ℕ
+opcode e = rd 1 e.ix.ixd 0
+
+-- the lamports of some accounts together
+unfoldable pub lamps : Db → List ℕ → ℕ
+lamps db [] = 0
+lamps db (k ∷ ks) = (db k).lamports + lamps db ks
+
+-- Any number of different accounts together have less than 2^62 lamports. (There are less than 2^60: all SOL that exists.)
+-- 2^64 would not be enough: X stands 30 SOL above what is in the pot, so just below 2^64 a purchase could wrap (`why-not-64` in
+-- Curve.antt has an example in numbers; `buy64` and `bought64` there show that nothing wraps below 2^62).
+abbrev pub Fits : Db → Type 0
+Fits db = (ks : List ℕ) → nodupL ks ≡ true → lamps db ks < 4611686018427387904
+
+-- ==== ADDRESSES ==== An address is the number of its 32 bytes, the first byte is the smallest. In the model an address can be any
+-- number; `addr k` is what fits into 32 bytes, and for a real address this is k itself.
+abbrev pub addr : ℕ → ℕ
+addr k = k % 2 ^ 256
+
+-- `k` is the address with these four words of 8 bytes
+abbrev pub Address : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Address k a b c d = (k / 2 ^ (64 * 0) % U64 ≡ a) × (k / 2 ^ (64 * 1) % U64 ≡ b) × (k / 2 ^ (64 * 2) % U64 ≡ c) × (k / 2 ^ (64 * 3) % U64 ≡ d)
+-- the Token program, TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA
+abbrev pub IsToken : ℕ → Type 0
+IsToken k = Address k 10637895772709248262 12428223917890587609 10463932726783620124 12178014311288245306
+-- Raydium's program for these pools, CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C
+abbrev pub IsRaydium : ℕ → Type 0
+IsRaydium k = Address k 5933819405654436521 10762474545191331204 10596005564144594101 8353086646543134356
+-- the settings of Raydium that a pool of the Den gets, D4FPEruKEHrG5TenZ2mpDGEfu1iUvTiqBxvpU8HLBvC2
+abbrev pub IsConfig : ℕ → Type 0
+IsConfig k = Address k 9207883816679449011 9494477066306264745 4512826284403461088 17579453491075660291
+-- wrapped SOL, So11111111111111111111111111111111111111112: as four words, and as one number
+abbrev pub IsWsol : ℕ → Type 0
+IsWsol k = Address k 9548101793880775430 3873122370134698235 6141761017446253786 72057594053697688
+abbrev pub WSOL : ℕ
+WSOL = 452312848682254728109074716018410578554233241794521621781515434726607330054
+
+-- ==== A POT ====
+
+-- the pot's fields, numbers of 8 bytes: see den.Program
+abbrev pub magic : Account → ℕ
+magic a = rd 8 a.bytes 0
+-- the SOL side of the price: V + what the pot holds for the sellers
+abbrev pub X : Account → ℕ
+X a = rd 8 a.bytes 8
+-- the token side of the price: D + the tokens in the vault that the pot knows about
+abbrev pub Y : Account → ℕ
+Y a = rd 8 a.bytes 16
+-- the SOL for the pool on Raydium, once a coin is on its way there
+abbrev pub poolSol : Account → ℕ
+poolSol a = rd 8 a.bytes 24
+-- the fees that have come in: for the rewards and for the creator
+abbrev pub feesR : Account → ℕ
+feesR a = rd 8 a.bytes 64
+abbrev pub feesC : Account → ℕ
+feesC a = rd 8 a.bytes 72
+-- a number that belongs to the derived address of the vault's owner
+abbrev pub bump : Account → ℕ
+bump a = rd 8 a.bytes 80
+-- 1 open, 2 sold out, 3 on its way to Raydium, 4 there
+abbrev pub phase : Account → ℕ
+phase a = rd 8 a.bytes 88
+-- the deposit that every account on Solana needs
+abbrev pub rent : Account → ℕ
+rent a = rd 8 a.bytes 216
+-- four addresses: the pool on Raydium (while the coin is on its way there: the account with its wrapped SOL), the coin, the vault with
+-- its tokens, and its creator
+abbrev pub poolOf : Account → ℕ
+poolOf a = rd 32 a.bytes 32
+abbrev pub mintOf : Account → ℕ
+mintOf a = rd 32 a.bytes 96
+abbrev pub vaultOf : Account → ℕ
+vaultOf a = rd 32 a.bytes 128
+abbrev pub creatorOf : Account → ℕ
+creatorOf a = rd 32 a.bytes 160
+-- only for show: when the pot was opened, how many trades there have been, and how much SOL they had together
+abbrev pub sinceOf : Account → ℕ
+sinceOf a = rd 8 a.bytes 192
+abbrev pub tradesOf : Account → ℕ
+tradesOf a = rd 8 a.bytes 200
+abbrev pub volumeOf : Account → ℕ
+volumeOf a = rd 8 a.bytes 208
+
+-- What a pot has to hold, in lamports: the deposit, the SOL for everybody who sells, and the fees that aren't paid yet
+abbrev pub need : Account → ℕ
+need a = rent a + (X a - V) + feesR a + feesC a
+
+pub data Phase (a : Account) : Type 0 where
+  opened : phase a ≡ 1 → YMIN < Y a → Y a ≤ T → V * T ≤ X a * Y a → Phase a
+  soldOut : phase a ≡ 2 → Y a ≡ YMIN → V * T ≤ X a * Y a → Phase a
+  onTheWay : phase a ≡ 3 → X a ≡ V → Phase a
+  onRaydium : phase a ≡ 4 → X a ≡ V → Phase a
+
+-- a pot in order
+pub record Pot (a : Account) : Type 0 where
+  pub isPot : magic a ≡ MAGIC
+  pub size : length a.bytes ≡ SIZE
+  -- it holds everything that it has to hold
+  pub holds : need a ≤ a.lamports
+  pub deposit : DEPOSIT ≤ rent a
+  pub least : V ≤ X a
+  pub inPhase : Phase a
+
+-- every account of the program `q` (the Den) is a pot in order, or it isn't a pot yet
+abbrev pub Good : ℕ → Account → Type 0
+Good q a = a.owner ≡ q → (magic a ≡ 0) ⊎ Pot a
+
+abbrev pub AllGood : ℕ → Db → Type 0
+AllGood q db = (k : ℕ) → Good q (db k)
+
+-- ==== THE COIN ==== Accounts of the Token program p. (The Den reads them, it can't write to them.)
+
+-- a coin with SUPPLY tokens and 6 decimals: nobody can print more of it, and nobody can freeze the tokens of others
+pub record Coin (a : Account) (p : ℕ) : Type 0 where
+  pub owner : a.owner ≡ p
+  pub size : length a.bytes ≡ 82
+  pub noPrinter : rd 4 a.bytes 0 ≡ 0
+  pub supply : rd 8 a.bytes 36 ≡ SUPPLY
+  pub decimals : rd 1 a.bytes 44 ≡ 6
+  pub ready : rd 1 a.bytes 45 ≡ 1
+  pub noFreezer : rd 4 a.bytes 46 ≡ 0
+
+-- An account with tokens of this mint. The tokens belong to `who`, and to nobody else: no delegate, no other address that may close
+-- the account. `native` is 1 for wrapped SOL, 0 for all other tokens.
+pub record Tokens (a : Account) (p mint who native : ℕ) : Type 0 where
+  pub owner : a.owner ≡ p
+  pub size : length a.bytes ≡ 165
+  pub coin : rd 32 a.bytes 0 ≡ mint
+  pub whose : rd 32 a.bytes 32 ≡ who
+  pub noDelegate : rd 4 a.bytes 72 ≡ 0
+  pub ready : rd 1 a.bytes 108 ≡ 1
+  pub kind : rd 4 a.bytes 109 ≡ native
+  pub noCloser : rd 4 a.bytes 129 ≡ 0
+
+-- how many tokens are in it
+abbrev pub amount : Account → ℕ
+amount a = rd 8 a.bytes 64
+
+-- ==== A. WHAT THE SEVEN INSTRUCTIONS DO ==== `db` is before the instruction, `db'` after it. The pot is account 0 of the instruction.
+
+-- account i of the instruction, before or after
+abbrev pub acc : Solana → Db → ℕ → Account
+acc e db i = db (key e.ix i)
+
+-- k got n lamports, and nothing else about it changed
+abbrev pub Gets : Db → Db → ℕ → ℕ → Type 0
+Gets db db' k n = db' k ≡ record (db k) { lamports = (db k).lamports + n }
+
+-- every account that isn't in the list is exactly as before
+abbrev pub Untouched : Db → Db → List ℕ → Type 0
+Untouched db db' ks = (j : ℕ) → mem j ks ≡ false → db' j ≡ db j
+
+-- byte number i is in one of these pieces; a piece is its first byte and how many they are
+unfoldable pub within : ℕ → List (ℕ × ℕ) → Bool
+within i [] = false
+within i ((o, n) ∷ ps) = (leb o i && ltb i (o + n)) || within i ps
+
+-- the data of b is that of a, but for these pieces
+pub record Only (a b : Account) (ps : List (ℕ × ℕ)) : Type 0 where
+  pub long : length b.bytes ≡ length a.bytes
+  pub rest : (i : ℕ) → within i ps ≡ false → byte b.bytes i ≡ byte a.bytes i
+
+-- All that has changed from d to d' is data of the account k.
+pub record Wrote (d d' : Db) (k : ℕ) : Type 0 where
+  pub same : (j : ℕ) → (j ≡ k → ⊥) → d' j ≡ d j
+  pub lam : (d' k).lamports ≡ (d k).lamports
+  pub own : (d' k).owner ≡ (d k).owner
+  pub len : length (d' k).bytes ≡ length (d k).bytes
+
+-- Account 0 is a pot in order, before and after, and only these pieces of its data have changed. So all other fields are as before.
+pub record OnPot (e : Solana) (db db' : Db) (ps : List (ℕ × ℕ)) : Type 0 where
+  pub mine : (acc e db 0).owner ≡ e.ix.prog
+  pub before : Pot (acc e db 0)
+  pub still : (acc e db' 0).owner ≡ e.ix.prog
+  pub after : Pot (acc e db' 0)
+  pub only : Only (acc e db 0) (acc e db' 0) ps
+
+-- The program q's accounts, but for those in the list: they keep their data and their owner and have no fewer lamports. And an
+-- account that becomes q's comes with zeros, so it isn't a pot yet.
+pub record Leaves (q : ℕ) (but : List ℕ) (db db' : Db) : Type 0 where
+  pub kept : (k : ℕ) → mem k but ≡ false → (db k).owner ≡ q
+    → ((db' k).bytes ≡ (db k).bytes) × ((db' k).owner ≡ q) × ((db k).lamports ≤ (db' k).lamports)
+  pub new : (k : ℕ) → ((db k).owner ≡ q → ⊥) → (db' k).owner ≡ q → zeros (db' k).bytes ≡ true
+
+-- 0. A POT IS OPENED, for a coin of which all tokens are in the vault.
+pub record Opened (e : Solana) (db db' : Db) : Type 0 where
+  -- account 0 is the Den's and has the size of a pot, but it isn't one yet: a pot can't be opened again. Account 5 is the creator. Both sign.
+  pub mine : (acc e db 0).owner ≡ e.ix.prog
+  pub size : length (acc e db 0).bytes ≡ SIZE
+  pub fresh : magic (acc e db 0) ≡ 0
+  pub signs0 : isSigner e.ix 0 ≡ true
+  pub signs5 : isSigner e.ix 5 ≡ true
+  -- the coin (account 2) and the vault (account 1), which has all of its tokens and belongs to account 3
+  pub token : IsToken (key e.ix 4)
+  pub coin : Coin (acc e db 2) (key e.ix 4)
+  -- Raydium wants the two coins of a pool in the order of their addresses. The first byte of wrapped SOL is 6, that of this coin is larger.
+  pub order : 7 ≤ key e.ix 2 % 256
+  pub vault : Tokens (acc e db 1) (key e.ix 4) (key e.ix 2) (key e.ix 3) 0
+  pub full : amount (acc e db 1) ≡ SUPPLY
+  -- and that is what the pot takes for granted from now on: of the vault's tokens, Y - D are for the pot itself (a sale asks for them)
+  pub knows : amount (acc e db 1) ≡ Y (acc e db' 0) - D
+  -- account 3 is an address without a key: it hasn't signed the instruction, but the Den signs the call below for it
+  pub noKey : e.derived (key e.ix 3) ≡ true
+  -- afterwards account 0 is a pot in order, and it hasn't lost anything
+  pub still : (acc e db' 0).owner ≡ e.ix.prog
+  pub after : Pot (acc e db' 0)
+  pub more : (acc e db 0).lamports ≤ (acc e db' 0).lamports
+  -- its numbers: the price of a new coin, no fees, open; and the deposit is what it had. Its addresses: the accounts 2, 1 and 5.
+  pub x : X (acc e db' 0) ≡ V
+  pub y : Y (acc e db' 0) ≡ T
+  pub rewards : feesR (acc e db' 0) ≡ 0
+  pub creator : feesC (acc e db' 0) ≡ 0
+  pub isOpen : phase (acc e db' 0) ≡ 1
+  pub deposit : rent (acc e db' 0) ≡ (acc e db 0).lamports
+  pub seed : bump (acc e db' 0) ≡ rd 8 e.ix.ixd 1
+  pub isMint : mintOf (acc e db' 0) ≡ addr (key e.ix 2)
+  pub isVault : vaultOf (acc e db' 0) ≡ addr (key e.ix 1)
+  pub isCreator : creatorOf (acc e db' 0) ≡ addr (key e.ix 5)
+  -- only for show: the time (on a real clock it is below 2^64), and no trades yet
+  pub since : e.ts < U64 → sinceOf (acc e db' 0) ≡ e.ts
+  pub trades : tradesOf (acc e db' 0) ≡ 0
+  pub volume : volumeOf (acc e db' 0) ≡ 0
+  pub only : Only (acc e db 0) (acc e db' 0) [ (0, 24), (64, 160) ]
+  -- The only call: a transfer of 0 tokens from the vault to itself. It goes through only if the Den can sign for account 3.
+  pub written : Db
+  pub wrote : Wrote db written (key e.ix 0)
+  pub call : Called e (transferIx e.ix 1 0) written db'
+
+-- THE CHART, only for show: two rings of 128 points, 8 bytes each. The first begins at byte 256 and has a point for every 15 seconds, the second
+-- begins at byte 1280 and has a point for every 15 minutes. A trade at the time ts writes the point of this time in both, and all others stay
+-- as they are. A point is the time in steps, times 2^32, plus X / 32. (X tells the price.) a is the pot before the trade, b after it.
+pub record Drawn (ts : ℕ) (a b : Account) : Type 0 where
+  pub short : rd 8 b.bytes (256 + ts / 15 % 128 * 8) ≡ (ts / 15 * 4294967296 + X b / 32) % U64
+  pub long : rd 8 b.bytes (1280 + ts / 900 % 128 * 8) ≡ (ts / 900 * 4294967296 + X b / 32) % U64
+  pub rest : (i : ℕ) → 256 ≤ i → within i [ (256 + ts / 15 % 128 * 8, 8), (1280 + ts / 900 % 128 * 8, 8) ] ≡ false → byte b.bytes i ≡ byte a.bytes i
+
+-- 1. SOMEBODY BUYS. The SOL was sent to the pot just before; what is more than the price and the fees goes back.
+pub record Bought (e : Solana) (db db' : Db) : Type 0 where
+  -- what changes in the pot: X and Y, the fees, the phase; and, only for show, the number of trades, the volume and the chart (see the end)
+  pub pot : OnPot e db db' [ (8, 16), (64, 16), (88, 8), (200, 16), (256, 2048) ]
+  pub isOpen : phase (acc e db 0) ≡ 1
+  pub vault : key e.ix 1 ≡ vaultOf (acc e db 0)
+  pub token : IsToken (key e.ix 4)
+  -- the instruction asks for n tokens, and so many are still for sale
+  pub n : ℕ
+  pub asked : n ≡ rd 8 e.ix.ixd 1
+  pub some : 0 < n
+  pub left : n + YMIN ≤ Y (acc e db 0)
+  -- their price, always rounded up, and what the pot's numbers are afterwards: 1/100 and 1/400 of the price are the fees
+  pub price : ℕ
+  pub is : price ≡ X (acc e db 0) * n / (Y (acc e db 0) - n) + 1
+  pub x : X (acc e db' 0) ≡ X (acc e db 0) + price
+  pub y : Y (acc e db' 0) + n ≡ Y (acc e db 0)
+  pub rewards : feesR (acc e db' 0) ≡ feesR (acc e db 0) + price / 100
+  pub creator : feesC (acc e db' 0) ≡ feesC (acc e db 0) + price / 400
+  -- sold out if these were the last tokens
+  pub nowPhase : phase (acc e db' 0) ≡ cond (eqb (Y (acc e db' 0)) YMIN) 2 1
+  -- The change: what was in the pot before the instruction, above all that the pot has to hold now, with the price and the fees of this
+  -- purchase in it. So the change never touches what belongs to others.
+  pub change : ℕ
+  pub covered : need (acc e db' 0) + change ≡ (acc e db 0).lamports
+  -- THE ONLY CALL: exactly the n tokens go from the vault to account 2. Before it only the pot's data has changed; `sent` is the state
+  -- right after it. (What the Token program does with the tokens is up to it. It can't take anything from the pot or write to it.)
+  pub written : Db
+  pub wrote : Wrote db written (key e.ix 0)
+  pub sent : Db
+  pub call : Called e (transferIx e.ix 2 n) written sent
+  -- then exactly the change goes from the pot to account 5, and nobody else has anything to do with it
+  pub another : key e.ix 5 ≡ key e.ix 0 → ⊥
+  pub loses : (acc e db' 0).lamports + change ≡ (acc e sent 0).lamports
+  pub back : Gets sent db' (key e.ix 5) change
+  pub others : Untouched sent db' [ key e.ix 0, key e.ix 5 ]
+  -- only for show: one trade more, the price added to the volume (both begin again at 0 behind 2^64 - 1), and the chart
+  pub trades : tradesOf (acc e db' 0) ≡ (tradesOf (acc e db 0) + 1) % U64
+  pub volume : volumeOf (acc e db' 0) ≡ (volumeOf (acc e db 0) + price) % U64
+  pub chart : Drawn e.ts (acc e db 0) (acc e db' 0)
+
+-- 2. SOMEBODY SELLS: tokens were sent to the vault just before, and the pot pays for them, at the price X * t / (Y + t).
+pub record Sold (e : Solana) (db db' : Db) : Type 0 where
+  pub pot : OnPot e db db' [ (8, 16), (64, 16), (200, 16), (256, 2048) ]
+  pub isOpen : phase (acc e db 0) ≡ 1
+  -- account 1 is the pot's vault, and it has t tokens more than the pot knows about; they are some of those that were out
+  pub vault : key e.ix 1 ≡ vaultOf (acc e db 0)
+  pub t : ℕ
+  pub sent : amount (acc e db 1) ≡ Y (acc e db 0) - D + t
+  pub some : 0 < t
+  pub out : Y (acc e db 0) + t ≤ T
+  -- what they are worth, and what the seller gets: 1/100 and 1/400 stay in the pot as fees
+  pub g : ℕ
+  pub worth : g ≡ X (acc e db 0) * t / (Y (acc e db 0) + t)
+  pub pay : ℕ
+  pub less : pay ≡ g - g / 100 - g / 400
+  -- it isn't less than what the seller asked for at least
+  pub asked : rd 8 e.ix.ixd 1 ≤ pay
+  -- the pot loses exactly that, account 2 gets exactly that, and all other accounts are as before (so no other program did anything)
+  pub another : key e.ix 2 ≡ key e.ix 0 → ⊥
+  pub loses : (acc e db' 0).lamports + pay ≡ (acc e db 0).lamports
+  pub seller : Gets db db' (key e.ix 2) pay
+  pub others : Untouched db db' [ key e.ix 0, key e.ix 2 ]
+  -- the pot's numbers afterwards
+  pub x : X (acc e db' 0) + g ≡ X (acc e db 0)
+  pub y : Y (acc e db' 0) ≡ Y (acc e db 0) + t
+  pub rewards : feesR (acc e db' 0) ≡ feesR (acc e db 0) + g / 100
+  pub creator : feesC (acc e db' 0) ≡ feesC (acc e db 0) + g / 400
+  -- only for show, as in `Bought`
+  pub trades : tradesOf (acc e db' 0) ≡ (tradesOf (acc e db 0) + 1) % U64
+  pub volume : volumeOf (acc e db' 0) ≡ (volumeOf (acc e db 0) + g) % U64
+  pub chart : Drawn e.ts (acc e db 0) (acc e db' 0)
+
+-- 3. THE CREATOR'S FEE IS PAID: to the address that stands in the pot since it was opened. Nothing else in the pot changes.
+pub record ToCreator (e : Solana) (db db' : Db) : Type 0 where
+  pub pot : OnPot e db db' [ (72, 8) ]
+  pub who : key e.ix 1 ≡ creatorOf (acc e db 0)
+  pub another : key e.ix 1 ≡ key e.ix 0 → ⊥
+  pub loses : (acc e db' 0).lamports + feesC (acc e db 0) ≡ (acc e db 0).lamports
+  pub gets : Gets db db' (key e.ix 1) (feesC (acc e db 0))
+  pub others : Untouched db db' [ key e.ix 0, key e.ix 1 ]
+  -- the fee is paid once: nothing is left of it
+  pub paid : feesC (acc e db' 0) ≡ 0
+
+-- 4. THE REWARDS' FEE IS PAID: to the only address that the program knows for them. Nothing else in the pot changes.
+pub record ToRewards (e : Solana) (db db' : Db) : Type 0 where
+  pub pot : OnPot e db db' [ (64, 8) ]
+  pub who : Address (key e.ix 1) R0 R1 R2 R3
+  pub another : key e.ix 1 ≡ key e.ix 0 → ⊥
+  pub loses : (acc e db' 0).lamports + feesR (acc e db 0) ≡ (acc e db 0).lamports
+  pub gets : Gets db db' (key e.ix 1) (feesR (acc e db 0))
+  pub others : Untouched db db' [ key e.ix 0, key e.ix 1 ]
+  pub paid : feesR (acc e db' 0) ≡ 0
+
+-- 5. THE COIN MOVES TO RAYDIUM: only when it is sold out, and only once. All SOL of the sellers' side goes to the vault's owner, for
+-- which nobody has a key (`Opened.noKey`; and the Token program gives a vault to somebody else only if its owner signs, which the Den
+-- does only in the calls of `Opened`, `Bought` and `Pooled`), and to that owner's wrapped SOL, from which the pool is made. If somebody
+-- names a cost that is too small, the pool can be made as soon as anybody sends the vault's owner what is missing.
+pub record Moved (e : Solana) (db db' : Db) : Type 0 where
+  pub pot : OnPot e db db' [ (8, 8), (24, 40), (88, 8) ]
+  pub was : phase (acc e db 0) ≡ 2
+  pub is : phase (acc e db' 0) ≡ 3
+  -- account 3 is the pot's vault; account 1 is the vault's owner; account 2 is wrapped SOL of account 1, of the same Token program
+  pub vault : key e.ix 3 ≡ vaultOf (acc e db 0)
+  pub authority : key e.ix 1 ≡ rd 32 (acc e db 3).bytes 32
+  pub wrapped : Tokens (acc e db 2) (acc e db 3).owner WSOL (key e.ix 1) 1
+  -- account 1 gets what making the pool costs, account 2 all the rest
+  pub cost : ℕ
+  pub asked : cost ≡ rd 8 e.ix.ixd 1
+  pub least : LEAST ≤ cost
+  pub most : cost ≤ MOST
+  pub pool : ℕ
+  pub all : cost + pool ≡ X (acc e db 0) - V
+  pub another : (key e.ix 1 ≡ key e.ix 0 → ⊥) × (key e.ix 2 ≡ key e.ix 0 → ⊥)
+  pub loses : (acc e db' 0).lamports + (X (acc e db 0) - V) ≡ (acc e db 0).lamports
+  pub gets : (j : ℕ) → (j ≡ key e.ix 0 → ⊥)
+    → db' j ≡ record (db j) { lamports = (db j).lamports + (cond (eqb j (key e.ix 1)) cost 0 + cond (eqb j (key e.ix 2)) pool 0) }
+  -- the pot's numbers afterwards: nothing left for sellers (there are none any more), and what has gone to account 2 is noted
+  pub x : X (acc e db' 0) ≡ V
+  pub noted : poolSol (acc e db' 0) ≡ pool
+  pub to : poolOf (acc e db' 0) ≡ addr (key e.ix 2)
+
+-- 6. THE POOL IS MADE: Raydium is called. The pot loses nothing, it only signs. (The Den doesn't compare account 9, from which Raydium takes
+-- the SOL, with the one that was noted in `Moved.to`. Whoever names another one has to have put the same amount of SOL into it, so the
+-- pool gets what it should, and only the one who did that loses.)
+pub record Pooled (e : Solana) (db db' : Db) : Type 0 where
+  pub pot : OnPot e db db' [ (32, 32), (88, 8) ]
+  pub was : phase (acc e db 0) ≡ 3
+  pub is : phase (acc e db' 0) ≡ 4
+  pub more : (acc e db 0).lamports ≤ (acc e db' 0).lamports
+  -- account 1 is Raydium, account 3 the settings of the pool, account 6 wrapped SOL, account 7 the pot's coin, account 10 its vault, account 2
+  -- the vault's owner, account 5 the new pool
+  pub raydium : IsRaydium (key e.ix 1)
+  pub config : IsConfig (key e.ix 3)
+  pub wsol : IsWsol (key e.ix 6)
+  pub coin : key e.ix 7 ≡ mintOf (acc e db 0)
+  pub vault : key e.ix 10 ≡ vaultOf (acc e db 0)
+  pub authority : key e.ix 2 ≡ rd 32 (acc e db 10).bytes 32
+  pub to : poolOf (acc e db' 0) ≡ addr (key e.ix 5)
+  -- THE ONLY CALL: `initialize`, with exactly the SOL that was noted when the coin moved, and the POOLT tokens that were kept for this
+  pub written : Db
+  pub wrote : Wrote db written (key e.ix 0)
+  pub call : Called e (rayIx e.ix (poolSol (acc e db 0))) written db'
+
+-- One of the seven, and the instruction's number says which one.
+pub data Did (e : Solana) (db db' : Db) : Type 0 where
+  opens : opcode e ≡ 0 → Opened e db db' → Did e db db'
+  buys : opcode e ≡ 1 → Bought e db db' → Did e db db'
+  sells : opcode e ≡ 2 → Sold e db db' → Did e db db'
+  paysCreator : opcode e ≡ 3 → ToCreator e db db' → Did e db db'
+  paysRewards : opcode e ≡ 4 → ToRewards e db db' → Did e db db'
+  moves : opcode e ≡ 5 → Moved e db db' → Did e db db'
+  pools : opcode e ≡ 6 → Pooled e db db' → Did e db db'
+
+-- EVERYTHING THE DEN CAN DO: an instruction that goes through is one of the seven, and all other accounts of the Den are left alone.
+abbrev pub DEN-DOES : Type 0
+DEN-DOES = (e : Solana) (db db' : Db) → Fits db → AllGood e.ix.prog db → denRun e db ≡ ok db'
+  → Did e db db' × Leaves e.ix.prog [ key e.ix 0 ] db db'
+
+-- the five that can take something out of a pot
+pub data Out (e : Solana) (db db' : Db) : Type 0 where
+  sold : opcode e ≡ 2 → Sold e db db' → Out e db db'
+  toCreator : opcode e ≡ 3 → ToCreator e db db' → Out e db db'
+  toRewards : opcode e ≡ 4 → ToRewards e db db' → Out e db db'
+  moved : opcode e ≡ 5 → Moved e db db' → Out e db db'
+  -- a purchase: the pot gets poorer only by the change, see `Bought.covered` and `Bought.loses`
+  change : opcode e ≡ 1 → Bought e db db' → Out e db db'
+
+-- THERE IS NO OTHER WAY. If an account k of the Den has fewer lamports after an instruction of the Den than before, then k is the
+-- pot of this instruction, and one of the five happened.
+abbrev pub DEN-OUT : Type 0
+DEN-OUT = (e : Solana) (db db' : Db) → Fits db → AllGood e.ix.prog db → denRun e db ≡ ok db'
+  → (k : ℕ) → (db k).owner ≡ e.ix.prog → (db' k).lamports < (db k).lamports → (k ≡ key e.ix 0) × Out e db db'
+
+-- ==== B. A POT ALWAYS HOLDS WHAT IT HAS TO HOLD ====
+
+-- after one instruction of the Den
+abbrev pub DEN-KEEPS : Type 0
+DEN-KEEPS = (e : Solana) (db db' : Db) → Fits db → AllGood e.ix.prog db → denRun e db ≡ ok db' → AllGood e.ix.prog db'
+
+-- A chain (`svm.Trace`: any transactions, in any order, with any programs that anybody has written, sent by anybody) on which the
+-- Den is what runs at the address q: when one of its instructions succeeds, then this was a run of `denRun`, at some time of the
+-- clock, and with some called programs. All other programs are strangers: they do whatever the runtime lets them do.
+-- (`svm.Trace` also has rules about who can sign and about the Token program. They exclude nothing here: `free` in Why.antt.)
+pub record DenAt (q : ℕ) (w : World) : Type 0 where
+  pub only : w.regIds ≡ [ q ]
+  pub derived : ℕ → Bool
+  pub runs : (ix : Ix) (db db' : Db) → ix.prog ≡ q → w.run q ix db ≡ ok db'
+    → (e : Solana) × (e.ix ≡ ix) × (e.derived ≡ derived) × (denRun e db ≡ ok db')
+
+-- A holds of the accounts in all states of a transaction, or of a history: before and after each instruction
+unfoldable pub txAll : {w : World} {slot : ℕ} {db post : Db} {ws : List ℕ} → Tx w slot db post ws → (Db → Type 0) → Type 0
+txAll (tnil {db = d}) A = A d
+txAll (tours {db = d} ix p e m s h fr t) A = A d × txAll t A
+txAll (tforeign {db = d} ix p e m s f sp fr t) A = A d × txAll t A
+
+unfoldable pub stepAll : {w : World} {s s' : St} → Step w s s' → (Db → Type 0) → Type 0
+stepAll (step le t) A = txAll t A
+
+unfoldable pub reachAll : {w : World} {g d : St} → Reach w g d → (Db → Type 0) → Type 0
+reachAll {g} (here) A = A g.db
+reachAll (next r st) A = reachAll r A × stepAll st A
+
+-- From a state in which all pots are in order, for example one without any pot, only such states can be reached. (The strangers of
+-- `svm.Trace` could even make SOL, so `Fits` is asked for here in every state of the history.)
+abbrev pub DEN-TRACE : Type 0
+DEN-TRACE = (q : ℕ) (w : World) → DenAt q w → (g d : St) → AllGood q g.db → (r : Reach w g d) → reachAll r Fits → AllGood q d.db
+
+-- R holds of every instruction of a transaction, or of a history, with the accounts before and after it
+unfoldable pub txEach : {w : World} {slot : ℕ} {db post : Db} {ws : List ℕ} → Tx w slot db post ws → (Ix → Db → Db → Type 0) → Type 0
+txEach (tnil) R = Unit {0}
+txEach (tours {db = d} ix p e m s h fr t) R = R ix d p × txEach t R
+txEach (tforeign {db = d} ix p e m s f sp fr t) R = R ix d p × txEach t R
+
+unfoldable pub stepEach : {w : World} {s s' : St} → Step w s s' → (Ix → Db → Db → Type 0) → Type 0
+stepEach (step le t) R = txEach t R
+
+unfoldable pub reachEach : {w : World} {g d : St} → Reach w g d → (Ix → Db → Db → Type 0) → Type 0
+reachEach (here) R = Unit {0}
+reachEach (next r st) R = reachEach r R × stepEach st R
+
+-- what one instruction on the chain is for the Den at the address q, whoever sends it. `derived` says which addresses have no key on this chain.
+pub data Each (q : ℕ) (derived : ℕ → Bool) (ix : Ix) (db db' : Db) : Type 0 where
+  -- one of another program: all accounts of the Den are left alone
+  stranger : (ix.prog ≡ q → ⊥) → Leaves q [] db db' → Each q derived ix db db'
+  -- one of the Den: it is one of the seven
+  ours : (e : Solana) → e.ix ≡ ix → e.derived ≡ derived → ix.prog ≡ q → Did e db db' → Leaves q [ key ix 0 ] db db' → Each q derived ix db db'
+
+-- A for a whole history, from its beginning: every single instruction in it is one of these two, also in a transaction in which a pot has just
+-- been opened. (Between transactions Solana deletes accounts without lamports. A pot has at least its deposit.)
+abbrev pub NO-OTHER-WAY : Type 0
+NO-OTHER-WAY = (q : ℕ) (w : World) (W : DenAt q w) → (g d : St) → AllGood q g.db → (r : Reach w g d) → reachAll r Fits → reachEach r (Each q W.derived)
+
+-- THERE IS NO SIXTH WAY: whenever an account k of the Den has fewer lamports after an instruction than before it, whoever sent it and
+-- whichever program it was for, then it was an instruction of the Den, k was its account 0, and one of the five of `Out` happened.
+abbrev pub OneOfFive : ℕ → (ℕ → Bool) → Ix → Db → Db → Type 0
+OneOfFive q derived ix db db' = (k : ℕ) → (db k).owner ≡ q → (db' k).lamports < (db k).lamports
+  → (ix.prog ≡ q) × (k ≡ key ix 0) × ((e : Solana) × (e.ix ≡ ix) × (e.derived ≡ derived) × Out e db db')
+abbrev pub NO-SIXTH : Type 0
+NO-SIXTH = (q : ℕ) (w : World) (W : DenAt q w) → (g d : St) → AllGood q g.db → (r : Reach w g d) → reachAll r Fits → reachEach r (OneOfFive q W.derived)
+
+-- ==== C. THE POT CAN PAY EVERYBODY ====
+
+-- While a coin is open, T - Y tokens are out. For: when it was opened, all SUPPLY = T - D tokens were in the vault, Y was T, and nobody can
+-- print more (`Opened`). Each purchase of n tokens sends n out of the vault and makes Y smaller by n (`Bought`), each sale of t tokens
+-- needs t more in the vault and makes Y larger by t (`Sold`). (That a transfer moves exactly as many tokens as it says, and that only the
+-- vault's owner can take tokens from it, is what the Token program does; that isn't proved here.)
+-- For any part of the tokens that are out, up to all, the price that a sale pays is in the pot, in what it has to hold for sellers.
+abbrev pub DEN-PAYS : Type 0
+DEN-PAYS = (a : Account) → Pot a → phase a ≡ 1 → (t : ℕ) → t ≤ T - Y a → X a * t / (Y a + t) ≤ X a - V
+
+-- And for any sales one after the other, in any order and in any pieces, up to all tokens that are out: every single one finds its price in
+-- the pot. x and y are the pot's X and Y before the sales in the list; a sale changes them as in `Sold`.
+unfoldable pub total : List ℕ → ℕ
+total [] = 0
+total (t ∷ ts) = t + total ts
+unfoldable pub EachFinds : ℕ → ℕ → List ℕ → Type 0
+EachFinds x y [] = Unit {0}
+EachFinds x y (t ∷ ts) = (x * t / (y + t) ≤ x - V) × EachFinds (x - x * t / (y + t)) (y + t) ts
+abbrev pub ALL-PAID : Type 0
+ALL-PAID = (a : Account) → Pot a → phase a ≡ 1 → (ts : List ℕ) → total ts ≤ T - Y a → EachFinds (X a) (Y a) ts
+
+-- What makes it true: neither a purchase nor a sale ever makes X * Y smaller.
+abbrev pub BUY-STEP : Type 0
+BUY-STEP = (x y t : ℕ) → t < y → x * y ≤ (x + (x * t / (y - t) + 1)) * (y - t)
+abbrev pub SELL-STEP : Type 0
+SELL-STEP = (x y t : ℕ) → 0 < y → x * y ≤ (x - x * t / (y + t)) * (y + t)
+
+-- ==== D. WHAT THE PROGRAM CAN'T REFUSE ==== (That a transaction gets onto the chain at all is up to the validators. And the runtime
+-- has a rule of its own: an account that gets SOL must have enough for its deposit afterwards. So a seller's account can't be left with
+-- a few lamports. The same holds for the pot: if Solana ever raises the deposit, the last 0.011 SOL of a pot can't be paid out until
+-- somebody adds that much.)
+
+-- somebody sells t tokens of an open coin, and does it right
+pub record Selling (e : Solana) (db : Db) (t : ℕ) : Type 0 where
+  -- account 0 is a pot in order of an open coin. (Accounts of a program are never executable themselves.)
+  pub mine : (acc e db 0).owner ≡ e.ix.prog
+  pub pot : Pot (acc e db 0)
+  pub isOpen : phase (acc e db 0) ≡ 1
+  pub noCode : (acc e db 0).executable ≡ false
+  pub writes0 : isWritable e.ix 0 ≡ true
+  -- account 1 is the pot's vault, where the t tokens have been sent just before; they are some of those that are out
+  pub vault : key e.ix 1 ≡ vaultOf (acc e db 0)
+  pub long : 72 ≤ length (acc e db 1).bytes
+  pub sent : amount (acc e db 1) ≡ Y (acc e db 0) - D + t
+  pub some : 0 < t
+  pub out : t ≤ T - Y (acc e db 0)
+  -- account 2 gets the SOL
+  pub count : 3 ≤ nAccs e.ix
+  pub other : key e.ix 2 ≡ key e.ix 0 → ⊥
+  pub writes2 : isWritable e.ix 2 ≡ true
+  -- the instruction's data: 2, and the least SOL that the seller wants, which isn't more than what comes out
+  pub data9 : ixLen e.ix ≡ 9
+  pub two : opcode e ≡ 2
+  pub asks : let g = X (acc e db 0) * t / (Y (acc e db 0) + t) in rd 8 e.ix.ixd 1 ≤ g - g / 100 - g / 400
+
+-- then it goes through. So while a coin is open, nobody can lock the holders in, if the Token program does what the header says. (And by A
+-- the seller gets exactly what comes out: this is `sell-gets` in Live.antt.)
+abbrev pub SELL-LIVE : Type 0
+SELL-LIVE = (e : Solana) (db : Db) (t : ℕ) → Selling e db t → (db' : Db) × (denRun e db ≡ ok db')
+
+-- somebody moves a coin that is sold out, and does it right: anybody can do that, no signature is asked for
+pub record Moving (e : Solana) (db : Db) : Type 0 where
+  pub mine : (acc e db 0).owner ≡ e.ix.prog
+  pub pot : Pot (acc e db 0)
+  pub isSoldOut : phase (acc e db 0) ≡ 2
+  pub noCode : (acc e db 0).executable ≡ false
+  pub writes0 : isWritable e.ix 0 ≡ true
+  -- account 3 is the vault, account 1 its owner, account 2 wrapped SOL of this owner
+  pub vault : key e.ix 3 ≡ vaultOf (acc e db 0)
+  pub long : 64 ≤ length (acc e db 3).bytes
+  pub authority : key e.ix 1 ≡ rd 32 (acc e db 3).bytes 32
+  pub wrapped : Tokens (acc e db 2) (acc e db 3).owner WSOL (key e.ix 1) 1
+  pub count : 4 ≤ nAccs e.ix
+  pub other : key e.ix 1 ≡ key e.ix 0 → ⊥
+  pub writes1 : isWritable e.ix 1 ≡ true
+  pub writes2 : isWritable e.ix 2 ≡ true
+  -- the instruction's data: 5, and what making the pool costs
+  pub data9 : ixLen e.ix ≡ 9
+  pub five : opcode e ≡ 5
+  pub least : LEAST ≤ rd 8 e.ix.ixd 1
+  pub most : rd 8 e.ix.ixd 1 ≤ MOST
+
+-- then it goes through: when a coin is sold out, its SOL doesn't get stuck in the pot. (Making the pool is the next instruction.)
+abbrev pub MOVE-LIVE : Type 0
+MOVE-LIVE = (e : Solana) (db : Db) → Moving e db → (db' : Db) × (denRun e db ≡ ok db')

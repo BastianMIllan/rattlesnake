@@ -1,0 +1,166 @@
+-- THE FILE NEVER TOUCHES WHAT IT MAY NOT TOUCH: `file-stays-inside`, the statement G of FileSpec.antt. If an instruction of the file stops the machine
+-- while there are units, it is a system call that the runtime has refused. It is never a load or a store that isn't allowed, never a division by
+-- zero, never a jump out of the code.
+-- The way: WalkInside1.antt and WalkInside2.antt are the compiler theorem with the place where a run stops, WalkInside3.antt is the whole file on the
+-- machine without the meter. Here comes the meter: the machine with it does the same, one unit less for each instruction (`simN` of svm-antt).
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Account use Db, Ix
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Machine use Code, rtCfgM, runCodeM, endM
+from svm.Runtime.sBPFHost use RtH, rtCfg
+from svm.Runtime.CpiStep use liftC
+from svm.sBPF.Isa use StH, Mem, Frame, Insn, syscall, running, halted, faulted, run, step, fetch, exec, setOpt, setOptE, memOptE, goto, branch, callTo, ret, setR, wadd, FRAME, MAX_DEPTH, startH
+from svm.sBPF.Lift use isRunning, up, dn
+from svm.sBPF.MeterSim use sdn, hdn, C1h, exec-up, stepM-on, step-none, isSys, sys-of
+from denproof.Spec use Solana, checked
+from denproof.FileSpec use Clock, Input, Obeys, Hook, cfg, start, hook, MachineAfter, FILE-STAYS-INSIDE
+from denproof.Join use the-code, same-hook
+from denproof.WalkInside1 use AtSys
+from denproof.WalkInside3 use run-over, only-there
+
+-- ==== AN INSTRUCTION THAT STOPS THE MACHINE LEAVES IT WHERE IT IS ====
+no-run : (s : StH RtH) → s.stat ≡ running → s.stat ≡ faulted → ⊥
+unfolding isRunning
+no-run s r f = svm.sBPF.CorrectI.ff (ap isRunning (sym f) ∙ ap isRunning r)
+
+setOpt-pc : (s : StH RtH) (d : ℕ) (x : Option ℕ) → s.stat ≡ running → (setOpt s d x).stat ≡ faulted → (setOpt s d x).pc ≡ s.pc
+unfolding setOpt
+setOpt-pc s d (some v) r f = absurd (no-run s r f)
+setOpt-pc s d none r f = refl
+
+setOptE-pc : (s : StH RtH) (d e : ℕ) (x : Option ℕ) → s.stat ≡ running → (setOptE s d e x).stat ≡ faulted → (setOptE s d e x).pc ≡ s.pc
+unfolding setOptE
+setOptE-pc s d e (some v) r f = absurd (no-run s r f)
+setOptE-pc s d e none r f = refl
+
+memOptE-pc : (s : StH RtH) (e : ℕ) (x : Option Mem) → s.stat ≡ running → (memOptE s e x).stat ≡ faulted → (memOptE s e x).pc ≡ s.pc
+unfolding memOptE
+memOptE-pc s e (some m) r f = absurd (no-run s r f)
+memOptE-pc s e none r f = refl
+
+goto-pc : (s : StH RtH) (x : Option ℕ) → s.stat ≡ running → (goto s x).stat ≡ faulted → (goto s x).pc ≡ s.pc
+unfolding goto
+goto-pc s (some t) r f = absurd (no-run s r f)
+goto-pc s none r f = refl
+
+branch-pc : (s : StH RtH) (b : Bool) (off : ℕ) → s.stat ≡ running → (branch s b off).stat ≡ faulted → (branch s b off).pc ≡ s.pc
+unfolding branch
+branch-pc s true off r f = goto-pc s _ r f
+branch-pc s false off r f = absurd (no-run s r f)
+
+ret-pc : (s : StH RtH) (x : List Frame) → s.stat ≡ running → (ret s x).stat ≡ faulted → (ret s x).pc ≡ s.pc
+unfolding ret isRunning
+ret-pc s [] r f = svm.sBPF.CorrectI.ff (ap (λ z. elim z [ running ↦ false | halted ↦ true | faulted ↦ false ]) (sym f))
+ret-pc s (y ∷ ys) r f = absurd (no-run s r f)
+
+callTo-pc : (s : StH RtH) (x : Option ℕ) → s.stat ≡ running → (callTo s x).stat ≡ faulted → (callTo s x).pc ≡ s.pc
+unfolding callTo
+callTo-pc s none r f = refl
+callTo-pc s (some t) r f = go (leb MAX_DEPTH (suc (length s.frames))) f
+  where
+    N : StH RtH
+    N = record s { pc = t; regs = setR s.regs 10 (wadd (s.regs 10) FRAME)
+      ; frames = record { r6 = s.regs 6; r7 = s.regs 7; r8 = s.regs 8; r9 = s.regs 9; r10 = s.regs 10; ret = suc s.pc } ∷ s.frames }
+    go : (b : Bool) → (cond b (record s { stat = faulted }) N).stat ≡ faulted → (cond b (record s { stat = faulted }) N).pc ≡ s.pc
+    go true g = refl
+    go false g = absurd (no-run s r g)
+
+fault-pc : (C : svm.sBPF.Isa.CfgH RtH) (s : StH RtH) (i : Insn) → isSys i ≡ false → s.stat ≡ running → (exec C s i).stat ≡ faulted → (exec C s i).pc ≡ s.pc
+unfolding exec isSys svm.sBPF.Isa.fault
+fault-pc C s (syscall n) q r f = absurd (svm.sBPF.CorrectI.ff (sym q))
+fault-pc C s (svm.sBPF.Isa.alu64 op d src) q r f = setOpt-pc s d _ r f
+fault-pc C s (svm.sBPF.Isa.alu32 op d src) q r f = setOpt-pc s d _ r f
+fault-pc C s (svm.sBPF.Isa.lddw d v) q r f = absurd (no-run s r f)
+fault-pc C s (svm.sBPF.Isa.lddw2 v) q r f = refl
+fault-pc C s (svm.sBPF.Isa.ldx w d b off) q r f = setOptE-pc s d _ _ r f
+fault-pc C s (svm.sBPF.Isa.stx w b x off) q r f = memOptE-pc s _ _ r f
+fault-pc C s (svm.sBPF.Isa.st w b off i) q r f = memOptE-pc s _ _ r f
+fault-pc C s (svm.sBPF.Isa.ja off) q r f = goto-pc s _ r f
+fault-pc C s (svm.sBPF.Isa.jmp k d src off) q r f = branch-pc s _ off r f
+fault-pc C s (svm.sBPF.Isa.jmp32 k d src off) q r f = branch-pc s _ off r f
+fault-pc C s (svm.sBPF.Isa.call i) q r f = callTo-pc s _ r f
+fault-pc C s (svm.sBPF.Isa.callx d) q r f = callTo-pc s _ r f
+fault-pc C s svm.sBPF.Isa.exit q r f = ret-pc s s.frames r f
+
+-- ==== WITH THE METER ====
+-- One instruction of the machine with the meter, while there are units: if it stops the machine, it is a system call. For that the machine without
+-- the meter has to be such that only a system call stops it here (hy).
+only-sys : (S : Sha) (code : List Insn) (ro : List ℕ) (u : StH RtH) (d : ℕ) → ((step (rtCfg S code ro) u).stat ≡ faulted → AtSys code (step (rtCfg S code ro) u))
+  → u.stat ≡ running → 0 < u.hs.hs.cu - d → (step (rtCfgM S code ro) (sdn u d)).stat ≡ faulted → AtSys code u
+only-sys S code ro u d hy r pos f = go (fetch code u.pc) refl
+  where
+    C : svm.sBPF.Isa.CfgH RtH
+    C = rtCfg S code ro
+    CM : svm.sBPF.Isa.CfgH RtH
+    CM = rtCfgM S code ro
+    go : (o : Option Insn) → fetch code u.pc ≡ o → AtSys code u
+    go none fe =
+      let c = step-none C u r fe in
+      let w = hy (ap (λ t. t.stat) c) in
+      (w.0, ap (fetch code) (ap (λ t. t.pc) (sym c)) ∙ w.1)
+    go (some i) fe = svm.sBPF.Tail.by-cases (isSys i)
+      (λ q. let k = sys-of i q in (k.0, fe ∙ ap (λ x. some x) k.1))
+      (λ q.
+        let z : eqb (u.hs.hs.cu - d) 0 ≡ false = (native.Bool.eqb-eq-false_iff _ _).1 (λ x. omega (x, pos)) in
+        let x = exec (C1h code ro u.hs) (dn u) i in
+        let b : step CM (sdn u d) ≡ up x (hdn u.hs (d + 1)) = stepM-on S code ro u d i r fe z ∙ exec-up S code ro (dn u) (hdn u.hs (d + 1)) i q in
+        let c1 : step C u ≡ exec C u i = svm.sBPF.Hoare.step-exec C u i (λ y. refl) r fe in
+        let c : step C u ≡ up x u.hs = c1 ∙ exec-up S code ro (dn u) u.hs i q in
+        let g : (step C u).stat ≡ faulted = ap (λ t. t.stat) c ∙ (ap (λ t. t.stat) (sym b) ∙ f) in
+        let w = hy g in
+        let p : (step C u).pc ≡ u.pc = ap (λ t. t.pc) c1 ∙ fault-pc C u i q r (ap (λ t. t.stat) (sym c1) ∙ g) in
+        (w.0, ap (fetch code) (sym p) ∙ w.1))
+
+-- the claim for one kind of called program (h), one code and one first instruction
+abbrev State : Sha → List Insn → ℕ → List ℕ → Solana → List ℕ → ℕ → Hook → Db → ℕ → StH RtH
+State S cd en ro e clock units h db n = run (rtCfgM S cd ro) n (record (start e clock units h db) { pc = en })
+
+abbrev Claim : Sha → List Insn → ℕ → List ℕ → Solana → List ℕ → ℕ → Hook → Db → ℕ → Type 0
+Claim S cd en ro e clock units h db n = (State S cd en ro e clock units h db n).stat ≡ running → 0 < (State S cd en ro e clock units h db n).hs.hs.cu
+  → (step (rtCfgM S cd ro) (State S cd en ro e clock units h db n)).stat ≡ faulted → AtSys cd (State S cd en ro e clock units h db n)
+
+claim : (S : Sha) (e : Solana) (db : Db) (clock : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) → Clock e clock → Input e db → Obeys e.ix.prog e.callee
+  → (n : ℕ) → Claim S den.Pool.code 0 ro e clock units (hook S e cuse tx stack ro db) db n
+unfolding startH run
+claim S e db clock units cuse tx stack ro ck inp ob n r pos f =
+  let CP = hook S e cuse tx stack ro db in
+  let C = cfg S ro in
+  let CM = rtCfgM S den.Pool.code ro in
+  let s0 = start e clock units CP db in
+  let s1 : sdn s0 0 ≡ s0 = svm.sBPF.MeterSim.sdn-zero s0 in
+  let sm = svm.sBPF.MeterSim.simN S den.Pool.code ro svm.sBPF.MeterSim.A3 (svm.sBPF.MeterSim.PC CP)
+    (svm.sBPF.MeterSim.rt-law S ro (liftC cuse (checked e)) tx stack e.ix db (svm.sBPF.MeterSim.liftC-law cuse (checked e)))
+    (svm.sBPF.MeterSim.sysIn-of svm.sBPF.MeterSim.A3 den.Pool.code denproof.Join.den-sys) n s0 0 refl omega in
+  elim sm
+  [ inl q ↦
+      let u = run C n s0 in
+      let e1 : run CM n s0 ≡ sdn u (0 + q.0) = std.Path.subst (λ s. run CM n s ≡ sdn u (0 + q.0)) s1 q.2 in
+      let a : run C (n + 1) s0 ≡ step C u = svm.sBPF.Hoare.run-add C n 1 s0 in
+      let hy : (step C u).stat ≡ faulted → AtSys den.Pool.code (step C u) = λ g. std.Path.subst (AtSys den.Pool.code) a
+        (only-there S ro s0 (run-over S e db clock units cuse tx stack ro ck inp ob) (n + 1) (ap (λ t. t.stat) a ∙ g)) in
+      let w = only-sys S den.Pool.code ro u (0 + q.0) hy (ap (λ t. t.stat) (sym e1) ∙ r)
+        (std.Path.subst (λ t. 0 < t.hs.hs.cu) e1 pos) (ap (λ t. (step CM t).stat) (sym e1) ∙ f) in
+      (w.0, ap (λ t. fetch den.Pool.code t.pc) e1 ∙ w.1)
+  | inr q ↦ absurd (no-run (run CM n s0) r (ap (λ s. (run CM n s).stat) (sym s1) ∙ q.0)) ]
+
+pub file-stays-inside : FILE-STAYS-INSIDE
+file-stays-inside S c l e db clock ck inp ob dv tx stack units cuse n =
+  let k = the-code c l in
+  let H = svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack c.ro e.ix db in
+  let a = claim S e db clock units cuse tx stack c.ro ck inp ob n in
+  let b : Claim S den.Pool.code 0 c.ro e clock units H db n = std.Path.subst (λ h. Claim S den.Pool.code 0 c.ro e clock units h db n) (sym (same-hook S e cuse tx stack c.ro db ob dv)) a in
+  let d : Claim S den.Pool.code c.entry c.ro e clock units H db n = std.Path.subst (λ en. Claim S den.Pool.code en c.ro e clock units H db n) (sym k.1) b in
+  std.Path.subst (λ cd. Claim S cd c.entry c.ro e clock units H db n) (sym k.0) d
+
+-- `MachineAfter` is the machine of `runCodeM`
+pub same-run : (S : Sha) (e : Solana) (clock : List ℕ) (c : Code) (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) (db : Db) (n : ℕ)
+  → runCodeM S clock c n (liftC cuse e.callee) tx stack units e.ix db ≡ endM e.ix db (MachineAfter S e clock c tx stack units cuse db n)
+unfolding runCodeM
+same-run S e clock c tx stack units cuse db n = refl

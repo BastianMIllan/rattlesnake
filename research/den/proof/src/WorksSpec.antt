@@ -1,0 +1,135 @@
+-- F OF FileSpec.antt FOR THE OTHER FIVE INSTRUCTIONS: what is proved, in one file. (A sale and the move are in FileSpec.antt itself.)
+--
+-- An instruction that is sent right ends well on the file's own machine code, and then it has done what Spec.antt says. What "sent right" means is
+-- written down in Live2.antt: `Opening`, `Buying`, `Collecting`, `Pooling`.
+--   `FILE-OPENS`, `FILE-BUYS`                  The opening of a coin and a purchase. Both call the Token program. `Sends` says what the runtime and
+--                                              the Token program have to do then.
+--   `FILE-PAYS-CREATOR`, `FILE-PAYS-REWARDS`   The two payments of fees. Anybody can send them, nobody has to sign, and they call no other
+--                                              program. So nothing is asked of one, as for the sale and the move.
+--   `FILE-MAKES-POOL`                          The instruction that hands a coin to Raydium. `Allows` says what the runtime has to do, `Short` what
+--                                              has to be true of the accounts afterwards.
+--   `FILE-POOLS`                               The same for every instruction 6 with which `denRun` goes through.
+-- The theorems have these names in small letters. They are proved in WorksFees.antt, WorksBuy.antt and WorksPool.antt, and File.antt has all of
+-- them but `file-pools`. WorksSeven.antt has a case for each of the five with everything that it asks for.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌/◌, ◌≤◌
+from native.List use length, take, drop
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+from svm.Bytes use byte, le
+from svm.Account use Db, Ix, ok, key, mem
+from svm.sBPF.Prog use PS, exec
+from svm.sBPF.CpiDec use expMetas
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Budget use INVOKE_UNITS
+from svm.Runtime.Machine use Code
+from svm.Runtime.Invoke use Meta, keysOf, cpiChecks, push
+from svm.Runtime.CpiStep use accCost, uniq
+from den.Config use R0, R1, R2, R3
+from den.Program use denP
+from den.Pool use WS
+from denproof.Spec use Solana, env, denRun, acc, opcode, creatorOf, Address, Fits, AllGood, Wrote, Called, transferIx, rayIx, rayMetas, Opened, Bought, ToCreator, ToRewards, Pooled
+from denproof.FileSpec use Loaded, Clock, Input, Obeys, Derived, Sizes, EndsWell
+from denproof.Live2 use Opening, Buying, Collecting, Pooling
+from denproof.RaySys use rayDat
+from denproof.Ray3 use raySeeds
+
+-- ==== 0 AND 1: A COIN IS OPENED, AND SOMEBODY BUYS ====
+-- The byte 80 of a pot. With it the address of account 3, for which the Den signs, comes out of the pot's address.
+abbrev pub byte80 : ℕ → Db → List ℕ
+byte80 k d = take 1 (drop 80 (d k).bytes)
+
+-- The call: n tokens go from the vault (account 1) to account j, and account 3 signs.
+abbrev pub tokMs : ℕ → List (ℕ × ℕ × ℕ)
+tokMs j = [ (1, 1, 0), (j, 1, 0), (3, 0, 1) ]
+abbrev pub tokMt : Solana → ℕ → List Meta
+tokMt e j = expMetas e.ix (tokMs j)
+-- the units of the call itself: 946, and one for each 250 bytes of data that an account has
+abbrev pub tokCost : Solana → ℕ → Db → ℕ
+tokCost e j db = INVOKE_UNITS + accCost db (λ k. length (db k).bytes) (uniq [] (keysOf (tokMt e j)))
+
+-- WHAT THE RUNTIME AND THE TOKEN PROGRAM HAVE TO DO AT THIS CALL. db are the accounts when the instruction begins.
+pub record Sends (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (j n : ℕ) (b : List ℕ) (db : Db) : Type 0 where
+  -- The accounts of the call are accounts of the transaction (tx) and of the instruction, the vault and account j are writable, and account 3 is
+  -- the address that comes out of the pot's address and the byte b (`create_program_address`). Then this gives the addresses that sign.
+  pub signs : List ℕ
+  pub checks : cpiChecks S tx e.ix (key e.ix 4) (tokMt e j) [ [ le 32 (key e.ix 0), b ] ] ≡ ok signs
+  -- the Token program isn't waiting further down, and there is room for one more program
+  pub room : push stack (key e.ix 4) true ≡ ok 0
+  -- the call and the Token program use at most 10,000 units (the call alone a little more than 946, a transfer 4,645 or less)
+  pub enough : (d : Db) → Wrote db d (key e.ix 0) → tokCost e j db + cuse (transferIx e.ix j n) d ≤ 10000
+  -- the Token program moves no SOL. (It does for wrapped SOL, but that can't be a coin of the Den: `Coin` wants another supply.)
+  pub noSol : (d d' : Db) → Wrote db d (key e.ix 0) → Called e (transferIx e.ix j n) d d' → (k : ℕ) → (d' k).lamports ≡ (d k).lamports
+
+-- `Opening` says that it is sent right: a new account of the Den with the deposit in it, a coin that nobody can print or freeze any more, and the
+-- whole supply in the vault. The byte that belongs to the vault's owner (account 3) comes with the instruction, behind its first byte.
+abbrev pub FILE-OPENS : Type 0
+FILE-OPENS = (S : Sha) (c : Code) → Loaded c → (e : Solana) (db : Db) (clock : List ℕ) → Clock e clock → Input e db
+  → Obeys e.ix.prog e.callee → Derived S e.ix.prog e.derived → Sizes db → Fits db → AllGood e.ix.prog db → Opening e db
+  → (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) → 30000 ≤ units → Sends S e cuse tx stack 1 0 [ byte e.ix.ixd 1 ] db
+  → (db' : Db) × Opened e db db' × EndsWell S e clock c tx stack units cuse db db'
+
+-- `Buying` says that the purchase is sent right: a coin that is open, its own vault, n tokens that are still for sale, and enough SOL already in
+-- the pot. The rest is what the runtime and the Token program do. Then the instruction ends well, and it has done what `Bought` says.
+abbrev pub FILE-BUYS : Type 0
+FILE-BUYS = (S : Sha) (c : Code) → Loaded c → (e : Solana) (db : Db) (n : ℕ) (clock : List ℕ) → Clock e clock → Input e db
+  → Obeys e.ix.prog e.callee → Derived S e.ix.prog e.derived → Sizes db → Fits db → AllGood e.ix.prog db → Buying e db n
+  → (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) → 30000 ≤ units → Sends S e cuse tx stack 2 n (byte80 (key e.ix 0) db) db
+  → (db' : Db) × Bought e db db' × EndsWell S e clock c tx stack units cuse db db'
+
+-- ==== 3 AND 4: THE CREATOR'S FEE AND THE REWARDS ARE PAID ====
+abbrev pub FILE-PAYS-CREATOR : Type 0
+FILE-PAYS-CREATOR = (S : Sha) (c : Code) → Loaded c → (e : Solana) (db : Db) (clock : List ℕ) → Clock e clock → Input e db
+  → Sizes db → Fits db → AllGood e.ix.prog db → Collecting e db → opcode e ≡ 3 → key e.ix 1 ≡ creatorOf (acc e db 0)
+  → (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) → 30000 ≤ units
+  → (db' : Db) × ToCreator e db db' × EndsWell S e clock c tx stack units cuse db db'
+
+abbrev pub FILE-PAYS-REWARDS : Type 0
+FILE-PAYS-REWARDS = (S : Sha) (c : Code) → Loaded c → (e : Solana) (db : Db) (clock : List ℕ) → Clock e clock → Input e db
+  → Sizes db → Fits db → AllGood e.ix.prog db → Collecting e db → opcode e ≡ 4 → Address (key e.ix 1) R0 R1 R2 R3
+  → (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) → 30000 ≤ units
+  → (db' : Db) × ToRewards e db db' × EndsWell S e clock c tx stack units cuse db db'
+
+-- ==== 6: A COIN GOES TO RAYDIUM ====
+-- r are the accounts and the locals with which `denP` has ended: r.0 is what Raydium's program gets to see, and r.1 0 is the SOL for the pool.
+-- (`rayDat` in RaySys.antt: the data of the call. `raySeeds` in Ray3.antt: the pot's address and its byte 80, as in `Sends`.)
+abbrev pub rayMs : Solana → List Meta
+rayMs e = expMetas e.ix (rayMetas e.ix 0 WS)
+
+-- the units that the call itself costs (without those that Raydium's program uses): 946, a few for its data and its list of accounts, and one for
+-- each 250 bytes of data that the accounts have
+abbrev pub callCost : Solana → PS → ℕ
+callCost e r = INVOKE_UNITS + (length (rayDat (r.1 0)) / 250 + 34 * length (rayMs e) / 250)
+  + (80 * length (keysOf (rayMs e)) / 250 + accCost r.0 (λ k. length (r.0 k).bytes) (uniq [] (keysOf (rayMs e))))
+
+-- WHAT THE RUNTIME HAS TO DO AT THIS CALL
+pub record Allows (S : Sha) (e : Solana) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (units : ℕ) (r : PS) : Type 0 where
+  -- the accounts of the call are accounts of the transaction (tx) and of the instruction, none gets a right that it hasn't, and who signs for the pot
+  -- has an address that comes out of the pot's address and its own number (`create_program_address`): then this gives the addresses that sign
+  pub signs : List ℕ
+  pub checks : cpiChecks S tx e.ix (key e.ix 1) (rayMs e) (raySeeds e.ix r.0) ≡ ok signs
+  -- Raydium's program isn't waiting further down (stack: the programs that are running, the Den on top), and there is room for one more
+  pub room : push stack (key e.ix 1) true ≡ ok 0
+  -- units: 30,000 for the Den, and what the call and Raydium's program use
+  pub enough : 30000 + callCost e r + cuse (rayIx e.ix (r.1 0)) r.0 ≤ units
+
+-- No account of the instruction gets longer by more than 10,240 bytes, or longer than 10 MiB. (The runtime refuses that anyway.)
+abbrev pub Short : Ix → Db → Db → Type 0
+Short ix db db' = (k : ℕ) → mem k ix.accs ≡ true → (length (db' k).bytes ≤ length (db k).bytes + 10240) × (length (db' k).bytes ≤ 10485760)
+
+-- every instruction 6 with which `denRun` goes through: the machine ends well with exactly the accounts that `denRun` gives
+abbrev pub FILE-POOLS : Type 0
+FILE-POOLS = (S : Sha) (c : Code) → Loaded c → (e : Solana) (db db' : Db) (clock : List ℕ) → Clock e clock → Input e db
+  → Obeys e.ix.prog e.callee → Derived S e.ix.prog e.derived → opcode e ≡ 6 → denRun e db ≡ ok db'
+  → Short e.ix db db'
+  → (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) → ((r : PS) → exec (env e) denP (db, λ j. 0) ≡ ok r → Allows S e cuse tx stack units r)
+  → EndsWell S e clock c tx stack units cuse db db'
+
+-- `Pooling` (Live2.antt) says that the instruction is sent right: the coin has been moved, the accounts are the right ones, and Raydium's program
+-- accepts the call. Then `denRun` goes through (`pool-live`), so the file does too, and it has done what `Pooled` says.
+abbrev pub FILE-MAKES-POOL : Type 0
+FILE-MAKES-POOL = (S : Sha) (c : Code) → Loaded c → (e : Solana) (db : Db) (clock : List ℕ) → Clock e clock → Input e db
+  → Obeys e.ix.prog e.callee → Derived S e.ix.prog e.derived → Fits db → AllGood e.ix.prog db → Pooling e db
+  → ((db' : Db) → denRun e db ≡ ok db' → Short e.ix db db')
+  → (tx stack : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) → ((r : PS) → exec (env e) denP (db, λ j. 0) ≡ ok r → Allows S e cuse tx stack units r)
+  → (db' : Db) × Pooled e db db' × EndsWell S e clock c tx stack units cuse db db'
