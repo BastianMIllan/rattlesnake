@@ -2,6 +2,8 @@
 
 A swap is the program behind every trade: you sell a coin, and it works out the price, takes your coins and pays you in SOL. This one is complete. Anybody can open a pool for a coin, buy, sell, add their own money to it, and take it out again. When you sell, its own code takes 177 of Solana's compute units, the measure of how much work a validator has to do. PumpSwap, where the coins of pump.fun trade, takes about 47,000 with its newer calls.
 
+Why PumpSwap? On 29 December 2026, 20.4% of all the compute that Solana used went into its own code. The measurement is in [`share/`](share), with a script that asks the chain again.
+
 Three things are proved, for any transactions by anybody, in any order:
 
 - Nobody takes out more than the formula gives, or more than their own share.
