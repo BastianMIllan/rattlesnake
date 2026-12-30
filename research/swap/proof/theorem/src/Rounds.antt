@@ -1,0 +1,225 @@
+-- THE LOOP OF `add` AND `remove` (`mathP` in program/src/Swap.antt): four divisions, exact for all numbers. `math-add` and `math-remove` say what it leaves in the locals.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, bit_xor
+from native.Nat use div-mul-le_self, lt-div-mul-add, div-lt_iff_lt-mul, mod-eq_of_lt
+from native.Bool use ltb, eqb, ltb-eq-true_iff, ltb-eq-false_iff, eqb-eq-false_iff
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Account use Db, Res, ok, err, bind, bind-ok
+from svm.sBPF.Isa use wadd, wsub, wmul
+from svm.sBPF.Prog use bin, Prog, Val, Env, Loc, PS, exec, seq, set, ite, skip, loop, iterL, setL, b2n, binop, loc, lit
+from svm.sBPF.ProgSpec use evL
+from svm.sBPF.Examples use seqs
+from svm.sBPF.MulDivF use mulDivF
+from swap.Swap use roundP, mathP, vlt, vshl
+from swapproof.Rules use U, low, up
+from swapproof.Walk use i-seq, i-ite, i-set, i-skip, i-skp, i-muldiv, Divided, wadd-is, ok-inj
+from swapproof.Sell use i-assoc, i-end, wmul-is
+
+-- a branch whose condition is known
+pub i-yes : {e : Env} {v : Val} {p q R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (ite v p q) R) (db, L) ≡ ok s → ((evL e db L v).1 ≡ 0 → ⊥) → exec e (seq p R) (db, L) ≡ ok s
+i-yes {e} {v} {p} {q} {R} {db} {L} {s} h n = go (i-ite h)
+  where
+    go : (((evL e db L v).1 ≡ 0 → ⊥) × (exec e (seq p R) (db, L) ≡ ok s)) ⊎ (((evL e db L v).1 ≡ 0) × (exec e (seq q R) (db, L) ≡ ok s)) → exec e (seq p R) (db, L) ≡ ok s
+    go (inl z) = z.1
+    go (inr z) = absurd (n z.0)
+pub i-not : {e : Env} {v : Val} {p q R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (ite v p q) R) (db, L) ≡ ok s → (evL e db L v).1 ≡ 0 → exec e (seq q R) (db, L) ≡ ok s
+i-not {e} {v} {p} {q} {R} {db} {L} {s} h n = go (i-ite h)
+  where
+    go : (((evL e db L v).1 ≡ 0 → ⊥) × (exec e (seq p R) (db, L) ≡ ok s)) ⊎ (((evL e db L v).1 ≡ 0) × (exec e (seq q R) (db, L) ≡ ok s)) → exec e (seq q R) (db, L) ≡ ok s
+    go (inl z) = absurd (z.0 n)
+    go (inr z) = z.1
+
+pub lt-yes : (x y : ℕ) → x < y → (b2n (ltb x y) ≡ 0 → ⊥)
+unfolding b2n
+lt-yes x y h q = absurd (let z : cond (ltb x y) 1 0 ≡ 0 = q in let w : 1 ≡ 0 = rw ((ltb-eq-true_iff x y).1 h) at z in cc)
+pub lt-no : (x y : ℕ) → y ≤ x → b2n (ltb x y) ≡ 0
+unfolding b2n
+lt-no x y h = rw ((ltb-eq-false_iff x y).1 omega) refl
+
+strict : (m n : ℕ) → m ≤ n → (n ≡ m → ⊥) → m < n
+strict m n h q = (ltb-eq-true_iff m n).0 (go2 (ltb m n) refl)
+  where
+    go2 : (t : Bool) → ltb m n ≡ t → t ≡ true
+    go2 true u = refl
+    go2 false u = absurd (q (omega (h, (ltb-eq-false_iff m n).0 u)))
+
+-- a / b rounded up, as the program finds it: one more if the lower 64 bits of the product and of what the quotient makes of it aren't the same
+pub ceil-is : (a b : ℕ) → 0 < b → b < U → (t : Bool) → eqb (bit_xor (a % U) (a / b * b % U)) 0 ≡ t → cond t (a / b) (a / b + 1) ≡ up a b
+ceil-is a b h k t e = go t e
+  where
+    lo : a / b * b ≤ a
+    lo = div-mul-le_self a b
+    hi : a < a / b * b + b
+    hi = lt-div-mul-add h
+    go : (t : Bool) → eqb (bit_xor (a % U) (a / b * b % U)) 0 ≡ t → cond t (a / b) (a / b + 1) ≡ up a b
+    go true e =
+      let s : a % U ≡ a / b * b % U = (native.Bits.bit_xor-eq-zero_iff _ _).0 ((native.Bool.eqb-eq-true_iff _ _).0 e) in
+      let q : a ≡ a / b * b = omega (s, lo, hi, k) in
+      sym (native.Nat.div-eq_of_lt-le b (omega (q, h)) (omega (q, h)))
+    go false e =
+      let n : a ≡ a / b * b → ⊥ = λ q. (eqb-eq-false_iff _ _).0 e ((native.Bits.bit_xor-eq-zero_iff _ _).1 (ap (λ z. z % U) q)) in
+      let l : a / b * b < a = strict (a / b * b) a lo n in
+      sym (native.Nat.div-eq_of_lt-le b (omega (l, h)) (omega (hi, h)))
+
+-- what one round leaves: v in local t, and nothing else below 20 but 8, 10, 11, 12 has changed
+pub record Rd (L L' : Loc) (t v : ℕ) : Type 0 where
+  pub is : L' t ≡ v
+  pub keep : (m : ℕ) → m < 20 → (m ≡ 8 → ⊥) → (m ≡ 10 → ⊥) → (m ≡ 11 → ⊥) → (m ≡ 12 → ⊥) → (m ≡ t → ⊥) → L' m ≡ L m
+
+pub Small : Loc → Type 0
+Small L = (L 0 < U) × (L 1 < U) × (L 2 < U) × (L 3 < U) × (L 4 < U) × (L 5 < U)
+
+pub set-no : (L : Loc) (n v m : ℕ) → (m ≡ n → ⊥) → setL L n v m ≡ L m
+unfolding setL
+set-no L n v m h = rw ((eqb-eq-false_iff m n).1 h) refl
+
+set3-no : (L : Loc) (a b c k : ℕ) → (k ≡ 10 → ⊥) → (k ≡ 11 → ⊥) → (k ≡ 12 → ⊥) → setL (setL (setL L 10 a) 11 b) 12 c k ≡ L k
+set3-no L a b c k h1 h2 h3 = set-no (setL (setL L 10 a) 11 b) 12 c k h3 ∙ set-no (setL L 10 a) 11 b k h2 ∙ set-no L 10 a k h1
+
+-- round 0: the shares that the SOL is worth
+pub round0 : {e : Env} {db : Db} {L : Loc} {s : PS} → exec e roundP (db, L) ≡ ok s → L 9 ≡ 0 → L 0 < U → L 2 < U → L 3 < U
+  → (L' : Loc) × Rd L L' 5 (L 2 * L 3 / L 0) × (L 2 * L 3 / L 0 < U) × (s ≡ (db, L'))
+unfolding roundP seqs evL binop setL
+round0 {e} {db} {L} {s} h l9 l0 l2 l3 =
+  let a = i-set (i-assoc (i-yes h (lt-yes (L 9) 2 (omega l9)))) in
+  let b = i-set (i-set (i-assoc (i-not a l9))) in
+  let m = i-muldiv b omega omega omega omega l2 l3 l0 in
+  let m9 : m.0 9 ≡ 0 = m.1.keep 9 omega (λ q. absurd cc) ∙ l9 in
+  let c = i-set (i-not (i-yes m.2 (lt-yes (m.0 9) 2 (omega m9))) m9) in
+  (setL m.0 5 (m.0 8), record { is = m.1.is
+     ; keep = λ k u a1 a2 a3 a4 a5. set-no m.0 5 (m.0 8) k a5 ∙ m.1.keep k u a1 ∙ set3-no L (L 2) (L 3) (L 0) k a2 a3 a4 }, m.1.small, sym (i-skip c))
+
+-- round 1: the shares that the coins are worth, and the smaller number counts
+pub round1 : {e : Env} {db : Db} {L : Loc} {s : PS} → exec e roundP (db, L) ≡ ok s → L 9 ≡ 1 → L 1 < U → L 2 < U → L 4 < U
+  → (L' : Loc) × Rd L L' 5 (low (L 2 * L 4 / L 1) (L 5)) × (L 2 * L 4 / L 1 < U) × (s ≡ (db, L'))
+unfolding roundP seqs evL binop setL low
+round1 {e} {db} {L} {s} h l9 l1 l2 l4 =
+  let a = i-set (i-assoc (i-yes h (lt-yes (L 9) 2 (omega l9)))) in
+  let b = i-set (i-set (i-assoc (i-yes a (λ q. absurd (omega (q, l9)))))) in
+  let m = i-muldiv b omega omega omega omega l2 l4 l1 in
+  let m9 : m.0 9 ≡ 1 = m.1.keep 9 omega (λ q. absurd cc) ∙ l9 in
+  let m5 : m.0 5 ≡ L 5 = m.1.keep 5 omega (λ q. absurd cc) in
+  let c = i-yes (i-yes m.2 (lt-yes (m.0 9) 2 (omega m9))) (λ q. absurd (omega (q, m9))) in
+  let k0 : (k : ℕ) → k < 20 → (k ≡ 8 → ⊥) → (k ≡ 10 → ⊥) → (k ≡ 11 → ⊥) → (k ≡ 12 → ⊥) → m.0 k ≡ L k =
+    λ k u a1 a2 a3 a4. m.1.keep k u a1 ∙ set3-no L (L 2) (L 4) (L 1) k a2 a3 a4 in
+  go m.0 m.1.is m5 k0 m.1.small (i-ite c)
+  where
+    v : ℕ
+    v = L 2 * L 4 / L 1
+    go : (M : Loc) → M 8 ≡ v → M 5 ≡ L 5 → ((k : ℕ) → k < 20 → (k ≡ 8 → ⊥) → (k ≡ 10 → ⊥) → (k ≡ 11 → ⊥) → (k ≡ 12 → ⊥) → M k ≡ L k) → v < U
+      → ((b2n (ltb (M 8) (M 5)) ≡ 0 → ⊥) × (exec e (seq (set 5 (loc 8)) skip) (db, M) ≡ ok s)) ⊎ ((b2n (ltb (M 8) (M 5)) ≡ 0) × (exec e (seq skip skip) (db, M) ≡ ok s))
+      → (L' : Loc) × Rd L L' 5 (cond (ltb v (L 5)) v (L 5)) × (v < U) × (s ≡ (db, L'))
+    go M m8 m5 k0 vu (inl z) =
+      let t : ltb v (L 5) ≡ true = rw (m8, m5) at (swapproof.Walk.b2n-yes _ z.0) in
+      (setL M 5 (M 8), record { is = rw t m8; keep = λ k u a1 a2 a3 a4 a5. set-no M 5 (M 8) k a5 ∙ k0 k u a1 a2 a3 a4 }, vu, sym (i-skip (i-set z.1)))
+    go M m8 m5 k0 vu (inr z) =
+      let t : ltb v (L 5) ≡ false = rw (m8, m5) at (swapproof.Walk.b2n-not _ z.0) in
+      (M, record { is = rw t m5; keep = λ k u a1 a2 a3 a4 a5. k0 k u a1 a2 a3 a4 }, vu, sym (i-skip (i-skp z.1)))
+
+-- ---- rounds 2 and 3: what belongs to the shares; k = 0 (add) rounds up, else down
+unfoldable pub part : ℕ → ℕ → ℕ → ℕ
+part k a b = cond (eqb k 0) (up a b) (a / b)
+
+upP : Prog
+upP = ite (loc 13) skip (ite (bin svm.sBPF.Prog.oxor (bin svm.sBPF.Prog.omul (loc 10) (loc 11)) (bin svm.sBPF.Prog.omul (loc 8) (loc 12))) (set 8 (bin svm.sBPF.Prog.oadd (loc 8) (lit 1))) skip)
+
+i-up : {e : Env} {R : Prog} {db : Db} {M : Loc} {s : PS} → exec e (seq upP R) (db, M) ≡ ok s → M 8 ≡ M 10 * M 11 / M 12 → 0 < M 12 → M 12 < U
+  → (M 13 ≡ 0 → up (M 10 * M 11) (M 12) < U)
+  → (M' : Loc) × (M' 8 ≡ part (M 13) (M 10 * M 11) (M 12)) × ((k : ℕ) → (k ≡ 8 → ⊥) → M' k ≡ M k) × (exec e R (db, M') ≡ ok s)
+unfolding upP evL binop part wmul setL
+i-up {e} {R} {db} {M} {s} h m8 dp du hu = go (i-ite h)
+  where
+    a : ℕ
+    a = M 10 * M 11
+    b : ℕ
+    b = M 12
+    T : Type 0
+    T = (M' : Loc) × (M' 8 ≡ cond (eqb (M 13) 0) (up a b) (a / b)) × ((k : ℕ) → (k ≡ 8 → ⊥) → M' k ≡ M k) × (exec e R (db, M') ≡ ok s)
+    V : ℕ
+    V = bit_xor (a % U) (M 8 * b % U)
+    in2 : M 13 ≡ 0 → ((V ≡ 0 → ⊥) × (exec e (seq (set 8 (bin svm.sBPF.Prog.oadd (loc 8) (lit 1))) R) (db, M) ≡ ok s)) ⊎ ((V ≡ 0) × (exec e (seq skip R) (db, M) ≡ ok s)) → T
+    in2 z (inl w) =
+      let f : eqb (bit_xor (a % U) (a / b * b % U)) 0 ≡ false = rw m8 at ((eqb-eq-false_iff V 0).1 w.0) in
+      let c : a / b + 1 ≡ up a b = ceil-is a b dp du false f in
+      let l : up a b < U = hu z in
+      (setL M 8 (wadd (M 8) 1), rw z (wadd-is (M 8) 1 (omega (m8, c, l)) ∙ (rw m8 c)), (λ k n. set-no M 8 (wadd (M 8) 1) k n), i-set w.1)
+    in2 z (inr w) =
+      let f : eqb (bit_xor (a % U) (a / b * b % U)) 0 ≡ true = rw m8 at ((native.Bool.eqb-eq-true_iff V 0).1 w.0) in
+      let c : a / b ≡ up a b = ceil-is a b dp du true f in
+      (M, rw z (m8 ∙ c), (λ k n. refl), i-skp w.1)
+    go : ((M 13 ≡ 0 → ⊥) × (exec e (seq skip R) (db, M) ≡ ok s)) ⊎ ((M 13 ≡ 0) × (exec e (seq (ite (bin svm.sBPF.Prog.oxor (bin svm.sBPF.Prog.omul (loc 10) (loc 11)) (bin svm.sBPF.Prog.omul (loc 8) (loc 12))) (set 8 (bin svm.sBPF.Prog.oadd (loc 8) (lit 1))) skip) R) (db, M) ≡ ok s)) → T
+    go (inl z) = (M, rw ((eqb-eq-false_iff (M 13) 0).1 z.0) m8, (λ k n. refl), i-skp z.1)
+    go (inr z) = in2 z.0 (i-ite z.1)
+
+pub round2 : {e : Env} {db : Db} {L : Loc} {s : PS} → exec e roundP (db, L) ≡ ok s → L 9 ≡ 2 → L 0 < U → L 5 < U → L 2 < U → (L 13 ≡ 0 → up (L 0 * L 5) (L 2) < U)
+  → (L' : Loc) × Rd L L' 6 (part (L 13) (L 0 * L 5) (L 2)) × (0 < L 2) × (s ≡ (db, L'))
+unfolding roundP seqs evL binop setL upP
+round2 {e} {db} {L} {s} h l9 la l5 l2 hu =
+  let a = i-set (i-set (i-assoc (i-assoc (i-not h (lt-no (L 9) 2 (omega l9)))))) in
+  let b = i-set (i-not a (rw l9 refl)) in
+  let m = i-muldiv b omega omega omega omega la l5 l2 in
+  let M = m.0 in
+  let N = setL (setL (setL L 11 (L 5)) 12 (L 2)) 10 (L 0) in
+  let m9 : M 9 ≡ 2 = m.1.keep 9 omega (λ q. absurd cc) ∙ l9 in
+  let m10 : M 10 ≡ L 0 = m.1.keep 10 omega (λ q. absurd cc) in let m11 : M 11 ≡ L 5 = m.1.keep 11 omega (λ q. absurd cc) in
+  let m12 : M 12 ≡ L 2 = m.1.keep 12 omega (λ q. absurd cc) in let m13 : M 13 ≡ L 13 = m.1.keep 13 omega (λ q. absurd cc) in
+  let c = i-assoc (i-not m.2 (lt-no (M 9) 2 (omega m9))) in
+  let m8 : M 8 ≡ M 10 * M 11 / M 12 = rw (m10, m11, m12) m.1.is in
+  let u = i-up c m8 (rw m12 m.1.pos) (rw m12 l2) (λ z. rw (m10, m11, m12) (hu (sym m13 ∙ z))) in
+  let u9 : u.0 9 ≡ 2 = u.2 9 (λ q. absurd cc) ∙ m9 in
+  let v : u.0 8 ≡ part (L 13) (L 0 * L 5) (L 2) = u.1 ∙ (rw (m10, m11, m12, m13) refl) in
+  let d = i-set (i-not u.3 (rw u9 refl)) in
+  (setL u.0 6 (u.0 8), record { is = v
+     ; keep = λ k l a1 a2 a3 a4 a5. set-no u.0 6 (u.0 8) k a5 ∙ u.2 k a1 ∙ m.1.keep k l a1 ∙ set-no (setL (setL L 11 (L 5)) 12 (L 2)) 10 (L 0) k a2 ∙ set-no (setL L 11 (L 5)) 12 (L 2) k a4 ∙ set-no L 11 (L 5) k a3 }, m.1.pos, sym (i-skip d))
+
+pub round3 : {e : Env} {db : Db} {L : Loc} {s : PS} → exec e roundP (db, L) ≡ ok s → L 9 ≡ 3 → L 1 < U → L 5 < U → L 2 < U → (L 13 ≡ 0 → up (L 1 * L 5) (L 2) < U)
+  → (L' : Loc) × Rd L L' 7 (part (L 13) (L 1 * L 5) (L 2)) × (0 < L 2) × (s ≡ (db, L'))
+unfolding roundP seqs evL binop setL upP
+round3 {e} {db} {L} {s} h l9 la l5 l2 hu =
+  let a = i-set (i-set (i-assoc (i-assoc (i-not h (lt-no (L 9) 2 (omega l9)))))) in
+  let b = i-set (i-yes a (λ q. absurd (let w : bit_xor (L 9) 2 ≡ 0 = q in let v : bit_xor 3 2 ≡ 0 = rw l9 at w in cc))) in
+  let m = i-muldiv b omega omega omega omega la l5 l2 in
+  let M = m.0 in
+  let N = setL (setL (setL L 11 (L 5)) 12 (L 2)) 10 (L 1) in
+  let m9 : M 9 ≡ 3 = m.1.keep 9 omega (λ q. absurd cc) ∙ l9 in
+  let m10 : M 10 ≡ L 1 = m.1.keep 10 omega (λ q. absurd cc) in let m11 : M 11 ≡ L 5 = m.1.keep 11 omega (λ q. absurd cc) in
+  let m12 : M 12 ≡ L 2 = m.1.keep 12 omega (λ q. absurd cc) in let m13 : M 13 ≡ L 13 = m.1.keep 13 omega (λ q. absurd cc) in
+  let c = i-assoc (i-not m.2 (lt-no (M 9) 2 (omega m9))) in
+  let m8 : M 8 ≡ M 10 * M 11 / M 12 = rw (m10, m11, m12) m.1.is in
+  let u = i-up c m8 (rw m12 m.1.pos) (rw m12 l2) (λ z. rw (m10, m11, m12) (hu (sym m13 ∙ z))) in
+  let u9 : u.0 9 ≡ 3 = u.2 9 (λ q. absurd cc) ∙ m9 in
+  let v : u.0 8 ≡ part (L 13) (L 1 * L 5) (L 2) = u.1 ∙ (rw (m10, m11, m12, m13) refl) in
+  let d = i-set (i-yes u.3 (λ q. absurd (let w : bit_xor (u.0 9) 2 ≡ 0 = q in let v : bit_xor 3 2 ≡ 0 = rw u9 at w in cc))) in
+  (setL u.0 7 (u.0 8), record { is = v
+     ; keep = λ k l a1 a2 a3 a4 a5. set-no u.0 7 (u.0 8) k a5 ∙ u.2 k a1 ∙ m.1.keep k l a1 ∙ set-no (setL (setL L 11 (L 5)) 12 (L 2)) 10 (L 1) k a2 ∙ set-no (setL L 11 (L 5)) 12 (L 2) k a4 ∙ set-no L 11 (L 5) k a3 }, m.1.pos, sym (i-skip d))
+
+-- one round of a loop
+pub i-iter : {body : PS → Res PS} {n k f : ℕ} {t s : PS} → svm.sBPF.Prog.iterL body n k (suc f) t ≡ ok s → t.1 k < n
+  → (u : PS) × (body t ≡ ok u) × (svm.sBPF.Prog.iterL body n k f (u.0, setL u.1 k (wadd (u.1 k) 1)) ≡ ok s)
+unfolding svm.sBPF.Prog.iterL
+i-iter {body} {n} {k} {f} {t} {s} h l =
+  bind-ok (body t) (λ u. svm.sBPF.Prog.iterL body n k f (u.0, setL u.1 k (wadd (u.1 k) 1))) s (rw ((ltb-eq-true_iff (t.1 k) n).1 l) at h)
+
+unfoldable pub stepP : Prog
+stepP = ite (vlt (loc 9) (vshl (loc 13) 1)) skip roundP
+-- in a sale of shares the first two rounds do nothing
+pub skips : {e : Env} {db : Db} {L : Loc} {s : PS} → exec e stepP (db, L) ≡ ok s → L 13 ≡ 1 → L 9 < 2 → s ≡ (db, L)
+unfolding stepP evL binop wmul
+skips {e} {db} {L} {s} h l13 l9 = sym (i-skip (i-skp (i-yes (i-end h) (rw l13 (lt-yes (L 9) 2 l9)))))
+pub does : {e : Env} {db : Db} {L : Loc} {s : PS} → exec e stepP (db, L) ≡ ok s → (L 13 ≡ 0) ⊎ (2 ≤ L 9) → L 13 < 2 → exec e roundP (db, L) ≡ ok s
+unfolding stepP evL binop wmul
+does {e} {db} {L} {s} h c l = un (i-not (i-end h) (lt-no (L 9) _ (go c)))
+  where
+    un : exec e (seq roundP skip) (db, L) ≡ ok s → exec e roundP (db, L) ≡ ok s
+    un k = sym (svm.sBPF.MulDiv.bind-ok-r (exec e roundP (db, L))) ∙ (unfold exec in k)
+    go0 : (binop svm.sBPF.Prog.oshl 0 1) ≤ L 9
+    go0 = let q : binop svm.sBPF.Prog.oshl 0 1 ≡ 0 = refl in rw q omega
+    go2 : (x : ℕ) → x < 2 → 2 ≤ L 9 → (binop svm.sBPF.Prog.oshl x 1) ≤ L 9
+    go2 zero _ z = go0
+    go2 (suc zero) _ z = z
+    go2 (suc (suc x)) q z = absurd (omega q)
+    go : (L 13 ≡ 0) ⊎ (2 ≤ L 9) → (binop svm.sBPF.Prog.oshl (L 13) 1) ≤ L 9
+    go (inl z) = rw z (go0)
+    go (inr z) = go2 (L 13) l z

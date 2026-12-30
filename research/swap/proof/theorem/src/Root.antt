@@ -1,0 +1,166 @@
+-- THE ROOT IN `open` (`sqrtP` of program/src/Swap.antt): the first shares are the square root of X * Y, rounded down, for all numbers below 2^64: `root-done`.
+-- Sixty-four rounds, one for each bit from the top. Before the round for the bit k: local 18 = q * 2^(k+1), its square is at most X * Y, and the square of (local 18 + 2^(k+1)) is more.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_or, bit_and
+from native.Bool use eqb, ltb, leb, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Account use Db, Res, ok, bind, bind-ok
+from svm.sBPF.Isa use wadd
+from svm.sBPF.Prog use Prog, Env, Loc, PS, exec, iterL, seq, set, ite, skip, loop, setL, binop, b2n, loc
+from svm.sBPF.ProgSpec use evL
+from svm.sBPF.Examples use seqs
+from svm.sBPF.MulDiv use limbsP, LB, ex-limbs, lb-keep, limbs-ok, HIf, LOf
+from swap.Swap use sqrtP
+from swapproof.Rules use U
+from swapproof.Walk use i-seq, i-set, i-ite, i-skip, i-skp, ok-inj
+
+pub or-lt : (a b : ℕ) → a < U → b < U → bit_or a b < U
+or-lt a b ha hb =
+  let q : bit_or a b / 2 ^ 64 ≡ bit_or (a / 2 ^ 64) (b / 2 ^ 64) = native.Bits.bit_or-div-two-pow 64 a b in
+  let u : a / 2 ^ 64 ≡ 0 = omega ha in let v : b / 2 ^ 64 ≡ 0 = omega hb in
+  let z : bit_or a b / 2 ^ 64 ≡ 0 = q ∙ (rw (u, v) refl) in omega z
+
+-- one round of the loop in sqrtP
+abbrev pub bodyL : List Prog
+bodyL = [ set 37 (svm.sBPF.Prog.bin svm.sBPF.Prog.oor (loc 18) (svm.sBPF.Prog.bin svm.sBPF.Prog.oshr (svm.sBPF.Prog.lit 9223372036854775808) (loc 19))), set 38 (loc 37), limbsP
+  , ite (swap.Swap.vor (swap.Swap.vlt (loc 30) (loc 16)) (svm.sBPF.Prog.bin svm.sBPF.Prog.oand (swap.Swap.veq (loc 30) (loc 16)) (swap.Swap.vle (loc 29) (loc 17)))) (set 18 (loc 37)) skip ]
+
+
+-- the next bit joins the ones that are there
+join-bit : (q k : ℕ) → bit_or (q * 2 ^ suc k) (2 ^ k) ≡ q * 2 ^ suc k + 2 ^ k
+join-bit q k =
+  let p : 2 ^ suc k ≡ 2 ^ k * 2 = native.Nat.pow-suc 2 k in
+  let a : q * 2 ^ suc k ≡ q * 2 * 2 ^ k = rw p grind in
+  let o : bit_or (q * 2) 1 ≡ q * 2 + 1 = native.Bits.bit_or_step (q * 2) 1 ∙ (rw ((let z : q * 2 / 2 ≡ q = omega in z), (let z : q * 2 % 2 ≡ 0 = omega in z), native.Bits.bit_or-zero q) refl) in
+  let m : bit_or (q * 2) 1 * 2 ^ k ≡ bit_or (q * 2 * 2 ^ k) (1 * 2 ^ k) = native.Bits.bit_or-mul-two-pow k (q * 2) 1 in
+  let one : 1 * 2 ^ k ≡ 2 ^ k = omega in
+  rw a (ap (λ t. bit_or (q * 2 * 2 ^ k) t) (sym one) ∙ sym m ∙ ap (λ t. t * 2 ^ k) o ∙ grind)
+
+-- 2^63 shifted down by i is 2^k when i + k = 63
+the-bit : (i k : ℕ) → i + k ≡ 63 → 9223372036854775808 / 2 ^ (i % 64) ≡ 2 ^ k
+the-bit i k h =
+  let e : i % 64 ≡ i = omega h in
+  let p : 2 ^ (k + i) ≡ 2 ^ k * 2 ^ i = native.Nat.pow-add 2 k i in
+  let c : k + i ≡ 63 = omega h in
+  let t : 2 ^ 63 ≡ 2 ^ k * 2 ^ i = ap (λ z. 2 ^ z) (sym c) ∙ p in
+  let n : 9223372036854775808 ≡ 2 ^ k * 2 ^ i = t in
+  rw (e, n) (native.Nat.mul-div_cancel (2 ^ k) (native.Bits.two-pow-pos i))
+
+-- comparing two numbers of 128 bits by halves
+said : (x y z : Bool) → bit_or (b2n x) (bit_and (b2n y) (b2n z)) ≡ b2n (cond x true (cond y z false))
+unfolding b2n
+said true true true = refl
+said true true false = refl
+said true false true = refl
+said true false false = refl
+said false true true = refl
+said false true false = refl
+said false false true = refl
+said false false false = refl
+
+halves : (h l a b : ℕ) → l < U → b < U → (cond (ltb h a) true (cond (eqb h a) (leb l b) false) ≡ true → h * U + l ≤ a * U + b) × (cond (ltb h a) true (cond (eqb h a) (leb l b) false) ≡ false → a * U + b < h * U + l)
+halves h l a b hl hb = go (ltb h a) (eqb h a) (leb l b) refl refl refl
+  where
+    go : (x y z : Bool) → ltb h a ≡ x → eqb h a ≡ y → leb l b ≡ z → (cond x true (cond y z false) ≡ true → h * U + l ≤ a * U + b) × (cond x true (cond y z false) ≡ false → a * U + b < h * U + l)
+    go true y z p q r = let k : h < a = (ltb-eq-true_iff _ _).0 p in ((λ _. omega (k, hl)), (λ n. absurd cc))
+    go false true true p q r = let k : h ≡ a = (eqb-eq-true_iff _ _).0 q in let m : l ≤ b = (leb-eq-true_iff _ _).0 r in ((λ _. omega (k, m)), (λ n. absurd cc))
+    go false true false p q r = let k : h ≡ a = (eqb-eq-true_iff _ _).0 q in let m : b < l = (leb-eq-false_iff _ _).0 r in ((λ n. absurd cc), (λ _. omega (k, m)))
+    go false false z p q r = let k = (ltb-eq-false_iff _ _).0 p in let m = (eqb-eq-false_iff _ _).0 q in let w : a < h = omega (k, m) in ((λ n. absurd cc), (λ _. omega (w, hb)))
+
+-- before the round for the bit k - 1 (k rounds are left)
+record Inv (n k : ℕ) (L : Loc) : Type 0 where
+  q : ℕ
+  round : L 19 + k ≡ 64
+  is : L 18 ≡ q * 2 ^ k
+  small : L 18 < U
+  low : L 18 * L 18 ≤ n
+  high : n < (L 18 + 2 ^ k) * (L 18 + 2 ^ k)
+  num : L 16 * U + L 17 ≡ n
+  half : L 17 < U
+
+-- the locals after a round
+made : (n k : ℕ) (L F : Loc) (r q : ℕ) → L 19 + suc k ≡ 64 → F 19 ≡ L 19 → F 16 ≡ L 16 → F 17 ≡ L 17 → F 18 ≡ r → r ≡ q * 2 ^ k → r < U → r * r ≤ n → n < (r + 2 ^ k) * (r + 2 ^ k)
+  → L 16 * U + L 17 ≡ n → L 17 < U → Inv n k (setL F 19 (wadd (F 19) 1))
+unfolding setL wadd
+made n k L F r q rd e19 e16 e17 e18 rq rs lo hi nu ha =
+  record { q = q; round = rw e19 (let z : (L 19 + 1) % U + k ≡ 64 = omega rd in z); is = e18 ∙ rq; small = rw e18 rs; low = rw e18 lo; high = rw e18 hi; num = rw (e16, e17) nu; half = rw e17 ha }
+
+-- which way a round went
+split : {A B : Type 0} {x : ℕ} (w : Bool) → ((x ≡ 0 → ⊥) × A) ⊎ ((x ≡ 0) × B) → x ≡ b2n w → ((w ≡ true) × A) ⊎ ((w ≡ false) × B)
+unfolding b2n
+split true (inl z) q = inl (refl, z.1)
+split true (inr z) q = absurd (let y : 0 ≡ 1 = sym z.0 ∙ q in cc)
+split false (inl z) q = absurd (z.0 q)
+split false (inr z) q = inr (refl, z.1)
+
+one-round : (e : Env) (db : Db) (n k : ℕ) (L : Loc) (a : PS) → Inv n (suc k) L → exec e (seqs bodyL) (db, L) ≡ ok a → (a.0 ≡ db) × Inv n k (setL a.1 19 (wadd (a.1 19) 1))
+unfolding seqs evL binop setL
+one-round e db n k L a I h =
+  let v = bit_or (L 18) (9223372036854775808 / 2 ^ (L 19 % 64)) in
+  let h1 = i-set (i-set {e = e} {db = db} {L = L} h) in
+  let L2 : Loc = setL (setL L 37 v) 38 v in
+  let c = i-seq h1 in
+  let m : c.0 ≡ (db, LB L2) = sym (ok-inj _ _ (sym (ex-limbs e db L2) ∙ c.1)) in
+  let h2 : exec e (seq (ite (swap.Swap.vor (swap.Swap.vlt (loc 30) (loc 16)) (svm.sBPF.Prog.bin svm.sBPF.Prog.oand (swap.Swap.veq (loc 30) (loc 16)) (swap.Swap.vle (loc 29) (loc 17)))) (set 18 (loc 37)) skip) skip) (db, LB L2) ≡ ok a = rw m at c.2 in
+  let p : 2 ^ suc k ≡ 2 ^ k * 2 = native.Nat.pow-suc 2 k in
+  let b : 9223372036854775808 / 2 ^ (L 19 % 64) ≡ 2 ^ k = the-bit (L 19) k (omega I.round) in
+  let ve : v ≡ L 18 + 2 ^ k = ap (λ t. bit_or (L 18) t) b ∙ (rw I.is (join-bit I.q k)) in
+  let bl : 2 ^ k < U = native.Bits.two-pow-lt-two-pow k 64 (omega I.round) in
+  let vs : v < U = or-lt (L 18) (9223372036854775808 / 2 ^ (L 19 % 64)) I.small (rw b bl) in
+  let li = limbs-ok v v vs vs in
+  let k16 : LB L2 16 ≡ L 16 = lb-keep L2 16 omega in let k17 : LB L2 17 ≡ L 17 = lb-keep L2 17 omega in
+  let k18 : LB L2 18 ≡ L 18 = lb-keep L2 18 omega in let k19 : LB L2 19 ≡ L 19 = lb-keep L2 19 omega in
+  let w : Bool = cond (ltb (HIf v v) (L 16)) true (cond (eqb (HIf v v) (L 16)) (leb (LOf v v) (L 17)) false) in
+  let val : bit_or (b2n (ltb (LB L2 30) (LB L2 16))) (bit_and (b2n (eqb (LB L2 30) (LB L2 16))) (b2n (leb (LB L2 29) (LB L2 17)))) ≡ b2n w = rw (k16, k17) (said (ltb (HIf v v) (L 16)) (eqb (HIf v v) (L 16)) (leb (LOf v v) (L 17))) in
+  let cmp = halves (HIf v v) (LOf v v) (L 16) (L 17) li.1 I.half in
+  let took : w ≡ true → v * v ≤ n = λ t. omega (cmp.0 t, li.0, I.num) in
+  let left : w ≡ false → n < v * v = λ t. omega (cmp.1 t, li.0, I.num) in
+  go L2 v ve vs p k16 k17 k18 k19 refl (split w (i-ite h2) val) took left
+  where
+    go : {w : Bool} (L2 : Loc) (v : ℕ) → v ≡ L 18 + 2 ^ k → v < U → 2 ^ suc k ≡ 2 ^ k * 2 → LB L2 16 ≡ L 16 → LB L2 17 ≡ L 17 → LB L2 18 ≡ L 18 → LB L2 19 ≡ L 19 → LB L2 37 ≡ v
+      → ((w ≡ true) × (exec e (seq (set 18 (loc 37)) skip) (db, LB L2) ≡ ok a)) ⊎ ((w ≡ false) × (exec e (seq skip skip) (db, LB L2) ≡ ok a))
+      → (w ≡ true → v * v ≤ n) → (w ≡ false → n < v * v) → (a.0 ≡ db) × Inv n k (setL a.1 19 (wadd (a.1 19) 1))
+    go L2 v ve vs p k16 k17 k18 k19 k37 (inl z) took left = 
+      let f : (db, setL (LB L2) 18 (LB L2 37)) ≡ a = i-skip (i-set z.1) in
+      let q2 : v ≡ (I.q * 2 + 1) * 2 ^ k = ve ∙ (rw (I.is, p) grind) in
+      let up : L 18 + 2 ^ suc k ≡ v + 2 ^ k = rw (ve, p) omega in
+      rw (← f) (refl, made n k L (setL (LB L2) 18 (LB L2 37)) v (I.q * 2 + 1) I.round k19 k16 k17 k37 q2 vs (took z.0) (rw up at I.high) I.num I.half)
+    go L2 v ve vs p k16 k17 k18 k19 k37 (inr z) took left =
+      let f : (db, LB L2) ≡ a = i-skip (i-skp z.1) in
+      let q2 : L 18 ≡ I.q * 2 * 2 ^ k = I.is ∙ (rw p grind) in
+      rw (← f) (refl, made n k L (LB L2) (L 18) (I.q * 2) I.round k19 k16 k17 k18 q2 I.small I.low (rw ve at (left z.0)) I.num I.half)
+
+rounds : (e : Env) (db : Db) (n k : ℕ) (L : Loc) (s : PS) → Inv n k L → iterL (λ t. exec e (seqs bodyL) t) 64 19 k (db, L) ≡ ok s → Inv n 0 s.1
+unfolding iterL
+rounds e db n zero L s I h = rw (← ok-inj _ _ h) I
+rounds e db n (suc k) L s I h =
+  let t : ltb (L 19) 64 ≡ true = (ltb-eq-true_iff _ _).1 (omega I.round) in
+  let h1 : bind (exec e (seqs bodyL) (db, L)) (λ u. iterL (λ t. exec e (seqs bodyL) t) 64 19 k (u.0, setL u.1 19 (wadd (u.1 19) 1))) ≡ ok s = rw t at h in
+  let b = bind-ok (exec e (seqs bodyL) (db, L)) (λ u. iterL (λ t. exec e (seqs bodyL) t) 64 19 k (u.0, setL u.1 19 (wadd (u.1 19) 1))) s h1 in
+  let r = one-round e db n k L b.0 I b.1 in
+  rounds e db n k _ s r.1 (rw r.0 at b.2)
+
+-- THE ROOT: local 18 is the square root of local 0 * local 1, rounded down
+pub root-done : (e : Env) (db : Db) (L : Loc) (s : PS) → L 0 < U → L 1 < U → exec e sqrtP (db, L) ≡ ok s
+  → (s.1 18 * s.1 18 ≤ L 0 * L 1) × (L 0 * L 1 < (s.1 18 + 1) * (s.1 18 + 1))
+unfolding sqrtP seqs evL setL
+root-done e db L s l0 l1 h =
+  let L2 : Loc = setL (setL L 37 (L 0)) 38 (L 1) in
+  let c = i-seq (i-set (i-set {e = e} {db = db} {L = L} h)) in
+  let m : c.0 ≡ (db, LB L2) = sym (ok-inj _ _ (sym (ex-limbs e db L2) ∙ c.1)) in
+  let h1 = i-set (i-set (i-set (rw m at c.2))) in
+  let b = i-seq h1 in
+  let li = limbs-ok (L 0) (L 1) l0 l1 in
+  let n = L 0 * L 1 in
+  let big : n < (0 + 2 ^ 64) * (0 + 2 ^ 64) = below (L 0) (L 1) l0 l1 in
+  let I : Inv n 64 _ = record { q = 0; round = refl; is = refl; small = omega; low = omega; high = big; num = li.0; half = li.1 } in
+  let r = rounds e db n 64 _ b.0 I (unl b.1) in
+  let f : s ≡ b.0 = sym (i-skip b.2) in
+  rw f (r.low, r.high)
+  where
+    below : (a b : ℕ) → a < U → b < U → a * b < (0 + 2 ^ 64) * (0 + 2 ^ 64)
+    below a b p q = grind
+    unl : {a t : PS} → exec e (loop 64 19 (seqs bodyL)) a ≡ ok t → iterL (λ t. exec e (seqs bodyL) t) 64 19 64 (a.0, setL a.1 19 0) ≡ ok t
+    unl k = unfold exec in k

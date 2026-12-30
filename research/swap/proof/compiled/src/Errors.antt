@@ -1,0 +1,101 @@
+-- `otherP` NEVER ENDS WITH ERROR NUMBER 0. To the runtime 0 in register 0 means "all went well", so an error with that number would be taken for
+-- success. The program's own numbers and those of the checks are nonzero (computed: other-nz in Facts.antt), and so is that of a called program (`Obeys.fails`).
+-- (after Errors.antt of The Den's proof)
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, true, false, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌
+from native.Bool use eqb, ltb, eqb-eq-true_iff
+from svm.Account use Db, Ix, Res, ok, err, bind, nAccs
+from svm.sBPF.Prog use Prog, PS, Env, Loc, Val, DField, KRef, Seed, exec, ev, kref, accChk, metaKeys, evData, seedChk, seq, set, ite, wkey, invoke
+from svm.sBPF.ProgSpec use nzP, exec-nz
+from svm.sBPF.CorrectI use cond-t, cond-f
+from swap.Swap use otherP
+from filerest.Facts use nzC, other-nz
+from filerest.Spec use Obeys
+
+abbrev pub NZ : ℕ → Type 0
+NZ c = eqb c 0 ≡ false
+
+-- an error of two steps is one of the first, or one of the second after the first went well
+bind-err : {A B : Type 0} (x : Res A) (f : A → Res B) (c : ℕ) → bind x f ≡ err c → (x ≡ err c) ⊎ ((a : A) × (x ≡ ok a) × (f a ≡ err c))
+bind-err (ok a) f c h = inr (a, refl, h)
+bind-err (err n) f c h = inl (ap err (ap (λ r. elim r [ ok z ↦ 1 | err z ↦ z ]) h))
+
+ok-bad : {A : Type 0} (a : A) (c : ℕ) → ok a ≡ err c → ⊥
+ok-bad a c h = svm.sBPF.CorrectI.ff (sym (ap (λ r. elim r [ ok z ↦ true | err z ↦ false ]) h))
+
+err-num : {A : Type 0} (n c : ℕ) → (let x : Res A = err n in x) ≡ err c → n ≡ c
+err-num n c h = ap (λ r. elim r [ ok z ↦ 1 | err z ↦ z ]) h
+
+ev-nz : (E : Env) (d : Db) (L : Loc) (v : Val) (c : ℕ) → ev E d L v ≡ err c → NZ c
+unfolding nzP exec
+ev-nz E d L v c h = exec-nz E (set 0 v) (d, L) c refl (rw h refl)
+
+kref-nz : (E : Env) (d : Db) (r : KRef) (c : ℕ) → kref E d r ≡ err c → NZ c
+unfolding nzP exec
+kref-nz E d r c h = exec-nz E (wkey 0 0 r) (d, λ j. 0) c refl (rw h refl)
+
+acc-nz : (ix : Ix) (i c : ℕ) → accChk ix i ≡ err c → NZ c
+unfolding accChk
+acc-nz ix i c h = svm.sBPF.Tail.by-cases (ltb i (nAccs ix))
+  (λ t. absurd (ok-bad _ c (cond-t _ _ _ _ t h)))
+  (λ f. std.Path.subst NZ (err-num _ c (cond-f _ _ _ _ f h)) refl)
+
+metas-nz : (ix : Ix) (ms : List (ℕ × ℕ × ℕ)) (c : ℕ) → metaKeys ix ms ≡ err c → NZ c
+unfolding metaKeys
+metas-nz ix [] c h = absurd (ok-bad _ c h)
+metas-nz ix ((i, w, g) ∷ ms) c h = elim (bind-err _ _ c h)
+  [ inl a ↦ acc-nz ix i c a
+  | inr a ↦ elim (bind-err _ _ c a.2) [ inl b ↦ metas-nz ix ms c b | inr b ↦ absurd (ok-bad _ c b.2) ] ]
+
+data-nz : (E : Env) (d : Db) (L : Loc) (ds : List DField) (c : ℕ) → evData E d L ds ≡ err c → NZ c
+unfolding evData
+data-nz E d L [] c h = absurd (ok-bad _ c h)
+data-nz E d L (svm.sBPF.Prog.dv w v ∷ ds) c h = elim (bind-err _ _ c h)
+  [ inl a ↦ ev-nz E d L v c a
+  | inr a ↦ elim (bind-err _ _ c a.2) [ inl b ↦ data-nz E d L ds c b | inr b ↦ absurd (ok-bad _ c b.2) ] ]
+data-nz E d L (svm.sBPF.Prog.dk r ∷ ds) c h = elim (bind-err _ _ c h)
+  [ inl a ↦ kref-nz E d r c a
+  | inr a ↦ elim (bind-err _ _ c a.2) [ inl b ↦ data-nz E d L ds c b | inr b ↦ absurd (ok-bad _ c b.2) ] ]
+
+seeds-nz : (E : Env) (d : Db) (L : Loc) (sd : List Seed) (c : ℕ) → seedChk E d L sd ≡ err c → NZ c
+unfolding seedChk
+seeds-nz E d L [] c h = absurd (ok-bad _ c h)
+seeds-nz E d L (svm.sBPF.Prog.sVal v ∷ sd) c h = elim (bind-err _ _ c h) [ inl a ↦ ev-nz E d L v c a | inr a ↦ seeds-nz E d L sd c a.2 ]
+seeds-nz E d L (svm.sBPF.Prog.sKey i ∷ sd) c h = elim (bind-err _ _ c h) [ inl a ↦ acc-nz E.ix i c a | inr a ↦ seeds-nz E d L sd c a.2 ]
+seeds-nz E d L (svm.sBPF.Prog.sFld i o w ∷ sd) c h = elim (bind-err _ _ c h) [ inl a ↦ acc-nz E.ix i c a | inr a ↦ seeds-nz E d L sd c a.2 ]
+seeds-nz E d L (svm.sBPF.Prog.sIxd o w ∷ sd) c h = seeds-nz E d L sd c h
+
+pub no0 : (E : Env) → ((i : Ix) (d : Db) (c : ℕ) → E.callee i d ≡ err c → NZ c) → (p : Prog) → nzC p ≡ true → (s : PS) (c : ℕ) → exec E p s ≡ err c → NZ c
+unfolding nzC exec svm.Cpi.invoke svm.sBPF.Prog.cpiIx svm.sBPF.Prog.pick
+no0 E h (seq p q) k s c x = elim (bind-err _ _ c x)
+  [ inl a ↦ no0 E h p (svm.sBPF.Correct.and-l k) s c a | inr a ↦ no0 E h q (svm.sBPF.CorrectS.and-r2 {a = nzC p} k) a.0 c a.2 ]
+no0 E h (ite v p q) k s c x = elim (bind-err _ _ c x)
+  [ inl a ↦ ev-nz E s.0 s.1 v c a
+  | inr a ↦ svm.sBPF.Tail.by-cases (eqb a.0 0)
+      (λ e. no0 E h q (svm.sBPF.CorrectS.and-r2 {a = nzC p} k) s c (cond-t _ _ _ _ e a.2))
+      (λ e. no0 E h p (svm.sBPF.Correct.and-l k) s c (cond-f _ _ _ _ e a.2)) ]
+no0 E h (invoke pid ms ds sd) k s c x = elim (bind-err _ _ c x)
+  [ inl a ↦ metas-nz E.ix ms c a
+  | inr a ↦ elim (bind-err _ _ c a.2)
+    [ inl b ↦ data-nz E s.0 s.1 ds c b
+    | inr b ↦ elim (bind-err _ _ c b.2)
+      [ inl d ↦ acc-nz E.ix pid c d
+      | inr d ↦ elim (bind-err _ _ c d.2)
+        [ inl f ↦ seeds-nz E s.0 s.1 sd c f
+        | inr f ↦ elim (bind-err _ _ c f.2)
+          [ inl g ↦ elim (bind-err _ _ c g)
+              [ inl j ↦ h _ _ c j
+              | inr j ↦ svm.sBPF.Tail.by-cases (svm.Cpi.okAll d.0 E.ix.prog a.0 (svm.sBPF.Prog.pick 0 ms a.0) s.0 j.0)
+                  (λ t. absurd (ok-bad _ c (cond-t _ _ _ _ t j.2)))
+                  (λ t. std.Path.subst NZ (err-num _ c (cond-f _ _ _ _ t j.2)) refl) ]
+          | inr g ↦ absurd (ok-bad _ c g.2) ] ] ] ] ]
+no0 E h p k s c x = exec-nz E p s c k x
+
+pub callee-nz : {q : ℕ} {callee : Ix → Db → Res Db} → Obeys q callee → (i : Ix) (d : Db) (c : ℕ) → callee i d ≡ err c → NZ c
+callee-nz o i d c h = svm.sBPF.Tail.by-cases (eqb c 0) (λ q. absurd (o.fails i d c h ((eqb-eq-true_iff c 0).0 q))) (λ q. q)
+
+pub other-no0 : (e : Env) → Obeys e.ix.prog e.callee → (s : PS) (c : ℕ) → exec e otherP s ≡ err c → NZ c
+other-no0 e o s c x = no0 e (callee-nz o) otherP other-nz s c x

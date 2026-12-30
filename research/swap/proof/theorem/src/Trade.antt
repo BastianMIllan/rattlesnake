@@ -1,0 +1,101 @@
+-- WHAT FOLLOWS FOR THE POOL (and of the whole swap, whose buy and sell are the same): after a trade the pool is in order again, X * Y hasn't become smaller, and the SOL or
+-- the coins that went out aren't more than the formula gives. And: a run of the program with three accounts is a sale, one with the number 1 is a purchase.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd
+from svm.Account use Account, Db, Ix, key, nAccs, ok
+from svm.sBPF.Prog use Prog, Env, Loc, PS, exec, seq, ite, skip, lit, nacc, ixd, binop
+from svm.sBPF.ProgSpec use evL
+from swap.Swap use vxor, sellP, buyP
+from swapproof.Rules use U, Pool, Pays, Rates, paidSol, paidCoins, need, worth, gives, net0, net, cut, cuts, sold, bought, sell, buy
+from swapproof.Claims use sell-ok, buy-ok, sell-worth, buy-worth, part-lt, part-le, low-le, gives-more
+from swapproof.Walk use i-ite, i-skip, only-rd, clear, Only
+from swapproof.Program use num, view, ratesOf, Ready, acc, Sold, Bought, Hands, classic, token22
+from swapproof.Sell use sell-does, i-end
+from swapproof.Buy use buy-does
+
+-- after a sale: everything in order again, the product isn't smaller, and what the receiver got is at most the formula, from lamports that were X's (not the deposit, not the fees)
+pub record AfterSale (e : Env) (db db' : Db) (w : Pays) : Type 0 where
+  pub ready : Ready (acc e db' 0)
+  pub product : num 8 (acc e db 0) * num 16 (acc e db 0) ≤ num 8 (acc e db' 0) * num 16 (acc e db' 0)
+  pub formula : w.sol ≤ num 8 (acc e db 0) * (num 64 (acc e db 1) - num 16 (acc e db 0)) / num 64 (acc e db 1)
+  pub all : (acc e db' 0).lamports + w.sol ≡ (acc e db 0).lamports
+  pub coins : num 16 (acc e db' 0) ≡ num 64 (acc e db 1)
+
+pub after-sale : (e : Env) (o : ℕ) (db db' : Db) → Ready (acc e db 0) → (h : Sold e o db db') → AfterSale e db db' h.w
+unfolding clear
+after-sale e o db db' R h =
+  let a = acc e db 0 in let b = acc e db' 0 in let V : Pool = view o a (acc e db 1) in let r : Rates = ratesOf a in
+  let k = sell-ok r (rd 8 e.ix.ixd 1) V (view o b (acc e db' 1), h.w) h.step in
+  let t = paidCoins V in let g = worth V t in
+  let q : view o b (acc e db' 1) ≡ sold r V = ap (λ s. s.0) k.is in let w : h.w.sol ≡ g - cuts r g = ap (λ s. s.1.sol) k.is in
+  let x : num 8 b ≡ num 8 a - g + cut g r.lp = ap (λ p. p.X) q in let y : num 16 b ≡ num 16 a + t = ap (λ p. p.Y) q in
+  let u : num 24 b ≡ num 24 a + cut g r.pr = ap (λ p. p.fp) q in let v : num 32 b ≡ num 32 a + cut g r.cr = ap (λ p. p.fc) q in
+  let d : num 48 b ≡ num 48 a = ap (λ p. p.dep) q in let l : b.lamports ≡ a.lamports - (g - cuts r g) = ap (λ p. p.lam) q in
+  let yc : num 16 a + t ≡ num 64 (acc e db 1) = omega k.some in
+  let gx : g < num 8 a = part-lt (num 8 a) t (num 16 a + t) R.x_pos (omega R.y_pos) in
+  let ge : num 8 a * t / num 64 (acc e db 1) ≡ g = rw yc refl in
+  record
+    { ready = record { size = h.only.long ∙ R.size; x_pos = omega (x, gx); y_pos = omega (y, R.y_pos); holds = omega (x, u, v, d, l, gx, k.fees, R.holds); lam_64 = omega (l, R.lam_64)
+                     ; lp = rw (only-rd h.only 8 160 refl) R.lp; pr = rw (only-rd h.only 8 168 refl) R.pr; cr = rw (only-rd h.only 8 176 refl) R.cr }
+    ; product = rw (x, y) (sell-worth (num 8 a) (num 16 a) t (cut g r.lp))
+    ; formula = omega (w, ge); all = omega (l, w, gx, R.holds); coins = y ∙ yc }
+
+-- after a purchase. The token program is called last; whatever it does, it can't touch the pool's data or take its lamports, because the pool belongs to our program (the rules of Solana's
+-- runtime, `svm.Cpi.invoke`). That the called program isn't our own is a hypothesis: its address is one of two constants
+pub record AfterPurchase (e : Env) (db db' : Db) (w : Pays) : Type 0 where
+  pub ready : (acc e db' 0).lamports < U → Ready (acc e db' 0)
+  pub product : num 8 (acc e db 0) * num 16 (acc e db 0) ≤ num 8 (acc e db' 0) * num 16 (acc e db' 0)
+  pub formula : w.coin ≤ num 16 (acc e db 0) * (paidSol (view 0 (acc e db 0) (acc e db 1))) / (num 8 (acc e db 0) + paidSol (view 0 (acc e db 0) (acc e db 1)))
+  pub all : (acc e db 0).lamports ≤ (acc e db' 0).lamports
+  pub coins : num 16 (acc e db' 0) + w.coin ≡ num 16 (acc e db 0)
+
+pub untouched : {e : Env} {n : ℕ} {a : Account} {d db' : Db} → Hands e n a d db' → (acc e d 0).owner ≡ e.ix.prog → (key e.ix 4 ≡ e.ix.prog → ⊥)
+  → ((acc e db' 0).bytes ≡ (acc e d 0).bytes) × ((acc e db' 0).owner ≡ (acc e d 0).owner) × ((acc e d 0).lamports ≤ (acc e db' 0).lamports)
+untouched {e} {n} {a} {d} {db'} (classic t c) o ne = svm.Cpi.invoke-caller-owned e.callee e.ix.prog _ d db' (key e.ix 0) c o ne
+untouched {e} {n} {a} {d} {db'} (token22 t c) o ne = svm.Cpi.invoke-caller-owned e.callee e.ix.prog _ d db' (key e.ix 0) c o ne
+
+pub after-purchase : (e : Env) (o : ℕ) (db db' : Db) → Ready (acc e db 0) → (acc e db 0).owner ≡ e.ix.prog → (key e.ix 4 ≡ e.ix.prog → ⊥) → (h : Bought e o db db') → AfterPurchase e db db' h.w
+unfolding clear
+after-purchase e o db db' R own ne h =
+  let a = acc e db 0 in let c = acc e h.d 0 in let b = acc e db' 0 in let V : Pool = view o a (acc e db 1) in let r : Rates = ratesOf a in
+  let k = buy-ok r (rd 8 e.ix.ixd 1) V (h.q, h.w) h.step in
+  let n = paidSol V in let m = net0 r n in let q = net r n in let g = gives V q in
+  let un = untouched h.call (h.owner ∙ own) ne in
+  let at : (i : ℕ) → num i b ≡ num i c = λ i. ap (λ t. rd 8 t i) un.0 in
+  let qe : h.q ≡ bought r V = ap (λ s. s.0) k.is in let w : h.w.coin ≡ g = ap (λ s. s.1.coin) k.is in
+  let x : num 8 b ≡ num 8 a + q + cut m r.lp = at 8 ∙ h.x ∙ ap (λ p. p.X) qe in let y : num 16 b ≡ num 16 a - g = at 16 ∙ h.y ∙ ap (λ p. p.Y) qe in
+  let u : num 24 b ≡ num 24 a + cut m r.pr = at 24 ∙ h.fp ∙ ap (λ p. p.fp) qe in let v : num 32 b ≡ num 32 a + cut m r.cr = at 32 ∙ h.fc ∙ ap (λ p. p.fc) qe in
+  let d : num 48 b ≡ num 48 a = at 48 ∙ only-rd h.only 8 48 refl in let l : c.lamports ≡ a.lamports = h.lam ∙ ap (λ p. p.lam) qe in
+  let ql : (q ≤ n - cuts r m) × (q ≤ m) = low-le _ _ in
+  let gy : g < num 16 a = part-lt (num 16 a) q (num 8 a + q) R.y_pos (omega R.x_pos) in
+  record
+    { ready = λ hl. record { size = ap (λ t. length t) un.0 ∙ h.only.long ∙ R.size; x_pos = omega (x, R.x_pos); y_pos = omega (y, gy); holds = omega (x, u, v, d, l, un.2, ql.0, k.fees, k.there); lam_64 = hl
+                     ; lp = rw (at 160 ∙ only-rd h.only 8 160 refl) R.lp; pr = rw (at 168 ∙ only-rd h.only 8 168 refl) R.pr; cr = rw (at 176 ∙ only-rd h.only 8 176 refl) R.cr }
+    ; product = rw (x, y) (buy-worth (num 8 a) (num 16 a) q (cut m r.lp) R.x_pos)
+    ; formula = rw w (gives-more (num 8 a) (num 16 a) q n R.x_pos (omega ql.0)); all = omega (l, un.2); coins = omega (y, w, gy) }
+
+-- ANY RUN OF THE PROGRAM on a pool in order: a sale, a purchase, or the rest Z (the other instructions)
+pub trade-or : (e : Env) (o : ℕ) (Z : Prog) (db : Db) (L : Loc) (s : PS) → Ready (acc e db 0) → (acc e db 0).lamports + (acc e db 2).lamports < U
+  → exec e (ite (vxor nacc (lit 3)) (ite (vxor (ixd 1 (lit 0)) (lit 1)) Z buyP) sellP) (db, L) ≡ ok s
+  → Sold e o db s.0 ⊎ (Bought e o db s.0 ⊎ ((rd 1 e.ix.ixd 0 ≡ 1 → ⊥) × (exec e Z (db, L) ≡ ok s)))
+unfolding evL binop
+trade-or e o Z db L s R f h = go (i-ite (i-end h))
+  where
+    un : {p : Prog} {a : PS} → exec e (seq p skip) a ≡ ok s → exec e p a ≡ ok s
+    un {p} {a} k = sym (svm.sBPF.MulDiv.bind-ok-r (exec e p a)) ∙ (unfold exec in k)
+    X : ℕ → ℕ → ℕ
+    X a b = Prim.Native.Nat.bit_xor a b
+    go2 : ((X (rd 1 e.ix.ixd 0) 1 ≡ 0 → ⊥) × (exec e (seq Z skip) (db, L) ≡ ok s)) ⊎ ((X (rd 1 e.ix.ixd 0) 1 ≡ 0) × (exec e (seq buyP skip) (db, L) ≡ ok s))
+      → Bought e o db s.0 ⊎ ((rd 1 e.ix.ixd 0 ≡ 1 → ⊥) × (exec e Z (db, L) ≡ ok s))
+    go2 (inl z) = inr ((λ q. z.0 ((native.Bits.bit_xor-eq-zero_iff _ _).1 q)), un z.1)
+    go2 (inr z) = inl (buy-does e o db L s R (un z.1))
+    go : ((X (nAccs e.ix) 3 ≡ 0 → ⊥) × (exec e (seq (ite (vxor (ixd 1 (lit 0)) (lit 1)) Z buyP) skip) (db, L) ≡ ok s)) ⊎ ((X (nAccs e.ix) 3 ≡ 0) × (exec e (seq sellP skip) (db, L) ≡ ok s))
+      → Sold e o db s.0 ⊎ (Bought e o db s.0 ⊎ ((rd 1 e.ix.ixd 0 ≡ 1 → ⊥) × (exec e Z (db, L) ≡ ok s)))
+    go (inl z) = inr (go2 (i-ite z.1))
+    go (inr z) = inl (sell-does e o db L s R f (un z.1))

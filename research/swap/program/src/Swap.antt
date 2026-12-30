@@ -1,0 +1,379 @@
+-- THE SWAP: SOL against one coin, written in Prog, the handler language of svm-antt (https://github.com/aeyakovenko/svm-antt), whose compiler to sBPF v3 is proved.
+-- A plain constant-product swap, no owner, no pause. The fees and the project's address in Config.antt are placeholders.
+--
+--   0 open    [pool: w, s; vault: w; mint; authority; token program; creator: s; mint of the shares: w; account for the shares: w; classic token program]       data 0, bump
+--   1 buy     [pool: w; vault: w; receiver's token account: w; authority; token program; mint (only for Token-2022)]                                            data 1, least tokens
+--   2 sell    [pool: w; vault; receiver of the SOL: w]                                                                                                          data 2, least SOL
+--   3 add     [pool: w; vault: w; coins that are left over: w; authority; token program; mint of the shares: w; account for the shares: w; SOL that is left over: w; classic token program; mint]   data 3, least shares
+--   4 remove  [pool: w; vault: w; receiver of the coins: w; authority; token program; mint of the shares: w; account of the shares: w; receiver of the SOL: w; classic token program; mint; owner of the shares: s]
+--                                                                                                                                                               data 4, shares, least SOL, least tokens
+--   5, 6      [pool: w; receiver: w]   the project's fee to the project, the creator's fee to the creator. Anybody can send them                                 data 5 or 6
+-- (every number in the data has 8 bytes, little endian; the bump one)
+-- The payment is made in front, by an instruction of its own in the same transaction: SOL to the pool or tokens to the vault. What is there and isn't in the books was paid just now.
+--
+-- The pool (256 bytes, numbers are u64): 0 magic, 8 X, 16 Y, 24 fees of the project, 32 fees of the creator, 40 shares, 48 deposit, 56 kind of the coin, 64 vault, 96 mint, 128 creator,
+--   160 LP fee, 168 project fee, 176 creator fee, 184 decimals, 192 the ten bytes that it signs with ("authority" and the bump), 208 mint of the shares.
+--
+-- What lets buy and sell be short: only this program can write into an account of its own, a new account of its own has only zeros in it, and only `open` turns them into a pool.
+-- So X, Y and the fee rates are what `open` has checked, and nothing but this program can ever sign for the vault's authority.
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌
+from svm.sBPF.Prog use Prog, Val, lit, loc, nacc, ixlen, ixd, dat, dlen, lam, signer, writable, keq, bin, kw, kKey, kOwner, kProg, kFld, oadd, osub, omul, odiv, oor, oxor, oshl, oshr, ceq, clt, cle, oand, skip, seq, set, ite, fail, wfld, wkey, wlam, loop, log5, invoke, dv, dk, sFld
+from svm.sBPF.Examples use seqs, req
+from svm.sBPF.MulDivF use mulDivF
+from svm.sBPF.MulDiv use limbsP
+from swap.Config use MAGIC, SEED, DEPOSIT, TENK, FEE_LP, FEE_PROJECT, FEE_CREATOR, P0, P1, P2, P3, LOCKED, RENT0, A0, A1, A2, A3, BUMP, C0, C1, C2, C3, K0, K1, K2, K3
+
+-- ---- why it refuses
+abbrev pub E_DATA : ℕ
+E_DATA = 401
+abbrev pub E_KEYS : ℕ
+E_KEYS = 402
+abbrev pub E_POOL : ℕ
+E_POOL = 403
+abbrev pub E_USED : ℕ
+E_USED = 404
+abbrev pub E_SIGN : ℕ
+E_SIGN = 405
+abbrev pub E_TOKEN : ℕ
+E_TOKEN = 406
+abbrev pub E_MINT : ℕ
+E_MINT = 407
+abbrev pub E_VAULT : ℕ
+E_VAULT = 408
+abbrev pub E_AUTH : ℕ
+E_AUTH = 409
+abbrev pub E_ALIAS : ℕ
+E_ALIAS = 410
+abbrev pub E_PAID : ℕ
+E_PAID = 411
+abbrev pub E_SMALL : ℕ
+E_SMALL = 412
+abbrev pub E_LEAST : ℕ
+E_LEAST = 413
+abbrev pub E_FEE : ℕ
+E_FEE = 414
+abbrev pub E_MATH : ℕ
+E_MATH = 415
+abbrev pub E_OP : ℕ
+E_OP = 416
+abbrev pub E_SHARE : ℕ
+E_SHARE = 417
+abbrev pub E_RENT : ℕ
+E_RENT = 418
+
+-- ---- short words
+abbrev pub vle : Val → Val → Val
+vle a b = bin cle a b
+abbrev pub vlt : Val → Val → Val
+vlt a b = bin clt a b
+abbrev pub veq : Val → Val → Val
+veq a b = bin ceq a b
+abbrev pub vadd : Val → Val → Val
+vadd a b = bin oadd a b
+abbrev pub vsub : Val → Val → Val
+vsub a b = bin osub a b
+abbrev pub vmul : Val → Val → Val
+vmul a b = bin omul a b
+abbrev pub vdiv : Val → Val → Val
+vdiv a b = bin odiv a b
+abbrev pub vor : Val → Val → Val
+vor a b = bin oor a b
+abbrev pub vxor : Val → Val → Val
+vxor a b = bin oxor a b
+abbrev pub vshl : Val → ℕ → Val
+vshl a n = bin oshl a (lit n)
+abbrev pub vshr : Val → ℕ → Val
+vshr a n = bin oshr a (lit n)
+-- the number at byte o of the pool, and the same as something to write
+abbrev pub num : ℕ → Val
+num o = dat 0 8 (lit o)
+abbrev pub wnum : ℕ → Val → Prog
+wnum o v = wfld 0 8 (lit o) v
+
+-- refused if v isn't 0. This is a unit less than `req`, and "a and b are the same" costs three less with it
+abbrev pub no : Val → ℕ → Prog
+no v e = ite v (fail e) skip
+abbrev pub same : Val → Val → ℕ → Prog
+same a b e = no (vxor a b) e
+-- the accounts i and j aren't the same one. The first eight bytes are enough: two of them that are the same account are always refused, and two others with the same
+-- first eight bytes, which nobody has by accident, are refused too
+abbrev pub apart : ℕ → ℕ → Prog
+apart i j = req (vxor (kw i 0) (kw j 0)) E_ALIAS
+-- account i has the address with these four words
+abbrev pub isL : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Prog
+isL i e a b c d = [ same (kw i 0) (lit a) e, same (kw i 1) (lit b) e, same (kw i 2) (lit c) e, same (kw i 3) (lit d) e ]
+unfoldable pub isP : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Prog
+isP i e a b c d = seqs (isL i e a b c d)
+unfoldable pub classicP : Prog
+classicP = isP 4 E_TOKEN C0 C1 C2 C3
+unfoldable pub token22P : Prog
+token22P = isP 4 E_TOKEN K0 K1 K2 K3
+
+-- ---- the price: local 10 becomes floor(f * g / d), exactly. f is less than d or g is, so it fits.
+-- The product needs up to 94 bits. Instead of all of them: a quotient q from the upper bits, never above the right one, and what is left, f * g - q * d. That is less than 2^64, so the lower 64
+-- bits of both products give it exactly, although each of them has run over, and one more division gives the rest.
+--   With f < 2^44 (SOL, 17,592 of them) and g < 2^50 (coins, 1,125 million with 6 decimals): (f / 2^12) * (g / 2^18) < 2^64. Rounding down four times leaves less than
+--   f * 2^18 + g * 2^12 + (f * g / d) * 2^s + d * 2^(30 - s), and s is chosen so that each of the four is less than 2^62: 12 for buy (d < 2^44, the result < 2^50), 18 for sell (the other way round).
+unfoldable pub quickP : ℕ → ℕ → ℕ → ℕ → ℕ → Prog
+quickP f g d s u = seq
+  (set 11 (vshl (vdiv (vmul (vshr (loc f) 12) (vshr (loc g) 18)) (vadd (vshr (loc d) s) (lit 1))) u))
+  (set 10 (vadd (loc 11) (vdiv (vsub (vmul (loc f) (loc g)) (vmul (loc 11) (loc d))) (loc d))))
+-- larger numbers take the long way, with svm-antt's division that is proved for all numbers. a: what has to be below 2^44, b: below 2^50
+abbrev pub large : ℕ → ℕ → Val
+large a b = vor (vshr (loc a) 44) (vshr (loc b) 50)
+
+-- a fee of r ten-thousandths of local n, rounded up
+abbrev pub fee : ℕ → Val → Val
+fee n r = vdiv (vadd (vmul (loc n) r) (lit 9999)) (lit TENK)
+
+-- ---- 1 buy
+-- locals: 0 X   1 Y   2 3 the fees so far   4 paid   5 net   6 7 8 the fees of this trade   9 X + net   10 tokens out   11 scratch   12 13 14 the rates
+abbrev pub outL : List Prog
+outL =
+  [ same ixlen (lit 9) E_DATA
+  , req (keq (kKey 1) (kFld 0 64)) E_VAULT
+  , apart 2 1
+  , set 0 (num 8), set 1 (num 16), set 2 (num 24), set 3 (num 32)
+  -- what was paid. If there were less in the pool than in its books, this would be a huge number, and it's refused below
+  , set 4 (vsub (vsub (vsub (vsub (lam 0) (num 48)) (loc 0)) (loc 2)) (loc 3))
+  -- PumpSwap's BuyExactQuoteIn: net is the part without fees, each fee is rounded up, and if that is more than was paid, net gets less
+  , set 12 (num 160), set 13 (num 168), set 14 (num 176)
+  , set 5 (vdiv (vmul (loc 4) (lit TENK)) (vadd (vadd (vadd (loc 12) (loc 13)) (loc 14)) (lit TENK)))
+  , set 6 (fee 5 (loc 12)), set 7 (fee 5 (loc 13)), set 8 (fee 5 (loc 14))
+  , set 11 (vsub (vsub (vsub (loc 4) (loc 6)) (loc 7)) (loc 8))
+  -- one check for two things. Both have to be below 2^50: what was paid (a million SOL; below it no product above has run over), and what is left of it without the fees, which is a huge number
+  -- if the fees are more than what was paid. Nothing has been written yet
+  , no (vshr (vor (loc 4) (loc 11)) 50) E_PAID
+  , ite (vlt (loc 11) (loc 5)) (set 5 (loc 11)) skip
+  , set 9 (vadd (loc 0) (loc 5))
+  , ite (large 9 1) (mulDivF 5 1 9 10 E_MATH) (quickP 5 1 9 12 18)
+  , req (loc 10) E_SMALL
+  , req (vle (ixd 8 (lit 1)) (loc 10)) E_LEAST
+  , set 9 (vadd (loc 9) (loc 6)), set 1 (vsub (loc 1) (loc 10))
+  , wnum 8 (loc 9), wnum 16 (loc 1), wnum 24 (vadd (loc 2) (loc 7)), wnum 32 (vadd (loc 3) (loc 8))
+  , log5 (lit 1) (loc 4) (loc 10) (loc 9) (loc 1) ]
+unfoldable pub outP : Prog
+outP = seqs outL
+-- the one call: the tokens go to the receiver, and the authority signs. Everything is written down before
+unfoldable pub callP : Prog
+callP = invoke 4 [ (1, 1, 0), (2, 1, 0), (3, 0, 1) ] [ dv 1 (lit 3), dv 8 (loc 10) ] [ sFld 0 192 10 ]
+unfoldable pub call22P : Prog
+call22P = invoke 4 [ (1, 1, 0), (5, 0, 0), (2, 1, 0), (3, 0, 1) ] [ dv 1 (lit 12), dv 8 (loc 10), dv 1 (dat 0 1 (lit 184)) ] [ sFld 0 192 10 ]
+-- which of the two token programs is called: the number of accounts says it, and its address is compared with the constant right before the call
+unfoldable pub kindP : Prog
+kindP = seq (same nacc (lit 6) E_KEYS) token22P
+unfoldable pub buyP : Prog
+buyP = seqs [ outP, ite (vxor nacc (lit 5)) (seq kindP call22P) (seq classicP callP) ]
+
+-- ---- 2 sell
+-- locals: 0 X   1 Y   4 paid   6 7 8 the fees of this trade   9 what is in the vault: Y + paid   10 SOL out   11 scratch
+abbrev pub sellL : List Prog
+sellL =
+  [ same (ixd 1 (lit 0)) (lit 2) E_OP
+  , same ixlen (lit 9) E_DATA
+  , req (keq (kKey 1) (kFld 0 64)) E_VAULT
+  , apart 2 0, apart 2 1
+  , set 0 (num 8), set 1 (num 16), set 9 (dat 1 8 (lit 64))
+  , req (vlt (loc 1) (loc 9)) E_PAID
+  , set 4 (vsub (loc 9) (loc 1))
+  -- (the fees below multiply the result by at most 1000: the short way gives less than 2^44)
+  , ite (large 0 9) (seq (mulDivF 0 4 9 10 E_MATH) (no (vshr (loc 10) 50) E_MATH)) (quickP 0 4 9 18 12)
+  -- PumpSwap's Sell: each fee is rounded up
+  , set 6 (fee 10 (num 160)), set 7 (fee 10 (num 168)), set 8 (fee 10 (num 176))
+  , set 11 (vsub (vsub (vsub (loc 10) (loc 6)) (loc 7)) (loc 8))
+  , no (vshr (loc 11) 50) E_SMALL
+  , req (loc 11) E_SMALL
+  , req (vle (ixd 8 (lit 1)) (loc 11)) E_LEAST
+  , set 0 (vadd (vsub (loc 0) (loc 10)) (loc 6))
+  , wnum 8 (loc 0), wnum 16 (loc 9), wnum 24 (vadd (num 24) (loc 7)), wnum 32 (vadd (num 32) (loc 8))
+  , log5 (lit 2) (loc 4) (loc 10) (loc 0) (loc 9)
+  , wlam 0 (vsub (lam 0) (loc 11))
+  , wlam 2 (vadd (lam 2) (loc 11)) ]
+unfoldable pub sellP : Prog
+sellP = seqs sellL
+
+-- ---- 0 open: the SOL is in the pool already, and the tokens in the vault
+-- a mint of Token-2022 has no extension, or the pointer to its metadata, or that and the metadata. Nothing that could take tokens out of the vault or keep a part of a transfer
+abbrev pub mint22L : List Prog
+mint22L =
+  [ req (vle (lit 234) (dlen 2)) E_MINT
+  , same (dat 2 1 (lit 165)) (lit 1) E_MINT
+  , same (dat 2 4 (lit 166)) (lit 4194322) E_MINT
+  , ite (vxor (dlen 2) (lit 234)) (seq (same (dat 2 2 (lit 234)) (lit 19) E_MINT) (same (vadd (dat 2 2 (lit 236)) (lit 238)) (dlen 2) E_MINT)) skip ]
+-- its accounts have 170 bytes, with the one word that their owner never changes: only for these there is a quick buy
+abbrev pub vault22L : List Prog
+vault22L =
+  [ same (dlen 1) (lit 170) E_VAULT
+  , same (dat 1 1 (lit 165)) (lit 2) E_VAULT
+  , same (dat 1 4 (lit 166)) (lit 7) E_VAULT ]
+abbrev pub kindL : List Prog
+kindL =
+  [ ite (vxor (kw 4 0) (lit C0))
+      (seqs [ token22P, set 5 (lit 1), ite (vxor (dlen 2) (lit 82)) (seqs mint22L) skip, seqs vault22L ])
+      (seqs [ classicP, set 5 (lit 0), same (dlen 2) (lit 82) E_MINT, same (dlen 1) (lit 165) E_VAULT ])
+  , req (keq (kOwner 2) (kKey 4)) E_MINT
+  , same (dat 2 1 (lit 45)) (lit 1) E_MINT
+  -- nobody can print more of this coin, and nobody can freeze an account of it: neither now nor later, because a mint that has given up these two rights never gets them back
+  , no (dat 2 4 (lit 0)) E_MINT
+  , no (dat 2 4 (lit 46)) E_MINT ]
+unfoldable pub coinP : Prog
+coinP = seqs kindL
+-- the root of X * Y, rounded down, bit by bit: local 18. limbsP writes the 128 bits of local 37 * local 38 into 30 (upper) and 29 (lower)
+unfoldable pub sqrtP : Prog
+sqrtP = seqs
+  [ set 37 (loc 0), set 38 (loc 1), limbsP, set 16 (loc 30), set 17 (loc 29), set 18 (lit 0)
+  , loop 64 19 (seqs
+      [ set 37 (vor (loc 18) (bin oshr (lit 9223372036854775808) (loc 19))), set 38 (loc 37), limbsP
+      , ite (vor (vlt (loc 30) (loc 16)) (bin oand (veq (loc 30) (loc 16)) (vle (loc 29) (loc 17)))) (set 18 (loc 37)) skip ]) ]
+abbrev pub openL : List Prog
+openL =
+  [ same ixlen (lit 2) E_DATA
+  , same nacc (lit 9) E_KEYS
+  , req (keq (kOwner 0) kProg) E_POOL
+  , same (dlen 0) (lit 256) E_POOL
+  , no (num 0) E_USED
+  -- (Solana gives a new account only zeros. The two counters of the fees are looked at all the same, so that nothing here rests on that)
+  , no (num 24) E_USED
+  , no (num 32) E_USED
+  , req (signer 0) E_SIGN
+  , req (signer 5) E_SIGN
+  , apart 5 0
+  -- the vault: an account of this coin that belongs to the authority, and nobody else can take anything out of it or close it
+  , coinP
+  , req (keq (kOwner 1) (kKey 4)) E_VAULT
+  , req (keq (kFld 1 0) (kKey 2)) E_VAULT
+  , req (keq (kFld 1 32) (kKey 3)) E_VAULT
+  , no (dat 1 4 (lit 72)) E_VAULT
+  , same (dat 1 1 (lit 108)) (lit 1) E_VAULT
+  , no (dat 1 4 (lit 109)) E_VAULT
+  , no (dat 1 4 (lit 129)) E_VAULT
+  -- it's THE authority, the one constant that `buy` signs for, and not one of the others that this program could sign for with another bump
+  , isP 3 E_AUTH A0 A1 A2 A3
+  , same (ixd 1 (lit 1)) (lit BUMP) E_AUTH
+  -- the authority doesn't sign from outside: the calls below only work if the program signs for it with the ten bytes
+  , no (signer 3) E_AUTH
+  -- the mint of the shares: classic, 9 decimals, nothing given out, nobody can freeze. The CREATOR may still mint, and the call below hands that to the authority. A mint that is the
+  -- authority's already is refused: it's the mint of another pool, and its shares could be burned here or there
+  , isP 8 E_TOKEN C0 C1 C2 C3
+  , req (keq (kOwner 6) (kKey 8)) E_SHARE
+  , same (dlen 6) (lit 82) E_SHARE
+  , same (dat 6 4 (lit 0)) (lit 1) E_SHARE
+  , req (keq (kFld 6 4) (kKey 5)) E_SHARE
+  , no (dat 6 8 (lit 36)) E_SHARE
+  , same (dat 6 1 (lit 44)) (lit 9) E_SHARE
+  , same (dat 6 1 (lit 45)) (lit 1) E_SHARE
+  , no (dat 6 4 (lit 46)) E_SHARE
+  , req (vlt (lit DEPOSIT) (lam 0)) E_POOL
+  , set 0 (vsub (lam 0) (lit DEPOSIT)), set 1 (dat 1 8 (lit 64))
+  , req (loc 1) E_PAID
+  , sqrtP
+  , req (vlt (lit LOCKED) (loc 18)) E_SMALL
+  , set 6 (vsub (loc 18) (lit LOCKED))
+  , wnum 0 (lit MAGIC), wnum 8 (loc 0), wnum 16 (loc 1), wnum 40 (loc 18), wnum 48 (lit DEPOSIT)
+  , wnum 56 (loc 5), wkey 0 64 (kKey 1), wkey 0 96 (kKey 2), wkey 0 128 (kKey 5), wnum 160 (lit FEE_LP), wnum 168 (lit FEE_PROJECT), wnum 176 (lit FEE_CREATOR), wnum 184 (dat 2 1 (lit 44))
+  , wnum 192 (lit SEED), wfld 0 1 (lit 200) (lit 121), wfld 0 1 (lit 201) (ixd 1 (lit 1)), wkey 0 208 (kKey 6)
+  , log5 (lit 0) (loc 18) (loc 0) (loc 1) (loc 6) ]
+unfoldable pub openP : Prog
+openP = seqs openL
+-- All vaults have the same authority. So a second pool on the vault of a first one would have to be refused, or its owner could sell the tokens of the first pool there. That's why `open` marks the
+-- vault: the authority becomes its close authority too. A vault that has one is refused above. The same call shows that the program can sign for this authority
+unfoldable pub markP : Prog
+markP = invoke 4 [ (1, 1, 0), (3, 0, 1) ] [ dv 1 (lit 6), dv 1 (lit 3), dv 1 (lit 1), dk (kKey 3) ] [ sFld 0 192 10 ]
+-- the creator, who signs, hands the mint of the shares to the authority. From here on only this program can mint them
+unfoldable pub handP : Prog
+handP = invoke 8 [ (6, 1, 0), (5, 0, 1) ] [ dv 1 (lit 6), dv 1 (lit 0), dv 1 (lit 1), dk (kKey 3) ] []
+unfoldable pub firstP : Prog
+firstP = invoke 8 [ (6, 1, 0), (7, 1, 0), (3, 0, 1) ] [ dv 1 (lit 7), dv 8 (loc 6) ] [ sFld 0 192 10 ]
+unfoldable pub openAllP : Prog
+openAllP = seqs [ openP, markP, handP, firstP ]
+
+-- ---- 3 add, 4 remove. One text for both, because svm-antt's division takes much room in the file
+-- locals: 0 X   1 Y   2 S   3 SOL paid   4 coins paid   5 shares   6 SOL   7 coins   8 a result   9 the round   10 11 12 what is multiplied and divided   13 0 for add, 1 for remove
+--         14 coins that go out   15 SOL that goes out
+abbrev pub headL : List Prog
+headL =
+  [ set 13 (vsub (ixd 1 (lit 0)) (lit 3))
+  , no (vshr (loc 13) 1) E_OP
+  , same nacc (vadd (loc 13) (lit 10)) E_KEYS
+  , same ixlen (vadd (vshl (loc 13) 4) (lit 9)) E_DATA
+  , same (num 0) (lit MAGIC) E_POOL
+  , req (keq (kKey 1) (kFld 0 64)) E_VAULT
+  , req (keq (kKey 5) (kFld 0 208)) E_SHARE
+  , ite (num 56) token22P classicP
+  , isP 8 E_TOKEN C0 C1 C2 C3
+  , apart 2 1, apart 7 0
+  , set 0 (num 8), set 1 (num 16), set 2 (num 40)
+  , ite (loc 13)
+      (seqs [ req (signer 10) E_SIGN, req (keq (kFld 6 32) (kKey 10)) E_SIGN, set 5 (ixd 8 (lit 1)), req (loc 5) E_SMALL, req (vlt (loc 5) (loc 2)) E_SHARE ])
+      (seqs [ set 3 (vadd (vadd (vadd (num 48) (loc 0)) (num 24)) (num 32)), set 4 (dat 1 8 (lit 64)), req (vle (loc 3) (lam 0)) E_PAID, req (vle (loc 1) (loc 4)) E_PAID
+            , set 3 (vsub (lam 0) (loc 3)), set 4 (vsub (loc 4) (loc 1)) ]) ]
+unfoldable pub headP : Prog
+headP = seqs headL
+-- four divisions, each floor(a * b / c), exact for all numbers. Rounds 0 and 1 (only add): the shares that the SOL and the coins are worth, and the smaller one counts.
+-- Rounds 2 and 3: the SOL and the coins that belong to these shares. add rounds them up, remove rounds them down
+unfoldable pub roundP : Prog
+roundP = seqs
+  [ ite (vlt (loc 9) (lit 2))
+      (seq (set 10 (loc 2)) (ite (loc 9) (seq (set 11 (loc 4)) (set 12 (loc 1))) (seq (set 11 (loc 3)) (set 12 (loc 0)))))
+      (seq (seq (set 11 (loc 5)) (set 12 (loc 2))) (ite (vxor (loc 9) (lit 2)) (set 10 (loc 1)) (set 10 (loc 0))))
+  , mulDivF 10 11 12 8 E_MATH
+  , ite (vlt (loc 9) (lit 2))
+      (ite (loc 9) (ite (vlt (loc 8) (loc 5)) (set 5 (loc 8)) skip) (set 5 (loc 8)))
+      (seq (ite (loc 13) skip (ite (vxor (vmul (loc 10) (loc 11)) (vmul (loc 8) (loc 12))) (set 8 (vadd (loc 8) (lit 1))) skip))
+           (ite (vxor (loc 9) (lit 2)) (set 7 (loc 8)) (set 6 (loc 8)))) ]
+unfoldable pub mathP : Prog
+mathP = loop 4 9 (ite (vlt (loc 9) (vshl (loc 13) 1)) skip roundP)
+unfoldable pub addP : Prog
+addP = seqs
+  [ req (loc 5) E_SMALL
+  , req (vle (ixd 8 (lit 1)) (loc 5)) E_LEAST
+  , set 0 (vadd (loc 0) (loc 6)), set 1 (vadd (loc 1) (loc 7)), set 8 (vadd (loc 2) (loc 5))
+  , req (vlt (loc 2) (loc 8)) E_MATH
+  , wnum 8 (loc 0), wnum 16 (loc 1), wnum 40 (loc 8)
+  , set 15 (vsub (loc 3) (loc 6)), set 14 (vsub (loc 4) (loc 7))
+  , log5 (lit 3) (loc 5) (loc 6) (loc 7) (loc 8) ]
+unfoldable pub mintP : Prog
+mintP = invoke 8 [ (5, 1, 0), (6, 1, 0), (3, 0, 1) ] [ dv 1 (lit 7), dv 8 (loc 5) ] [ sFld 0 192 10 ]
+unfoldable pub removeP : Prog
+removeP = seqs
+  [ req (vle (ixd 8 (lit 9)) (loc 6)) E_LEAST
+  , req (vle (ixd 8 (lit 17)) (loc 7)) E_LEAST
+  , set 0 (vsub (loc 0) (loc 6)), set 1 (vsub (loc 1) (loc 7)), set 8 (vsub (loc 2) (loc 5))
+  , wnum 8 (loc 0), wnum 16 (loc 1), wnum 40 (loc 8)
+  , set 15 (loc 6), set 14 (loc 7)
+  , log5 (lit 4) (loc 5) (loc 6) (loc 7) (loc 8) ]
+-- the program adds no signature of its own here: only the owner's counts
+unfoldable pub burnP : Prog
+burnP = invoke 8 [ (6, 1, 0), (5, 1, 0), (10, 0, 1) ] [ dv 1 (lit 8), dv 8 (loc 5) ] []
+-- the coins (both token programs know this instruction), and at the very end the SOL
+unfoldable pub backP : Prog
+backP = invoke 4 [ (1, 1, 0), (9, 0, 0), (2, 1, 0), (3, 0, 1) ] [ dv 1 (lit 12), dv 8 (loc 14), dv 1 (dat 0 1 (lit 184)) ] [ sFld 0 192 10 ]
+unfoldable pub tailP : Prog
+tailP = seq (wlam 0 (vsub (lam 0) (loc 15))) (wlam 7 (vadd (lam 7) (loc 15)))
+unfoldable pub liqP : Prog
+liqP = seqs [ headP, mathP, ite (loc 13) (seq removeP burnP) (seq addP mintP), ite (loc 14) backP skip, tailP ]
+
+-- ---- 5 and 6: the fees, to the one who gets them. locals: 0 where the fee is counted   1 the fee
+unfoldable pub feeP : Prog
+feeP = seqs
+  [ same ixlen (lit 1) E_DATA
+  , same (num 0) (lit MAGIC) E_POOL
+  , apart 1 0
+  , ite (vxor (ixd 1 (lit 0)) (lit 5))
+      (seqs [ same (ixd 1 (lit 0)) (lit 6) E_OP, req (keq (kKey 1) (kFld 0 128)) E_AUTH, set 0 (lit 32) ])
+      (seqs [ isP 1 E_AUTH P0 P1 P2 P3, set 0 (lit 24) ])
+  , set 1 (dat 0 8 (loc 0))
+  , req (loc 1) E_SMALL
+  -- (an account with data needs more. Then Solana refuses the transaction)
+  , req (vle (lit RENT0) (vadd (lam 1) (loc 1))) E_RENT
+  , wfld 0 8 (loc 0) (lit 0)
+  , wlam 0 (vsub (lam 0) (loc 1))
+  , wlam 1 (vadd (lam 1) (loc 1)) ]
+
+unfoldable pub otherP : Prog
+otherP = ite (ixd 1 (lit 0)) (ite (vxor nacc (lit 2)) liqP feeP) openAllP
+
+-- ==== THE PROGRAM ==== only `sell` has three accounts. sell and buy are found first, so the other five cost them nothing
+unfoldable pub swapP : Prog
+swapP = ite (vxor nacc (lit 3)) (ite (vxor (ixd 1 (lit 0)) (lit 1)) otherP buyP) sellP

@@ -1,0 +1,423 @@
+-- A small evaluator over symbolic states of svm-antt's sBPF machine, checked once and for all: `sx` turns a piece of code into a
+-- decision tree whose leaves are states written in what the registers and the input held at the start, and `sx-ok` says that the
+-- machine, run from ANY such start, arrives in the leaf that the tree's questions pick. What it doesn't know ends in a leaf that is
+-- still running (nothing is claimed beyond it), so it can't claim too much. Kept: one frame, no stack, no heap, 64-bit instructions.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use leb, ltb, eqb, eqb-eq-true_iff, leb-eq-true_iff, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, fun_ext, ◌≡◌, ◌∙◌
+from std.Logic use ◌⊎◌, inl, inr
+from svm.Bytes use rd, wr, length-wr, rd-wr_other
+from svm.sBPF.Isa use Insn, Alu, Cnd, Src, reg, imm, Cfg, St, Stat, running, halted, faulted, run, step, exec, fetch, alu, cnd, wadd, sext16, sext32, setR, jtgt, One, u0, Mem, MM_INPUT, U64, operand, load, store, inside, alu64, alu32, lddw, lddw2, ldx, stx, st, ja, jmp, jmp32, call, syscall, callx, exit, aadd, asub, amul, adiv, aor, aand, alsh, ashr, aneg, amod, axor, amov, asar
+
+-- a number, written in what was there at the start
+pub data E : Type 0 where
+  con : ℕ → E
+  var : ℕ → E             -- what a register held
+  ini : ℕ → ℕ → E         -- width, place: what the input held
+  dat : ℕ → ℕ → E         -- the same, the place counted from the length word of the instruction data
+  op : Alu → E → E → E
+
+pub data Pl : Type 0 where
+  at_ : ℕ → Pl
+  rel : ℕ → Pl
+
+-- the start: registers, input, where the length word of the instruction data lies; stack and heap, which nobody touches
+pub record Rho : Type 0 where
+  pub regs : ℕ → ℕ
+  pub d : List ℕ
+  pub p : ℕ
+  pub stk : List ℕ
+  pub hp : List ℕ
+
+unfoldable pub orZ : Option ℕ → ℕ
+orZ (some x) = x
+orZ none = 0
+
+unfoldable pub den : Rho → E → ℕ
+den r (con n) = n
+den r (var j) = r.regs j
+den r (ini w o) = rd w r.d o
+den r (dat w k) = rd w r.d (r.p + k)
+den r (op f a b) = orZ (alu f (den r a) (den r b))
+
+unfoldable pub denP : Rho → Pl → ℕ
+denP r (at_ o) = o
+denP r (rel k) = r.p + k
+
+pub record W : Type 0 where
+  pub w : ℕ
+  pub o : ℕ
+  pub v : E
+
+-- a symbolic state: where, the registers, what was written (the last one first)
+pub record S : Type 0 where
+  pub pc : ℕ
+  pub rs : ℕ → E
+  pub ws : List W
+
+unfoldable pub wrs : Rho → List W → List ℕ
+wrs r [] = r.d
+wrs r (x ∷ xs) = wr x.w (wrs r xs) x.o (den r x.v)
+
+unfoldable pub sem : Rho → S → St
+sem r s = record { pc = s.pc; regs = λ j. den r (s.rs j); mem = record { stack = r.stk; heap = r.hp; input = wrs r s.ws }; frames = []; stat = running; hs = u0; ecode = 0 }
+
+pub data T : Type 0 where
+  leaf : Stat → S → T
+  test : Cnd → E → E → T → T → T          -- yes, no
+  acc : ℕ → Pl → Bool → S → T → T         -- may this place be read (or written)? If not the program ends with a fault
+  nz : E → S → T → T                      -- a division: by 0 it ends with a fault
+
+unfoldable pub operE : (ℕ → E) → Src → E
+operE rs (reg r) = rs r
+operE rs (imm i) = con (sext32 i)
+
+unfoldable pub setE : (ℕ → E) → ℕ → E → (ℕ → E)
+setE rs r v j = cond (eqb j r) v (rs j)
+
+unfoldable pub isDiv : Alu → Bool
+isDiv adiv = true
+isDiv amod = true
+isDiv f = false
+
+-- the place of an address: a known number in the input, or r2 (the instruction data) plus a little
+unfoldable pub place : E → ℕ → Option Pl
+place (con a) off = cond (eqb (wadd a (sext16 off) / 4294967296) 4) (some (at_ (wadd a (sext16 off) % 4294967296))) none
+place (var (suc (suc zero))) off = cond (ltb off 4000) (some (rel (8 + off))) (cond (eqb off 65528) (some (rel 0)) none)
+place e off = none
+
+-- nothing written lies where we read. `lim`: the instruction data lies behind it
+unfoldable pub clear : ℕ → ℕ → Pl → List W → Bool
+clear lim w q [] = true
+clear lim w (at_ o) (x ∷ xs) = (leb (o + w) x.o || leb (x.o + x.w) o) && clear lim w (at_ o) xs
+clear lim w (rel k) (x ∷ xs) = leb (x.o + x.w) lim && clear lim w (rel k) xs
+
+unfoldable pub getE : ℕ → Pl → E
+getE w (at_ o) = ini w o
+getE w (rel k) = dat w k
+
+unfoldable pub onLoad : ℕ → ℕ → ℕ → S → (S → T) → Option Pl → T
+onLoad lim w d s k none = leaf running s
+onLoad lim w d s k (some q) = cond (clear lim w q s.ws) (acc w q false s (k (record { pc = suc s.pc; rs = setE s.rs d (getE w q); ws = s.ws }))) (leaf running s)
+
+unfoldable pub onStore : ℕ → E → S → (S → T) → Option Pl → T
+onStore w v s k none = leaf running s
+onStore w v s k (some (rel q)) = leaf running s
+onStore w v s k (some (at_ o)) = acc w (at_ o) true s (k (record { pc = suc s.pc; rs = s.rs; ws = record { w = w; o = o; v = v } ∷ s.ws }))
+
+unfoldable pub onJump : S → (S → T) → Option ℕ → (T → T) → T
+onJump s k none f = leaf running s
+onJump s k (some t) f = f (k (record { pc = t; rs = s.rs; ws = s.ws }))
+
+unfoldable pub sstep : ℕ → Insn → S → (S → T) → T
+sstep lim (alu64 f d src) s k = cond (isDiv f) (nz (operE s.rs src) s (k (record { pc = suc s.pc; rs = setE s.rs d (op f (s.rs d) (operE s.rs src)); ws = s.ws })))
+  (k (record { pc = suc s.pc; rs = setE s.rs d (op f (s.rs d) (operE s.rs src)); ws = s.ws }))
+sstep lim (lddw d v) s k = k (record { pc = suc (suc s.pc); rs = setE s.rs d (con (v % U64)); ws = s.ws })
+sstep lim (ldx w d b off) s k = onLoad lim w d s k (place (s.rs b) off)
+sstep lim (stx w b r off) s k = onStore w (s.rs r) s k (place (s.rs b) off)
+sstep lim (ja off) s k = onJump s k (jtgt s.pc off) (λ t. t)
+sstep lim (jmp c d src off) s k = onJump s k (jtgt s.pc off) (λ t. test c (s.rs d) (operE s.rs src) t (k (record { pc = suc s.pc; rs = s.rs; ws = s.ws })))
+sstep lim (syscall h) s k = cond (eqb h 1546269048) (k (record { pc = suc s.pc; rs = setE s.rs 0 (con 0); ws = s.ws })) (leaf running s)
+sstep lim exit s k = leaf halted s
+sstep lim i s k = leaf running s
+
+unfoldable pub mem : ℕ → List ℕ → Bool
+mem x [] = false
+mem x (y ∷ ys) = eqb x y || mem x ys
+
+unfoldable pub onFetch : ℕ → S → (S → T) → Option Insn → T
+onFetch lim s k none = leaf running s
+onFetch lim s k (some i) = sstep lim i s k
+
+-- `stops`: places where it shall stop
+unfoldable pub sx : ℕ → List Insn → List ℕ → ℕ → S → T
+sx lim code stops zero s = leaf running s
+sx lim code stops (suc n) s = cond (mem s.pc stops) (leaf running s) (onFetch lim s (sx lim code stops n) (fetch code s.pc))
+
+abbrev pub Io : Type 0
+Io = ℕ → ℕ → Bool → Bool
+
+-- the machine: any code, any table of what may be read and written, a log line changes nothing
+abbrev pub mc : List Insn → List ℕ → Io → (ℕ → ℕ → Bool → ℕ) → (ℕ → (ℕ → ℕ) → Mem → One → svm.sBPF.Isa.SysRes One) → Cfg
+mc code ro io fc host = record { code = code; ro = ro; inOk = λ u. io; host = host; faultCode = λ u. fc; tick = λ u. some u }
+
+unfoldable pub may : Io → Rho → ℕ → Pl → Bool → Bool
+may io r w q b = leb (denP r q + w) (length r.d) && io (denP r q) w b
+
+-- the state that the tree says
+unfoldable pub evT : Io → (ℕ → ℕ → Bool → ℕ) → Rho → T → St
+evT io fc r (leaf x s) = record (sem r s) { stat = x }
+evT io fc r (test k a b t f) = cond (cnd k (den r a) (den r b)) (evT io fc r t) (evT io fc r f)
+evT io fc r (acc w q b s t) = cond (may io r w q b) (evT io fc r t) (record (sem r s) { stat = faulted; ecode = fc (17179869184 + denP r q) w b })
+evT io fc r (nz e s t) = cond (eqb (den r e) 0) (record (sem r s) { stat = faulted }) (evT io fc r t)
+
+-- ---- why it's right
+pub setE-ok : (r : Rho) (rs : ℕ → E) (d : ℕ) (v : E) → setR (λ j. den r (rs j)) d (den r v) ≡ (λ j. den r (setE rs d v j))
+unfolding setR setE
+setE-ok r rs d v = fun_ext (λ j. go (eqb j d) j)
+  where
+    go : (b : Bool) (j : ℕ) → cond b (den r v) (den r (rs j)) ≡ den r (cond b v (rs j))
+    go true j = refl
+    go false j = refl
+
+pub oper-ok : (r : Rho) (rs : ℕ → E) (src : Src) → operand (λ j. den r (rs j)) src ≡ den r (operE rs src)
+unfolding operand operE den
+oper-ok r rs (reg x) = refl
+oper-ok r rs (imm i) = refl
+
+pub length-wrs : (r : Rho) (ws : List W) → length (wrs r ws) ≡ length r.d
+unfolding wrs
+length-wrs r [] = refl
+length-wrs r (x ∷ xs) = length-wr x.w (wrs r xs) x.o (den r x.v) ∙ length-wrs r xs
+
+pub clear-ok : (r : Rho) (lim w : ℕ) (q : Pl) (ws : List W) → lim ≤ r.p → clear lim w q ws ≡ true → rd w (wrs r ws) (denP r q) ≡ den r (getE w q)
+unfolding wrs clear denP getE den
+clear-ok r lim w (at_ o) [] h c = refl
+clear-ok r lim w (rel k) [] h c = refl
+clear-ok r lim w (at_ o) (x ∷ xs) h c =
+  let a = svm.sBPF.StepB.andL {a = leb (o + w) x.o || leb (x.o + x.w) o} c in let b = svm.sBPF.StepB.andR {a = leb (o + w) x.o || leb (x.o + x.w) o} c in
+  let z : (o + w ≤ x.o) ⊎ (x.o + x.w ≤ o) = grind only (a) in
+  rd-wr_other w x.w (wrs r xs) x.o (den r x.v) o z ∙ clear-ok r lim w (at_ o) xs h b
+clear-ok r lim w (rel k) (x ∷ xs) h c =
+  let a = svm.sBPF.StepB.andL {a = leb (x.o + x.w) lim} c in let b = svm.sBPF.StepB.andR {a = leb (x.o + x.w) lim} c in
+  let a2 : x.o + x.w ≤ lim = (leb-eq-true_iff _ _).0 a in
+  rd-wr_other w x.w (wrs r xs) x.o (den r x.v) (r.p + k) (inr (omega (a2, h))) ∙ clear-ok r lim w (rel k) xs h b
+
+-- what a start has to keep
+pub record Fit (lim : ℕ) (r : Rho) : Type 0 where
+  pub behind : lim ≤ r.p
+  pub small : r.p + 4096 < 4294967296
+  pub r2 : r.regs 2 ≡ 17179869184 + r.p + 8
+
+abbrev pub PlaceOk : Rho → E → ℕ → Pl → Type 0
+PlaceOk r e off q = (wadd (den r e) (sext16 off) / 4294967296 ≡ 4) × (wadd (den r e) (sext16 off) % 4294967296 ≡ denP r q)
+
+unfoldable pub unP : Option Pl → Pl
+unP (some q) = q
+unP none = at_ 0
+
+unfoldable pub isS : Option Pl → Bool
+isS (some q) = true
+isS none = false
+
+pub bcase : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+bcase true t f = t refl
+bcase false t f = f refl
+
+pub ff : {A : Type 0} → false ≡ true → A
+ff h = svm.sBPF.StepB.ffs h
+
+pub off-lt : (n o : ℕ) → ltb n 4000 ≡ true → sext16 n ≡ n
+off-lt n o h = svm.sBPF.Hoare.sext16-pos n (omega ((ltb-eq-true_iff n 4000).0 h))
+
+pub place-ok : (lim : ℕ) (r : Rho) (e : E) (off : ℕ) (q : Pl) → Fit lim r → place e off ≡ some q → PlaceOk r e off q
+unfolding place den denP unP isS
+place-ok lim r (con a) off q f h = go (eqb (wadd a (sext16 off) / 4294967296) 4) refl h
+  where
+    go : (b : Bool) → eqb (wadd a (sext16 off) / 4294967296) 4 ≡ b → cond b (some (at_ (wadd a (sext16 off) % 4294967296))) none ≡ some q
+      → (wadd a (sext16 off) / 4294967296 ≡ 4) × (wadd a (sext16 off) % 4294967296 ≡ denP r q)
+    go true e h = ((eqb-eq-true_iff _ _).0 e, ap (λ x. denP r (unP x)) h)
+    go false e h = ff (ap isS h)
+place-ok lim r (var (suc (suc zero))) off q f h = go (ltb off 4000) refl h
+  where
+    X : ℕ
+    X = wadd (r.regs 2) (sext16 off)
+    fin : (o : ℕ) → X ≡ 17179869184 + o → o < 4294967296 → o ≡ denP r q → (X / 4294967296 ≡ 4) × (X % 4294967296 ≡ denP r q)
+    fin o e l z = (rw e omega, rw e (rw (← z) omega))
+    go2 : (b : Bool) → eqb off 65528 ≡ b → cond b (some (rel 0)) none ≡ some q → (X / 4294967296 ≡ 4) × (X % 4294967296 ≡ denP r q)
+    go2 true e h = let o : off ≡ 65528 = (eqb-eq-true_iff _ _).0 e in
+      fin (r.p + 0) (rw (o, f.r2) (unfold wadd sext16 in omega (f.small))) (omega f.small) (ap (λ x. denP r (unP x)) h)
+    go2 false e h = ff (ap isS h)
+    go : (b : Bool) → ltb off 4000 ≡ b → cond b (some (rel (8 + off))) (cond (eqb off 65528) (some (rel 0)) none) ≡ some q
+      → (X / 4294967296 ≡ 4) × (X % 4294967296 ≡ denP r q)
+    go true e h = let l : off < 4000 = (ltb-eq-true_iff _ _).0 e in
+      fin (r.p + (8 + off)) (rw (off-lt off 0 e, f.r2) (unfold wadd in omega (l, f.small))) (omega (l, f.small)) (ap (λ x. denP r (unP x)) h)
+    go false e h = go2 (eqb off 65528) refl h
+place-ok lim r (var zero) off q f h = ff (ap isS h)
+place-ok lim r (var (suc zero)) off q f h = ff (ap isS h)
+place-ok lim r (var (suc (suc (suc n)))) off q f h = ff (ap isS h)
+place-ok lim r (ini w o) off q f h = ff (ap isS h)
+place-ok lim r (dat w o) off q f h = ff (ap isS h)
+place-ok lim r (op g a b) off q f h = ff (ap isS h)
+
+pub alu-some : (f : Alu) (a b : ℕ) → isDiv f ≡ false → alu f a b ≡ some (orZ (alu f a b))
+unfolding alu orZ isDiv
+alu-some adiv a b h = ff (sym h)
+alu-some amod a b h = ff (sym h)
+alu-some f a b h = refl
+
+pub alu-div : (f : Alu) (a b : ℕ) → isDiv f ≡ true → eqb b 0 ≡ false → alu f a b ≡ some (orZ (alu f a b))
+unfolding alu orZ isDiv
+alu-div adiv a b h e = rw e refl
+alu-div amod a b h e = rw e refl
+alu-div f a b h e = ff h
+
+pub alu-zero : (f : Alu) (a b : ℕ) → isDiv f ≡ true → eqb b 0 ≡ true → alu f a b ≡ none
+unfolding alu isDiv
+alu-zero adiv a b h e = rw e refl
+alu-zero amod a b h e = rw e refl
+alu-zero f a b h e = ff h
+
+mod _ (code : List Insn) (ro : List ℕ) (io : Io) (fc : ℕ → ℕ → Bool → ℕ) (host : ℕ → (ℕ → ℕ) → Mem → One → svm.sBPF.Isa.SysRes One)
+      (hlog : (rs : ℕ → ℕ) (m : Mem) (u : One) → host 1546269048 rs m u ≡ svm.sBPF.Isa.sysOk 0 m u0) where
+
+  abbrev M : Cfg
+  M = mc code ro io fc host
+
+  -- from the state s the machine gets, in at most n steps, to what the tree says
+  abbrev pub Good : Rho → ℕ → S → T → Type 0
+  Good r n s t = (m : ℕ) × (m ≤ n) × (run M m (sem r s) ≡ evT io fc r t)
+
+  pub here : (r : Rho) (n : ℕ) (s : S) → Good r n s (leaf running s)
+  unfolding run evT sem
+  here r n s = (0, omega, refl)
+
+  -- one step, then the rest
+  pub onto : (r : Rho) (n : ℕ) (s s' : S) (t : T) → step M (sem r s) ≡ sem r s' → Good r n s' t → Good r (suc n) s t
+  unfolding run
+  onto r n s s' t e g = (suc g.0, omega g.1, ap (run M g.0) e ∙ g.2)
+
+  pub stops : (r : Rho) (n : ℕ) (s : S) (t : T) → step M (sem r s) ≡ evT io fc r t → Good r (suc n) s t
+  unfolding run
+  stops r n s t e = (1, omega, e)
+
+  pub load-eq : (lim : ℕ) (r : Rho) (s : S) (w a : ℕ) (q : Pl) → Fit lim r → (a / 4294967296 ≡ 4) × (a % 4294967296 ≡ denP r q) → clear lim w q s.ws ≡ true
+    → load M u0 (sem r s).mem w a ≡ cond (may io r w q false) (some (den r (getE w q))) none
+  unfolding load inside may sem
+  load-eq lim r s w a q f p c = rw (p.0, p.1, length-wrs r s.ws, clear-ok r lim w q s.ws f.behind c) refl
+
+  pub store-eq : (r : Rho) (s : S) (w a v o : ℕ) → (a / 4294967296 ≡ 4) × (a % 4294967296 ≡ o)
+    → store M u0 (sem r s).mem w a v ≡ cond (may io r w (at_ o) true) (some (record { stack = r.stk; heap = r.hp; input = wr w (wrs r s.ws) o v })) none
+  unfolding store inside may sem denP
+  store-eq r s w a v o p = rw (p.0, p.1, length-wrs r s.ws) refl
+
+  abbrev Fe : Rho → S → Insn → Type 0
+  Fe r s i = fetch code (sem r s).pc ≡ some i
+
+  pub one : (r : Rho) (s : S) (i : Insn) → fetch code s.pc ≡ some i → step M (sem r s) ≡ exec M (sem r s) i
+  unfolding sem
+  one r s i f = svm.sBPF.Hoare.step-exec M (sem r s) i (λ h. refl) refl f
+
+  abbrev pub nxt : S → ℕ → E → S
+  nxt s d v = record { pc = suc s.pc; rs = setE s.rs d v; ws = s.ws }
+
+  pub put-ok : (r : Rho) (s : S) (d : ℕ) (v : E) → svm.sBPF.Isa.setOpt (sem r s) d (some (den r v)) ≡ sem r (nxt s d v)
+  unfolding svm.sBPF.Isa.setOpt sem
+  put-ok r s d v = ap (λ g. record { pc = suc s.pc; regs = g; mem = record { stack = r.stk; heap = r.hp; input = wrs r s.ws }; frames = []; stat = running; hs = u0; ecode = 0 }) (setE-ok r s.rs d v)
+
+  pub alu-ok : (r : Rho) (s : S) (f : Alu) (d : ℕ) (src : Src) → alu f (den r (s.rs d)) (den r (operE s.rs src)) ≡ some (orZ (alu f (den r (s.rs d)) (den r (operE s.rs src))))
+    → exec M (sem r s) (alu64 f d src) ≡ sem r (nxt s d (op f (s.rs d) (operE s.rs src)))
+  unfolding exec sem den svm.sBPF.Isa.setOpt
+  alu-ok r s f d src e = rw (oper-ok r s.rs src, e) (put-ok r s d (op f (s.rs d) (operE s.rs src)))
+
+  pub alu-bad : (r : Rho) (s : S) (f : Alu) (d : ℕ) (src : Src) → alu f (den r (s.rs d)) (den r (operE s.rs src)) ≡ none
+    → exec M (sem r s) (alu64 f d src) ≡ record (sem r s) { stat = faulted }
+  unfolding exec sem svm.sBPF.Isa.setOpt
+  alu-bad r s f d src e = ap (λ x. svm.sBPF.Isa.setOpt (sem r s) d x) (ap (λ x. alu f (den r (s.rs d)) x) (oper-ok r s.rs src) ∙ e)
+
+  abbrev pub Rest : Rho → ℕ → (S → T) → Type 0
+  Rest r n k = (s : S) → Good r n s (k s)
+
+  pub sys-ok : (r : Rho) (s : S) → exec M (sem r s) (syscall 1546269048) ≡ sem r (nxt s 0 (con 0))
+  unfolding exec svm.sBPF.Isa.sysRet sem svm.sBPF.Isa.setOpt den
+  sys-ok r s = rw (hlog (λ j. den r (s.rs j)) (record { stack = r.stk; heap = r.hp; input = wrs r s.ws }) u0) (put-ok r s 0 (con 0))
+
+  pub load-good : (lim : ℕ) (r : Rho) (n : ℕ) (s : S) (k : S → T) (w d b off : ℕ) → Fit lim r → Rest r n k → fetch code s.pc ≡ some (ldx w d b off)
+    → (q : Option Pl) → place (s.rs b) off ≡ q → Good r (suc n) s (onLoad lim w d s k q)
+  unfolding onLoad sem den svm.sBPF.Isa.setOpt
+  load-good lim r n s k w d b off f ih fe none e = here r (suc n) s
+  load-good lim r n s k w d b off f ih fe (some q) e = bcase (clear lim w q s.ws)
+    (λ c. let p = place-ok lim r (s.rs b) off q f e in let a = wadd (den r (s.rs b)) (sext16 off) in
+      let ld = load-eq lim r s w a q f p c in let s' : S = nxt s d (getE w q) in
+      let ex : step M (sem r s) ≡ svm.sBPF.Isa.setOptE (sem r s) d (fc a w false) (cond (may io r w q false) (some (den r (getE w q))) none)
+            = one r s _ fe ∙ (unfold exec in ap (λ x. svm.sBPF.Isa.setOptE (sem r s) d (fc a w false) x) ld) in
+      rw c (bcase (may io r w q false)
+        (λ y. let g = ih s' in (suc g.0, omega g.1, unfold run evT in rw y (ap (run M g.0) (ex ∙ rw y (unfold svm.sBPF.Isa.setOptE in put-ok r s d (getE w q))) ∙ g.2)))
+        (λ y. let ea : a ≡ 17179869184 + denP r q = omega (p.0, p.1) in
+           (1, omega, unfold run evT in rw y (ex ∙ rw y (unfold svm.sBPF.Isa.setOptE in ap (λ x. record (sem r s) { stat = faulted; ecode = fc x w false }) ea))))))
+    (λ c. rw c (here r (suc n) s))
+
+  pub store-good : (lim : ℕ) (r : Rho) (n : ℕ) (s : S) (k : S → T) (w b t off : ℕ) → Fit lim r → Rest r n k → fetch code s.pc ≡ some (stx w b t off)
+    → (q : Option Pl) → place (s.rs b) off ≡ q → Good r (suc n) s (onStore w (s.rs t) s k q)
+  unfolding onStore sem den
+  store-good lim r n s k w b t off f ih fe none e = here r (suc n) s
+  store-good lim r n s k w b t off f ih fe (some (rel o)) e = here r (suc n) s
+  store-good lim r n s k w b t off f ih fe (some (at_ o)) e =
+    let p = place-ok lim r (s.rs b) off (at_ o) f e in let a = wadd (den r (s.rs b)) (sext16 off) in
+    let sd = store-eq r s w a (den r (s.rs t)) o (p.0, unfold denP in p.1) in
+    let s' : S = record { pc = suc s.pc; rs = s.rs; ws = record { w = w; o = o; v = s.rs t } ∷ s.ws } in
+    let ex : step M (sem r s) ≡ svm.sBPF.Isa.memOptE (sem r s) (fc a w true) (cond (may io r w (at_ o) true) (some (record { stack = r.stk; heap = r.hp; input = wr w (wrs r s.ws) o (den r (s.rs t)) })) none)
+          = one r s _ fe ∙ (unfold exec in ap (λ x. svm.sBPF.Isa.memOptE (sem r s) (fc a w true) x) sd) in
+    bcase (may io r w (at_ o) true)
+      (λ y. let g = ih s' in (suc g.0, omega g.1, unfold run evT in rw y (ap (run M g.0) (ex ∙ rw y (unfold svm.sBPF.Isa.memOptE sem wrs in refl)) ∙ g.2)))
+      (λ y. let ea : a ≡ 17179869184 + denP r (at_ o) = omega (p.0, p.1) in
+         (1, omega, unfold run evT in rw y (ex ∙ rw y (unfold svm.sBPF.Isa.memOptE in ap (λ x. record (sem r s) { stat = faulted; ecode = fc x w true }) ea))))
+
+  pub jump-good : (r : Rho) (n : ℕ) (s : S) (k : S → T) (c : Cnd) (d : ℕ) (src : Src) (off : ℕ) → Rest r n k → fetch code s.pc ≡ some (jmp c d src off)
+    → (q : Option ℕ) → jtgt s.pc off ≡ q
+    → Good r (suc n) s (onJump s k q (λ t. test c (s.rs d) (operE s.rs src) t (k (record { pc = suc s.pc; rs = s.rs; ws = s.ws }))))
+  unfolding onJump sem den
+  jump-good r n s k c d src off ih fe none e = here r (suc n) s
+  jump-good r n s k c d src off ih fe (some t) e =
+    let a = den r (s.rs d) in let b = den r (operE s.rs src) in
+    let oe : operand (sem r s).regs src ≡ b = unfold sem in oper-ok r s.rs src in
+    bcase (cnd c a b)
+      (λ y. let s' : S = record { pc = t; rs = s.rs; ws = s.ws } in let g = ih s' in
+        let ex : step M (sem r s) ≡ sem r s' = one r s _ fe ∙ svm.sBPF.Hoare.exec-jmp-t M (sem r s) c d src off t (rw oe (unfold sem in y)) (unfold sem in e) ∙ (unfold sem in refl) in
+        (suc g.0, omega g.1, unfold run evT in rw y (ap (run M g.0) ex ∙ g.2)))
+      (λ y. let s' : S = record { pc = suc s.pc; rs = s.rs; ws = s.ws } in let g = ih s' in
+        let ex : step M (sem r s) ≡ sem r s' = one r s _ fe ∙ svm.sBPF.Hoare.exec-jmp-f M (sem r s) c d src off (rw oe (unfold sem in y)) ∙ (unfold sem in refl) in
+        (suc g.0, omega g.1, unfold run evT in rw y (ap (run M g.0) ex ∙ g.2)))
+
+  pub ja-good : (r : Rho) (n : ℕ) (s : S) (k : S → T) (off : ℕ) → Rest r n k → fetch code s.pc ≡ some (ja off)
+    → (q : Option ℕ) → jtgt s.pc off ≡ q → Good r (suc n) s (onJump s k q (λ t. t))
+  unfolding onJump sem
+  ja-good r n s k off ih fe none e = here r (suc n) s
+  ja-good r n s k off ih fe (some t) e =
+    onto r n s _ _ (one r s _ fe ∙ svm.sBPF.Hoare.exec-ja M (sem r s) off t (unfold sem in e) ∙ (unfold sem in refl)) (ih (record { pc = t; rs = s.rs; ws = s.ws }))
+
+  pub alu-good : (r : Rho) (n : ℕ) (s : S) (k : S → T) (f : Alu) (d : ℕ) (src : Src) → Rest r n k → fetch code s.pc ≡ some (alu64 f d src)
+    → (b : Bool) → isDiv f ≡ b → Good r (suc n) s (cond b (nz (operE s.rs src) s (k (nxt s d (op f (s.rs d) (operE s.rs src))))) (k (nxt s d (op f (s.rs d) (operE s.rs src)))))
+  alu-good r n s k f d src ih fe false e = onto r n s _ _ (one r s _ fe ∙ alu-ok r s f d src (alu-some f _ _ e)) (ih _)
+  alu-good r n s k f d src ih fe true e =
+    let v = den r (operE s.rs src) in
+    bcase (eqb v 0)
+      (λ y. (1, omega, unfold run evT in rw y (one r s _ fe ∙ alu-bad r s f d src (alu-zero f _ _ e y))))
+      (λ y. let g = ih (nxt s d (op f (s.rs d) (operE s.rs src))) in
+        (suc g.0, omega g.1, unfold run evT in rw y (ap (run M g.0) (one r s _ fe ∙ alu-ok r s f d src (alu-div f _ _ e y)) ∙ g.2)))
+
+  pub step-good : (lim : ℕ) (r : Rho) (n : ℕ) (s : S) (k : S → T) (i : Insn) → Fit lim r → Rest r n k → fetch code s.pc ≡ some i → Good r (suc n) s (sstep lim i s k)
+  unfolding sstep
+  step-good lim r n s k (alu64 f d src) fi ih fe = alu-good r n s k f d src ih fe (isDiv f) refl
+  step-good lim r n s k (lddw d v) fi ih fe = onto r n s _ _ (one r s _ fe ∙ svm.sBPF.Hoare.exec-lddw M (sem r s) d v
+    ∙ (unfold sem in ap (λ g. record { pc = suc (suc s.pc); regs = g; mem = record { stack = r.stk; heap = r.hp; input = wrs r s.ws }; frames = []; stat = running; hs = u0; ecode = 0 }) (unfold den in setE-ok r s.rs d (con (v % U64))))) (ih _)
+  step-good lim r n s k (ldx w d b off) fi ih fe = load-good lim r n s k w d b off fi ih fe (place (s.rs b) off) refl
+  step-good lim r n s k (stx w b t off) fi ih fe = store-good lim r n s k w b t off fi ih fe (place (s.rs b) off) refl
+  step-good lim r n s k (ja off) fi ih fe = ja-good r n s k off ih fe (jtgt s.pc off) refl
+  step-good lim r n s k (jmp c d src off) fi ih fe = jump-good r n s k c d src off ih fe (jtgt s.pc off) refl
+  step-good lim r n s k (syscall h) fi ih fe = bcase (eqb h 1546269048)
+    (λ y. let e : h ≡ 1546269048 = (eqb-eq-true_iff _ _).0 y in rw y (onto r n s _ _ (one r s _ (fe ∙ ap (λ x. some (syscall x)) e) ∙ sys-ok r s) (ih _)))
+    (λ y. rw y (here r (suc n) s))
+  step-good lim r n s k exit fi ih fe = stops r n s _ (one r s _ fe ∙ svm.sBPF.Hoare.exec-exit M (sem r s) (unfold sem in refl) ∙ (unfold evT in refl))
+  step-good lim r n s k (alu32 a b c) fi ih fe = here r (suc n) s
+  step-good lim r n s k (lddw2 v) fi ih fe = here r (suc n) s
+  step-good lim r n s k (st a b c d) fi ih fe = here r (suc n) s
+  step-good lim r n s k (jmp32 a b c d) fi ih fe = here r (suc n) s
+  step-good lim r n s k (call i) fi ih fe = here r (suc n) s
+  step-good lim r n s k (callx i) fi ih fe = here r (suc n) s
+
+  -- THE evaluator is right: from any start the machine gets to the leaf that the tree picks, in at most n steps
+  pub sx-ok : (lim : ℕ) (r : Rho) (stops : List ℕ) (n : ℕ) (s : S) → Fit lim r → Good r n s (sx lim code stops n s)
+  unfolding sx onFetch
+  sx-ok lim r sto zero s f = here r 0 s
+  sx-ok lim r sto (suc n) s f = bcase (mem s.pc sto)
+    (λ y. rw y (here r (suc n) s))
+    (λ y. rw y (go (λ s'. sx-ok lim r sto n s' f) (fetch code s.pc) refl))
+    where
+      go : Rest r n (sx lim code sto n) → (x : Option Insn) → fetch code s.pc ≡ x → Good r (suc n) s (onFetch lim s (sx lim code sto n) x)
+      go ih none e = here r (suc n) s
+      go ih (some i) e = step-good lim r n s (sx lim code sto n) i f ih e

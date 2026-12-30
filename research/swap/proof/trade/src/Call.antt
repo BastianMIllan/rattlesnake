@@ -1,0 +1,425 @@
+-- WHAT THE ONE CALL OF A PURCHASE GETS. The runtime's side is svm-antt's: its `memcpy` (Runtime.Sys) and its reader of the request that
+-- sol_invoke_signed_c gets (Runtime.CpiDecode.decodeC). The called program can do anything: `inv` is any function.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, leb-eq-true_iff
+from native.List use length, take, drop, replicate, length-append, length-take, length-drop, length-replicate
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from std.Logic use ◌⊎◌, inl, inr
+from native.Bool use leb-eq-false_iff
+from svm.Account use Res, ok, err, bind
+from svm.Bytes use rd, wr, le, length-wr, rd-wr_same
+from svm.sBPF.Isa use Insn, Cfg, St, Stat, running, halted, faulted, run, step, SysRes, sysOk, sysErr, One, u0, Mem, setR
+from svm.Runtime.Sys use HS, SR, sok, serr, memcpy
+from svm.Runtime.sBPFHost use isaMem, rdV, putL
+from bytes.Code use codeL
+from bytes.File use file, roOf
+from bytes.Sym use Io, mc
+from svm.sBPF.Isa use stx, StH
+from std.Option use some, none
+from svm.sBPF.CpiDec use rd-td
+from svm.Runtime.CpiDecode use decodeC, metasAt, slicesAt, signersAt, infosAt, CReq, Info
+from svm.Runtime.Invoke use Meta
+from svm.Runtime.CpiImage use putL-shift, putL-head
+
+-- the host: the log changes nothing, `memcpy` is svm-antt's, sol_invoke_signed_c is `inv`, everything else is refused. (Units are not counted here.)
+unfoldable pub hs0 : HS
+hs0 = record { cu = 1000000; prog = 0; retProg = 0; ret = []; clock = []; logs = [] }
+
+unfoldable pub unSR : SR Mem → SysRes One
+unSR (sok a m h) = sysOk a m u0
+unSR (serr e) = sysErr e
+
+-- svm-antt's memory, with the write into the program's own memory spelled out: the bytes are put in place of as many others.
+-- (Runtime.sBPFHost.wrV says the same through Runtime.Splice.putL, whose body other modules can't open.)
+unfoldable pub wrS : Io → Mem → ℕ → List ℕ → Res Mem
+wrS io m a bs = cond (eqb (a / 4294967296) 2)
+  (cond (leb (a % 4294967296 + length bs) (length m.stack)) (ok (record m { stack = putL m.stack (a % 4294967296) bs })) (err svm.Runtime.Sys.PFC))
+  (svm.Runtime.sBPFHost.wrV io (λ a n s. 0) m a bs)
+
+abbrev pub memS : List ℕ → Io → svm.Runtime.Sys.MemI Mem
+memS ro io = record { rdM = rdV ro io (λ a n s. 0); wrM = wrS io }
+
+unfoldable pub hostC : List ℕ → Io → ((ℕ → ℕ) → Mem → SysRes One) → ℕ → (ℕ → ℕ) → Mem → One → SysRes One
+hostC ro io inv h rs m u = cond (eqb h 1546269048) (sysOk 0 m u0)
+  (cond (eqb h 1904002211) (unSR (memcpy (memS ro io) true hs0 m (rs 1) (rs 2) (rs 3)))
+  (cond (eqb h 2720767109) (inv rs m) (sysErr 0)))
+
+abbrev pub mC : Io → ((ℕ → ℕ) → Mem → SysRes One) → Cfg
+mC io inv = mc codeL (roOf file) io (λ a w s. 0) (hostC (roOf file) io inv)
+
+pub drop-app : (xs ys : List ℕ) (j : ℕ) → drop (length xs + j) (xs ++ ys) ≡ drop j ys
+drop-app [] ys j = rw (native.Nat.zero-add j) refl
+drop-app (x ∷ xs) ys j = rw (native.Nat.suc-add (length xs) j) (drop-app xs ys j)
+
+-- reading from the program's own memory, if it is A ++ L with 4,096 bytes in A
+pub own : (ro : List ℕ) (io : Io) (fc : ℕ → ℕ → Bool → ℕ) (h i A L : List ℕ) → length A ≡ 4096 → (j n : ℕ) → j < 100000 → j + n ≤ length L
+  → rdV ro io fc (record { stack = A ++ L; heap = h; input = i }) (8589938688 + j) n ≡ ok (take n (drop j L))
+unfolding rdV
+own ro io fc h i A L e j n l f =
+  let a : (8589938688 + j) / 4294967296 ≡ 2 = omega in let b : (8589938688 + j) % 4294967296 ≡ length A + j = omega (l, e) in
+  let c : leb (length A + j + n) (length (A ++ L)) ≡ true = (leb-eq-true_iff _ _).1 (rw (length-append A L) (omega f)) in
+  rw (a, b, c) (ap (λ x. ok (take n x)) (drop-app A L j))
+
+-- reading from the input
+pub inp : (ro : List ℕ) (io : Io) (h s i : List ℕ) → (o n : ℕ) → io o n false ≡ true → o < 100000 → o + n ≤ length i
+  → rdV ro io (λ a n s. 0) (record { stack = s; heap = h; input = i }) (17179869184 + o) n ≡ ok (take n (drop o i))
+unfolding rdV
+inp ro io h s i o n ok' l f =
+  let a : (17179869184 + o) / 4294967296 ≡ 4 = omega l in let b : (17179869184 + o) % 4294967296 ≡ o = omega l in
+  let c : leb (o + n) (length i) ≡ true = (leb-eq-true_iff _ _).1 f in
+  rw (a, b, c, ok') refl
+
+-- x can't be had, or it is y
+abbrev pub E : {A : Type 0} → Res A → A → Type 0
+E x y = ((e : ℕ) × (x ≡ err e)) ⊎ (x ≡ ok y)
+
+pub chE : {A B : Type 0} (x : Res B) (f : A → B) {a b : A} → a ≡ b → E x (f a) → E x (f b)
+chE x f q h = subst (λ z. E x (f z)) q h
+
+-- reading 32 bytes at any place of the input: refused, or they are the bytes there
+pub inE : (ro : List ℕ) (io : Io) (h s i : List ℕ) → (o n : ℕ) → o < 100000
+  → E (rdV ro io (λ a n s. 0) (record { stack = s; heap = h; input = i }) (17179869184 + o) n) (take n (drop o i))
+unfolding rdV
+inE ro io h s i o n l =
+  let a : (17179869184 + o) / 4294967296 ≡ 4 = omega l in let b : (17179869184 + o) % 4294967296 ≡ o = omega l in
+  rw (a, b) (go _)
+  where
+    go : (c : Bool) {x : ℕ} → E (cond c (ok (take n (drop o i))) (err x)) (take n (drop o i))
+    go true = inr refl
+    go false {x} = inl (x, refl)
+
+-- a state of the last part: the program's own memory is A ++ L, and r10 points at L
+unfoldable pub stt : List ℕ → List ℕ → ℕ → (ℕ → ℕ) → List ℕ → List ℕ → St
+stt A h pc rs L i = record { pc = pc; regs = rs; mem = record { stack = A ++ L; heap = h; input = i }; frames = []; stat = running; hs = u0; ecode = 0 }
+
+pub put : (C : Cfg) (A L h i : List ℕ) → length A ≡ 4096 → (w j v : ℕ) → j < 30000 → j + w ≤ length L
+  → svm.sBPF.Isa.store C u0 (record { stack = A ++ L; heap = h; input = i }) w (8589938688 + j) v ≡ some (record { stack = A ++ wr w L j v; heap = h; input = i })
+unfolding svm.sBPF.Isa.store svm.sBPF.Isa.inside
+put C A L h i e w j v l f =
+  let a : (8589938688 + j) / 4294967296 ≡ 2 = omega l in let b : (8589938688 + j) % 4294967296 ≡ length A + j = omega (l, e) in
+  let c : leb (length A + j + w) (length (A ++ L)) ≡ true = (leb-eq-true_iff _ _).1 (rw (length-append A L) (omega f)) in
+  rw (a, b, c, svm.Bytes.wr-app-r w A L j v) refl
+
+unfoldable pub block5 : List ℕ
+block5 = [ 56, 0, 0, 0, 0, 0, 0, 0, 152, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 208, 16, 0, 0, 2, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 112, 41, 0, 0, 4, 0, 0, 0, 176, 41, 0, 0, 4, 0, 0, 0, 165, 0, 0, 0, 0, 0, 0, 0, 192, 41, 0, 0, 4, 0, 0, 0, 144, 41, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 120, 82, 0, 0, 4, 0, 0, 0, 184, 82, 0, 0, 4, 0, 0, 0, 165, 0, 0, 0, 0, 0, 0, 0, 200, 82, 0, 0, 4, 0, 0, 0, 152, 82, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 123, 0, 0, 4, 0, 0, 0, 192, 123, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 208, 123, 0, 0, 4, 0, 0, 0, 160, 123, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3 ]
+
+pub block5-is : take 209 (drop 264 (roOf file)) ≡ block5
+unfolding roOf file rd svm.Bytes.byte block5
+block5-is = refl
+
+unfoldable pub block6 : List ℕ
+block6 = [ 88, 0, 0, 0, 0, 0, 0, 0, 200, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 8, 17, 0, 0, 2, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 112, 41, 0, 0, 4, 0, 0, 0, 176, 41, 0, 0, 4, 0, 0, 0, 170, 0, 0, 0, 0, 0, 0, 0, 192, 41, 0, 0, 4, 0, 0, 0, 144, 41, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 120, 204, 0, 0, 4, 0, 0, 0, 184, 204, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 204, 0, 0, 4, 0, 0, 0, 152, 204, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 82, 0, 0, 4, 0, 0, 0, 192, 82, 0, 0, 4, 0, 0, 0, 170, 0, 0, 0, 0, 0, 0, 0, 208, 82, 0, 0, 4, 0, 0, 0, 160, 82, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 123, 0, 0, 4, 0, 0, 0, 208, 123, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 224, 123, 0, 0, 4, 0, 0, 0, 176, 123, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12 ]
+
+pub block6-is : take 265 (drop 480 (roOf file)) ≡ block6
+unfolding roOf file rd svm.Bytes.byte block6
+block6-is = refl
+
+-- ---- the copy
+pub td-app : (n : ℕ) (L : List ℕ) → take n L ++ drop n L ≡ L
+td-app zero L = refl
+td-app (suc n) [] = refl
+td-app (suc n) (x ∷ L) = ap (λ r. x ∷ r) (td-app n L)
+
+pub puts : (A L bs : List ℕ) (n : ℕ) → length A ≡ 4096 → length bs ≡ n → n ≤ length L → putL (A ++ L) 4096 bs ≡ A ++ (bs ++ drop n L)
+puts A L bs n e f g = putL-shift A L bs 0 4096 (rw e refl)
+  ∙ ap (λ r. A ++ r) (ap (λ z. putL z 0 bs) (sym (td-app n L)) ∙ putL-head (take n L) (drop n L) bs (f ∙ sym (native.List.length-take n L ∙ native.Nat.min-eq_left g)))
+
+pub copy5 : (io : Io) (A L h i : List ℕ) → length A ≡ 4096 → 5000 ≤ length L
+  → unSR (memcpy (memS (roOf file) io) true hs0 (record { stack = A ++ L; heap = h; input = i }) 8589938688 264 209) ≡ sysOk 0 (record { stack = A ++ (block5 ++ drop 209 L); heap = h; input = i }) u0
+unfolding svm.Runtime.Sys.memcpy hs0 unSR rdV wrS svm.Runtime.Budget.charge block5
+copy5 io A L h i e l =
+  let c : leb 4305 (length (A ++ L)) ≡ true = (leb-eq-true_iff _ _).1 (rw (length-append A L) (omega (l, e))) in
+  let b : length block5 ≡ 209 = unfold block5 in refl in
+  let f : leb 473 (length (roOf file)) ≡ true = unfold roOf file rd svm.Bytes.byte in refl in
+  rw (f, block5-is, b, c, puts A L block5 209 e b (omega l)) refl
+
+pub copy6 : (io : Io) (A L h i : List ℕ) → length A ≡ 4096 → 5000 ≤ length L
+  → unSR (memcpy (memS (roOf file) io) true hs0 (record { stack = A ++ L; heap = h; input = i }) 8589938688 480 265) ≡ sysOk 0 (record { stack = A ++ (block6 ++ drop 265 L); heap = h; input = i }) u0
+unfolding svm.Runtime.Sys.memcpy hs0 unSR rdV wrS svm.Runtime.Budget.charge block6
+copy6 io A L h i e l =
+  let c : leb 4361 (length (A ++ L)) ≡ true = (leb-eq-true_iff _ _).1 (rw (length-append A L) (omega (l, e))) in
+  let b : length block6 ≡ 265 = unfold block6 in refl in
+  let f : leb 745 (length (roOf file)) ≡ true = unfold roOf file rd svm.Bytes.byte in refl in
+  rw (f, block6-is, b, c, puts A L block6 265 e b (omega l)) refl
+
+-- ---- the last part, step by step
+mod _ (io : Io) (inv : (ℕ → ℕ) → Mem → SysRes One) (A h i : List ℕ) (e : length A ≡ 4096) where
+
+  pub t5a : (rs : ℕ → ℕ) (L : List ℕ) → rs 10 ≡ 8589938688 → 5000 ≤ length L → run (mC io inv) 1 (stt A h 81 rs L i) ≡ stt A h 82 rs (wr 8 L 209 (rs 3)) i
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  t5a rs L h10 l = rw (h10, put (mC io inv) A L h i e 8 209 (rs 3) omega (omega l)) refl
+
+  pub t5b : (rs : ℕ → ℕ) (L : List ℕ) → rs 10 ≡ 8589938688 → (r2 : ℕ → ℕ) × (run (mC io inv) 4 (stt A h 82 rs L i) ≡ stt A h 86 r2 L i) × (r2 1 ≡ 8589938688) × (r2 2 ≡ 264) × (r2 3 ≡ 209) × (r2 10 ≡ 8589938688)
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  t5b rs L h10 = (_, refl, rw h10 refl, refl, refl, h10)
+
+  pub t5c : (rs : ℕ → ℕ) (L : List ℕ) → rs 1 ≡ 8589938688 → rs 2 ≡ 264 → rs 3 ≡ 209 → 5000 ≤ length L
+    → run (mC io inv) 1 (stt A h 86 rs L i) ≡ stt A h 87 (setR rs 0 0) (block5 ++ drop 209 L) i
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  t5c rs L h1 h2 h3 l = rw (h1, h2, h3, copy5 io A L h i e l) refl
+
+  pub t5d : (rs : ℕ → ℕ) (L : List ℕ) → rs 1 ≡ 8589938688
+    → (r2 : ℕ → ℕ) × (run (mC io inv) 4 (stt A h 87 (setR rs 0 0) L i) ≡ stt A h 92 r2 L i) × (r2 1 ≡ 8589938688) × (r2 2 ≡ 8589938728) × (r2 3 ≡ 3) × (r2 4 ≡ 40) × (r2 5 ≡ 1)
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  t5d rs L h1 = (_, refl, h1, refl, refl, refl, refl)
+
+
+-- ---- what the call asks for
+-- the names, as numbers: the SPL Token program, Token-2022, and the pools' authority (the only account that is to sign)
+abbrev pub tokenId : ℕ
+tokenId = 76442634766951278574851011470472957949510043171089429576505158730255542181126
+abbrev pub token22Id : ℕ
+token22Id = 114229546593812868309265069424466110816696351698675722272150287043719526276358
+abbrev pub authorityId : ℕ
+authorityId = 34042160393617894790949878699262380327044284298140425892548775662688312872493
+-- its one seed: "authority" and the bump
+abbrev pub seed : List ℕ
+seed = [ 97, 117, 116, 104, 111, 114, 105, 116, 121, 254 ]
+
+-- the description of the account whose record begins at offset `a` of the input: all pointers are the runtime's own
+unfoldable pub desc : List ℕ → ℕ → ℕ → ℕ → Info
+desc i a size at = record { keyAddr = 17179869184 + (a + 8); key = rd 32 i (a + 8); lamAddr = 17179869184 + (a + 72); dataLen = size; dataAddr = 17179869184 + (a + 88); ownerAddr = 17179869184 + (a + 40); lenAddr = at }
+
+-- ---- reading the request, layer by layer
+mod _ (I : svm.Runtime.Sys.MemI Mem) (m : Mem) where
+  pub metaL : (a n p w g : ℕ) (e k : List ℕ) (r : List Meta) → I.rdM m a 16 ≡ ok e → rd 8 e 0 ≡ p → rd 1 e 8 ≡ w → rd 1 e 9 ≡ g → leb w 1 ≡ true → leb g 1 ≡ true
+    → I.rdM m p 32 ≡ ok k → metasAt I m (a + 16) n ≡ ok r → metasAt I m a (suc n) ≡ ok (record { key = rd 32 k 0; signer = eqb g 1; writable = eqb w 1 } ∷ r)
+  unfolding metasAt
+  metaL a n p w g e k r h1 h2 h3 h4 h5 h6 h7 h8 = rw (h1, h2, h3, h4, h5, h6, h7, h8) refl
+
+  pub infoL : (a n p l z d o : ℕ) (e k : List ℕ) (r : List Info) → I.rdM m a 56 ≡ ok e → rd 8 e 0 ≡ p → rd 8 e 8 ≡ l → rd 8 e 16 ≡ z → rd 8 e 24 ≡ d → rd 8 e 32 ≡ o
+    → I.rdM m p 32 ≡ ok k → infosAt I m (a + 56) n ≡ ok r
+    → infosAt I m a (suc n) ≡ ok (record { keyAddr = p; key = rd 32 k 0; lamAddr = l; dataLen = z; dataAddr = d; ownerAddr = o; lenAddr = a + 16 } ∷ r)
+  unfolding infosAt
+  infoL a n p l z d o e k r h1 h2 h3 h4 h5 h6 h7 h8 = rw (h1, h2, h3, h4, h5, h6, h7, h8) refl
+
+  pub infoG : (a n p l z d o : ℕ) (e k : List ℕ) (r : List Info) → I.rdM m a 56 ≡ ok e → rd 8 e 0 ≡ p → rd 8 e 8 ≡ l → rd 8 e 16 ≡ z → rd 8 e 24 ≡ d → rd 8 e 32 ≡ o
+    → E (I.rdM m p 32) k → E (infosAt I m (a + 56) n) r
+    → E (infosAt I m a (suc n)) (record { keyAddr = p; key = rd 32 k 0; lamAddr = l; dataLen = z; dataAddr = d; ownerAddr = o; lenAddr = a + 16 } ∷ r)
+  unfolding infosAt
+  infoG a n p l z d o e k r h1 h2 h3 h4 h5 h6 (inl h7) h8 = inl (h7.0, rw (h1, h2, h7.1) refl)
+  infoG a n p l z d o e k r h1 h2 h3 h4 h5 h6 (inr h7) (inl h8) = inl (h8.0, rw (h1, h2, h7, h8.1) refl)
+  infoG a n p l z d o e k r h1 h2 h3 h4 h5 h6 (inr h7) (inr h8) = inr (rw (h1, h2, h3, h4, h5, h6, h7, h8) refl)
+
+  pub signL : (a p q z : ℕ) (e e2 k : List ℕ) → I.rdM m a 16 ≡ ok e → rd 8 e 0 ≡ p → rd 8 e 8 ≡ 1 → eqb (p % 8) 0 ≡ true
+    → I.rdM m p 16 ≡ ok e2 → rd 8 e2 0 ≡ q → rd 8 e2 8 ≡ z → I.rdM m q z ≡ ok k → signersAt I m a 1 ≡ ok ((k ∷ []) ∷ [])
+  unfolding signersAt slicesAt
+  signL a p q z e e2 k h1 h2 h3 h4 h5 h6 h7 h8 = rw (h1, h2, h3, h4, h5, h6, h7, h8) refl
+
+  pub wholeL : (ix inf sg n am dm dn : ℕ) (e p d : List ℕ) (ms : List Meta) (ss : List (List (List ℕ))) (is : List Info) (pa : ℕ)
+    → eqb (ix % 8) 0 ≡ true → I.rdM m ix 40 ≡ ok e → rd 8 e 0 ≡ pa → rd 8 e 8 ≡ am → rd 8 e 16 ≡ n → rd 8 e 24 ≡ dm → rd 8 e 32 ≡ dn
+    → I.rdM m pa 32 ≡ ok p → eqb (am % 8) 0 ≡ true → metasAt I m am n ≡ ok ms → I.rdM m dm dn ≡ ok d → leb n 255 ≡ true → leb dn 10240 ≡ true
+    → eqb (sg % 8) 0 ≡ true → signersAt I m sg 1 ≡ ok ss → native.Bool.ltb (inf + 56 * n) 17179869185 ≡ true → eqb (inf % 8) 0 ≡ true → infosAt I m inf n ≡ ok is
+    → decodeC I m ix inf n sg 1 ≡ ok (record { prog = rd 32 p 0; metas = ms; dat = d; seeds = ss; infos = is })
+  unfolding decodeC
+  wholeL ix inf sg n am dm dn e p d ms ss is pa h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 =
+    rw (h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18) refl
+
+  pub wholeG : (ix inf sg n am dm dn : ℕ) (e p d : List ℕ) (ms : List Meta) (ss : List (List (List ℕ))) (is : List Info) (pa : ℕ)
+    → eqb (ix % 8) 0 ≡ true → I.rdM m ix 40 ≡ ok e → rd 8 e 0 ≡ pa → rd 8 e 8 ≡ am → rd 8 e 16 ≡ n → rd 8 e 24 ≡ dm → rd 8 e 32 ≡ dn
+    → I.rdM m pa 32 ≡ ok p → eqb (am % 8) 0 ≡ true → metasAt I m am n ≡ ok ms → I.rdM m dm dn ≡ ok d → leb n 255 ≡ true → leb dn 10240 ≡ true
+    → eqb (sg % 8) 0 ≡ true → signersAt I m sg 1 ≡ ok ss → native.Bool.ltb (inf + 56 * n) 17179869185 ≡ true → eqb (inf % 8) 0 ≡ true → E (infosAt I m inf n) is
+    → E (decodeC I m ix inf n sg 1) (record { prog = rd 32 p 0; metas = ms; dat = d; seeds = ss; infos = is })
+  unfolding decodeC
+  wholeG ix inf sg n am dm dn e p d ms ss is pa h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 (inl h18) =
+    inl (h18.0, rw (h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18.1) refl)
+  wholeG ix inf sg n am dm dn e p d ms ss is pa h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 (inr h18) =
+    inr (rw (h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18) refl)
+
+-- what the program and the runtime read of the input for the call: may it be read?
+pub record Reads5 (io : Io) : Type 0 where
+  pub r160 : io 160 32 false ≡ true
+  pub r10608 : io 10608 32 false ≡ true
+  pub r21112 : io 21112 32 false ≡ true
+
+-- the program's own memory at the call
+unfoldable pub own5 : (v : ℕ) → List ℕ → List ℕ
+own5 v R = block5 ++ (le 8 v ++ R)
+
+unfoldable pub req5 : List ℕ → (v : ℕ) → CReq
+req5 i v = record { prog = tokenId
+  ; metas = record { key = rd 32 i 160; signer = false; writable = true }
+      ∷ record { key = rd 32 i 21112; signer = false; writable = true }
+      ∷ record { key = authorityId; signer = true; writable = false } ∷ []
+  ; dat = 3 ∷ le 8 v
+  ; seeds = (seed ∷ []) ∷ []
+  ; infos = desc i 10600 165 8589938744 ∷ desc i 21104 165 8589938800 ∷ desc i 31608 0 8589938856 ∷ [] }
+
+pub len5 : (v : ℕ) (R : List ℕ) → 217 ≤ length (own5 v R)
+unfolding own5 block5 le wr replicate
+len5 v R = omega
+
+pub asks5 : (io : Io) (A h i R : List ℕ) (v : ℕ) → length A ≡ 4096 → Reads5 io → 21144 ≤ length i
+  → E (decodeC (isaMem (roOf file) io) (record { stack = A ++ own5 v R; heap = h; input = i }) 8589938688 8589938728 3 40 1) (req5 i v)
+unfolding req5 rdV
+asks5 io A h i R v e ok' li =
+  let L = own5 v R in let ro = roOf file in
+  let ll : 217 ≤ length L = len5 v R in
+  let m : Mem = record { stack = A ++ L; heap = h; input = i } in
+  let q2 : metasAt (isaMem ro io) m 184 1 ≡ ok (record { key = authorityId; signer = true; writable = false } ∷ []) =
+    unfold roOf file rd svm.Bytes.byte in metaL (isaMem ro io) m 184 0 120 0 1 [ 120, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 ] [ 45, 206, 249, 170, 246, 152, 52, 121, 20, 230, 115, 224, 188, 128, 231, 42, 35, 11, 14, 162, 53, 52, 247, 138, 171, 169, 158, 37, 19, 46, 67, 75 ] [] (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) refl refl (unfold roOf file rd svm.Bytes.byte in refl) (unfold metasAt in refl) in
+  let q1 : metasAt (isaMem ro io) m 168 2 ≡ ok (record { key = rd 32 i 21112; signer = false; writable = true } ∷ record { key = authorityId; signer = true; writable = false } ∷ []) =
+    metaL (isaMem ro io) m 168 1 17179890296 1 0 [ 120, 82, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 ] (take 32 (drop 21112 i)) (record { key = authorityId; signer = true; writable = false } ∷ []) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) refl refl (inp ro io h (A ++ L) i 21112 32 ok'.r21112 omega (omega li)) q2 ∙ ap (λ x. ok (record { key = x; signer = false; writable = true } ∷ (record { key = authorityId; signer = true; writable = false } ∷ []))) (rd-td 32 32 21112 0 i omega) in
+  let q0 : metasAt (isaMem ro io) m 152 3 ≡ ok (record { key = rd 32 i 160; signer = false; writable = true } ∷ record { key = rd 32 i 21112; signer = false; writable = true } ∷ record { key = authorityId; signer = true; writable = false } ∷ []) =
+    metaL (isaMem ro io) m 152 2 17179869344 1 0 [ 160, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 ] (take 32 (drop 160 i)) (record { key = rd 32 i 21112; signer = false; writable = true } ∷ record { key = authorityId; signer = true; writable = false } ∷ []) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) refl refl (inp ro io h (A ++ L) i 160 32 ok'.r160 omega (omega li)) q1 ∙ ap (λ x. ok (record { key = x; signer = false; writable = true } ∷ (record { key = rd 32 i 21112; signer = false; writable = true } ∷ record { key = authorityId; signer = true; writable = false } ∷ []))) (rd-td 32 32 160 0 i omega) in
+  let i2 : E (infosAt (isaMem ro io) m 8589938840 1) (desc i 31608 0 8589938856 ∷ []) = unfold desc in
+    chE _ (λ x. record { keyAddr = 17179900800; key = x; lamAddr = 17179900864; dataLen = 0; dataAddr = 17179900880; ownerAddr = 17179900832; lenAddr = 8589938856 } ∷ []) (rd-td 32 32 31616 0 i omega) (infoG (isaMem ro io) m 8589938840 0 17179900800 17179900864 0 17179900880 17179900832 (take 56 (drop 152 L)) (take 32 (drop 31616 i)) [] (own ro io (λ a n s. 0) h i A L e 152 56 omega (omega ll)) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (inE ro io h (A ++ L) i 31616 32 omega) (inr (unfold infosAt in refl))) in
+  let i1 : E (infosAt (isaMem ro io) m 8589938784 2) (desc i 21104 165 8589938800 ∷ desc i 31608 0 8589938856 ∷ []) = unfold desc in
+    chE _ (λ x. record { keyAddr = 17179890296; key = x; lamAddr = 17179890360; dataLen = 165; dataAddr = 17179890376; ownerAddr = 17179890328; lenAddr = 8589938800 } ∷ (desc i 31608 0 8589938856 ∷ [])) (rd-td 32 32 21112 0 i omega) (infoG (isaMem ro io) m 8589938784 1 17179890296 17179890360 165 17179890376 17179890328 (take 56 (drop 96 L)) (take 32 (drop 21112 i)) (desc i 31608 0 8589938856 ∷ []) (own ro io (λ a n s. 0) h i A L e 96 56 omega (omega ll)) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (inE ro io h (A ++ L) i 21112 32 omega) i2) in
+  let i0 : E (infosAt (isaMem ro io) m 8589938728 3) (desc i 10600 165 8589938744 ∷ desc i 21104 165 8589938800 ∷ desc i 31608 0 8589938856 ∷ []) = unfold desc in
+    chE _ (λ x. record { keyAddr = 17179879792; key = x; lamAddr = 17179879856; dataLen = 165; dataAddr = 17179879872; ownerAddr = 17179879824; lenAddr = 8589938744 } ∷ (desc i 21104 165 8589938800 ∷ desc i 31608 0 8589938856 ∷ [])) (rd-td 32 32 10608 0 i omega) (infoG (isaMem ro io) m 8589938728 2 17179879792 17179879856 165 17179879872 17179879824 (take 56 (drop 40 L)) (take 32 (drop 10608 i)) (desc i 21104 165 8589938800 ∷ desc i 31608 0 8589938856 ∷ []) (own ro io (λ a n s. 0) h i A L e 40 56 omega (omega ll)) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (inE ro io h (A ++ L) i 10608 32 omega) i1) in
+  let g : signersAt (isaMem ro io) m 40 1 ≡ ok ((seed ∷ []) ∷ []) = signL (isaMem ro io) m 40 24 8 10 [ 24, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 ] [ 8, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0 ] seed (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) refl (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) in
+  chE _ (λ x. x) (unfold roOf file rd svm.Bytes.byte in refl) (wholeG (isaMem ro io) m 8589938688 8589938728 40 3 152 8589938896 9 (take 40 (drop 0 L)) [ 6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237, 95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169 ] (3 ∷ le 8 v) _ _ _ 56
+    refl (own ro io (λ a n s. 0) h i A L e 0 40 omega (omega ll)) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) refl q0
+    (own ro io (λ a n s. 0) h i A L e 208 9 omega (omega ll) ∙ (unfold own5 block5 le wr replicate rd svm.Bytes.byte in refl)) refl refl refl g refl refl i0)
+
+-- what the program and the runtime read of the input for the call: may it be read?
+pub record Reads6 (io : Io) : Type 0 where
+  pub r160 : io 160 32 false ≡ true
+  pub r192 : io 192 32 false ≡ true
+  pub r10608 : io 10608 32 false ≡ true
+  pub r21120 : io 21120 32 false ≡ true
+  pub r280 : io 280 1 false ≡ true
+
+-- the program's own memory at the call
+unfoldable pub own6 : (v d l : ℕ) → List ℕ → List ℕ
+own6 v d l R = wr 8 block6 112 l ++ (le 8 v ++ (le 1 d ++ R))
+
+unfoldable pub req6 : List ℕ → (v d l : ℕ) → CReq
+req6 i v d l = record { prog = token22Id
+  ; metas = record { key = rd 32 i 160; signer = false; writable = true }
+      ∷ record { key = rd 32 i 192; signer = false; writable = false }
+      ∷ record { key = rd 32 i 21120; signer = false; writable = true }
+      ∷ record { key = authorityId; signer = true; writable = false } ∷ []
+  ; dat = 12 ∷ (le 8 v ++ le 1 d)
+  ; seeds = (seed ∷ []) ∷ []
+  ; infos = desc i 10600 170 8589938744 ∷ desc i 52336 l 8589938800 ∷ desc i 21112 170 8589938856 ∷ desc i 31624 0 8589938912 ∷ [] }
+
+pub len6 : (v d l : ℕ) (R : List ℕ) → 274 ≤ length (own6 v d l R)
+unfolding own6 block6 le wr replicate
+len6 v d l R = omega
+
+pub asks6 : (io : Io) (A h i R : List ℕ) (v d l : ℕ) → l < 18446744073709551616 → length A ≡ 4096 → Reads6 io → 21152 ≤ length i
+  → E (decodeC (isaMem (roOf file) io) (record { stack = A ++ own6 v d l R; heap = h; input = i }) 8589938688 8589938728 4 40 1) (req6 i v d l)
+unfolding req6 rdV
+asks6 io A h i R v d l sl e ok' li =
+  let L = own6 v d l R in let ro = roOf file in
+  let ll : 274 ≤ length L = len6 v d l R in
+  let m : Mem = record { stack = A ++ L; heap = h; input = i } in
+  let size : rd 8 (take 56 (drop 96 L)) 16 ≡ l = rd-td 8 56 96 16 L omega ∙ unfold own6 in (svm.Bytes.rd-app-l 8 (wr 8 block6 112 l) _ 112 (rw (length-wr 8 block6 112 l) (unfold block6 in omega)) ∙ rd-wr_same 8 block6 112 l (unfold block6 in omega) sl) in
+  let q3 : metasAt (isaMem ro io) m 248 1 ≡ ok (record { key = authorityId; signer = true; writable = false } ∷ []) =
+    unfold roOf file rd svm.Bytes.byte in metaL (isaMem ro io) m 248 0 120 0 1 [ 120, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 ] [ 45, 206, 249, 170, 246, 152, 52, 121, 20, 230, 115, 224, 188, 128, 231, 42, 35, 11, 14, 162, 53, 52, 247, 138, 171, 169, 158, 37, 19, 46, 67, 75 ] [] (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) refl refl (unfold roOf file rd svm.Bytes.byte in refl) (unfold metasAt in refl) in
+  let q2 : metasAt (isaMem ro io) m 232 2 ≡ ok (record { key = rd 32 i 21120; signer = false; writable = true } ∷ record { key = authorityId; signer = true; writable = false } ∷ []) =
+    metaL (isaMem ro io) m 232 1 17179890304 1 0 [ 128, 82, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 ] (take 32 (drop 21120 i)) (record { key = authorityId; signer = true; writable = false } ∷ []) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) refl refl (inp ro io h (A ++ L) i 21120 32 ok'.r21120 omega (omega li)) q3 ∙ ap (λ x. ok (record { key = x; signer = false; writable = true } ∷ (record { key = authorityId; signer = true; writable = false } ∷ []))) (rd-td 32 32 21120 0 i omega) in
+  let q1 : metasAt (isaMem ro io) m 216 3 ≡ ok (record { key = rd 32 i 192; signer = false; writable = false } ∷ record { key = rd 32 i 21120; signer = false; writable = true } ∷ record { key = authorityId; signer = true; writable = false } ∷ []) =
+    metaL (isaMem ro io) m 216 2 17179869376 0 0 [ 192, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] (take 32 (drop 192 i)) (record { key = rd 32 i 21120; signer = false; writable = true } ∷ record { key = authorityId; signer = true; writable = false } ∷ []) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) refl refl (inp ro io h (A ++ L) i 192 32 ok'.r192 omega (omega li)) q2 ∙ ap (λ x. ok (record { key = x; signer = false; writable = false } ∷ (record { key = rd 32 i 21120; signer = false; writable = true } ∷ record { key = authorityId; signer = true; writable = false } ∷ []))) (rd-td 32 32 192 0 i omega) in
+  let q0 : metasAt (isaMem ro io) m 200 4 ≡ ok (record { key = rd 32 i 160; signer = false; writable = true } ∷ record { key = rd 32 i 192; signer = false; writable = false } ∷ record { key = rd 32 i 21120; signer = false; writable = true } ∷ record { key = authorityId; signer = true; writable = false } ∷ []) =
+    metaL (isaMem ro io) m 200 3 17179869344 1 0 [ 160, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 ] (take 32 (drop 160 i)) (record { key = rd 32 i 192; signer = false; writable = false } ∷ record { key = rd 32 i 21120; signer = false; writable = true } ∷ record { key = authorityId; signer = true; writable = false } ∷ []) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) refl refl (inp ro io h (A ++ L) i 160 32 ok'.r160 omega (omega li)) q1 ∙ ap (λ x. ok (record { key = x; signer = false; writable = true } ∷ (record { key = rd 32 i 192; signer = false; writable = false } ∷ record { key = rd 32 i 21120; signer = false; writable = true } ∷ record { key = authorityId; signer = true; writable = false } ∷ []))) (rd-td 32 32 160 0 i omega) in
+  let i3 : E (infosAt (isaMem ro io) m 8589938896 1) (desc i 31624 0 8589938912 ∷ []) = unfold desc in
+    chE _ (λ x. record { keyAddr = 17179900816; key = x; lamAddr = 17179900880; dataLen = 0; dataAddr = 17179900896; ownerAddr = 17179900848; lenAddr = 8589938912 } ∷ []) (rd-td 32 32 31632 0 i omega) (infoG (isaMem ro io) m 8589938896 0 17179900816 17179900880 0 17179900896 17179900848 (take 56 (drop 208 L)) (take 32 (drop 31632 i)) [] (own ro io (λ a n s. 0) h i A L e 208 56 omega (omega ll)) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (inE ro io h (A ++ L) i 31632 32 omega) (inr (unfold infosAt in refl))) in
+  let i2 : E (infosAt (isaMem ro io) m 8589938840 2) (desc i 21112 170 8589938856 ∷ desc i 31624 0 8589938912 ∷ []) = unfold desc in
+    chE _ (λ x. record { keyAddr = 17179890304; key = x; lamAddr = 17179890368; dataLen = 170; dataAddr = 17179890384; ownerAddr = 17179890336; lenAddr = 8589938856 } ∷ (desc i 31624 0 8589938912 ∷ [])) (rd-td 32 32 21120 0 i omega) (infoG (isaMem ro io) m 8589938840 1 17179890304 17179890368 170 17179890384 17179890336 (take 56 (drop 152 L)) (take 32 (drop 21120 i)) (desc i 31624 0 8589938912 ∷ []) (own ro io (λ a n s. 0) h i A L e 152 56 omega (omega ll)) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (inE ro io h (A ++ L) i 21120 32 omega) i3) in
+  let i1 : E (infosAt (isaMem ro io) m 8589938784 3) (desc i 52336 l 8589938800 ∷ desc i 21112 170 8589938856 ∷ desc i 31624 0 8589938912 ∷ []) = unfold desc in
+    chE _ (λ x. record { keyAddr = 17179921528; key = x; lamAddr = 17179921592; dataLen = l; dataAddr = 17179921608; ownerAddr = 17179921560; lenAddr = 8589938800 } ∷ (desc i 21112 170 8589938856 ∷ desc i 31624 0 8589938912 ∷ [])) (rd-td 32 32 52344 0 i omega) (infoG (isaMem ro io) m 8589938784 2 17179921528 17179921592 l 17179921608 17179921560 (take 56 (drop 96 L)) (take 32 (drop 52344 i)) (desc i 21112 170 8589938856 ∷ desc i 31624 0 8589938912 ∷ []) (own ro io (λ a n s. 0) h i A L e 96 56 omega (omega ll)) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) size (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (inE ro io h (A ++ L) i 52344 32 omega) i2) in
+  let i0 : E (infosAt (isaMem ro io) m 8589938728 4) (desc i 10600 170 8589938744 ∷ desc i 52336 l 8589938800 ∷ desc i 21112 170 8589938856 ∷ desc i 31624 0 8589938912 ∷ []) = unfold desc in
+    chE _ (λ x. record { keyAddr = 17179879792; key = x; lamAddr = 17179879856; dataLen = 170; dataAddr = 17179879872; ownerAddr = 17179879824; lenAddr = 8589938744 } ∷ (desc i 52336 l 8589938800 ∷ desc i 21112 170 8589938856 ∷ desc i 31624 0 8589938912 ∷ [])) (rd-td 32 32 10608 0 i omega) (infoG (isaMem ro io) m 8589938728 3 17179879792 17179879856 170 17179879872 17179879824 (take 56 (drop 40 L)) (take 32 (drop 10608 i)) (desc i 52336 l 8589938800 ∷ desc i 21112 170 8589938856 ∷ desc i 31624 0 8589938912 ∷ []) (own ro io (λ a n s. 0) h i A L e 40 56 omega (omega ll)) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (inE ro io h (A ++ L) i 10608 32 omega) i1) in
+  let g : signersAt (isaMem ro io) m 40 1 ≡ ok ((seed ∷ []) ∷ []) = signL (isaMem ro io) m 40 24 8 10 [ 24, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 ] [ 8, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0 ] seed (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) refl (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) in
+  chE _ (λ x. x) (unfold roOf file rd svm.Bytes.byte in refl) (wholeG (isaMem ro io) m 8589938688 8589938728 40 4 200 8589938952 10 (take 40 (drop 0 L)) [ 6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252, 77, 131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252 ] (12 ∷ (le 8 v ++ le 1 d)) _ _ _ 88
+    refl (own ro io (λ a n s. 0) h i A L e 0 40 omega (omega ll)) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl) (unfold roOf file rd svm.Bytes.byte in refl) refl q0
+    (own ro io (λ a n s. 0) h i A L e 264 10 omega (omega ll) ∙ (unfold own6 block6 le wr replicate rd svm.Bytes.byte in refl)) refl refl refl g refl refl i0)
+
+
+-- ---- the same steps where the coins are of Token-2022
+pub got : (C : Cfg) (A L h i : List ℕ) → (w o : ℕ) → C.inOk u0 o w false ≡ true → o + w ≤ 60000 → o + w ≤ length i
+  → svm.sBPF.Isa.load C u0 (record { stack = A ++ L; heap = h; input = i }) w (17179869184 + o) ≡ some (rd w i o)
+unfolding svm.sBPF.Isa.load svm.sBPF.Isa.inside
+got C A L h i w o ok' l f =
+  let a : (17179869184 + o) / 4294967296 ≡ 4 = omega l in let b : (17179869184 + o) % 4294967296 ≡ o = omega l in
+  let c : leb (o + w) (length i) ≡ true = (leb-eq-true_iff _ _).1 (omega (l, f)) in
+  rw (a, b, c, ok') refl
+
+mod _ (io : Io) (inv : (ℕ → ℕ) → Mem → SysRes One) (A h i : List ℕ) (e : length A ≡ 4096) (ok' : Reads6 io) (li : 21152 ≤ length i) where
+
+  pub s6a : (rs : ℕ → ℕ) (L : List ℕ) → rs 10 ≡ 8589938688 → 5000 ≤ length L → run (mC io inv) 1 (stt A h 273 rs L i) ≡ stt A h 274 rs (wr 8 L 265 (rs 3)) i
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  s6a rs L h10 l = rw (h10, put (mC io inv) A L h i e 8 265 (rs 3) omega (omega l)) refl
+
+  pub s6b : (rs : ℕ → ℕ) (L : List ℕ) → rs 1 ≡ 17179869184 → run (mC io inv) 1 (stt A h 274 rs L i) ≡ stt A h 275 (setR rs 9 (rd 1 i 280)) L i
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  s6b rs L h1 = rw (h1, got (mC io inv) A L h i 1 280 ok'.r280 omega (omega li)) refl
+
+  pub s6c : (rs : ℕ → ℕ) (L : List ℕ) (d : ℕ) → rs 10 ≡ 8589938688 → 5000 ≤ length L → run (mC io inv) 1 (stt A h 275 (setR rs 9 d) L i) ≡ stt A h 276 (setR rs 9 d) (wr 1 L 273 d) i
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  s6c rs L d h10 l = rw (h10, put (mC io inv) A L h i e 1 273 d omega (omega l)) refl
+
+  pub s6d : (rs : ℕ → ℕ) (L : List ℕ) (d : ℕ) → rs 1 ≡ 17179869184 → io 52416 8 false ≡ true → 52424 ≤ length i → run (mC io inv) 2 (stt A h 276 (setR rs 9 d) L i) ≡ stt A h 278 (setR (setR (setR rs 9 d) 1 17179921600) 8 (rd 8 i 52416)) L i
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  s6d rs L d h1 o1 o2 = rw (h1, got (mC io inv) A L h i 8 52416 o1 omega o2) refl
+
+  pub s6n : (rs : ℕ → ℕ) (L : List ℕ) (d : ℕ) → rs 1 ≡ 17179869184 → (leb 52424 (length i) std.Bool.&& io 52416 8 false) ≡ false → (run (mC io inv) 2 (stt A h 276 (setR rs 9 d) L i)).stat ≡ faulted
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.load svm.sBPF.Isa.inside svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  s6n rs L d h1 o = rw (h1, o) refl
+
+  pub s6e : (rs : ℕ → ℕ) (L : List ℕ) → rs 10 ≡ 8589938688 → (r2 : ℕ → ℕ) × (run (mC io inv) 4 (stt A h 278 rs L i) ≡ stt A h 282 r2 L i) × (r2 1 ≡ 8589938688) × (r2 2 ≡ 480) × (r2 3 ≡ 265) × (r2 10 ≡ 8589938688) × (r2 8 ≡ rs 8)
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  s6e rs L h10 = (_, refl, rw h10 refl, refl, refl, h10, refl)
+
+  pub s6f : (rs : ℕ → ℕ) (L : List ℕ) → rs 1 ≡ 8589938688 → rs 2 ≡ 480 → rs 3 ≡ 265 → 5000 ≤ length L
+    → run (mC io inv) 1 (stt A h 282 rs L i) ≡ stt A h 283 (setR rs 0 0) (block6 ++ drop 265 L) i
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  s6f rs L h1 h2 h3 l = rw (h1, h2, h3, copy6 io A L h i e l) refl
+
+  pub s6g : (rs : ℕ → ℕ) (L : List ℕ) → rs 10 ≡ 8589938688 → 120 ≤ length L → run (mC io inv) 1 (stt A h 283 (setR rs 0 0) L i) ≡ stt A h 284 (setR rs 0 0) (wr 8 L 112 (rs 8)) i
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  s6g rs L h10 l = rw (h10, put (mC io inv) A L h i e 8 112 (rs 8) omega (omega l)) refl
+
+  pub s6h : (rs : ℕ → ℕ) (L : List ℕ) → rs 1 ≡ 8589938688
+    → (r2 : ℕ → ℕ) × (run (mC io inv) 4 (stt A h 284 (setR rs 0 0) L i) ≡ stt A h 289 r2 L i) × (r2 1 ≡ 8589938688) × (r2 2 ≡ 8589938728) × (r2 3 ≡ 4) × (r2 4 ≡ 40) × (r2 5 ≡ 1)
+  unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR
+  s6h rs L h1 = (_, refl, h1, refl, refl, refl, refl)
+
+-- ---- the call itself, and `exit` behind it: what the runtime answers is the end
+unfoldable pub Ends : SysRes One → St → Type 0
+Ends (sysErr e) u = u.stat ≡ faulted
+Ends (sysOk r0 m h) u = (u.stat ≡ halted) × (u.regs 0 ≡ r0) × (u.mem ≡ m)
+
+pub last5 : (io : Io) (inv : (ℕ → ℕ) → Mem → SysRes One) (A h i : List ℕ) (rs : ℕ → ℕ) (L : List ℕ) (m : Mem) → m ≡ record { stack = A ++ L; heap = h; input = i } → Ends (inv rs m) (run (mC io inv) 2 (stt A h 92 rs L i))
+unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR svm.sBPF.Isa.ret Ends
+last5 io inv A h i rs L m q = rw q (go (inv rs (record { stack = A ++ L; heap = h; input = i })) refl)
+  where
+    go : (x : SysRes One) → inv rs (record { stack = A ++ L; heap = h; input = i }) ≡ x → Ends x (run (mC io inv) 2 (stt A h 92 rs L i))
+    go (sysErr e) q = rw q refl
+    go (sysOk r0 m u) q = rw q (refl, refl, refl)
+
+pub last6 : (io : Io) (inv : (ℕ → ℕ) → Mem → SysRes One) (A h i : List ℕ) (rs : ℕ → ℕ) (L : List ℕ) (m : Mem) → m ≡ record { stack = A ++ L; heap = h; input = i } → Ends (inv rs m) (run (mC io inv) 2 (stt A h 289 rs L i))
+unfolding stt run step svm.sBPF.Isa.exec svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOpt svm.sBPF.Isa.memOptE svm.sBPF.Isa.wadd svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.fetch codeL svm.sBPF.Isa.sysRet hostC setR svm.sBPF.Isa.ret Ends
+last6 io inv A h i rs L m q = rw q (go (inv rs (record { stack = A ++ L; heap = h; input = i })) refl)
+  where
+    go : (x : SysRes One) → inv rs (record { stack = A ++ L; heap = h; input = i }) ≡ x → Ends x (run (mC io inv) 2 (stt A h 289 rs L i))
+    go (sysErr e) q = rw q refl
+    go (sysOk r0 m u) q = rw q (refl, refl, refl)
+
+-- ---- the program's own memory begins with zeros
+pub zeros : (a b : ℕ) → replicate {A = ℕ} (a + b) 0 ≡ replicate a 0 ++ replicate b 0
+unfolding replicate
+zeros zero b = rw (native.Nat.zero-add b) refl
+zeros (suc a) b = rw (native.Nat.suc-add a b) (ap (λ r. 0 ∷ r) (zeros a b))
+
+pub drop-zeros : (a b : ℕ) → drop a (replicate {A = ℕ} (a + b) 0) ≡ replicate b 0
+drop-zeros a b = rw (zeros a b) (let b' = drop-app (replicate a 0) (replicate b 0) 0 in rw (length-replicate {A = ℕ} a 0, native.Nat.add-zero a) at b')
+
+pub drop-wr : (w n p v : ℕ) (L : List ℕ) → n ≤ length L → drop n (wr w L (n + p) v) ≡ wr w (drop n L) p v
+drop-wr w n p v L h =
+  let t : length (take n L) ≡ n = native.List.length-take n L ∙ native.Nat.min-eq_left h in
+  let a : wr w L (n + p) v ≡ take n L ++ wr w (drop n L) p v = ap (λ z. wr w z (n + p) v) (sym (td-app n L)) ∙ (rw t at (svm.Bytes.wr-app-r w (take n L) (drop n L) p v)) in
+  rw a (let b = drop-app (take n L) (wr w (drop n L) p v) 0 in rw (t, native.Nat.add-zero n) at b)
+
+pub le5 : (k v : ℕ) → wr 8 (replicate (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) 0) 0 v ≡ le 8 v ++ replicate k 0
+unfolding wr le replicate native.List.set
+le5 k v = refl
+
+pub le6 : (k v d : ℕ) → wr 1 (wr 8 (replicate (suc (suc (suc (suc (suc (suc (suc (suc (suc k))))))))) 0) 0 v) 8 d ≡ le 8 v ++ (le 1 d ++ replicate k 0)
+unfolding wr le replicate native.List.set
+le6 k v d = refl

@@ -1,0 +1,142 @@
+-- NO SALE MAKES THE POOL WORTH LESS. What the step of a sale does to the accounts, joined to what the file does (Accounts.file-sale): X * Y
+-- never falls, the pool stays in order, the lamports only move from the pool to the receiver, and no other account changes.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Nat use mul-le-mul_left, mul-le-mul_right, div-mul-le_self
+from native.List use length
+from std.Bool use true, false
+from std.List use List
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.Logic use ◌⊎◌, inl, inr
+from svm.Bytes use rd, wr, rd-wr_same, rd-wr_other
+from svm.Account use Db, Ix, isDup, nAccs, fld, put, upd-same, upd-other, put-same, put-other, put-lamports, put-owner, nonDup-ne, fld-lt, fld-bytes
+from svm.Serial use image
+from svm.sBPF.Isa use St, halted, run
+from bytes.Sale use up, share-le
+from bytes.Start use startV, machine
+from bytes.Whole use Refused
+from bytes.Accounts use P, V, R, Loader, Ours, Pool, vaultOf, SaleDone, stepDb, sNet, sG, lam, d4, file-sale, put-len, lam-len
+
+sell-core : (x g y t f : ℕ) → g * (y + t) ≤ (x + g) * t → (x + g) * y ≤ (x + f) * (y + t)
+sell-core x g y t f h = omega
+
+-- x * y before, and after t coins came in, x * t / (y + t) lamports went out and f of them stayed as the pool's fee
+pub sell-worth : (x y t f : ℕ) → x * t / (y + t) ≤ x → x * y ≤ (x - x * t / (y + t) + f) * (y + t)
+sell-worth x y t f l =
+  let g = x * t / (y + t) in
+  let e : x - g + g ≡ x = omega l in
+  let a : g * (y + t) ≤ x * t = div-mul-le_self (x * t) (y + t) in
+  let b : g * (y + t) ≤ (x - g + g) * t = rw e a in
+  rw e at (sell-core (x - g) g y t f b)
+
+mod _ (ix : Ix) (db : Db) where
+  abbrev k : ℕ
+  k = P ix
+
+  -- the four numbers that the step writes
+  abbrev x2 : ℕ
+  x2 = fld 8 db k 8 - (sG ix db - up (fld 8 db k 160) (sG ix db))
+  abbrev p2 : ℕ
+  p2 = fld 8 db k 24 + up (fld 8 db k 168) (sG ix db)
+  abbrev c2 : ℕ
+  c2 = fld 8 db k 32 + up (fld 8 db k 176) (sG ix db)
+
+  abbrev a1 : Db
+  a1 = put 8 db k 16 (fld 8 db (V ix) 64)
+  abbrev a2 : Db
+  a2 = put 8 a1 k 8 x2
+  abbrev a3 : Db
+  a3 = put 8 a2 k 24 p2
+
+  pub lam-bytes : (d : Db) (q v j : ℕ) → (lam d q v j).bytes ≡ (d j).bytes
+  lam-bytes d q v j = bytes.Sym.bcase (native.Bool.eqb j q)
+    (λ h. let e : j ≡ q = (native.Bool.eqb-eq-true_iff _ _).0 h in rw e (ap (λ a. a.bytes) (upd-same d q _)))
+    (λ h. ap (λ a. a.bytes) (upd-other d q j _ ((native.Bool.eqb-eq-false_iff _ _).0 h)))
+
+  pub after-bytes : (j : ℕ) → (stepDb ix db j).bytes ≡ (d4 ix db j).bytes
+  after-bytes j = lam-bytes _ (R ix) _ j ∙ lam-bytes _ k _ j
+
+  put-at : (d : Db) (o v : ℕ) → o + 8 ≤ length (d k).bytes → v < 2 ^ 64 → fld 8 (put 8 d k o v) k o ≡ v
+  unfolding fld
+  put-at d o v h l = rw (put-same 8 d k o v) (rd-wr_same 8 (d k).bytes o v h (omega l))
+
+  put-off : (d : Db) (w o v p : ℕ) → (p + w ≤ o) ⊎ (o + 8 ≤ p) → fld w (put 8 d k o v) k p ≡ fld w d k p
+  unfolding fld
+  put-off d w o v p h = rw (put-same 8 d k o v) (rd-wr_other w 8 (d k).bytes o v p h)
+
+  -- the pool's other bytes stay
+  pub stays : (w o : ℕ) → (o + w ≤ 8) ⊎ (40 ≤ o) → fld w (stepDb ix db) k o ≡ fld w db k o
+  stays w o h = fld-bytes w (d4 ix db) (stepDb ix db) k o (after-bytes k)
+    ∙ put-off a3 w 32 c2 o (elim h [ inl a ↦ inl (omega a) | inr a ↦ inr (omega a) ]) ∙ put-off a2 w 24 p2 o (elim h [ inl a ↦ inl (omega a) | inr a ↦ inr (omega a) ])
+    ∙ put-off a1 w 8 x2 o (elim h [ inl a ↦ inl a | inr a ↦ inr (omega a) ]) ∙ put-off db w 16 _ o (elim h [ inl a ↦ inl (omega a) | inr a ↦ inr (omega a) ])
+
+  -- every other account keeps its bytes
+  pub others : (j : ℕ) → (j ≡ k → ⊥) → (stepDb ix db j).bytes ≡ (db j).bytes
+  others j h = after-bytes j ∙ ap (λ a. a.bytes) (put-other 8 a3 k 32 _ j h ∙ put-other 8 a2 k 24 _ j h ∙ put-other 8 a1 k 8 _ j h ∙ put-other 8 db k 16 _ j h)
+
+  -- the lamports of the accounts before they move
+  still : (j : ℕ) → (d4 ix db j).lamports ≡ (db j).lamports
+  still j = put-lamports 8 a3 k 32 _ j ∙ put-lamports 8 a2 k 24 _ j ∙ put-lamports 8 a1 k 8 _ j ∙ put-lamports 8 db k 16 _ j
+
+  pub record Kept : Type 0 where
+    -- the pool is in order again
+    pub pool : Pool (stepDb ix db) k
+    -- X * Y didn't fall
+    pub worth : fld 8 db k 8 * fld 8 db k 16 ≤ fld 8 (stepDb ix db) k 8 * fld 8 (stepDb ix db) k 16
+    -- the lamports: what the pool loses is what the receiver gets, and it is what the formula says
+    pub from : (stepDb ix db k).lamports + sNet ix db ≡ (db k).lamports
+    pub to : (stepDb ix db (R ix)).lamports ≡ (db (R ix)).lamports + sNet ix db
+    -- no other lamports, no other bytes
+    pub lamports : (j : ℕ) → (j ≡ k → ⊥) → (j ≡ R ix → ⊥) → (stepDb ix db j).lamports ≡ (db j).lamports
+    pub bytes : (j : ℕ) → (j ≡ k → ⊥) → (stepDb ix db j).bytes ≡ (db j).bytes
+    pub rest : (w o : ℕ) → (o + w ≤ 8) ⊎ (40 ≤ o) → fld w (stepDb ix db) k o ≡ fld w db k o
+    -- if the lamports covered the deposit too (at 48), they still do: that's what a purchase asks for (BuyAcc.PoolB)
+    pub deposit : fld 8 db k 48 + fld 8 db k 8 + fld 8 db k 24 + fld 8 db k 32 ≤ (db k).lamports
+      → fld 8 (stepDb ix db) k 48 + fld 8 (stepDb ix db) k 8 + fld 8 (stepDb ix db) k 24 + fld 8 (stepDb ix db) k 32 ≤ (stepDb ix db k).lamports
+
+  pub keeps : nAccs ix ≡ 3 → isDup ix 1 ≡ false → isDup ix 2 ≡ false → V ix ≡ vaultOf db k → Pool db k → (db k).lamports < 2 ^ 64 → 0 < sNet ix db → Kept
+  keeps n d1 d2 ev po ll some =
+    let D = fld 8 db (V ix) 64 in let X = fld 8 db k 8 in let Y = fld 8 db k 16 in let g = sG ix db in
+    let hy : Y ≤ D = rw ev po.vault in
+    let nv : V ix ≡ k → ⊥ = nonDup-ne ix 1 0 d1 omega (rw n omega) in
+    let nr : R ix ≡ k → ⊥ = nonDup-ne ix 2 0 d2 omega (rw n omega) in
+    let gx : g ≤ X = below X Y D hy in
+    let cv = po.covered in
+    let l0 : length (db k).bytes ≡ 256 = po.size in
+    let l1 : length (a1 k).bytes ≡ 256 = put-len 8 db k 16 _ k ∙ l0 in
+    let l2 : length (a2 k).bytes ≡ 256 = put-len 8 a1 k 8 _ k ∙ l1 in
+    let l3 : length (a3 k).bytes ≡ 256 = put-len 8 a2 k 24 _ k ∙ l2 in
+    let l4 : length (d4 ix db k).bytes ≡ 256 = put-len 8 a3 k 32 _ k ∙ l3 in
+    let xe : fld 8 (stepDb ix db) k 8 ≡ x2 = fld-bytes 8 (d4 ix db) (stepDb ix db) k 8 (after-bytes k) ∙ put-off a3 8 32 c2 8 (inl omega) ∙ put-off a2 8 24 p2 8 (inl omega) ∙ put-at a1 8 x2 (rw l1 omega) (omega (cv, ll)) in
+    let ye : fld 8 (stepDb ix db) k 16 ≡ D = fld-bytes 8 (d4 ix db) (stepDb ix db) k 16 (after-bytes k) ∙ put-off a3 8 32 c2 16 (inl omega) ∙ put-off a2 8 24 p2 16 (inl omega) ∙ put-off a1 8 8 x2 16 (inr omega) ∙ put-at db 16 D (rw l0 omega) (omega (fld-lt 8 db (V ix) 64)) in
+    let pe : fld 8 (stepDb ix db) k 24 ≡ p2 = fld-bytes 8 (d4 ix db) (stepDb ix db) k 24 (after-bytes k) ∙ put-off a3 8 32 c2 24 (inl omega) ∙ put-at a2 24 p2 (rw l2 omega) (omega (cv, ll, gx, some)) in
+    let ce : fld 8 (stepDb ix db) k 32 ≡ c2 = fld-bytes 8 (d4 ix db) (stepDb ix db) k 32 (after-bytes k) ∙ put-at a3 32 c2 (rw l3 omega) (omega (cv, ll, gx, some)) in
+    let le : (stepDb ix db k).lamports ≡ (db k).lamports - sNet ix db = ap (λ a. a.lamports) (upd-other _ (R ix) k _ (λ e. nr (sym e))) ∙ ap (λ a. a.lamports) (upd-same (d4 ix db) k _) in
+    let vo : vaultOf (stepDb ix db) k ≡ V ix = stays 32 64 (inr omega) ∙ sym ev in
+    let vb : (stepDb ix db (V ix)).bytes ≡ (db (V ix)).bytes = others (V ix) nv in
+    let tt : Y + (D - Y) ≡ D = omega hy in
+    record
+    { pool = record
+      { size = ap length (after-bytes k) ∙ l4
+      ; vaultLen = rw (vo, vb, ev) po.vaultLen
+      ; vault = rw (vo, ye, fld-bytes 8 db (stepDb ix db) (V ix) 64 vb) (native.Nat.le_refl _)
+      ; real = rw (stays 8 64 (inr omega)) po.real
+      ; rates = rw (stays 8 160 (inr omega), stays 8 168 (inr omega), stays 8 176 (inr omega)) po.rates
+      ; covered = rw (xe, pe, ce, le) (omega (cv, gx, some)) }
+    ; worth = rw (xe, ye) (let w = sell-worth X Y (D - Y) (up (fld 8 db k 160) g) (rw tt gx) in
+        native.Nat.le_trans (rw tt at w) (mul-le-mul_right D (let q : X - g + up (fld 8 db k 160) g ≤ x2 = omega (gx, some) in q)))
+    ; from = rw le (omega (cv, gx, some))
+    ; to = ap (λ a. a.lamports) (upd-same _ (R ix) _)
+    ; lamports = λ j h1 h2. ap (λ a. a.lamports) (upd-other _ (R ix) j _ h2) ∙ ap (λ a. a.lamports) (upd-other _ k j _ h1) ∙ still j
+    ; bytes = others
+    ; rest = stays
+    ; deposit = λ h. rw (xe, pe, ce, le, stays 8 48 (inr omega)) (omega (h, gx, some)) }
+    where
+      below : (x y d : ℕ) → y ≤ d → x * (d - y) / d ≤ x
+      below x y d h = native.Nat.div-le_of_le-mul d (let a : x * (d - y) ≤ x * d = mul-le-mul_left x (omega h) in omega a)
+
+-- THE FILE AND THE RULE TOGETHER: whatever a sale is started on, it's refused, or it has done the step and the pool isn't worth less
+pub file-worth : (ix : Ix) (db : Db) → Loader ix db → Ours ix db → nAccs ix ≡ 3
+  → (m : ℕ) × (m ≤ 470) × (let u = run (machine ix db) m (startV ix db) in Refused u ⊎ ((u.stat ≡ halted) × (u.regs 0 ≡ 0) × SaleDone ix db u × Kept ix db))
+file-worth ix db ld own n = let g = file-sale ix db ld own n in (g.0, g.1, elim g.2
+  [ inl f ↦ inl f
+  | inr (h, z, s) ↦ inr (h, z, s, keeps ix db n s.d1 s.d2 s.vault s.pool (ld.sol1 (P ix)) s.something) ])

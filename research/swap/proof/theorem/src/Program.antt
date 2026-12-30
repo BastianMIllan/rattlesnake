@@ -1,0 +1,91 @@
+-- WHAT IS PROVED ABOUT THE PROGRAM ITSELF (program/src/Swap.antt, in Prog): its `sell` and its `buy` do exactly one step of Rules.antt. The proofs are in Sell.antt and Buy.antt.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, ◌≡◌
+from svm.Bytes use rd, le
+from svm.Account use Account, Db, Ix, key, ok
+from svm.sBPF.Prog use Env
+from swapproof.Rules use U, Rates, Pool, Pays, need, buy, sell
+from swapproof.Walk use Only
+from swap.Config use C0, C1, C2, C3, K0, K1, K2, K3
+
+-- the number at byte o of an account
+abbrev pub num : ℕ → Account → ℕ
+num o a = rd 8 a.bytes o
+
+-- account a as a pool of Rules.antt, with v as its vault. `o` is the number of shares in the hands of people: buy and sell don't look at it
+abbrev pub view : ℕ → Account → Account → Pool
+view o a v = record { dep = num 48 a; X = num 8 a; Y = num 16 a; fp = num 24 a; fc = num 32 a; S = num 40 a; lam = a.lamports; coins = num 64 v; out = o }
+abbrev pub ratesOf : Account → Rates
+ratesOf a = record { lp = num 160 a; pr = num 168 a; cr = num 176 a }
+
+-- WHAT IS TAKEN FOR GRANTED ABOUT THE POOL BEFORE THE TRADE: `open` has made it and all later steps have kept it so (Claims.antt proves that for the numbers; that `open` of the program
+-- does it isn't proved yet).
+pub record Ready (a : Account) : Type 0 where
+  pub size : length a.bytes ≡ 256
+  pub x_pos : 0 < num 8 a
+  pub y_pos : 0 < num 16 a
+  pub holds : num 48 a + num 8 a + num 24 a + num 32 a ≤ a.lamports
+  pub lam_64 : a.lamports < U
+  pub lp : num 160 a ≤ 1000
+  pub pr : num 168 a ≤ 1000
+  pub cr : num 176 a ≤ 1000
+
+-- the address k of an account is the one with these four words
+abbrev pub Address : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Address k a b c d = (k / 2 ^ (64 * 0) % U ≡ a) × (k / 2 ^ (64 * 1) % U ≡ b) × (k / 2 ^ (64 * 2) % U ≡ c) × (k / 2 ^ (64 * 3) % U ≡ d)
+
+abbrev pub acc : Env → Db → ℕ → Account
+acc e db i = db (key e.ix i)
+
+-- SOMEBODY SELLS. db is before, db' after. There is no call to another program.
+pub record Sold (e : Env) (o : ℕ) (db db' : Db) : Type 0 where
+  pub tag : rd 1 e.ix.ixd 0 ≡ 2
+  pub vault : key e.ix 1 ≡ rd 32 (acc e db 0).bytes 64
+  pub another : key e.ix 2 ≡ key e.ix 0 → ⊥
+  pub w : Pays
+  -- it is this step: with the least that the caller has asked for, from the pool as it was to the pool as it is now
+  pub step : sell (ratesOf (acc e db 0)) (rd 8 e.ix.ixd 1) (view o (acc e db 0) (acc e db 1)) ≡ ok (view o (acc e db' 0) (acc e db' 1), w)
+  -- the receiver gets the SOL of the step
+  pub gets : acc e db' 2 ≡ record (acc e db 2) { lamports = (acc e db 2).lamports + w.sol }
+  -- of the pool nothing else changes but X, Y and the two fees, and no other account changes at all
+  pub only : Only (acc e db 0) (acc e db' 0) [ (8, 32) ]
+  pub owner : (acc e db' 0).owner ≡ (acc e db 0).owner
+  pub others : (j : ℕ) → (j ≡ key e.ix 0 → ⊥) → (j ≡ key e.ix 2 → ⊥) → db' j ≡ db j
+
+-- the call of `buy`: Transfer of the classic token program (3 and the number), or TransferChecked of Token-2022 (12, the number and the decimals)
+abbrev pub transferIx : Ix → ℕ → Ix
+transferIx ix n = record { prog = key ix 4; accs = [ key ix 1, key ix 2, key ix 3 ]; signers = [ key ix 3 ]; writable = [ key ix 1, key ix 2 ]
+  ; ixd = le 1 3 ++ le 8 n; slot = ix.slot; slot_ok = ix.slot_ok }
+abbrev pub checkedIx : Ix → ℕ → ℕ → Ix
+checkedIx ix n d = record { prog = key ix 4; accs = [ key ix 1, key ix 5, key ix 2, key ix 3 ]; signers = [ key ix 3 ]; writable = [ key ix 1, key ix 2 ]
+  ; ixd = le 1 12 ++ (le 8 n ++ le 1 d); slot = ix.slot; slot_ok = ix.slot_ok }
+
+abbrev pub Called : Env → Ix → Db → Db → Type 0
+Called e c d d' = svm.Cpi.invoke e.callee e.ix.prog c d ≡ ok d'
+
+pub data Hands (e : Env) (n : ℕ) (a : Account) (d d' : Db) : Type 0 where
+  classic : Address (key e.ix 4) C0 C1 C2 C3 → Called e (transferIx e.ix n) d d' → Hands e n a d d'
+  token22 : Address (key e.ix 4) K0 K1 K2 K3 → Called e (checkedIx e.ix n (rd 1 a.bytes 184)) d d' → Hands e n a d d'
+
+-- SOMEBODY BUYS. First everything is written into the pool (db to d), then the token program is called once (d to db') for exactly the coins of the step.
+pub record Bought (e : Env) (o : ℕ) (db db' : Db) : Type 0 where
+  pub vault : key e.ix 1 ≡ rd 32 (acc e db 0).bytes 64
+  pub another : key e.ix 2 ≡ key e.ix 1 → ⊥
+  pub q : Pool
+  pub w : Pays
+  pub step : buy (ratesOf (acc e db 0)) (rd 8 e.ix.ixd 1) (view o (acc e db 0) (acc e db 1)) ≡ ok (q, w)
+  pub d : Db
+  -- d: X, Y and the fees are those of the step; the lamports of the pool are the same, and nothing else has changed
+  pub x : num 8 (acc e d 0) ≡ q.X
+  pub y : num 16 (acc e d 0) ≡ q.Y
+  pub fp : num 24 (acc e d 0) ≡ q.fp
+  pub fc : num 32 (acc e d 0) ≡ q.fc
+  pub lam : (acc e d 0).lamports ≡ q.lam
+  pub only : Only (acc e db 0) (acc e d 0) [ (8, 32) ]
+  pub owner : (acc e d 0).owner ≡ (acc e db 0).owner
+  pub others : (j : ℕ) → (j ≡ key e.ix 0 → ⊥) → d j ≡ db j
+  pub call : Hands e w.coin (acc e d 0) d db'

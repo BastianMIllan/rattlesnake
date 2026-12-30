@@ -1,0 +1,120 @@
+-- INSTRUCTIONS 5 AND 6 OF THE WHOLE SWAP (program/src/Swap.antt, `feeP`): the project's fee goes to the one address that is a constant of the program, the creator's fee to the
+-- creator who stands in the pool, all of it, once: `fee-does`. Each is one step of Rules.antt.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd
+from svm.Account use Account, Db, Ix, key, fld, put, ok
+from svm.sBPF.Isa use wadd, wsub
+from svm.sBPF.Prog use Prog, Val, Env, Loc, PS, exec, seq, set, skip, wfld, wlam, setL, binop, loc, lit, dat, lam
+from svm.sBPF.ProgSpec use evL, kL
+from svm.sBPF.Examples use seqs, req
+from swap.Config use P0, P1, P2, P3, RENT0
+from swap.Swap use feeP, vle, vadd, vsub, isP, E_SMALL, E_RENT
+from swapproof.Rules use U, RENT, Pool, Pays, payProject, payCreator
+from swapproof.Claims use pass-lt, pass-le
+from swapproof.Walk use i-in, into, i-same, i-keq, i-apart, i-set, i-le, i-req, i-ite, i-wfld, i-skip, wadd-is, wadd-lt, rd-miss, rd-hit, put-only, within, within-no, Only, only-same, only-rd, clear
+from swapproof.Program use num, view, Ready, acc, Address
+from swapproof.Sell use i-pay
+from swapproof.Buy use i-is
+
+-- what happens after the two ways: f is the number at byte `off` of the pool
+restL : List Prog
+restL = [ set 1 (dat 0 8 (loc 0)), req (loc 1) E_SMALL, req (vle (lit RENT0) (vadd (lam 1) (loc 1))) E_RENT, wfld 0 8 (loc 0) (lit 0), wlam 0 (vsub (lam 0) (loc 1)), wlam 1 (vadd (lam 1) (loc 1)) ]
+
+abbrev creatorL : List Prog
+creatorL = [ swap.Swap.same (svm.sBPF.Prog.ixd 1 (lit 0)) (lit 6) swap.Swap.E_OP, req (svm.sBPF.Prog.keq (svm.sBPF.Prog.kKey 1) (svm.sBPF.Prog.kFld 0 128)) swap.Swap.E_AUTH, set 0 (lit 32) ]
+abbrev projectL : List Prog
+projectL = [ isP 1 swap.Swap.E_AUTH P0 P1 P2 P3, set 0 (lit 24) ]
+
+record Emptied (e : Env) (off : ℕ) (db db' : Db) : Type 0 where
+  some : 0 < num off (acc e db 0)
+  stays : RENT ≤ (acc e db 1).lamports + num off (acc e db 0)
+  zero' : num off (acc e db' 0) ≡ 0
+  same : (i : ℕ) → (i + 8 ≤ off) ⊎ (off + 8 ≤ i) → num i (acc e db' 0) ≡ num i (acc e db 0)
+  lam' : (acc e db' 0).lamports ≡ (acc e db 0).lamports - num off (acc e db 0)
+  only : Only (acc e db 0) (acc e db' 0) [ (off, 8) ]
+  owner : (acc e db' 0).owner ≡ (acc e db 0).owner
+  gets : acc e db' 1 ≡ record (acc e db 1) { lamports = (acc e db 1).lamports + num off (acc e db 0) }
+  others : (j : ℕ) → (j ≡ key e.ix 0 → ⊥) → (j ≡ key e.ix 1 → ⊥) → db' j ≡ db j
+
+rest-run : (e : Env) (off : ℕ) (db : Db) (L : Loc) (s : PS) → (key e.ix 1 ≡ key e.ix 0 → ⊥) → off + 8 ≤ length (acc e db 0).bytes → num off (acc e db 0) ≤ (acc e db 0).lamports
+  → (acc e db 0).lamports + (acc e db 1).lamports < U → exec e (seqs restL) (db, setL L 0 off) ≡ ok s → Emptied e off db s.0
+unfolding restL seqs evL fld binop setL
+rest-run e off db L s ne hl le f h =
+  let p = key e.ix 0 in let q = key e.ix 1 in let a = db p in let v = num off a in
+  let h1 = i-req (i-set h) in
+  let h2 = i-le h1.1 in
+  let w = i-wfld h2.1 in
+  let d = put 8 db p off 0 in
+  let dl : (d p).lamports ≡ a.lamports = svm.Account.put-lamports 8 db p off 0 p in
+  let dq : d q ≡ db q = svm.Account.put-other 8 db p off 0 q ne in
+  let py = i-pay w.3 (rw (dl, dq) f) ne (rw dl le) in
+  let en : py.0 ≡ s.0 = ap (λ t. t.0) (i-skip py.2) in
+  let bb : (py.0 p).bytes ≡ (d p).bytes = ap (λ t. t.bytes) py.1.from in
+  let on : Only a (d p) [ (off, 8) ] = put-only 8 db p off 0 [ (off, 8) ] (λ i n. (within-no i off 8 [] n).0) in
+  let nz : v ≡ 0 → ⊥ = (eqb-eq-false_iff _ _).0 h1.0 in
+  let vp : 0 < v = pos v nz in
+  rw (← en) (record
+    { some = vp; stays = rw (wadd-is (db q).lamports v (omega (f, le))) at h2.0
+    ; zero' = ap (λ t. rd 8 t off) bb ∙ rd-hit 8 db p off 0 hl omega
+    ; same = λ i m. ap (λ t. rd 8 t i) bb ∙ rd-miss 8 i 8 db p off 0 m
+    ; lam' = ap (λ t. t.lamports) py.1.from ∙ (rw dl refl)
+    ; only = only-same on bb; owner = ap (λ t. t.owner) py.1.from ∙ svm.Account.put-owner 8 db p off 0 p
+    ; gets = py.1.to ∙ (rw dq refl)
+    ; others = λ j n1 n2. py.1.others j n1 n2 ∙ svm.Account.put-other 8 db p off 0 j n1 })
+  where
+    pos : (v : ℕ) → (v ≡ 0 → ⊥) → 0 < v
+    pos Prim.Native.Nat.zero z = absurd (z refl)
+    pos (Prim.Native.Nat.suc v) z = omega
+
+-- THE STATEMENT. `v` is any account as the vault: it isn't one of the two accounts of the instruction, and nothing here looks at it
+pub data FeePaid (e : Env) (o : ℕ) (db db' : Db) : Type 0 where
+  project : rd 1 e.ix.ixd 0 ≡ 5 → Address (key e.ix 1) P0 P1 P2 P3
+    → ((v : Account) → payProject (acc e db 1).lamports (view o (acc e db 0) v) ≡ ok (view o (acc e db' 0) v, record { sol = num 24 (acc e db 0); coin = 0 })) → FeePaid e o db db'
+  creator : rd 1 e.ix.ixd 0 ≡ 6 → key e.ix 1 ≡ rd 32 (acc e db 0).bytes 128
+    → ((v : Account) → payCreator (acc e db 1).lamports (view o (acc e db 0) v) ≡ ok (view o (acc e db' 0) v, record { sol = num 32 (acc e db 0); coin = 0 })) → FeePaid e o db db'
+
+-- and nobody else: the receiver gets exactly this, of the pool only one number changes, and no other account
+pub record FeeOnly (e : Env) (db db' : Db) : Type 0 where
+  pub off : ℕ
+  pub which : (off ≡ 24) ⊎ (off ≡ 32)
+  pub gets : acc e db' 1 ≡ record (acc e db 1) { lamports = (acc e db 1).lamports + num off (acc e db 0) }
+  pub gone : num off (acc e db' 0) ≡ 0
+  pub lam : (acc e db' 0).lamports ≡ (acc e db 0).lamports - num off (acc e db 0)
+  pub only : Only (acc e db 0) (acc e db' 0) [ (off, 8) ]
+  pub owner : (acc e db' 0).owner ≡ (acc e db 0).owner
+  pub others : (j : ℕ) → (j ≡ key e.ix 0 → ⊥) → (j ≡ key e.ix 1 → ⊥) → db' j ≡ db j
+
+pub fee-does : (e : Env) (o : ℕ) (db : Db) (L : Loc) (s : PS) → Ready (acc e db 0) → (acc e db 0).lamports + (acc e db 1).lamports < U
+  → exec e feeP (db, L) ≡ ok s → FeePaid e o db s.0 × FeeOnly e db s.0
+unfolding feeP seqs evL kL fld binop into restL
+fee-does e o db L s R f h =
+  let h1 = i-same h in let h2 = i-same h1.1 in let h3 = i-apart h2.1 in
+  go h3.0 (i-ite h3.1)
+  where
+    a : Account
+    a = acc e db 0
+    X : ℕ
+    X = Prim.Native.Nat.bit_xor (rd 1 e.ix.ixd 0) 5
+    go : (key e.ix 1 ≡ key e.ix 0 → ⊥)
+      → ((X ≡ 0 → ⊥) × (exec e (seq (seqs creatorL) (seqs restL)) (db, L) ≡ ok s))
+        ⊎ ((X ≡ 0) × (exec e (seq (seqs projectL) (seqs restL)) (db, L) ≡ ok s))
+      → FeePaid e o db s.0 × FeeOnly e db s.0
+    go ne (inl z) =
+      let k1 = i-same (i-in creatorL z.1) in let k2 = i-keq k1.1 in
+      let m = rest-run e 32 db L s ne (rw R.size omega) (omega R.holds) f (i-set k2.1) in
+      let b = acc e s.0 0 in
+      (creator k1.0 k2.0 (λ v. unfold payCreator in pass-lt 0 (num 32 a) 1 _ m.some ∙ pass-le RENT _ 2 _ m.stays
+         ∙ (rw (m.same 48 (inr omega), m.same 8 (inl omega), m.same 16 (inl omega), m.same 24 (inl omega), m.zero', m.same 40 (inr omega), m.lam') refl)),
+       record { off = 32; which = inr refl; gets = m.gets; gone = m.zero'; lam = m.lam'; only = m.only; owner = m.owner; others = m.others })
+    go ne (inr z) =
+      let k1 = i-is (i-in projectL z.1) in
+      let m = rest-run e 24 db L s ne (rw R.size omega) (omega R.holds) f (i-set k1.1) in
+      (project ((native.Bits.bit_xor-eq-zero_iff _ _).0 z.0) k1.0 (λ v. unfold payProject in pass-lt 0 (num 24 a) 1 _ m.some ∙ pass-le RENT _ 2 _ m.stays
+         ∙ (rw (m.same 48 (inr omega), m.same 8 (inl omega), m.same 16 (inl omega), m.zero', m.same 32 (inr omega), m.same 40 (inr omega), m.lam') refl)),
+       record { off = 24; which = inl refl; gets = m.gets; gone = m.zero'; lam = m.lam'; only = m.only; owner = m.owner; others = m.others })

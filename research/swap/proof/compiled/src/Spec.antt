@@ -1,0 +1,121 @@
+-- WHAT IS PROVED HERE. The subject is the FILE swap.so, 62,016 bytes, the way Solana's loader and svm-antt's machine take it: registers, memory, one instruction after the other,
+-- system calls, compute units. Its code is svm-antt's compiler applied to `otherP` (open, add, remove, the two fees; instructions 0 to 7072), and behind it the part for trades, where it begins.
+--   `REST-SAME`  (proved in Rest.antt)  a run of the file that ends well, for an instruction that is no trade, is a run of the program in Prog that ends well, with the same accounts afterwards
+--   `REST-GOES`  the other direction: what goes through as it is written goes through in the file, with enough units
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb
+from native.List use take, drop, length
+from std.Bool use Bool, true, false, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+from svm.Bytes use rd
+from svm.Account use Db, Ix, Res, ok, err, key, nAccs, ixLen, mem
+from svm.Serial use image, slots
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Machine use Code, endM, rtCfgM
+from svm.Runtime.CpiStep use liftC
+from svm.Runtime.sBPFHost use RtH, rtCfg
+from svm.sBPF.Isa use Insn, StH, CfgH, startH, setR, regs0
+from svm.sBPF.Prog use Env
+from svm.sBPF.Compile use compile
+from swap.Swap use otherP
+from swapproof.Today use TokenProg
+from filerest.Hand use front, hand
+
+abbrev pub U64 : ℕ
+U64 = 18446744073709551616
+
+-- the instructions of the file, and its bytes: the headers and the read-only data, then the instructions. ../../check.sh compares them with swap.so
+abbrev pub CODE : List Insn
+CODE = compile otherP ++ hand
+abbrev pub FILE : List ℕ
+FILE = front ++ svm.sBPF.Elf.text CODE
+
+-- the loader (strict sBPF v3 files): the first segment is the read-only data at address 0, the second one the code at 2^32; it begins at e_entry
+abbrev pub textOf2 : List ℕ → List ℕ
+textOf2 f = take (rd 8 f 152) (drop (rd 8 f 128) f)
+abbrev pub roOf : List ℕ → List ℕ
+roOf f = take (rd 8 f 96) (drop (rd 8 f 72) f)
+abbrev pub entryOf2 : List ℕ → ℕ
+entryOf2 f = (rd 8 f 24 - rd 8 f 136) / 8
+pub record Loaded (c : Code) : Type 0 where
+  pub code : svm.sBPF.Elf.decText (textOf2 FILE) ≡ some c.code
+  pub entry : entryOf2 FILE ≡ c.entry
+
+pub record Clock (e : Env) (clock : List ℕ) : Type 0 where
+  pub start : ℕ
+  pub epoch : ℕ
+  pub leaders : ℕ
+  pub is : clock ≡ (e.ix.slot ∷ start ∷ epoch ∷ leaders ∷ e.ts ∷ [])
+
+-- what Solana hands over (as in the proof of The Den)
+pub record Input (e : Env) (db : Db) : Type 0 where
+  pub few : nAccs e.ix < 256
+  pub small : length (image e.ix db) < 4294967296
+  pub keys : (i : ℕ) → i < nAccs e.ix → key e.ix i < 2 ^ 256
+  pub prog : e.ix.prog < 2 ^ 256
+  pub owners : (k : ℕ) → (db k).owner < 2 ^ 256
+  pub lams : (k : ℕ) → (db k).lamports < U64
+  pub time : e.ts < U64
+  pub noCode : (k : ℕ) → (db k).owner ≡ e.ix.prog → (db k).executable ≡ false
+
+-- the runtime's rules for a called program, and one line about the two token programs. (q: our own program. All but `fails` is asked of the two token programs only, because nothing else is called.)
+pub record Obeys (q : ℕ) (callee : Ix → Db → Res Db) : Type 0 where
+  -- the number of an error is never 0, because 0 means that all went well
+  pub fails : (c : Ix) (d : Db) (n : ℕ) → callee c d ≡ err n → n ≡ 0 → ⊥
+  -- it changes only accounts that the call hands over as writable
+  pub only : (c : Ix) (d p : Db) → TokenProg c.prog → callee c d ≡ ok p → (k : ℕ) → (std.Bool.◌&&◌ (mem k c.accs) (mem k c.writable)) ≡ false → p k ≡ d k
+  -- accounts of our program: it doesn't write to them, and takes no lamports from them
+  pub ours : (c : Ix) (d p : Db) → TokenProg c.prog → callee c d ≡ ok p → (k : ℕ) → (d k).owner ≡ q
+    → ((p k).bytes ≡ (d k).bytes) × ((p k).owner ≡ q) × ((d k).lamports ≤ (p k).lamports)
+  -- lamports have 8 bytes
+  pub fits : (c : Ix) (d p : Db) → TokenProg c.prog → callee c d ≡ ok p → (k : ℕ) → (d k).lamports < U64 → (p k).lamports < U64
+  -- SetAuthority (6), MintTo (7), Burn (8) and TransferChecked (12) change no account's length, owner or flag
+  pub token : (c : Ix) (d p : Db) → TokenProg c.prog → mem (rd 1 c.ixd 0) [ 6, 7, 8, 12 ] ≡ true → callee c d ≡ ok p → (k : ℕ)
+    → (length (p k).bytes ≡ length (d k).bytes) × ((p k).owner ≡ (d k).owner) × ((p k).executable ≡ (d k).executable)
+
+-- where the length word of the instruction data lies in the input
+abbrev pub lenAt : Ix → Db → ℕ
+lenAt ix db = 8 + length (slots ix db 0 (nAccs ix))
+
+abbrev pub Hook : Type 0
+Hook = (ℕ → ℕ) → svm.sBPF.Isa.Mem → svm.Runtime.Sys.HS → Db → (ℕ → ℕ → Bool → Bool) → svm.Runtime.sBPFHost.CpiR
+abbrev pub ctx : Env → (Ix → Db → ℕ) → Db → svm.sBPF.Sim.Ctx
+ctx e cuse db = record { ix = e.ix; db0 = db; ts = e.ts; callee = e.callee; cuse = cuse }
+abbrev pub hook : Sha → Env → (Ix → Db → ℕ) → List ℕ → List ℕ → List ℕ → Db → Hook
+hook S e cuse tx stack ro db = svm.Runtime.CpiGlue.rtCpi S (liftC cuse e.callee) tx stack ro e.ix db
+abbrev pub cfg : Sha → List ℕ → CfgH RtH
+cfg S ro = rtCfg S CODE ro
+abbrev pub host : Env → List ℕ → ℕ → Hook → Db → RtH
+host e clock units h db = record
+    { hs = record { cu = units; prog = e.ix.prog; retProg = e.ix.prog; ret = []; clock = clock; logs = [] }
+    ; inOk = svm.Runtime.CpiGlue.regions e.ix db db; acc = db; cpi = h
+    ; fault = svm.Runtime.CpiGlue.rtFaultCode e.ix db }
+
+-- HOW A PROGRAM BEGINS ON SOLANA TODAY: r1 = the input, r2 = the address of the instruction data in it (SIMD-0321). svm-antt's own `runCodeM` still has r2 = 0; the rest is the same
+abbrev pub begin : Env → ℕ → RtH → Db → StH RtH
+begin e entry h db = record (startH h (image e.ix db)) { pc = entry; regs = setR regs0 2 (17179869184 + lenAt e.ix db + 8) }
+
+abbrev pub runFile : Sha → List ℕ → Code → ℕ → (Ix → Db → ℕ) → List ℕ → List ℕ → ℕ → Env → Db → Res (Db × ℕ × List ℕ × ℕ)
+runFile S clock c fuel cuse tx stack units e db =
+  endM e.ix db (svm.sBPF.Isa.run (rtCfgM S c.code c.ro) fuel (begin e c.entry (host e clock units (hook S e cuse tx stack c.ro db) db) db))
+
+pub record FileRun (S : Sha) (e : Env) (db db' : Db) : Type 0 where
+  pub prog : Code
+  pub loaded : Loaded prog
+  pub clock : List ℕ
+  pub now : Clock e clock
+  pub input : Input e db
+  pub obeys : Obeys e.ix.prog e.callee
+  pub fuel : ℕ
+  pub tx : List ℕ
+  pub stack : List ℕ
+  pub units : ℕ
+  pub cuse : Ix → Db → ℕ
+  pub by : ℕ
+  pub ret : List ℕ
+  pub left : ℕ
+  -- the machine, with the meter on (each instruction costs one unit), ends well and leaves db'
+  pub ends : runFile S clock prog fuel cuse tx stack units e db ≡ ok (db', by, ret, left)

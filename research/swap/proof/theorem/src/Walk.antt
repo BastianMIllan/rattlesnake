@@ -1,0 +1,514 @@
+-- READING A SUCCESSFUL RUN BACKWARDS, taken from The Den's proof (Ev.antt, Spec.antt of research/den in this repository), without what is only about The Den, and with the program's own checks
+-- (`same`, `no`, `apart`) at the end. Each lemma takes `h : exec e (seq STATEMENT R) (db, L) ≡ ok s` and gives what the statement tells us, and the same for R from the state after it.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_xor
+from native.Bool use leb, ltb, eqb, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-true_iff, leb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd, wr, le, byte
+from svm.Account use Account, Db, Ix, key, mem, isSigner, isWritable, nAccs, fld, put, upd, Res, ok, err, bind, bind-ok
+from svm.sBPF.Prog use Prog, Val, KRef, Env, Loc, PS, DField, Seed, setL, b2n, binop, ev, kref, accChk, fits, wdata, canChange, withDb, exec, cpiIx, pick, metaKeys, evData, seedChk, dv, lit, loc, keq, writable, signer, bin, ceq, clt, cle, skip, seq, set, ite, fail, wfld, wlam, clock, log5, invoke, kw
+from svm.sBPF.ProgSpec use evL, kL, ev-evL, kref-kL, gthen-ok
+from svm.sBPF.Examples use seqs, req
+from swap.Swap use no, same, apart
+
+-- byte number i is in one of these pieces; a piece is its first byte and how many they are
+unfoldable pub within : ℕ → List (ℕ × ℕ) → Bool
+within i [] = false
+within i ((o, n) ∷ ps) = (leb o i && ltb i (o + n)) || within i ps
+
+-- the data of b is that of a, but for these pieces
+pub record Only (a b : Account) (ps : List (ℕ × ℕ)) : Type 0 where
+  pub long : length b.bytes ≡ length a.bytes
+  pub rest : (i : ℕ) → within i ps ≡ false → byte b.bytes i ≡ byte a.bytes i
+
+-- ---- values
+pub ok-inj : {A : Type 0} (a b : A) → ok a ≡ ok b → a ≡ b
+ok-inj a b h = cc
+
+pub ev-val : (e : Env) (db : Db) (L : Loc) (v : Val) (x : ℕ) → ev e db L v ≡ ok x → (evL e db L v).1 ≡ x
+ev-val e db L v x h = ok-inj _ _ (gthen-ok (evL e db L v).0 (ok (evL e db L v).1) x (sym (ev-evL e db L v) ∙ h)).1
+
+pub kr-val : (e : Env) (db : Db) (r : KRef) (x : ℕ) → kref e db r ≡ ok x → (kL e db r).1 ≡ x
+kr-val e db r x h = ok-inj _ _ (gthen-ok (kL e db r).0 (ok (kL e db r).1) x (sym (kref-kL e db r) ∙ h)).1
+
+pub i-seq : {e : Env} {p R : Prog} {a s : PS} → exec e (seq p R) a ≡ ok s → (m : PS) × (exec e p a ≡ ok m) × (exec e R m ≡ ok s)
+unfolding exec
+i-seq {e} {p} {R} {a} {s} h = bind-ok (exec e p a) (λ t. exec e R t) s h
+
+pub i-skip : {e : Env} {a s : PS} → exec e skip a ≡ ok s → a ≡ s
+unfolding exec
+i-skip h = ok-inj _ _ h
+
+-- ---- checks
+pub i-req : {e : Env} {v : Val} {c : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (req v c) R) (db, L) ≡ ok s
+  → (eqb (evL e db L v).1 0 ≡ false) × (exec e R (db, L) ≡ ok s)
+unfolding exec
+i-req {e} {v} {c} {R} {db} {L} {s} h =
+  let a = bind-ok (exec e (req v c) (db, L)) (λ t. exec e R t) s h in
+  let b = bind-ok (ev e db L v) (λ x. cond (eqb x 0) (err c) (ok (db, L))) a.0 a.1 in
+  go (eqb b.0 0) refl (ev-val e db L v b.0 b.1) a.0 b.2 a.2
+  where
+    go : {x : ℕ} (t : Bool) → eqb x 0 ≡ t → (evL e db L v).1 ≡ x → (m : PS) → cond t (err c) (ok (db, L)) ≡ ok m → exec e R m ≡ ok s
+      → (eqb (evL e db L v).1 0 ≡ false) × (exec e R (db, L) ≡ ok s)
+    go true q w m k r = absurd cc
+    go false q w m k r = (rw w q, rw (ok-inj _ _ k) r)
+
+pub tt : (t : Bool) → eqb (b2n t) 0 ≡ false → t ≡ true
+unfolding b2n
+tt true h = refl
+tt false h = absurd cc
+
+pub ntt : (t : Bool) → eqb (b2n (eqb (b2n t) 0)) 0 ≡ false → t ≡ false
+unfolding b2n
+ntt true h = absurd cc
+ntt false h = refl
+
+pub i-eq : {e : Env} {a b : Val} {c : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (req (bin ceq a b) c) R) (db, L) ≡ ok s
+  → ((evL e db L a).1 ≡ (evL e db L b).1) × (exec e R (db, L) ≡ ok s)
+unfolding evL binop
+i-eq {e} {a} {b} {c} {R} {db} {L} h = let r = i-req h in ((eqb-eq-true_iff _ _).0 (tt (eqb (evL e db L a).1 (evL e db L b).1) r.0), r.1)
+
+pub i-le : {e : Env} {a b : Val} {c : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (req (bin cle a b) c) R) (db, L) ≡ ok s
+  → ((evL e db L a).1 ≤ (evL e db L b).1) × (exec e R (db, L) ≡ ok s)
+unfolding evL binop
+i-le {e} {a} {b} {c} {R} {db} {L} h = let r = i-req h in ((leb-eq-true_iff _ _).0 (tt (leb (evL e db L a).1 (evL e db L b).1) r.0), r.1)
+
+pub i-lt : {e : Env} {a b : Val} {c : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (req (bin clt a b) c) R) (db, L) ≡ ok s
+  → ((evL e db L a).1 < (evL e db L b).1) × (exec e R (db, L) ≡ ok s)
+unfolding evL binop
+i-lt {e} {a} {b} {c} {R} {db} {L} h = let r = i-req h in ((ltb-eq-true_iff _ _).0 (tt (ltb (evL e db L a).1 (evL e db L b).1) r.0), r.1)
+
+-- two addresses are the same
+pub i-keq : {e : Env} {a b : KRef} {c : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (req (keq a b) c) R) (db, L) ≡ ok s
+  → ((kL e db a).1 ≡ (kL e db b).1) × (exec e R (db, L) ≡ ok s)
+unfolding evL
+i-keq {e} {a} {b} {c} {R} {db} {L} h = let r = i-req h in ((eqb-eq-true_iff _ _).0 (tt (eqb (kL e db a).1 (kL e db b).1) r.0), r.1)
+
+-- two addresses are different (vnot (keq a b))
+pub i-kne : {e : Env} {a b : KRef} {c : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (req (bin ceq (keq a b) (lit 0)) c) R) (db, L) ≡ ok s
+  → ((kL e db a).1 ≡ (kL e db b).1 → ⊥) × (exec e R (db, L) ≡ ok s)
+unfolding evL binop
+i-kne {e} {a} {b} {c} {R} {db} {L} h = let r = i-req h in ((eqb-eq-false_iff _ _).0 (ntt (eqb (kL e db a).1 (kL e db b).1) r.0), r.1)
+
+pub i-wri : {e : Env} {i c : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (req (writable i) c) R) (db, L) ≡ ok s
+  → (isWritable e.ix i ≡ true) × (exec e R (db, L) ≡ ok s)
+unfolding evL
+i-wri {e} {i} h = let r = i-req h in (tt (isWritable e.ix i) r.0, r.1)
+
+pub i-sig : {e : Env} {i c : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (req (signer i) c) R) (db, L) ≡ ok s
+  → (isSigner e.ix i ≡ true) × (exec e R (db, L) ≡ ok s)
+unfolding evL
+i-sig {e} {i} h = let r = i-req h in (tt (isSigner e.ix i) r.0, r.1)
+
+pub i-nsig : {e : Env} {i c : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (req (bin ceq (signer i) (lit 0)) c) R) (db, L) ≡ ok s
+  → (isSigner e.ix i ≡ false) × (exec e R (db, L) ≡ ok s)
+unfolding evL binop
+i-nsig {e} {i} h = let r = i-req h in (ntt (isSigner e.ix i) r.0, r.1)
+
+-- ---- statements
+pub i-set : {e : Env} {n : ℕ} {v : Val} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (set n v) R) (db, L) ≡ ok s
+  → exec e R (db, setL L n (evL e db L v).1) ≡ ok s
+unfolding exec
+i-set {e} {n} {v} {R} {db} {L} {s} h =
+  let a = bind-ok (exec e (set n v) (db, L)) (λ t. exec e R t) s h in
+  let b = bind-ok (ev e db L v) (λ x. ok (db, setL L n x)) a.0 a.1 in
+  rw (ev-val e db L v b.0 b.1, ok-inj _ _ b.2) a.2
+
+pub i-clock : {e : Env} {a b : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (clock a b) R) (db, L) ≡ ok s
+  → exec e R (db, setL (setL L a e.ix.slot) b e.ts) ≡ ok s
+unfolding exec
+i-clock h = h
+
+pub i-log : {e : Env} {a b c d f : Val} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (log5 a b c d f) R) (db, L) ≡ ok s → exec e R (db, L) ≡ ok s
+unfolding exec
+i-log h = h
+
+pub i-skp : {e : Env} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq skip R) (db, L) ≡ ok s → exec e R (db, L) ≡ ok s
+unfolding exec
+i-skp h = h
+
+-- a write of a number, or of an address: it was allowed, and it's inside the data
+pub gate2 : {A : Type 0} (t : Bool) (x y : Res A) (c : ℕ) (a : A) → y ≡ err c → cond t x y ≡ ok a → (t ≡ true) × (x ≡ ok a)
+gate2 true x y c a q h = (refl, h)
+gate2 false x y c a q h = absurd (let z : err c ≡ ok a = sym q ∙ h in cc)
+
+pub accChk-key : (ix : Ix) (i k : ℕ) → accChk ix i ≡ ok k → (i < nAccs ix) × (key ix i ≡ k)
+unfolding accChk
+accChk-key ix i k h = let r = gate2 (ltb i (nAccs ix)) (ok (key ix i)) (err svm.sBPF.Prog.E_KEYS) svm.sBPF.Prog.E_KEYS k refl h in
+  ((ltb-eq-true_iff _ _).0 r.0, ok-inj _ _ r.1)
+
+pub wdata-ok : (e : Env) (db d : Db) (i w o v : ℕ) → wdata e db i w o v ≡ ok d
+  → (i < nAccs e.ix) × (canChange e db i (key e.ix i) ≡ true) × (o + w ≤ length (db (key e.ix i)).bytes) × (put w db (key e.ix i) o v ≡ d)
+unfolding wdata fits
+wdata-ok e db d i w o v h =
+  let a = bind-ok (accChk e.ix i) _ d h in
+  let k = accChk-key e.ix i a.0 a.1 in
+  let b = gate2 _ _ _ svm.sBPF.Prog.E_IMMUTABLE d refl a.2 in
+  let c = gate2 _ _ _ svm.sBPF.Prog.E_SMALL d refl b.1 in
+  rw k.1 (k.0, b.0, (leb-eq-true_iff _ _).0 c.0, ok-inj _ _ c.1)
+
+pub withDb-ok : (L : Loc) (r : Res Db) (m : PS) → withDb L r ≡ ok m → (d : Db) × (r ≡ ok d) × ((d, L) ≡ m)
+unfolding withDb
+withDb-ok L (ok d) m h = (d, refl, ok-inj _ _ h)
+withDb-ok L (err c) m h = absurd cc
+
+pub i-wfld : {e : Env} {i w : ℕ} {o v : Val} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (wfld i w o v) R) (db, L) ≡ ok s
+  → (i < nAccs e.ix) × (canChange e db i (key e.ix i) ≡ true) × ((evL e db L o).1 + w ≤ length (db (key e.ix i)).bytes)
+    × (exec e R (put w db (key e.ix i) (evL e db L o).1 (evL e db L v).1, L) ≡ ok s)
+unfolding exec
+i-wfld {e} {i} {w} {o} {v} {R} {db} {L} {s} h =
+  let a = bind-ok (exec e (wfld i w o v) (db, L)) (λ t. exec e R t) s h in
+  let b = bind-ok (ev e db L o) _ a.0 a.1 in
+  let c = bind-ok (ev e db L v) _ a.0 b.2 in
+  let d = withDb-ok L (wdata e db i w b.0 c.0) a.0 c.2 in
+  let f = wdata-ok e db d.0 i w b.0 c.0 d.1 in
+  rw (ev-val e db L o b.0 b.1, ev-val e db L v c.0 c.1) (f.0, f.1, f.2, rw (f.3, d.2) a.2)
+
+-- the lamports of account k are x now
+abbrev pub lamTo : Db → ℕ → ℕ → Db
+lamTo db k x = upd db k (record (db k) { lamports = x })
+
+pub i-wlam : {e : Env} {i : ℕ} {v : Val} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (wlam i v) R) (db, L) ≡ ok s
+  → (i < nAccs e.ix) × (exec e R (lamTo db (key e.ix i) (evL e db L v).1, L) ≡ ok s)
+unfolding exec
+i-wlam {e} {i} {v} {R} {db} {L} {s} h =
+  let a = bind-ok (exec e (wlam i v) (db, L)) (λ t. exec e R t) s h in
+  let b = bind-ok (ev e db L v) _ a.0 a.1 in
+  let c = bind-ok (accChk e.ix i) _ a.0 b.2 in
+  let k = accChk-key e.ix i c.0 c.1 in
+  rw (ev-val e db L v b.0 b.1, k.1) (k.0, rw (ok-inj _ _ c.2) a.2)
+
+-- a branch: p if v isn't 0, else q
+pub i-ite : {e : Env} {v : Val} {p q R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (ite v p q) R) (db, L) ≡ ok s
+  → (((evL e db L v).1 ≡ 0 → ⊥) × (exec e (seq p R) (db, L) ≡ ok s)) ⊎ (((evL e db L v).1 ≡ 0) × (exec e (seq q R) (db, L) ≡ ok s))
+unfolding exec
+i-ite {e} {v} {p} {q} {R} {db} {L} {s} h =
+  let a = bind-ok (exec e (ite v p q) (db, L)) (λ t. exec e R t) s h in
+  let b = bind-ok (ev e db L v) (λ x. cond (eqb x 0) (exec e q (db, L)) (exec e p (db, L))) a.0 a.1 in
+  rw (ev-val e db L v b.0 b.1) (go (eqb b.0 0) refl b.2 a.2)
+  where
+    go : {x : ℕ} {m : PS} (t : Bool) → eqb x 0 ≡ t → cond t (exec e q (db, L)) (exec e p (db, L)) ≡ ok m → exec e R m ≡ ok s
+      → ((x ≡ 0 → ⊥) × (bind (exec e p (db, L)) (λ t. exec e R t) ≡ ok s)) ⊎ ((x ≡ 0) × (bind (exec e q (db, L)) (λ t. exec e R t) ≡ ok s))
+    go true z k r = inr ((eqb-eq-true_iff _ _).0 z, rw k r)
+    go false z k r = inl ((eqb-eq-false_iff _ _).0 z, rw k r)
+
+pub b2n-yes : (t : Bool) → (b2n t ≡ 0 → ⊥) → t ≡ true
+unfolding b2n
+b2n-yes true h = refl
+b2n-yes false h = absurd (h refl)
+
+pub b2n-not : (t : Bool) → b2n t ≡ 0 → t ≡ false
+unfolding b2n
+b2n-not true h = absurd cc
+b2n-not false h = refl
+
+-- a branch on an equality: p if a = b, else q
+pub i-ifeq : {e : Env} {a b : Val} {p q R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (ite (bin ceq a b) p q) R) (db, L) ≡ ok s
+  → (((evL e db L a).1 ≡ (evL e db L b).1) × (exec e (seq p R) (db, L) ≡ ok s))
+    ⊎ (((evL e db L a).1 ≡ (evL e db L b).1 → ⊥) × (exec e (seq q R) (db, L) ≡ ok s))
+unfolding evL binop
+i-ifeq {e} {a} {b} {p} {q} {R} {db} {L} {s} h = go (i-ite h)
+  where
+    x : ℕ
+    x = (evL e db L a).1
+    y : ℕ
+    y = (evL e db L b).1
+    go : ((b2n (eqb x y) ≡ 0 → ⊥) × (exec e (seq p R) (db, L) ≡ ok s)) ⊎ ((b2n (eqb x y) ≡ 0) × (exec e (seq q R) (db, L) ≡ ok s))
+      → ((x ≡ y) × (exec e (seq p R) (db, L) ≡ ok s)) ⊎ ((x ≡ y → ⊥) × (exec e (seq q R) (db, L) ≡ ok s))
+    go (inl z) = inl ((eqb-eq-true_iff _ _).0 (b2n-yes _ z.0), z.1)
+    go (inr z) = inr ((eqb-eq-false_iff _ _).0 (b2n-not _ z.0), z.1)
+
+-- ---- arithmetic of a program wraps at 2^64; it doesn't when the numbers fit
+pub wadd-is : (a b : ℕ) → a + b < 18446744073709551616 → svm.sBPF.Isa.wadd a b ≡ a + b
+unfolding svm.sBPF.Isa.wadd
+wadd-is a b h = omega
+
+pub wsub-is : (a b : ℕ) → b ≤ a → a < 18446744073709551616 → svm.sBPF.Isa.wsub a b ≡ a - b
+unfolding svm.sBPF.Isa.wsub
+wsub-is a b h k = omega
+
+pub wadd-lt : (a b : ℕ) → svm.sBPF.Isa.wadd a b < 18446744073709551616
+unfolding svm.sBPF.Isa.wadd
+wadd-lt a b = omega
+
+pub wsub-lt : (a b : ℕ) → svm.sBPF.Isa.wsub a b < 18446744073709551616
+unfolding svm.sBPF.Isa.wsub
+wsub-lt a b = omega
+
+pub rd8-lt : (b : List ℕ) (o : ℕ) → rd 8 b o < 18446744073709551616
+rd8-lt b o = svm.Bytes.rd-lt 8 b o
+
+-- ---- several writes to one account's data, in order: (width, offset, number)
+unfoldable pub wrs : List (ℕ × ℕ × ℕ) → List ℕ → List ℕ
+wrs [] b = b
+wrs ((w, o, v) ∷ ws) b = wrs ws (wr w b o v)
+
+unfoldable pub puts : List (ℕ × ℕ × ℕ) → Db → ℕ → Db
+puts [] d k = d
+puts ((w, o, v) ∷ ws) d k = puts ws (put w d k o v) k
+
+-- what a read of m bytes at p sees after the writes, if it saw x before them. With numbers for the offsets this computes.
+unfoldable pub look : ℕ → ℕ → List (ℕ × ℕ × ℕ) → List ℕ → ℕ → ℕ
+look m p [] b x = x
+look m p ((w, o, v) ∷ ws) b x = look m p ws (wr w b o v)
+  (cond (leb (p + m) o || leb (o + w) p) x (cond (eqb p o && eqb m w) v (svm.Bytes.rdx m w b o v p)))
+
+-- What `look` needs for a read of m bytes at p. First: every write is inside the n bytes. With numerals this is `refl`.
+unfoldable pub inside : ℕ → List (ℕ × ℕ × ℕ) → Bool
+inside n [] = true
+inside n ((w, o, v) ∷ ws) = leb (o + w) n && inside n ws
+
+-- Second: a number that was written exactly there fits into its bytes. With numerals `Hit m p ws` computes to one bound for each such
+-- write and `0 ≤ 0` at the end: give `omega` if there is none, and `(bound, omega)` if there is one. The numbers of all other writes
+-- don't matter: an address, or the clock's time, has no bound in the model.
+unfoldable pub ifso : Bool → Type 0 → Type 0 → Type 0
+ifso true A B = A
+ifso false A B = B
+
+unfoldable pub Hit : ℕ → ℕ → List (ℕ × ℕ × ℕ) → Type 0
+Hit m p [] = 0 ≤ 0
+Hit m p ((w, o, v) ∷ ws) = ifso (eqb p o && eqb m w) ((v < 256 ^ w) × Hit m p ws) (Hit m p ws)
+
+pub look-ok : (m p : ℕ) (ws : List (ℕ × ℕ × ℕ)) (b : List ℕ) (x : ℕ) → rd m b p ≡ x → inside (length b) ws ≡ true → Hit m p ws
+  → rd m (wrs ws b) p ≡ look m p ws b x
+unfolding wrs look inside Hit ifso
+look-ok m p [] b x h i f = h
+look-ok m p ((w, o, v) ∷ ws) b x h i f =
+  let a = one (eqb p o && eqb m w) refl f in
+  look-ok m p ws (wr w b o v) _ (svm.Bytes.rd-wr m w b o v p ∙ a.0) (rw (svm.Bytes.length-wr w b o v) (svm.sBPF.CorrectS.and-r2 i)) a.1
+  where
+    wide : {y z : ℕ} (a c d : Bool) → cond a x (cond (c && d && true && true) y z) ≡ cond a x (cond (c && d) y z)
+    wide true c d = refl
+    wide false true true = refl
+    wide false true false = refl
+    wide false false d = refl
+    apart : {y z : ℕ} (a c d t u : Bool) → (c && d) ≡ false → cond a x (cond (c && d && t && u) y z) ≡ cond a x (cond (c && d) y z)
+    apart true c d t u q = refl
+    apart false true true t u q = absurd cc
+    apart false true false t u q = refl
+    apart false false d t u q = refl
+    one : (t : Bool) → (eqb p o && eqb m w) ≡ t → ifso t ((v < 256 ^ w) × Hit m p ws) (Hit m p ws)
+      → (cond (leb (p + m) o || leb (o + w) p) (rd m b p) (cond (eqb p o && eqb m w && leb (o + w) (length b) && ltb v (256 ^ w)) v (svm.Bytes.rdx m w b o v p))
+        ≡ cond (leb (p + m) o || leb (o + w) p) x (cond (eqb p o && eqb m w) v (svm.Bytes.rdx m w b o v p))) × Hit m p ws
+    one true q g = let u : leb (o + w) (length b) ≡ true = svm.sBPF.Correct.and-l i in
+      (rw (h, u, (ltb-eq-true_iff v (256 ^ w)).1 g.0) (wide (leb (p + m) o || leb (o + w) p) (eqb p o) (eqb m w)), g.1)
+    one false q g = (rw h (apart (leb (p + m) o || leb (o + w) p) (eqb p o) (eqb m w) (leb (o + w) (length b)) (ltb v (256 ^ w)) q), g)
+
+pub puts-bytes : (ws : List (ℕ × ℕ × ℕ)) (d : Db) (k : ℕ) → (puts ws d k k).bytes ≡ wrs ws (d k).bytes
+unfolding puts wrs
+puts-bytes [] d k = refl
+puts-bytes ((w, o, v) ∷ ws) d k = puts-bytes ws (put w d k o v) k ∙ ap (wrs ws) (svm.Account.put-same w d k o v)
+
+-- READING AFTER WRITING: rd-puts 8 16 ws d k size refl hit : rd 8 (puts ws d k k).bytes 16 ≡ look … , and `look` computes to the number
+-- written there last, or to what was there before. `size` is the length of the data, in numerals; for `hit` see `Hit`.
+pub rd-puts : (m p : ℕ) (ws : List (ℕ × ℕ × ℕ)) (d : Db) (k : ℕ) {n : ℕ} → length (d k).bytes ≡ n → inside n ws ≡ true → Hit m p ws
+  → rd m (puts ws d k k).bytes p ≡ look m p ws (d k).bytes (rd m (d k).bytes p)
+rd-puts m p ws d k size i f = ap (λ b. rd m b p) (puts-bytes ws d k) ∙ look-ok m p ws (d k).bytes _ refl (rw size i) f
+
+pub puts-other : (ws : List (ℕ × ℕ × ℕ)) (d : Db) (k j : ℕ) → (j ≡ k → ⊥) → puts ws d k j ≡ d j
+unfolding puts
+puts-other [] d k j h = refl
+puts-other ((w, o, v) ∷ ws) d k j h = puts-other ws (put w d k o v) k j h ∙ svm.Account.put-other w d k o v j h
+
+pub puts-lam : (ws : List (ℕ × ℕ × ℕ)) (d : Db) (k j : ℕ) → (puts ws d k j).lamports ≡ (d j).lamports
+unfolding puts
+puts-lam [] d k j = refl
+puts-lam ((w, o, v) ∷ ws) d k j = puts-lam ws (put w d k o v) k j ∙ svm.Account.put-lamports w d k o v j
+
+pub puts-own : (ws : List (ℕ × ℕ × ℕ)) (d : Db) (k j : ℕ) → (puts ws d k j).owner ≡ (d j).owner
+unfolding puts
+puts-own [] d k j = refl
+puts-own ((w, o, v) ∷ ws) d k j = puts-own ws (put w d k o v) k j ∙ svm.Account.put-owner w d k o v j
+
+pub puts-len : (ws : List (ℕ × ℕ × ℕ)) (d : Db) (k j : ℕ) → length (puts ws d k j).bytes ≡ length (d j).bytes
+unfolding puts
+puts-len [] d k j = refl
+puts-len ((w, o, v) ∷ ws) d k j = puts-len ws (put w d k o v) k j ∙ svm.Account.put-length w d k o v j
+
+-- ---- setting lamports
+pub lamTo-same : (d : Db) (k x : ℕ) → lamTo d k x k ≡ record (d k) { lamports = x }
+lamTo-same d k x = svm.Account.upd-same d k _
+
+pub lamTo-other : (d : Db) (k x j : ℕ) → (j ≡ k → ⊥) → lamTo d k x j ≡ d j
+lamTo-other d k x j h = svm.Account.upd-other d k j _ h
+
+-- ---- blocks: `seqs ps` inside a handler, laid out in front of what follows
+unfoldable pub into : List Prog → Prog → Prog
+into [] R = R
+into (p ∷ ps) R = seq p (into ps R)
+
+pub bind-assoc : {A B C : Type 0} (r : Res A) (f : A → Res B) (g : B → Res C) → bind (bind r f) g ≡ bind r (λ a. bind (f a) g)
+bind-assoc (ok a) f g = refl
+bind-assoc (err c) f g = refl
+
+pub bind-ext : {A B : Type 0} (r : Res A) (f g : A → Res B) → ((a : A) → f a ≡ g a) → bind r f ≡ bind r g
+bind-ext (ok a) f g h = h a
+bind-ext (err c) f g h = refl
+
+pub into-eq : (e : Env) (ps : List Prog) (R : Prog) (a : PS) → exec e (seq (seqs ps) R) a ≡ exec e (into ps R) a
+unfolding exec seqs into
+into-eq e [] R a = refl
+into-eq e (p ∷ ps) R a = bind-assoc (exec e p a) (λ t. exec e (seqs ps) t) (λ t. exec e R t) ∙ bind-ext (exec e p a) _ _ (λ t. into-eq e ps R t)
+
+pub i-in : {e : Env} (ps : List Prog) {R : Prog} {a s : PS} → exec e (seq (seqs ps) R) a ≡ ok s → exec e (into ps R) a ≡ ok s
+i-in {e} ps {R} {a} h = sym (into-eq e ps R a) ∙ h
+
+-- mulDivF ia ib id dst: local dst is ia * ib / id, rounded down. It fails if id is 0 or if the result is 2^64 or more.
+-- L' is what the locals are afterwards: all below 20 but dst are as before.
+pub record Divided (L L' : Loc) (ia ib id dst : ℕ) : Type 0 where
+  pub pos : 0 < L id
+  pub small : L ia * L ib / L id < 18446744073709551616
+  pub is : L' dst ≡ L ia * L ib / L id
+  pub keep : (m : ℕ) → m < 20 → (m ≡ dst → ⊥) → L' m ≡ L m
+
+pub i-muldiv : {e : Env} {ia ib id dst c : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (svm.sBPF.MulDivF.mulDivF ia ib id dst c) R) (db, L) ≡ ok s
+  → ia < 20 → ib < 20 → id < 20 → dst < 20 → L ia < 18446744073709551616 → L ib < 18446744073709551616 → L id < 18446744073709551616
+  → (L' : Loc) × Divided L L' ia ib id dst × (exec e R (db, L') ≡ ok s)
+i-muldiv {e} {ia} {ib} {id} {dst} {c} {R} {db} {L} {s} h ha hb hd ht la lb ld =
+  let a = i-seq h in
+  let r = svm.sBPF.MulDivF.mulDivF-ok e db L ia ib id dst c ha hb hd ht la lb ld in
+  let g = gate2 (ltb 0 (L id) && ltb (L ia * L ib / L id) 18446744073709551616) (ok (db, r.0)) (err c) c a.0 refl (sym r.1 ∙ a.1) in
+  (r.0, record { pos = (ltb-eq-true_iff _ _).0 (svm.sBPF.Correct.and-l g.0); small = (ltb-eq-true_iff _ _).0 (svm.sBPF.CorrectS.and-r2 g.0)
+               ; is = r.2; keep = r.3 }, rw (ok-inj _ _ g.1) a.2)
+
+-- a read before or behind one more write
+pub rd-miss : (m p w : ℕ) (d : Db) (k o v : ℕ) → (p + m ≤ o) ⊎ (o + w ≤ p) → rd m (put w d k o v k).bytes p ≡ rd m (d k).bytes p
+rd-miss m p w d k o v h = rw (svm.Account.put-same w d k o v) (svm.Bytes.rd-wr_other m w (d k).bytes o v p h)
+
+-- a read of what has just been written
+pub rd-hit : (w : ℕ) (d : Db) (k o v : ℕ) → o + w ≤ length (d k).bytes → v < 256 ^ w → rd w (put w d k o v k).bytes o ≡ v
+rd-hit w d k o v h l = rw (svm.Account.put-same w d k o v) (svm.Bytes.rd-wr_same w (d k).bytes o v h l)
+
+-- ---- pieces of data (`Only` in Spec.antt)
+-- no byte of the w bytes at o is in the pieces. With numerals this is `refl`.
+unfoldable pub clear : ℕ → ℕ → List (ℕ × ℕ) → Bool
+clear w o [] = true
+clear w o ((p, n) ∷ ps) = (leb (o + w) p || leb (p + n) o) && clear w o ps
+
+-- what `within` says when it is false: outside of the first piece, and of the others
+pub within-no : (i p n : ℕ) (ps : List (ℕ × ℕ)) → within i ((p, n) ∷ ps) ≡ false → ((i < p) ⊎ (p + n ≤ i)) × (within i ps ≡ false)
+unfolding within
+within-no i p n ps h = go (leb p i) refl (ltb i (p + n)) refl h
+  where
+    go : (s : Bool) → leb p i ≡ s → (t : Bool) → ltb i (p + n) ≡ t → ((s && t) || within i ps) ≡ false → ((i < p) ⊎ (p + n ≤ i)) × (within i ps ≡ false)
+    go true a true b q = absurd cc
+    go true a false b q = (inr (omega ((native.Bool.ltb-eq-false_iff _ _).0 b)), q)
+    go false a t b q = (inl (omega ((native.Bool.leb-eq-false_iff _ _).0 a)), q)
+
+pub within-non : (i p n : ℕ) (ps : List (ℕ × ℕ)) → (i < p) ⊎ (p + n ≤ i) → within i ps ≡ false → within i ((p, n) ∷ ps) ≡ false
+unfolding within
+within-non i p n ps h q = go (leb p i) refl (ltb i (p + n)) refl
+  where
+    go : (s : Bool) → leb p i ≡ s → (t : Bool) → ltb i (p + n) ≡ t → ((s && t) || within i ps) ≡ false
+    go true a true b = absurd (omega (h, (leb-eq-true_iff _ _).0 a, (ltb-eq-true_iff _ _).0 b))
+    go true a false b = q
+    go false a t b = q
+
+clear-no : (w o i : ℕ) (ps : List (ℕ × ℕ)) → clear w o ps ≡ true → o ≤ i → i < o + w → within i ps ≡ false
+unfolding clear
+clear-no w o i [] h a b = unfold within in refl
+clear-no w o i ((p, n) ∷ ps) h a b =
+  let c : ((leb (o + w) p || leb (p + n) o) ≡ true) × (clear w o ps ≡ true) = grind_qf h in
+  within-non i p n ps (go (leb (o + w) p) refl c.0) (clear-no w o i ps c.1 a b)
+  where
+    go : (s : Bool) → leb (o + w) p ≡ s → (s || leb (p + n) o) ≡ true → (i < p) ⊎ (p + n ≤ i)
+    go true e q = inl (omega ((leb-eq-true_iff _ _).0 e, b))
+    go false e q = inr (omega ((leb-eq-true_iff _ _).0 q, a))
+
+-- a field that isn't in the pieces is as before: only-rd h 8 216 refl
+pub only-rd : {a b : Account} {ps : List (ℕ × ℕ)} → Only a b ps → (w o : ℕ) → clear w o ps ≡ true → rd w b.bytes o ≡ rd w a.bytes o
+only-rd {a} {b} {ps} h w o c = svm.Bytes.rd-ext w b.bytes a.bytes o (λ i l u. h.rest i (clear-no w o i ps c l u))
+
+pub only-same : {a b c : Account} {ps : List (ℕ × ℕ)} → Only a b ps → c.bytes ≡ b.bytes → Only a c ps
+only-same {a} {b} {c} h q = record { long = ap (λ z. length z) q ∙ h.long; rest = λ i n. ap (λ z. byte z i) q ∙ h.rest i n }
+
+pub only-trans : {a b c : Account} {ps : List (ℕ × ℕ)} → Only a b ps → Only b c ps → Only a c ps
+only-trans h k = record { long = k.long ∙ h.long; rest = λ i n. k.rest i n ∙ h.rest i n }
+
+-- the same with more or larger pieces
+pub only-more : {a b : Account} {ps qs : List (ℕ × ℕ)} → Only a b ps → ((i : ℕ) → within i qs ≡ false → within i ps ≡ false) → Only a b qs
+only-more h f = record { long = h.long; rest = λ i n. h.rest i (f i n) }
+
+-- one write
+pub put-only : (w : ℕ) (d : Db) (k o v : ℕ) (ps : List (ℕ × ℕ)) → ((i : ℕ) → within i ps ≡ false → (i < o) ⊎ (o + w ≤ i)) → Only (d k) (put w d k o v k) ps
+put-only w d k o v ps f = record { long = svm.Account.put-length w d k o v k
+  ; rest = λ i n. ap (λ z. byte z i) (svm.Account.put-same w d k o v) ∙ svm.Bytes.byte-wr_out w (d k).bytes o v i (f i n) }
+
+-- a list of writes, each of them inside one of the pieces: with numerals `refl`
+unfoldable pub fitsIn : ℕ → ℕ → List (ℕ × ℕ) → Bool
+fitsIn w o [] = false
+fitsIn w o ((p, n) ∷ ps) = (leb p o && leb (o + w) (p + n)) || fitsIn w o ps
+
+unfoldable pub covered : List (ℕ × ℕ × ℕ) → List (ℕ × ℕ) → Bool
+covered [] ps = true
+covered ((w, o, v) ∷ ws) ps = fitsIn w o ps && covered ws ps
+
+fitsIn-no : (w o i : ℕ) (ps : List (ℕ × ℕ)) → fitsIn w o ps ≡ true → within i ps ≡ false → (i < o) ⊎ (o + w ≤ i)
+unfolding fitsIn
+fitsIn-no w o i [] h n = absurd cc
+fitsIn-no w o i ((p, n) ∷ ps) h m = go (λ q. fitsIn-no w o i ps q (within-no i p n ps m).1) (leb p o) refl (leb (o + w) (p + n)) refl h
+  where
+    go : (fitsIn w o ps ≡ true → (i < o) ⊎ (o + w ≤ i)) → (s : Bool) → leb p o ≡ s → (t : Bool) → leb (o + w) (p + n) ≡ t → ((s && t) || fitsIn w o ps) ≡ true
+      → (i < o) ⊎ (o + w ≤ i)
+    go f true a true b q = let c = (within-no i p n ps m).0 in omega (c, (leb-eq-true_iff _ _).0 a, (leb-eq-true_iff _ _).0 b)
+    go f true a false b q = f q
+    go f false a t b q = f q
+
+wrs-only : (ws : List (ℕ × ℕ × ℕ)) (b : List ℕ) (ps : List (ℕ × ℕ)) → covered ws ps ≡ true → (i : ℕ) → within i ps ≡ false → byte (wrs ws b) i ≡ byte b i
+unfolding wrs covered
+wrs-only [] b ps h i n = refl
+wrs-only ((w, o, v) ∷ ws) b ps h i n =
+  let c : (fitsIn w o ps ≡ true) × (covered ws ps ≡ true) = grind_qf h in
+  wrs-only ws (wr w b o v) ps c.1 i n ∙ svm.Bytes.byte-wr_out w b o v i (fitsIn-no w o i ps c.0 n)
+
+pub puts-only : (ws : List (ℕ × ℕ × ℕ)) (d : Db) (k : ℕ) (ps : List (ℕ × ℕ)) → covered ws ps ≡ true → Only (d k) (puts ws d k k) ps
+puts-only ws d k ps h = record { long = puts-len ws d k k; rest = λ i n. ap (λ b. byte b i) (puts-bytes ws d k) ∙ wrs-only ws (d k).bytes ps h i n }
+
+-- the accounts of a call
+unfoldable pub keysOf : Ix → List (ℕ × ℕ × ℕ) → List ℕ
+keysOf ix [] = []
+keysOf ix ((i, w, g) ∷ ms) = key ix i ∷ keysOf ix ms
+
+pub metaKeys-is : (ix : Ix) (ms : List (ℕ × ℕ × ℕ)) (ks : List ℕ) → metaKeys ix ms ≡ ok ks → keysOf ix ms ≡ ks
+unfolding metaKeys keysOf
+metaKeys-is ix [] ks h = ok-inj _ _ h
+metaKeys-is ix ((i, w, g) ∷ ms) ks h =
+  let a = bind-ok (accChk ix i) (λ k. bind (metaKeys ix ms) (λ ks. ok (k ∷ ks))) ks h in
+  let b = bind-ok (metaKeys ix ms) (λ ks. ok (a.0 ∷ ks)) ks a.2 in
+  rw ((accChk-key ix i a.0 a.1).1, metaKeys-is ix ms b.0 b.1) (ok-inj _ _ b.2)
+
+no-more : (xs : List ℕ) → xs ++ [] ≡ xs
+no-more [] = refl
+no-more (x ∷ xs) = ap (λ r. x ∷ r) (no-more xs)
+
+
+-- ---- the program's own checks
+i-fail : {e : Env} {c : ℕ} {R : Prog} {a s : PS} → exec e (seq (fail c) R) a ≡ ok s → ⊥
+unfolding exec
+i-fail h = absurd cc
+
+pub i-no : {e : Env} {v : Val} {c : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (no v c) R) (db, L) ≡ ok s
+  → ((evL e db L v).1 ≡ 0) × (exec e R (db, L) ≡ ok s)
+i-no {e} {v} {c} {R} {db} {L} {s} h = go (i-ite h)
+  where
+    go : (((evL e db L v).1 ≡ 0 → ⊥) × (exec e (seq (fail c) R) (db, L) ≡ ok s)) ⊎ (((evL e db L v).1 ≡ 0) × (exec e (seq skip R) (db, L) ≡ ok s))
+      → ((evL e db L v).1 ≡ 0) × (exec e R (db, L) ≡ ok s)
+    go (inl z) = absurd (i-fail z.1)
+    go (inr z) = (z.0, i-skp z.1)
+
+pub i-same : {e : Env} {a b : Val} {c : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (same a b c) R) (db, L) ≡ ok s
+  → ((evL e db L a).1 ≡ (evL e db L b).1) × (exec e R (db, L) ≡ ok s)
+unfolding evL binop
+i-same h = let r = i-no h in ((native.Bits.bit_xor-eq-zero_iff _ _).0 r.0, r.1)
+
+-- two accounts aren't the same one
+pub i-apart : {e : Env} {i j : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (apart i j) R) (db, L) ≡ ok s
+  → (key e.ix i ≡ key e.ix j → ⊥) × (exec e R (db, L) ≡ ok s)
+unfolding evL binop
+i-apart {e} {i} {j} h = let r = i-req h in
+  (λ q. absurd (let z : bit_xor (key e.ix i / 2 ^ (64 * 0) % 18446744073709551616) (key e.ix j / 2 ^ (64 * 0) % 18446744073709551616) ≡ 0
+                  = (native.Bits.bit_xor-eq-zero_iff _ _).1 (ap (λ k. k / 2 ^ (64 * 0) % 18446744073709551616) q) in
+                let y = (eqb-eq-false_iff _ _).0 r.0 in y z), r.1)

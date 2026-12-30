@@ -1,0 +1,240 @@
+-- WHAT THE RUNTIME READS BACK at the end of an instruction (`endM`, `postIx`). For Ray.antt and Works.antt.
+--   `reads`      If the memory shows the accounts `want` and the instruction ends well, then it ends with `want`.
+--   `reads-ok`   It does end well if the Den was allowed to change what it has changed and the lamports are as many as before.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from native.Bool use eqb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-false_iff
+from native.List use length, take, drop
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌, fun_ext
+from svm.Bytes use rd
+from svm.Account use Account, Db, Ix, ok, err, bind, bind-ok, mem, upd, eqb-refl
+from svm.Runtime.Ixn use Out, deser1, deserAll, setLam, setLen, setOwn, postIx, lsum
+from svm.Runtime.Machine use endM
+from svm.Runtime.sBPFHost use RtH
+from svm.Runtime.CpiGlue use slotOf, ImgOk
+from svm.Runtime.Budget use ok-inj
+from svm.sBPF.Isa use StH, Stat, running, halted, faulted
+
+-- ---- one account: a is what the host has, with the data from the memory; o are the three numbers in the memory; b is what is there
+abbrev pub Says : Out → Account → Type 0
+Says o b = (o.lam ≡ b.lamports) × (o.len ≡ length b.bytes) × (o.own ≡ b.owner)
+
+abbrev pub Like : Account → Account → Type 0
+Like a b = (a.bytes ≡ b.bytes) × (a.executable ≡ b.executable)
+
+lam-ok : (p : ℕ) (w : Bool) (a : Account) (v : ℕ) (c : Account) → setLam p w a v ≡ ok c
+  → (c.lamports ≡ v) × (c.owner ≡ a.owner) × (c.bytes ≡ a.bytes) × (c.executable ≡ a.executable)
+unfolding setLam
+lam-ok p w a v c h = go (eqb a.lamports v) refl
+  where
+    go : (t : Bool) → eqb a.lamports v ≡ t → (c.lamports ≡ v) × (c.owner ≡ a.owner) × (c.bytes ≡ a.bytes) × (c.executable ≡ a.executable)
+    go true e = let q = ok-inj (rw e at h) in rw (← q) ((eqb-eq-true_iff a.lamports v).0 e, refl, refl, refl)
+    go false e = go2 (not (eqb a.owner p) && ltb v a.lamports) refl w refl
+      where
+        go2 : (t : Bool) → (not (eqb a.owner p) && ltb v a.lamports) ≡ t → (u : Bool) → w ≡ u
+          → (c.lamports ≡ v) × (c.owner ≡ a.owner) × (c.bytes ≡ a.bytes) × (c.executable ≡ a.executable)
+        go2 true e2 u e3 = absurd (let z = rw (e, e2) at h in cc)
+        go2 false e2 false e3 = absurd (let z = rw (e, e2, e3) at h in cc)
+        go2 false e2 true e3 = let q = ok-inj (rw (e, e2, e3) at h) in rw (← q) (refl, refl, refl, refl)
+
+len-ok : (p : ℕ) (w : Bool) (n0 : ℕ) (a : Account) (n : ℕ) (c : Account) → length a.bytes ≡ n → setLen p w n0 a n ≡ ok c → c ≡ a
+unfolding setLen
+len-ok p w n0 a n c l h = go (ltb (n0 + 10240) n || ltb 10485760 n) refl
+  where
+    go : (t : Bool) → (ltb (n0 + 10240) n || ltb 10485760 n) ≡ t → c ≡ a
+    go true e = absurd (let z = rw e at h in cc)
+    go false e = sym (ok-inj (rw (e, (eqb-eq-true_iff (length a.bytes) n).1 l) at h))
+
+own-ok : (p : ℕ) (w : Bool) (a : Account) (o : ℕ) (c : Account) → setOwn p w a o ≡ ok c
+  → (c.owner ≡ o) × (c.lamports ≡ a.lamports) × (c.bytes ≡ a.bytes) × (c.executable ≡ a.executable)
+unfolding setOwn
+own-ok p w a o c h = go (eqb a.owner o) refl
+  where
+    go : (t : Bool) → eqb a.owner o ≡ t → (c.owner ≡ o) × (c.lamports ≡ a.lamports) × (c.bytes ≡ a.bytes) × (c.executable ≡ a.executable)
+    go true e = let q = ok-inj (rw e at h) in rw (← q) ((eqb-eq-true_iff a.owner o).0 e, refl, refl, refl)
+    go false e = go2 (eqb a.owner p && w && svm.Trace.zeros a.bytes) refl
+      where
+        go2 : (t : Bool) → (eqb a.owner p && w && svm.Trace.zeros a.bytes) ≡ t
+          → (c.owner ≡ o) × (c.lamports ≡ a.lamports) × (c.bytes ≡ a.bytes) × (c.executable ≡ a.executable)
+        go2 true e2 = let q = ok-inj (rw (e, e2) at h) in rw (← q) (refl, refl, refl, refl)
+        go2 false e2 = absurd (let z = rw (e, e2) at h in cc)
+
+-- two accounts with the same four fields are the same
+pub acc-eq : (a b : Account) → a.lamports ≡ b.lamports → a.owner ≡ b.owner → a.executable ≡ b.executable → a.bytes ≡ b.bytes → a ≡ b
+acc-eq a b l o x d = λ i. record { lamports = l i; owner = o i; executable = x i; bytes = d i }
+
+pub one-back : (p : ℕ) (w : Bool) (n0 : ℕ) (a b : Account) (o : Out) (c : Account) → Like a b → Says o b → deser1 p w n0 a o ≡ ok c → c ≡ b
+unfolding deser1
+one-back p w n0 a b o c l s h =
+  let b1 = bind-ok (setLam p w a o.lam) (λ a1. bind (setLen p w n0 a1 o.len) (λ a2. setOwn p w a2 o.own)) c h in
+  let b2 = bind-ok (setLen p w n0 b1.0 o.len) (λ a2. setOwn p w a2 o.own) c b1.2 in
+  let q1 = lam-ok p w a o.lam b1.0 b1.1 in
+  let q2 = len-ok p w n0 b1.0 o.len b2.0 (ap (λ d. length d) (q1.2 ∙ l.0) ∙ sym s.1) b2.1 in
+  let q3 = own-ok p w b2.0 o.own c b2.2 in
+  acc-eq c b (q3.1 ∙ ap (λ x. x.lamports) q2 ∙ q1.0 ∙ s.0) (q3.0 ∙ s.2) (q3.3 ∙ ap (λ x. x.executable) q2 ∙ q1.3 ∙ l.1) (q3.2 ∙ ap (λ x. x.bytes) q2 ∙ q1.2 ∙ l.0)
+
+-- ---- all accounts of the instruction
+pub all-back : (p : ℕ) (ws : List ℕ) (n0 : ℕ → ℕ) (o : ℕ → Out) (want : Db) (ks seen : List ℕ) (live d : Db)
+  → ((k : ℕ) → mem k seen ≡ false → mem k ks ≡ true → Like (live k) (want k) × Says (o k) (want k))
+  → deserAll p ws n0 o seen ks live ≡ ok d
+  → (k : ℕ) → d k ≡ cond (mem k ks && not (mem k seen)) (want k) (live k)
+unfolding deserAll mem
+all-back p ws n0 o want [] seen live d f h k = rw (← ok-inj h) refl
+all-back p ws n0 o want (x ∷ ks) seen live d f h k = go (mem x seen) refl
+    (λ h1. all-back p ws n0 o want ks seen live d (λ j s m. f j s (rw m (std.Bool.or-true (eqb j x)))) h1 k)
+    (λ a h1. all-back p ws n0 o want ks (x ∷ seen) (upd live x a) d
+      (λ j s m. let ne : eqb j x ≡ false = svm.sBPF.CorrectP.or-f-l s in
+        rw (svm.Account.upd-other live x j a ((eqb-eq-false_iff j x).0 ne)) (f j (svm.sBPF.CorrectP.or-f-r {a = eqb j x} s) (rw m (std.Bool.or-true (eqb j x))))) h1 k)
+  where
+    go : (t : Bool) → mem x seen ≡ t
+      → (deserAll p ws n0 o seen ks live ≡ ok d → d k ≡ cond (mem k ks && not (mem k seen)) (want k) (live k))
+      → ((a : Account) → deserAll p ws n0 o (x ∷ seen) ks (upd live x a) ≡ ok d
+          → d k ≡ cond (mem k ks && not (eqb k x || mem k seen)) (want k) (upd live x a k))
+      → d k ≡ cond ((eqb k x || mem k ks) && not (mem k seen)) (want k) (live k)
+    go true e i1 i2 = i1 (rw e at h) ∙ at-k (eqb k x) refl
+      where
+        at-k : (u : Bool) → eqb k x ≡ u → cond (mem k ks && not (mem k seen)) (want k) (live k) ≡ cond ((eqb k x || mem k ks) && not (mem k seen)) (want k) (live k)
+        at-k true eu = let q = (eqb-eq-true_iff k x).0 eu in rw (eu, q, e, std.Bool.and-false (mem x ks)) refl
+        at-k false eu = rw eu refl
+    go false e i1 i2 =
+      let b1 = bind-ok (deser1 p (mem x ws) (n0 x) (live x) (o x)) (λ a. deserAll p ws n0 o (x ∷ seen) ks (upd live x a)) d (rw e at h) in
+      let w = f x e (rw (eqb-refl x) refl) in
+      let q1 : b1.0 ≡ want x = one-back p (mem x ws) (n0 x) (live x) (want x) (o x) b1.0 w.0 w.1 b1.1 in
+      i2 b1.0 b1.2 ∙ at-k b1.0 q1 (eqb k x) refl
+      where
+        at-k : (a : Account) → a ≡ want x → (u : Bool) → eqb k x ≡ u
+          → cond (mem k ks && not (eqb k x || mem k seen)) (want k) (upd live x a k) ≡ cond ((eqb k x || mem k ks) && not (mem k seen)) (want k) (live k)
+        at-k a q true eu = let q2 = (eqb-eq-true_iff k x).0 eu in rw (eu, std.Bool.and-false (mem k ks), q2, e, svm.Account.upd-same live x a) q
+        at-k a q false eu = rw (eu, svm.Account.upd-other live x k a ((eqb-eq-false_iff k x).0 eu)) refl
+
+-- ---- THE END OF THE INSTRUCTION
+-- the accounts as the runtime sees them before it looks at the numbers in the memory: the host's table with the data from the memory
+abbrev pub liveOf : Ix → Db → StH RtH → Db
+liveOf ix db t = λ k. cond (mem k ix.accs) (record (t.hs.acc k) { bytes = take (length (t.hs.acc k).bytes) (drop (slotOf ix db k + 88) t.mem.input) }) (t.hs.acc k)
+
+-- the numbers in the memory: lamports, length and owner of every account
+abbrev pub hdrOf : Ix → Db → StH RtH → ℕ → Out
+hdrOf ix db t = λ k. record { lam = rd 8 t.mem.input (slotOf ix db k + 72); len = rd 8 t.mem.input (slotOf ix db k + 80); own = rd 32 t.mem.input (slotOf ix db k + 40) }
+
+-- the memory shows the accounts `want`, and the host's table has their lengths and flags
+abbrev pub Shown : Ix → Db → Db → StH RtH → Type 0
+Shown ix db want t = ImgOk ix db want t.mem.input
+  × ((k : ℕ) → mem k ix.accs ≡ true → (length (t.hs.acc k).bytes ≡ length (want k).bytes) × ((t.hs.acc k).executable ≡ (want k).executable))
+  × ((k : ℕ) → mem k ix.accs ≡ false → t.hs.acc k ≡ want k)
+
+shown-one : (ix : Ix) (db want : Db) (t : StH RtH) → Shown ix db want t → (k : ℕ) → mem k ix.accs ≡ true
+  → Like (liveOf ix db t k) (want k) × Says (hdrOf ix db t k) (want k)
+shown-one ix db want t s k m = let a = s.0 k m in let b = s.1 k m in
+  rw m ((rw b.0 a.3, b.1), (a.0, a.1, a.2))
+
+all-back0 : (p : ℕ) (ws : List ℕ) (n0 : ℕ → ℕ) (o : ℕ → Out) (want : Db) (ks : List ℕ) (live d : Db)
+  → ((k : ℕ) → mem k ks ≡ true → Like (live k) (want k) × Says (o k) (want k)) → deserAll p ws n0 o [] ks live ≡ ok d
+  → (k : ℕ) → d k ≡ cond (mem k ks) (want k) (live k)
+unfolding mem
+all-back0 p ws n0 o want ks live d f h k = all-back p ws n0 o want ks [] live d (λ j e m. f j m) h k ∙ rw (std.Bool.and-true (mem k ks)) refl
+
+cond-ok : (b : Bool) (d d2 : Db) (n : ℕ) → cond b (ok d) (err n) ≡ ok d2 → d2 ≡ d
+cond-ok true d d2 n h = sym (ok-inj h)
+cond-ok false d d2 n h = absurd cc
+
+pub reads : (ix : Ix) (db want : Db) (t : StH RtH) → Shown ix db want t → (z : Db × ℕ × List ℕ × ℕ) → endM ix db t ≡ ok z → z.0 ≡ want
+unfolding endM postIx
+reads ix db want t s z h = go t.stat refl (eqb (t.regs 0) 0) refl
+  where
+    go : (s1 : Stat) → t.stat ≡ s1 → (b : Bool) → eqb (t.regs 0) 0 ≡ b → z.0 ≡ want
+    go running e b eb = absurd (let h2 = rw e at h in cc)
+    go faulted e b eb = absurd (let h2 = rw e at h in cc)
+    go halted e false eb = absurd (let h2 = rw (e, eb) at h in cc)
+    go halted e true eb =
+      let b1 = bind-ok (postIx ix (λ k. length (db k).bytes) (hdrOf ix db t) (liveOf ix db t)) (λ d. ok (d, t.hs.hs.retProg, t.hs.hs.ret, t.hs.hs.cu)) z (rw (e, eb) at h) in
+      let b2 = bind-ok (deserAll ix.prog ix.writable (λ k. length (db k).bytes) (hdrOf ix db t) [] ix.accs (liveOf ix db t))
+        (λ d. cond (eqb (lsum d [] ix.accs) (lsum (liveOf ix db t) [] ix.accs)) (ok d) (err svm.Runtime.Err.UNBALANCED_INSTRUCTION)) b1.0 b1.1 in
+      ap (λ (w : Db × ℕ × List ℕ × ℕ). w.0) (sym (ok-inj b1.2)) ∙ cond-ok (eqb (lsum b2.0 [] ix.accs) (lsum (liveOf ix db t) [] ix.accs)) b2.0 b1.0 _ b2.2
+        ∙ fun_ext (λ k. at-k b2.0 b2.1 k (mem k ix.accs) refl)
+      where
+        at-k : (d : Db) → deserAll ix.prog ix.writable (λ k. length (db k).bytes) (hdrOf ix db t) [] ix.accs (liveOf ix db t) ≡ ok d
+          → (k : ℕ) → (u : Bool) → mem k ix.accs ≡ u → d k ≡ want k
+        at-k d q k true eu = all-back0 ix.prog ix.writable _ (hdrOf ix db t) want ix.accs (liveOf ix db t) d (shown-one ix db want t s) q k ∙ rw eu refl
+        at-k d q k false eu = all-back0 ix.prog ix.writable _ (hdrOf ix db t) want ix.accs (liveOf ix db t) d (shown-one ix db want t s) q k ∙ rw eu (s.2 k eu)
+
+-- ---- THE OTHER DIRECTION: when the runtime accepts what the program has done
+-- a is an account in the host's table, b the same account as the memory shows it, p the program, w: was it passed as writable
+pub record Allowed (p : ℕ) (w : Bool) (n0 : ℕ) (a b : Account) : Type 0 where
+  pub grown : length b.bytes ≤ n0 + 10240
+  pub small : length b.bytes ≤ 10485760
+  pub owner : a.owner ≡ b.owner
+  pub lam : (a.lamports ≡ b.lamports) ⊎ ((w ≡ true) × ((a.owner ≡ p) ⊎ (a.lamports ≤ b.lamports)))
+
+lam-goes : (p : ℕ) (w : Bool) (n0 : ℕ) (a b : Account) → Allowed p w n0 a b → Like a b → setLam p w a b.lamports ≡ ok b
+unfolding setLam
+lam-goes p w n0 a b al l = go (eqb a.lamports b.lamports) refl
+  where
+    go : (t : Bool) → eqb a.lamports b.lamports ≡ t → setLam p w a b.lamports ≡ ok b
+    go true e = rw e (ap (λ x. ok x) (acc-eq a b ((eqb-eq-true_iff a.lamports b.lamports).0 e) al.owner l.1 l.0))
+    go false e = elim al.lam
+      [ inl q ↦ absurd (((eqb-eq-false_iff a.lamports b.lamports).0 e) q)
+      | inr q ↦ rw (e, fine q.1, q.0) (ap (λ x. ok x) (acc-eq (record a { lamports = b.lamports }) b refl al.owner l.1 l.0)) ]
+      where
+        fine : ((a.owner ≡ p) ⊎ (a.lamports ≤ b.lamports)) → (not (eqb a.owner p) && ltb b.lamports a.lamports) ≡ false
+        fine (inl o) = rw ((eqb-eq-true_iff a.owner p).1 o) refl
+        fine (inr le) = rw ((ltb-eq-false_iff b.lamports a.lamports).1 le) (std.Bool.and-false (not (eqb a.owner p)))
+
+pub one-goes : (p : ℕ) (w : Bool) (n0 : ℕ) (a b : Account) (o : Out) → Allowed p w n0 a b → Like a b → Says o b → deser1 p w n0 a o ≡ ok b
+unfolding deser1 setLen setOwn
+one-goes p w n0 a b o al l s =
+  rw (s.0, lam-goes p w n0 a b al l, s.1, (ltb-eq-false_iff (n0 + 10240) (length b.bytes)).1 al.grown
+    , (ltb-eq-false_iff 10485760 (length b.bytes)).1 al.small, eqb-refl (length b.bytes), s.2, eqb-refl b.owner) refl
+
+pub all-goes : (p : ℕ) (ws : List ℕ) (n0 : ℕ → ℕ) (o : ℕ → Out) (want : Db) (ks seen : List ℕ) (live : Db)
+  → ((k : ℕ) → mem k seen ≡ false → mem k ks ≡ true → Allowed p (mem k ws) (n0 k) (live k) (want k) × Like (live k) (want k) × Says (o k) (want k))
+  → (d : Db) × (deserAll p ws n0 o seen ks live ≡ ok d)
+unfolding deserAll mem
+all-goes p ws n0 o want [] seen live f = (live, refl)
+all-goes p ws n0 o want (x ∷ ks) seen live f = go (mem x seen) refl
+    (all-goes p ws n0 o want ks seen live (λ j s m. f j s (rw m (std.Bool.or-true (eqb j x)))))
+    (all-goes p ws n0 o want ks (x ∷ seen) (upd live x (want x))
+      (λ j s m. let ne : eqb j x ≡ false = svm.sBPF.CorrectP.or-f-l s in
+        rw (svm.Account.upd-other live x j (want x) ((eqb-eq-false_iff j x).0 ne)) (f j (svm.sBPF.CorrectP.or-f-r {a = eqb j x} s) (rw m (std.Bool.or-true (eqb j x))))))
+  where
+    go : (t : Bool) → mem x seen ≡ t → ((d : Db) × (deserAll p ws n0 o seen ks live ≡ ok d)) → ((d : Db) × (deserAll p ws n0 o (x ∷ seen) ks (upd live x (want x)) ≡ ok d))
+      → (d : Db) × (deserAll p ws n0 o seen (x ∷ ks) live ≡ ok d)
+    go true e i1 i2 = (i1.0, rw e i1.1)
+    go false e i1 i2 = let w = f x e (rw (eqb-refl x) refl) in
+      (i2.0, rw (e, one-goes p (mem x ws) (n0 x) (live x) (want x) (o x) w.0 w.1 w.2) i2.1)
+
+lsum-same : (a b : Db) (seen ks : List ℕ) → ((k : ℕ) → (a k).lamports ≡ (b k).lamports) → lsum a seen ks ≡ lsum b seen ks
+unfolding lsum
+lsum-same a b seen [] h = refl
+lsum-same a b seen (x ∷ ks) h = rw (lsum-same a b seen ks h, lsum-same a b (x ∷ seen) ks h, h x) refl
+
+live-lam : (ix : Ix) (db : Db) (t : StH RtH) (k : ℕ) → (u : Bool) → mem k ix.accs ≡ u → (t.hs.acc k).lamports ≡ (liveOf ix db t k).lamports
+live-lam ix db t k true e = rw e refl
+live-lam ix db t k false e = rw e refl
+
+live-allowed : (ix : Ix) (db want : Db) (t : StH RtH) (k : ℕ) → mem k ix.accs ≡ true
+  → Allowed ix.prog (mem k ix.writable) (length (db k).bytes) (t.hs.acc k) (want k)
+  → Like (liveOf ix db t k) (want k) × Says (hdrOf ix db t k) (want k)
+  → Allowed ix.prog (mem k ix.writable) (length (db k).bytes) (liveOf ix db t k) (want k) × Like (liveOf ix db t k) (want k) × Says (hdrOf ix db t k) (want k)
+live-allowed ix db want t k m al ls = (rw m (record { grown = al.grown; small = al.small; owner = al.owner; lam = al.lam }), ls.0, ls.1)
+
+-- the memory shows `want`, the program was allowed to do all of it, and there are as many lamports as before: then the instruction ends
+-- well, with `want`
+pub reads-ok : (ix : Ix) (db want : Db) (t : StH RtH) → Shown ix db want t
+  → ((k : ℕ) → mem k ix.accs ≡ true → Allowed ix.prog (mem k ix.writable) (length (db k).bytes) (t.hs.acc k) (want k))
+  → lsum want [] ix.accs ≡ lsum t.hs.acc [] ix.accs → t.stat ≡ halted → t.regs 0 ≡ 0
+  → endM ix db t ≡ ok (want, t.hs.hs.retProg, t.hs.hs.ret, t.hs.hs.cu)
+unfolding endM postIx
+reads-ok ix db want t s al bal st r0 =
+  let g = all-goes ix.prog ix.writable (λ k. length (db k).bytes) (hdrOf ix db t) want ix.accs [] (liveOf ix db t) (λ k n m. live-allowed ix db want t k m (al k m) (shown-one ix db want t s k m)) in
+  let q : g.0 ≡ want = fun_ext (λ k. at-k g.0 g.1 k (mem k ix.accs) refl) in
+  let h : deserAll ix.prog ix.writable (λ k. length (db k).bytes) (hdrOf ix db t) [] ix.accs (liveOf ix db t) ≡ ok want = g.1 ∙ ap (λ d. ok d) q in
+  let l : lsum want [] ix.accs ≡ lsum (liveOf ix db t) [] ix.accs =
+    bal ∙ lsum-same t.hs.acc (liveOf ix db t) [] ix.accs (λ k. live-lam ix db t k (mem k ix.accs) refl) in
+  rw (st, r0, h, l, eqb-refl (lsum (liveOf ix db t) [] ix.accs)) refl
+  where
+    at-k : (d : Db) → deserAll ix.prog ix.writable (λ k. length (db k).bytes) (hdrOf ix db t) [] ix.accs (liveOf ix db t) ≡ ok d
+      → (k : ℕ) → (u : Bool) → mem k ix.accs ≡ u → d k ≡ want k
+    at-k d q k true eu = all-back0 ix.prog ix.writable _ (hdrOf ix db t) want ix.accs (liveOf ix db t) d (shown-one ix db want t s) q k ∙ rw eu refl
+    at-k d q k false eu = all-back0 ix.prog ix.writable _ (hdrOf ix db t) want ix.accs (liveOf ix db t) d (shown-one ix db want t s) q k ∙ rw eu (s.2 k eu)

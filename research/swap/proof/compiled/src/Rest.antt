@@ -1,0 +1,235 @@
+-- THE COMPILED PART OF THE FILE, FROM ITS FIRST INSTRUCTION TO THE END:
+--   `rest-ends`  For every instruction that is no trade (all inputs that Solana's loader can hand over, any units, any clock): if a run of the file's bytes, from its entry, with the meter on, ends well
+--                and leaves the accounts db', then the program `otherP`, as it is written in one/Swap.antt, goes through and leaves exactly these accounts.
+--   `rest-same`  the same in the words of join/src/Bytes.antt.
+-- (after Tail.antt, Walk.antt and Join.antt of The Den's proof)
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use some, none
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length, length-append
+from svm.Bytes use rd, le
+from svm.Account use Db, Ix, Res, ok, err, bind, bind-ok, mem, key, nAccs, ixLen, isSigner, isWritable
+from svm.Serial use image, slots, slotTail, bit
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Machine use Code, endM, rtCfgM
+from svm.Runtime.CpiStep use liftC
+from svm.Runtime.sBPFHost use RtH
+from svm.sBPF.Isa use CfgH, StH, Stat, Insn, running, halted, faulted, alu64, amov, imm, exit, step, run, setR, fetch, startH
+from svm.sBPF.Hoare use In, Reach, reach-trans, in-at, step-exec
+from svm.sBPF.Lift use isRunning, run-past, up
+from svm.sBPF.MeterSim use sdn
+from svm.sBPF.Prog use PS, Env, exec
+from svm.sBPF.RtLift use agb-refl
+from swap.Swap use otherP
+from filerest.Clk use Five
+from filerest.Steps use PreI
+from filerest.Back use Shown, reads
+from filerest.Spec use CODE, Loaded, Clock, Input, Obeys, FileRun, ctx, hook, cfg, host, begin, runFile
+from filerest.Facts use A4, sys-all
+from filerest.Meter use rt-law4
+from filerest.Errors use other-no0
+from filerest.Calls use AgW, agw-keep, other-calls
+from filerest.Begin use begins, at-other, at-fin, wf-in, TAIL, FIN
+from filerest.Entry use Halts, Why, not-why, halted-bad, entry
+from filerest.Shape use shape
+from filerest.Loader use the-code
+from swapproof.Join use trade
+
+-- ---- an account's data is part of the image, so it is shorter
+data-small : (ix : Ix) (db : Db) (k : ℕ) → mem k ix.accs ≡ true → length (db k).bytes ≤ length (image ix db)
+data-small ix db k m =
+  let f = svm.Serial.firstIdx-key ix k m in
+  let i = svm.Serial.firstIdx k ix.accs in
+  let g : length (db (key ix i)).bytes ≤ length (image ix db) = rw (svm.Runtime.CpiImage.image-form ix db i f.0 f.2) (part (le 8 (nAccs ix) ++ (slots ix db 0 i ++ ([ 255, bit (isSigner ix i), bit (isWritable ix i), bit (db (key ix i)).executable, 0, 0, 0, 0 ] ++ le 32 (key ix i))))
+      (le 32 (db (key ix i)).owner) (le 8 (db (key ix i)).lamports) (le 8 (length (db (key ix i)).bytes)) (db (key ix i)).bytes
+      (slotTail (length (db (key ix i)).bytes) ++ (slots ix db (suc i) (nAccs ix - suc i) ++ (le 8 (ixLen ix) ++ (ix.ixd ++ le 32 ix.prog))))) in
+  rw f.1 at g
+  where
+    part : (a b c d x y : List ℕ) → length x ≤ length (a ++ (b ++ (c ++ (d ++ (x ++ y)))))
+    part a b c d x y = rw (length-append a (b ++ (c ++ (d ++ (x ++ y)))), length-append b (c ++ (d ++ (x ++ y))), length-append c (d ++ (x ++ y)), length-append d (x ++ y), length-append x y) omega
+
+-- ---- `mov64 r0, 0` and `exit`
+abbrev pub done : StH RtH → StH RtH
+done u = record u { pc = suc u.pc; regs = setR u.regs 0 0; stat = halted }
+
+pub fin-two : (S : Sha) (ro : List ℕ) (u : StH RtH) → u.pc ≡ TAIL → u.stat ≡ running → u.frames ≡ [] → run (cfg S ro) 2 u ≡ done u
+unfolding fetch run
+fin-two S ro u pc st fr =
+  let C = cfg S ro in let h = at-fin S ro in
+  let v1 = record u { pc = suc u.pc; regs = setR u.regs 0 0 } in
+  let f0 : fetch C.code u.pc ≡ some (alu64 amov 0 (imm 0)) = in-at C TAIL FIN 0 u h (pc ∙ omega) omega in
+  let a1 : step C u ≡ v1 = step-exec C u _ h.1 st f0
+    ∙ svm.sBPF.Hoare.exec-alu64 C u amov 0 (imm 0) 0 (unfold svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.sext32 in refl) in
+  let f1 : fetch C.code v1.pc ≡ some exit = in-at C TAIL FIN 1 v1 h (ap suc pc ∙ omega) omega in
+  let a2 : step C v1 ≡ record v1 { stat = halted } = step-exec C v1 _ h.1 st f1 ∙ svm.sBPF.Hoare.exec-exit C v1 fr in
+  rw (a1, a2) refl
+
+pub end-faults : (ix : Ix) (db : Db) (t : StH RtH) (z : Db × ℕ × List ℕ × ℕ) → t.stat ≡ faulted → endM ix db t ≡ ok z → ⊥
+unfolding endM
+end-faults ix db t z e h = let h2 = rw e at h in cc
+
+-- HOW A RUN OF THE COMPILED PART ENDS. One of three: `otherP` goes through, and the machine has stopped with r0 = 0 and exactly the accounts of `otherP` in its memory; or `otherP` refuses, and
+-- the machine has stopped with an error; or the machine itself has stopped the run (no units left, or a limit of the runtime at the call of another program)
+abbrev pub Same : Env → Db → StH RtH → Type 0
+Same e db t = ((r : PS) × (exec e otherP (db, λ j. 0) ≡ ok r) × (t.stat ≡ halted) × (t.regs 0 ≡ 0) × Shown e.ix db r.0 t)
+  ⊎ (((n : ℕ) × (exec e otherP (db, λ j. 0) ≡ err n) × Halts t) ⊎ (t.stat ≡ faulted))
+
+pub stopped : (e : Env) (db : Db) (t : StH RtH) → Same e db t → isRunning t.stat ≡ false
+unfolding isRunning
+stopped e db t s = elim s [ inl x ↦ rw x.2 refl | inr y ↦ elim y [ inl x ↦ rw x.2.0 refl | inr x ↦ rw x refl ] ]
+
+-- so what the runtime takes for a success is a success of `otherP`, with the same accounts
+pub success : (e : Env) (db : Db) (t : StH RtH) → Same e db t → (z : Db × ℕ × List ℕ × ℕ) → endM e.ix db t ≡ ok z → (r : PS) × (exec e otherP (db, λ j. 0) ≡ ok r) × (r.0 ≡ z.0)
+success e db t s z h = elim s
+  [ inl x ↦ (x.0, x.1, sym (reads e.ix db x.0.0 t x.4 z h))
+  | inr y ↦ elim y [ inl x ↦ absurd (halted-bad e.ix db t x.2.0 x.2.1 z h) | inr x ↦ absurd (end-faults e.ix db t z x h) ] ]
+
+-- ---- FROM INSTRUCTION 0 TO THE END: the prologue, svm-antt's theorem for `otherP`, the two last instructions
+walk : (S : Sha) (e : Env) (db : Db) (clock : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) → Clock e clock → Input e db → Obeys e.ix.prog e.callee
+  → (t : StH RtH) × Reach (cfg S ro) (startH (host e clock units (hook S e cuse tx stack ro db) db) (image e.ix db)) t × Same e db t
+unfolding svm.sBPF.Isa.startH setR
+walk S e db clock units cuse tx stack ro ck inp ob =
+  let X = ctx e cuse db in
+  let fv : Five = record { start = ck.start; epoch = ck.epoch; leaders = ck.leaders } in
+  let CP = hook S e cuse tx stack ro db in
+  let h0 : RtH = host e clock units CP db in
+  let s0 : StH RtH = startH h0 (image e.ix db) in
+  let reg = svm.sBPF.RtLift.regions-inOk e.ix db inp.noCode in
+  let J : svm.sBPF.Sim.Ctx → Db → Db → Type 0 = λ Y A d. AgW Y.ix A d in
+  let jl : (Y : svm.sBPF.Sim.Ctx) (p : svm.sBPF.Prog.Prog) → svm.sBPF.CorrectI.noInv p ≡ true → (A d : Db) (L : svm.sBPF.Prog.Loc) (q : PS) → exec (svm.sBPF.Sim.envOf Y) p (d, L) ≡ ok q
+    → svm.sBPF.Sim.Same Y.db0 d → svm.sBPF.Sim.Same Y.db0 q.0 → J Y A d → J Y A q.0 = agw-keep in
+  let b = begins S e cuse db ro h0 inp reg in
+  let u1 : StH RtH = up b.0 h0 in
+  let same : (d : Db) → J X d d = λ d k. (refl, refl, refl, λ m. refl) in
+  let pre : PreI fv J jl false 0 X CP true db (λ m. 0) u1 = (b.5, (reg, ck.is), refl, (λ z. agb-refl e.ix db), svm.sBPF.CorrectI.ff, same db) in
+  let body = filerest.Whole.whole fv J jl S (liftC cuse e.callee) tx stack ro X CODE same (wf-in e cuse db inp) inp.noCode (filerest.Lift.callRef-lift cuse e.callee)
+    db (λ m. 0) (other-calls S e cuse db ob tx stack db (λ m. 0)) 0 38 (at-other S ro) u1 b.4 pre in
+  let C = cfg S ro in
+  let j : Reach C s0 body.0 = reach-trans C s0 u1 body.0 (b.1, b.3) body.1 in
+  elim body.2
+    [ inl p ↦ let q = p.1 in let t = body.0 in let r : PS = q.0 in let sm = q.2.5 in
+        let shown : Shown e.ix db r.0 t =
+          ( rw q.2.3 (svm.Runtime.CpiImage.imgOk-image e.ix db r.0 (λ k. (sm k).0)
+              (λ k h. ((sm k).3, rw (sm k).1 (inp.owners k), let x = data-small e.ix db k h in let y = inp.small in let z = (sm k).0 in omega (x, y, z))))
+          , (λ k h. ((q.7 k).2, (q.7 k).1))
+          , (λ k h. (q.7 k).3 h) ) in
+        (done t, reach-trans C s0 t (done t) j (2, fin-two S ro t (p.0 ∙ filerest.Facts.len-cp) q.2.0 q.2.1), inl (r, q.1, refl, refl, shown))
+    | inr f ↦ (body.0, j, elim f
+        [ inl x ↦ inr (inl ((body.0).regs 0, x.1, (x.0, other-no0 e ob (db, λ j. 0) ((body.0).regs 0) x.1)))
+        | inr x ↦ inr (inr x.0) ]) ]
+
+-- ---- FROM THE ENTRY TO THE END
+whole-way : (S : Sha) (e : Env) (db : Db) (clock : List ℕ) (units : ℕ) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) → Clock e clock → Input e db → Obeys e.ix.prog e.callee
+  → (eqb (nAccs e.ix) 3 || eqb (rd 1 e.ix.ixd 0) 1) ≡ false
+  → (t : StH RtH) × Reach (cfg S ro) (begin e 7073 (host e clock units (hook S e cuse tx stack ro db) db) db) t × Same e db t
+whole-way S e db clock units cuse tx stack ro ck inp ob nt =
+  let h0 = host e clock units (hook S e cuse tx stack ro db) db in
+  let reg = svm.sBPF.RtLift.regions-inOk e.ix db inp.noCode in
+  let a = entry S e db ro h0 inp reg nt in
+  elim a.2
+  [ inl q ↦ let w = walk S e db clock units cuse tx stack ro ck inp ob in
+      (w.0, reach-trans (cfg S ro) _ (startH h0 (image e.ix db)) w.0 (a.1.0, a.1.1 ∙ q) w.1, w.2)
+  | inr d ↦ (a.0, (a.1.0, a.1.1), go a.0 d (exec e otherP (db, λ j. 0)) refl) ]
+  where
+    go : (t : StH RtH) → Halts t × Why S e db ro (host e clock units (hook S e cuse tx stack ro db) db) inp (svm.sBPF.RtLift.regions-inOk e.ix db inp.noCode) → (r : Res PS) → exec e otherP (db, λ j. 0) ≡ r → Same e db t
+    go t d (ok r) x = absurd (not-why S e db ro (host e clock units (hook S e cuse tx stack ro db) db) inp (svm.sBPF.RtLift.regions-inOk e.ix db inp.noCode) (shape e db (λ j. 0) r x) d.1)
+    go t d (err n) x = inr (inl (n, x, d.0))
+
+-- ---- a run that has stopped stays where it is: two runs from the same state that both have stopped are in the same state
+same-stop : (C : CfgH RtH) (s t : StH RtH) (n m : ℕ) → run C n s ≡ t → isRunning t.stat ≡ false → isRunning (run C m s).stat ≡ false → run C m s ≡ t
+same-stop C s t n m e a b = go (native.Bool.leb n m) refl
+  where
+    go : (l : Bool) → native.Bool.leb n m ≡ l → run C m s ≡ t
+    go true l = let le : n ≤ m = (native.Bool.leb-eq-true_iff n m).0 l in
+      ap (λ k. run C k s) (let z : m ≡ n + (m - n) = omega le in z) ∙ run-past C n (m - n) s (rw e a) ∙ e
+    go false l = let le : m ≤ n = omega ((native.Bool.leb-eq-false_iff n m).0 l) in
+      sym (sym e ∙ ap (λ k. run C k s) (let z : n ≡ m + (n - m) = omega le in z) ∙ run-past C m (n - m) s b)
+
+-- ---- only a machine that has stopped ends well
+end-stops : (ix : Ix) (db : Db) (t : StH RtH) (z : Db × ℕ × List ℕ × ℕ) → endM ix db t ≡ ok z → isRunning t.stat ≡ false
+unfolding endM isRunning
+end-stops ix db t z h = go t.stat refl
+  where
+    go : (s : Stat) → t.stat ≡ s → isRunning t.stat ≡ false
+    go running e = absurd (let h2 = rw e at h in cc)
+    go halted e = rw e refl
+    go faulted e = rw e refl
+
+-- ---- what the runtime reads back from the memory when the program has ended with r0 = 0
+abbrev back : Ix → Db → StH RtH → Res Db
+back ix db t = let im = t.mem.input in svm.Runtime.Ixn.postIx ix (λ k. length (db k).bytes)
+  (λ k. record { lam = svm.Bytes.rd 8 im (svm.Runtime.CpiGlue.slotOf ix db k + 72); len = svm.Bytes.rd 8 im (svm.Runtime.CpiGlue.slotOf ix db k + 80)
+               ; own = svm.Bytes.rd 32 im (svm.Runtime.CpiGlue.slotOf ix db k + 40) })
+  (λ k. cond (mem k ix.accs) (record (t.hs.acc k) { bytes = native.List.take (length (t.hs.acc k).bytes) (native.List.drop (svm.Runtime.CpiGlue.slotOf ix db k + 88) im) }) (t.hs.acc k))
+
+-- ---- the end doesn't depend on the meter, except for the units that are left
+end-meter : (ix : Ix) (db : Db) (t : StH RtH) (k : ℕ) (z : Db × ℕ × List ℕ × ℕ) → endM ix db (sdn t k) ≡ ok z
+  → (left : ℕ) × (endM ix db t ≡ ok (z.0, z.1, z.2, left))
+unfolding endM
+end-meter ix db t k z h = go t.stat refl (eqb (t.regs 0) 0) refl
+  where
+    go : (s : Stat) → t.stat ≡ s → (b : Bool) → eqb (t.regs 0) 0 ≡ b → (left : ℕ) × (endM ix db t ≡ ok (z.0, z.1, z.2, left))
+    go running e b eb = absurd (let h2 = rw e at h in cc)
+    go faulted e b eb = absurd (let h2 = rw e at h in cc)
+    go halted e false eb = absurd (let h2 = rw (e, eb) at h in cc)
+    go halted e true eb =
+      let b1 = bind-ok (back ix db t) (λ d. ok (d, t.hs.hs.retProg, t.hs.hs.ret, t.hs.hs.cu - k)) z (rw (e, eb) at h) in
+      (t.hs.hs.cu, rw (e, eb, b1.1) (ap (λ (w : Db × ℕ × List ℕ × ℕ). ok (w.0, w.1, w.2, t.hs.hs.cu)) (svm.Runtime.Budget.ok-inj b1.2)))
+
+-- ---- WITHOUT THE METER: a run that ends well with the meter on ends well, with the same accounts, on the machine that charges only the system calls
+pub unmetered : (S : Sha) (e : Env) (clock : List ℕ) (c : Code) (fuel : ℕ) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (units : ℕ) (db : Db)
+  (z : Db × ℕ × List ℕ × ℕ) → c.code ≡ CODE → c.entry ≡ 7073 → runFile S clock c fuel cuse tx stack units e db ≡ ok z
+  → (left : ℕ) × (endM e.ix db (run (cfg S c.ro) fuel (begin e 7073 (host e clock units (hook S e cuse tx stack c.ro db) db) db)) ≡ ok (z.0, z.1, z.2, left))
+unfolding startH
+unmetered S e clock c fuel cuse tx stack units db z ec ee h =
+  let CP = hook S e cuse tx stack c.ro db in
+  let s0 = begin e 7073 (host e clock units CP db) db in
+  let sm = svm.sBPF.MeterSim.simN S CODE c.ro A4 (svm.sBPF.MeterSim.PC CP)
+    (rt-law4 S c.ro (liftC cuse e.callee) tx stack e.ix db (svm.sBPF.MeterSim.liftC-law cuse e.callee))
+    (svm.sBPF.MeterSim.sysIn-of A4 CODE sys-all) fuel s0 0 refl omega in
+  let s1 : sdn s0 0 ≡ s0 = svm.sBPF.MeterSim.sdn-zero s0 in
+  let h1 : endM e.ix db (run (rtCfgM S CODE c.ro) fuel (sdn s0 0)) ≡ ok z = rw s1 (rw (ec, ee) at h) in
+  elim sm
+  [ inl q ↦ end-meter e.ix db (run (cfg S c.ro) fuel s0) (0 + q.0) z (rw q.2 at h1)
+  | inr q ↦ absurd (end-faults e.ix db (run (rtCfgM S CODE c.ro) fuel (sdn s0 0)) z q.0 h1) ]
+
+-- ---- WITH THE METER: how the machine of Solana, with a unit for every instruction, ends the file's run for ANY input that the loader can hand over, if the instruction is no trade
+meter-same : (e : Env) (db : Db) (t : StH RtH) (k : ℕ) → Same e db t → Same e db (sdn t k)
+meter-same e db t k s = elim s
+  [ inl x ↦ inl (x.0, x.1, x.2, x.3, x.4)
+  | inr y ↦ inr (elim y [ inl x ↦ inl (x.0, x.1, x.2) | inr x ↦ inr x ]) ]
+
+pub exact : (S : Sha) (e : Env) (db : Db) (clock : List ℕ) (c : Code) (units : ℕ) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) → Loaded c → Clock e clock → Input e db → Obeys e.ix.prog e.callee
+  → trade e.ix ≡ false
+  → (n : ℕ) × (t : StH RtH) × (run (rtCfgM S c.code c.ro) n (begin e c.entry (host e clock units (hook S e cuse tx stack c.ro db) db) db) ≡ t) × Same e db t
+unfolding startH
+exact S e db clock c units cuse tx stack l ck inp ob nt =
+  let co = the-code c l in
+  let CP = hook S e cuse tx stack c.ro db in
+  let s0 = begin e 7073 (host e clock units CP db) db in
+  let w = whole-way S e db clock units cuse tx stack c.ro ck inp ob nt in
+  let sm = svm.sBPF.MeterSim.simN S CODE c.ro A4 (svm.sBPF.MeterSim.PC CP)
+    (rt-law4 S c.ro (liftC cuse e.callee) tx stack e.ix db (svm.sBPF.MeterSim.liftC-law cuse e.callee))
+    (svm.sBPF.MeterSim.sysIn-of A4 CODE sys-all) w.1.0 s0 0 refl omega in
+  let s1 : sdn s0 0 ≡ s0 = svm.sBPF.MeterSim.sdn-zero s0 in
+  elim sm
+  [ inl q ↦ (w.1.0, sdn w.0 (0 + q.0), rw (co.0, co.1) (rw s1 at (q.2 ∙ ap (λ u. sdn u (0 + q.0)) w.1.1)), meter-same e db w.0 (0 + q.0) w.2)
+  | inr q ↦ (w.1.0, run (rtCfgM S CODE c.ro) w.1.0 (sdn s0 0), rw (co.0, co.1, s1) refl, inr (inr q.0)) ]
+
+-- ---- THE COMPILED PART OF THE FILE
+pub rest-ends : (S : Sha) (e : Env) (d d' : Db) → (eqb (nAccs e.ix) 3 || eqb (rd 1 e.ix.ixd 0) 1) ≡ false → FileRun S e d d'
+  → (s : PS) × (exec e otherP (d, λ j. 0) ≡ ok s) × (s.0 ≡ d')
+rest-ends S e d d' nt f =
+  let c = the-code f.prog f.loaded in
+  let u = unmetered S e f.clock f.prog f.fuel f.cuse f.tx f.stack f.units d _ c.0 c.1 f.ends in
+  let w = whole-way S e d f.clock f.units f.cuse f.tx f.stack f.prog.ro f.now f.input f.obeys nt in
+  let q = same-stop (cfg S f.prog.ro) _ w.0 w.1.0 f.fuel w.1.1 (stopped e d w.0 w.2) (end-stops e.ix d _ _ u.1) in
+  success e d w.0 w.2 _ (ap (endM e.ix d) (sym q) ∙ u.1)
+
+-- in the words of join/src/Bytes.antt (`Rest-same`)
+pub rest-same : (S : Sha) (e : Env) (d d' : Db) → trade e.ix ≡ false → FileRun S e d d' → (s : PS) × (exec e otherP (d, λ j. 0) ≡ ok s) × (s.0 ≡ d')
+rest-same S e d d' nt f = rest-ends S e d d' nt f

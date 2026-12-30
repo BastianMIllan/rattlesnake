@@ -1,0 +1,221 @@
+-- ANY RUN OF THE WHOLE SWAP (`swapP` of program/src/Swap.antt) ON A POOL IN ORDER: it is a sale, a purchase, an `add`, a `remove` or the payment of a fee (each exactly its step of Rules.antt);
+-- `open` can't go through there; afterwards the pool is in order again, and no share is worth less: `every-run`.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, bit_xor
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from svm.Bytes use rd
+from svm.Account use Account, Db, Ix, key, fld, nAccs, ok
+from svm.sBPF.Isa use wsub
+from svm.sBPF.Prog use Prog, Env, Loc, PS, exec, seq, skip, binop
+from svm.sBPF.ProgSpec use evL
+from svm.sBPF.Examples use seqs
+from swap.Config use MAGIC
+from swap.Swap use swapP, otherP, liqP, feeP, headP, headL, openAllP, openP, openL
+from swapproof.Rules use U, up
+from swapproof.Claims use both, same-s, add-side, remove-side, part-lt, part-le
+from swapproof.Walk use into, i-in, i-same, i-keq, i-set, i-no, i-ite, only-rd, clear, Only, rd8-lt
+from swapproof.Program use num, view, Ready, acc, Called, Sold, Bought, Hands, classic, token22
+from swapproof.Sell use i-end
+from swapproof.Trade use trade-or, after-sale, after-purchase, untouched
+from swapproof.Fees use FeePaid, FeeOnly, fee-does
+from swapproof.Remove use TookOut, remove-does
+from swapproof.Add use PutIn, add-does
+
+pub record Order (e : Env) (db : Db) : Type 0 where
+  pub ready : Ready (acc e db 0)
+  pub magic : num 0 (acc e db 0) ≡ MAGIC
+  pub some : 0 < num 40 (acc e db 0)
+  pub own : (acc e db 0).owner ≡ e.ix.prog
+
+-- what is asked of the world: the token programs aren't this program, the pool's lamports and those of another account together stay below 2^64 (all SOL there is, is less), and a call doesn't
+-- lift the pool above 2^64
+pub record World (e : Env) (db : Db) : Type 0 where
+  pub other4 : key e.ix 4 ≡ e.ix.prog → ⊥
+  pub other8 : key e.ix 8 ≡ e.ix.prog → ⊥
+  pub sums : (i : ℕ) → (acc e db 0).lamports + (acc e db i).lamports < U
+  pub cap : (c : Ix) (d d' : Db) → Called e c d d' → (acc e d 0).lamports < U → (acc e d' 0).lamports < U
+
+pub data Kind (e : Env) (o : ℕ) (db db' : Db) : Type 0 where
+  sale : Sold e o db db' → Kind e o db db'
+  purchase : Bought e o db db' → Kind e o db db'
+  adding : PutIn e db db' → Kind e o db db'
+  removing : TookOut e db db' → Kind e o db db'
+  fee : FeePaid e o db db' → FeeOnly e db db' → Kind e o db db'
+
+-- the share isn't worth less: X * Y / S^2 before and after
+unfoldable pub Worth : Account → Account → Type 0
+Worth a b = num 8 a * num 16 a * (num 40 b * num 40 b) ≤ num 8 b * num 16 b * (num 40 a * num 40 a)
+
+-- ---- what kind of run it is
+no-open : {e : Env} {db : Db} {L : Loc} {s : PS} → Order e db → exec e openAllP (db, L) ≡ ok s → ⊥
+unfolding openAllP openP seqs into evL fld
+no-open {e} {db} {L} {s} O h =
+  let h1 = i-same (i-in openL h) in let h2 = i-same h1.1 in let h3 = i-keq h2.1 in let h4 = i-same h3.1 in let h5 = i-no h4.1 in
+  absurd (let z : num 0 (acc e db 0) ≡ 0 = h5.0 in let y : MAGIC ≡ 0 = sym O.magic ∙ z in cc)
+
+three-four : {e : Env} {db : Db} {L : Loc} {s : PS} → exec e liqP (db, L) ≡ ok s → (rd 1 e.ix.ixd 0 ≡ 3) ⊎ (rd 1 e.ix.ixd 0 ≡ 4)
+unfolding liqP headP seqs into evL binop svm.sBPF.Prog.setL wsub
+three-four {e} {db} {L} {s} h =
+  let h1 = i-no (i-set (i-in headL h)) in
+  pick (rd 1 e.ix.ixd 0) (svm.Bytes.rd-lt 1 e.ix.ixd 0) h1.0
+  where
+    pick : (t : ℕ) → t < 256 → wsub t 3 / 2 ≡ 0 → (t ≡ 3) ⊎ (t ≡ 4)
+    pick t l z = go (native.Bool.eqb t 3) refl
+      where
+        go : (b : std.Bool.Bool) → native.Bool.eqb t 3 ≡ b → (t ≡ 3) ⊎ (t ≡ 4)
+        go std.Bool.true q = inl ((native.Bool.eqb-eq-true_iff t 3).0 q)
+        go std.Bool.false q = let n = (native.Bool.eqb-eq-false_iff t 3).0 q in inr (omega (n, l, z))
+
+pub which-run : (e : Env) (o : ℕ) (db : Db) (L : Loc) (s : PS) → Order e db → World e db → exec e swapP (db, L) ≡ ok s → Kind e o db s.0
+unfolding swapP otherP evL binop
+which-run e o db L s O W h = go (trade-or e o otherP db L s O.ready (W.sums 2) h)
+  where
+    un : {p : Prog} {a : PS} → exec e (seq p skip) a ≡ ok s → exec e p a ≡ ok s
+    un {p} {a} k = sym (svm.sBPF.MulDiv.bind-ok-r (exec e p a)) ∙ (unfold exec in k)
+    liq : (rd 1 e.ix.ixd 0 ≡ 3) ⊎ (rd 1 e.ix.ixd 0 ≡ 4) → exec e liqP (db, L) ≡ ok s → Kind e o db s.0
+    liq (inl t) k = adding (add-does e db L s O.ready O.some O.own W.other4 W.other8 W.cap t k)
+    liq (inr t) k = removing (remove-does e db L s O.ready O.own W.other4 W.other8 W.cap t k)
+    go3 : {A B : Type 0} → (A × (exec e (seq liqP skip) (db, L) ≡ ok s)) ⊎ (B × (exec e (seq feeP skip) (db, L) ≡ ok s)) → Kind e o db s.0
+    go3 (inl z) = let k = un z.1 in liq (three-four k) k
+    go3 (inr z) = let f = fee-does e o db L s O.ready (W.sums 1) (un z.1) in fee f.0 f.1
+    go2 : {A B : Type 0} → (A × (exec e (seq (svm.sBPF.Prog.ite (swap.Swap.vxor svm.sBPF.Prog.nacc (svm.sBPF.Prog.lit 2)) liqP feeP) skip) (db, L) ≡ ok s)) ⊎ (B × (exec e (seq openAllP skip) (db, L) ≡ ok s)) → Kind e o db s.0
+    go2 (inl z) = go3 (i-ite z.1)
+    go2 (inr z) = absurd (no-open O (un z.1))
+    go : Sold e o db s.0 ⊎ (Bought e o db s.0 ⊎ ((rd 1 e.ix.ixd 0 ≡ 1 → ⊥) × (exec e otherP (db, L) ≡ ok s))) → Kind e o db s.0
+    go (inl z) = sale z
+    go (inr (inl z)) = purchase z
+    go (inr (inr z)) = go2 (i-ite (i-end z.1))
+
+-- ---- what every run leaves
+unfoldable pub Kept : Env → Db → Db → Type 0
+Kept e db db' = Order e db' × Worth (acc e db 0) (acc e db' 0)
+
+-- S is the same and X * Y isn't smaller
+flat : (a b : Account) → num 40 b ≡ num 40 a → num 8 a * num 16 a ≤ num 8 b * num 16 b → Worth a b
+unfolding Worth
+flat a b q h = rw q (same-s _ _ (num 40 a) h)
+
+kept-sale : (e : Env) (o : ℕ) (db db' : Db) → Order e db → Sold e o db db' → Kept e db db'
+unfolding Kept clear
+kept-sale e o db db' O h =
+  let k = after-sale e o db db' O.ready h in
+  let s4 : num 40 (acc e db' 0) ≡ num 40 (acc e db 0) = only-rd h.only 8 40 refl in
+  (record { ready = k.ready; magic = only-rd h.only 8 0 refl ∙ O.magic; some = rw s4 O.some; own = h.owner ∙ O.own }, flat _ _ s4 k.product)
+
+kept-purchase : (e : Env) (o : ℕ) (db db' : Db) → Order e db → World e db → Bought e o db db' → Kept e db db'
+unfolding Kept clear
+kept-purchase e o db db' O W h =
+  let k = after-purchase e o db db' O.ready O.own W.other4 h in
+  let un = untouched h.call (h.owner ∙ O.own) W.other4 in
+  let at : (i : ℕ) → num i (acc e db' 0) ≡ num i (acc e h.d 0) = λ i. ap (λ t. rd 8 t i) un.0 in
+  let s4 : num 40 (acc e db' 0) ≡ num 40 (acc e db 0) = at 40 ∙ only-rd h.only 8 40 refl in
+  (record { ready = k.ready (most h.call (same-lam h.step h.lam)); magic = at 0 ∙ only-rd h.only 8 0 refl ∙ O.magic; some = rw s4 O.some; own = un.1 ∙ h.owner ∙ O.own }, flat _ _ s4 k.product)
+  where
+    most : {n : ℕ} {a : Account} {d : Db} → Hands e n a d db' → (acc e d 0).lamports < U → (acc e db' 0).lamports < U
+    most (classic t c) l = W.cap _ _ _ c l
+    most (token22 t c) l = W.cap _ _ _ c l
+    same-lam : {r : swapproof.Rules.Rates} {l : ℕ} {q : swapproof.Rules.Pool} {w : swapproof.Rules.Pays} {m : ℕ} → swapproof.Rules.buy r l (view o (acc e db 0) (acc e db 1)) ≡ ok (q, w) → m ≡ q.lam → m < U
+    same-lam {r} {l} {q} {w} {m} t z = let k = swapproof.Claims.buy-ok r l _ (q, w) t in omega (z, ap (λ s. s.0.lam) k.is, O.ready.lam_64)
+
+kept-remove : (e : Env) (db db' : Db) → Order e db → TookOut e db db' → Kept e db db'
+unfolding Kept Worth clear
+kept-remove e db db' O h =
+  let a = acc e db 0 in let b = acc e db' 0 in let R = O.ready in
+  let at : (i : ℕ) → num i b ≡ num i (acc e h.d1 0) = λ i. ap (λ t. rd 8 t i) h.bytes in
+  let old : (i : ℕ) → num i (acc e h.d1 0) ≡ num i a → num i b ≡ num i a = λ i q. at i ∙ q in
+  let W = h.wrote in
+  let x : num 8 b ≡ num 8 a - h.a = at 8 ∙ W.x in let y : num 16 b ≡ num 16 a - h.b = at 16 ∙ W.y in let s4 : num 40 b ≡ num 40 a - h.n = at 40 ∙ W.s in
+  let f1 : num 24 b ≡ num 24 a = old 24 (only-rd W.only 8 24 refl) in let f2 : num 32 b ≡ num 32 a = old 32 (only-rd W.only 8 32 refl) in
+  let dp : num 48 b ≡ num 48 a = old 48 (only-rd W.only 8 48 refl) in
+  let xl : h.a < num 8 a = rw h.a_is (part-lt (num 8 a) h.n (num 40 a) R.x_pos h.less) in
+  let yl : h.b < num 16 a = rw h.b_is (part-lt (num 16 a) h.n (num 40 a) R.y_pos h.less) in
+  let nl : h.n ≤ num 40 a = omega (h.less) in
+  (record { ready = record { size = ap (λ t. length t) h.bytes ∙ W.only.long ∙ R.size; x_pos = omega (x, xl); y_pos = omega (y, yl); holds = omega (x, f1, f2, dp, xl, h.lam, R.holds); lam_64 = h.lam_64
+                           ; lp = rw (old 160 (only-rd W.only 8 160 refl)) R.lp; pr = rw (old 168 (only-rd W.only 8 168 refl)) R.pr; cr = rw (old 176 (only-rd W.only 8 176 refl)) R.cr }
+          ; magic = old 0 (only-rd W.only 8 0 refl) ∙ O.magic; some = omega (s4, h.less); own = h.owner },
+   rw (x, y, s4, h.a_is, h.b_is) (both (num 8 a) (num 16 a) (num 40 a) _ _ _ (remove-side (num 8 a) (num 40 a) h.n nl) (remove-side (num 16 a) (num 40 a) h.n nl)))
+
+kept-add : (e : Env) (db db' : Db) → Order e db → PutIn e db db' → Kept e db db'
+unfolding Kept Worth clear
+kept-add e db db' O h =
+  let a = acc e db 0 in let b = acc e db' 0 in let R = O.ready in
+  let old : (i : ℕ) → num i (acc e h.d1 0) ≡ num i a → num i b ≡ num i a = λ i q. ap (λ t. rd 8 t i) h.bytes ∙ q in
+  let W = h.wrote in
+  let ae : h.a ≡ up (num 8 a * h.n) (num 40 a) = (h.step 0).2 in let be : h.b ≡ up (num 16 a * h.n) (num 40 a) = (h.step 0).3 in
+  let x : num 8 b ≡ num 8 a + h.a = ap (λ t. rd 8 t 8) h.bytes ∙ W.x in let y : num 16 b ≡ num 16 a + h.b = ap (λ t. rd 8 t 16) h.bytes ∙ W.y in let s4 : num 40 b ≡ num 40 a + h.n = ap (λ t. rd 8 t 40) h.bytes ∙ W.s in
+  let f1 : num 24 b ≡ num 24 a = old 24 (only-rd W.only 8 24 refl) in let f2 : num 32 b ≡ num 32 a = old 32 (only-rd W.only 8 32 refl) in
+  let dp : num 48 b ≡ num 48 a = old 48 (only-rd W.only 8 48 refl) in
+  (record { ready = record { size = ap (λ t. length t) h.bytes ∙ W.only.long ∙ R.size; x_pos = omega (x, R.x_pos); y_pos = omega (y, R.y_pos); holds = omega (x, f1, f2, dp, h.lam, h.back_sol, h.a_most, R.holds); lam_64 = h.lam_64
+                           ; lp = rw (old 160 (only-rd W.only 8 160 refl)) R.lp; pr = rw (old 168 (only-rd W.only 8 168 refl)) R.pr; cr = rw (old 176 (only-rd W.only 8 176 refl)) R.cr }
+          ; magic = old 0 (only-rd W.only 8 0 refl) ∙ O.magic; some = omega (s4, O.some); own = h.owner },
+   rw (x, y, s4, ae, be) (both (num 8 a) (num 16 a) (num 40 a) _ _ _ (add-side (num 8 a) (num 40 a) h.n O.some) (add-side (num 16 a) (num 40 a) h.n O.some)))
+
+kept-fee : (e : Env) (db db' : Db) → Order e db → FeeOnly e db db' → Kept e db db'
+unfolding Kept clear
+kept-fee e db db' O h = go h.which
+  where
+    a : Account
+    a = acc e db 0
+    b : Account
+    b = acc e db' 0
+    R : Ready a
+    R = O.ready
+    make : num 0 b ≡ num 0 a → num 8 b ≡ num 8 a → num 16 b ≡ num 16 a → num 40 b ≡ num 40 a → num 160 b ≡ num 160 a → num 168 b ≡ num 168 a → num 176 b ≡ num 176 a
+      → num 48 b + num 8 b + num 24 b + num 32 b ≤ b.lamports → Order e db' × Worth a b
+    make m x y s4 r1 r2 r3 hl =
+      (record { ready = record { size = h.only.long ∙ R.size; x_pos = rw x R.x_pos; y_pos = rw y R.y_pos; holds = hl; lam_64 = omega (h.lam, R.lam_64); lp = rw r1 R.lp; pr = rw r2 R.pr; cr = rw r3 R.cr }
+              ; magic = m ∙ O.magic; some = rw s4 O.some; own = h.owner ∙ O.own }, flat a b s4 (rw (x, y) (native.Nat.le_refl _)))
+    go : (h.off ≡ 24) ⊎ (h.off ≡ 32) → Order e db' × Worth a b
+    go (inl q) =
+      let o : Only a b [ (24, 8) ] = subst (λ z. Only a b [ (z, 8) ]) q h.only in
+      let z : num 24 b ≡ 0 = subst (λ i. num i b ≡ 0) q h.gone in let l : b.lamports ≡ a.lamports - num 24 a = subst (λ i. b.lamports ≡ a.lamports - num i a) q h.lam in
+      make (only-rd o 8 0 refl) (only-rd o 8 8 refl) (only-rd o 8 16 refl) (only-rd o 8 40 refl) (only-rd o 8 160 refl) (only-rd o 8 168 refl) (only-rd o 8 176 refl)
+        (omega (z, l, only-rd {a = a} {b = b} o 8 48 refl, only-rd {a = a} {b = b} o 8 8 refl, only-rd {a = a} {b = b} o 8 32 refl, R.holds))
+    go (inr q) =
+      let o : Only a b [ (32, 8) ] = subst (λ z. Only a b [ (z, 8) ]) q h.only in
+      let z : num 32 b ≡ 0 = subst (λ i. num i b ≡ 0) q h.gone in let l : b.lamports ≡ a.lamports - num 32 a = subst (λ i. b.lamports ≡ a.lamports - num i a) q h.lam in
+      make (only-rd o 8 0 refl) (only-rd o 8 8 refl) (only-rd o 8 16 refl) (only-rd o 8 40 refl) (only-rd o 8 160 refl) (only-rd o 8 168 refl) (only-rd o 8 176 refl)
+        (omega (z, l, only-rd {a = a} {b = b} o 8 48 refl, only-rd {a = a} {b = b} o 8 8 refl, only-rd {a = a} {b = b} o 8 24 refl, R.holds))
+
+
+-- THE COMPILER'S PART OF THE ONE FILE (`otherP`: everything besides buy and sell). A run of it on a pool in order is an `add`, a `remove` or the payment of a fee: never a sale and never a purchase
+pub data Rest (e : Env) (o : ℕ) (db db' : Db) : Type 0 where
+  adding : PutIn e db db' → Rest e o db db'
+  removing : TookOut e db db' → Rest e o db db'
+  fee : FeePaid e o db db' → FeeOnly e db db' → Rest e o db db'
+
+pub which-rest : (e : Env) (o : ℕ) (db : Db) (L : Loc) (s : PS) → Order e db → World e db → exec e otherP (db, L) ≡ ok s → Rest e o db s.0
+unfolding otherP evL binop
+which-rest e o db L s O W h = go2 (i-ite (i-end h))
+  where
+    un : {p : Prog} {a : PS} → exec e (seq p skip) a ≡ ok s → exec e p a ≡ ok s
+    un {p} {a} k = sym (svm.sBPF.MulDiv.bind-ok-r (exec e p a)) ∙ (unfold exec in k)
+    liq : (rd 1 e.ix.ixd 0 ≡ 3) ⊎ (rd 1 e.ix.ixd 0 ≡ 4) → exec e liqP (db, L) ≡ ok s → Rest e o db s.0
+    liq (inl t) k = adding (add-does e db L s O.ready O.some O.own W.other4 W.other8 W.cap t k)
+    liq (inr t) k = removing (remove-does e db L s O.ready O.own W.other4 W.other8 W.cap t k)
+    go3 : {A B : Type 0} → (A × (exec e (seq liqP skip) (db, L) ≡ ok s)) ⊎ (B × (exec e (seq feeP skip) (db, L) ≡ ok s)) → Rest e o db s.0
+    go3 (inl z) = let k = un z.1 in liq (three-four k) k
+    go3 (inr z) = let f = fee-does e o db L s O.ready (W.sums 1) (un z.1) in fee f.0 f.1
+    go2 : {A B : Type 0} → (A × (exec e (seq (svm.sBPF.Prog.ite (swap.Swap.vxor svm.sBPF.Prog.nacc (svm.sBPF.Prog.lit 2)) liqP feeP) skip) (db, L) ≡ ok s)) ⊎ (B × (exec e (seq openAllP skip) (db, L) ≡ ok s)) → Rest e o db s.0
+    go2 (inl z) = go3 (i-ite z.1)
+    go2 (inr z) = absurd (no-open O (un z.1))
+
+pub rest-run : (e : Env) (o : ℕ) (db : Db) (L : Loc) (s : PS) → Order e db → World e db → exec e otherP (db, L) ≡ ok s → Rest e o db s.0 × Kept e db s.0
+rest-run e o db L s O W h = let k = which-rest e o db L s O W h in (k, go k)
+  where
+    go : Rest e o db s.0 → Kept e db s.0
+    go (adding z) = kept-add e db s.0 O z
+    go (removing z) = kept-remove e db s.0 O z
+    go (fee y z) = kept-fee e db s.0 O z
+
+pub every-run : (e : Env) (o : ℕ) (db : Db) (L : Loc) (s : PS) → Order e db → World e db → exec e swapP (db, L) ≡ ok s → Kind e o db s.0 × Kept e db s.0
+every-run e o db L s O W h = let k = which-run e o db L s O W h in (k, go k)
+  where
+    go : Kind e o db s.0 → Kept e db s.0
+    go (sale z) = kept-sale e o db s.0 O z
+    go (purchase z) = kept-purchase e o db s.0 O W z
+    go (adding z) = kept-add e db s.0 O z
+    go (removing z) = kept-remove e db s.0 O z
+    go (fee y z) = kept-fee e db s.0 O z

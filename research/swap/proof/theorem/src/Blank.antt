@@ -1,0 +1,255 @@
+-- AN ACCOUNT THAT IS NO POOL: only `open` goes through on it. Every way through the program writes into account 0 before it calls anybody, and only our own accounts can be written (`ours-only`); and one of ours that
+-- isn't a pool is empty, so there is nothing to buy or sell there (`no-sale`, `no-purchase`), and add, remove and the fees ask for the word MAGIC.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, bit_xor
+from native.Bool use eqb, ltb, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from svm.Account use Account, Db, Ix, Res, key, nAccs, ok, err, bind, bind-ok, put
+from svm.sBPF.Isa use wadd, wsub, wmul
+from svm.sBPF.Prog use Prog, Val, Env, Loc, PS, exec, ev, kref, iterL, skip, seq, set, ite, fail, wfld, wkey, wlam, loop, clock, log5, invoke, setL, binop, wdata, canChange, lit, loc, nacc, ixd, odiv
+from svm.sBPF.ProgSpec use evL, kL
+from svm.sBPF.Examples use seqs, req
+from swap.Config use MAGIC
+from swap.Swap use swapP, otherP, buyP, sellP, liqP, feeP, headP, headL, openAllP, sellL, outL, outP, vxor, quickP
+from swapproof.Rules use U
+from swapproof.Walk use withDb-ok, wdata-ok, into, i-in, i-seq, i-same, i-keq, i-apart, i-set, i-lt, i-le, i-req, i-no, i-ite, i-skip, i-skp, i-muldiv, ok-inj, rd8-lt
+from swapproof.Sell use i-end, i-assoc
+from swapproof.Program use num, acc
+from svm.Bytes use rd
+from swapproof.Screen use IsPool
+from swapproof.Join use Sound, trade
+from swapproof.Runs use un
+
+-- ==== ONLY OURS ==== quiet pieces call nobody; `writes p`: every way through p writes into account 0, before a call
+unfoldable pub quiet : Prog → Bool
+quiet (seq p q) = quiet p && quiet q
+quiet (ite v p q) = quiet p && quiet q
+quiet (loop n k b) = quiet b
+quiet (invoke p ms ds sd) = false
+quiet skip = true
+quiet (set n v) = true
+quiet (fail c) = true
+quiet (wfld i w o v) = true
+quiet (wkey i o r) = true
+quiet (wlam i v) = true
+quiet (clock a b) = true
+quiet (log5 a b c d f) = true
+unfoldable pub writes : Prog → Bool
+writes (seq p q) = writes p || (quiet p && writes q)
+writes (ite v p q) = writes p && writes q
+writes (wfld i w o v) = eqb i 0
+writes (wkey i o r) = eqb i 0
+writes (fail c) = true
+writes (loop n k b) = false
+writes (invoke p ms ds sd) = false
+writes skip = false
+writes (set n v) = false
+writes (wlam i v) = false
+writes (clock a b) = false
+writes (log5 a b c d f) = false
+
+two : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+two true true h = (refl, refl)
+two true false h = absurd cc
+two false b h = absurd cc
+abbrev Own2 : ℕ → PS → PS → Type 0
+Own2 j a s = (s.0 j).owner ≡ (a.0 j).owner
+
+loop-own : (f : PS → Res PS) (j n k : ℕ) → ((a s : PS) → f a ≡ ok s → Own2 j a s) → (fu : ℕ) (a s : PS) → iterL f n k fu a ≡ ok s → Own2 j a s
+unfolding iterL
+loop-own f j n k g zero a s h = ap (λ t. (t.0 j).owner) (sym (ok-inj _ _ h))
+loop-own f j n k g (suc fu) a s h = go (λ b h. loop-own f j n k g fu b s h) (ltb (a.1 k) n) h
+  where
+    go : ((b : PS) → iterL f n k fu b ≡ ok s → Own2 j b s) → (b : Bool) → cond b (bind (f a) (λ u. iterL f n k fu (u.0, setL u.1 k (wadd (u.1 k) 1)))) (ok a) ≡ ok s → Own2 j a s
+    go rec true h1 = let b = bind-ok (f a) (λ u. iterL f n k fu (u.0, setL u.1 k (wadd (u.1 k) 1))) s h1 in rec _ b.2 ∙ g a b.0 b.1
+    go rec false h1 = ap (λ t. (t.0 j).owner) (sym (ok-inj _ _ h1))
+
+quiet-own : (e : Env) (j : ℕ) (p : Prog) → quiet p ≡ true → (a s : PS) → exec e p a ≡ ok s → Own2 j a s
+unfolding exec quiet
+quiet-own e j skip c a s h = ap (λ t. (t.0 j).owner) (sym (ok-inj _ _ h))
+quiet-own e j (seq p q) c a s h = let k = two _ _ c in let b = bind-ok (exec e p a) (λ t. exec e q t) s h in quiet-own e j q k.1 b.0 s b.2 ∙ quiet-own e j p k.0 a b.0 b.1
+quiet-own e j (set n v) c a s h = let b = bind-ok (ev e a.0 a.1 v) _ s h in ap (λ t. (t.0 j).owner) (sym (ok-inj _ _ b.2))
+quiet-own e j (ite v p q) c a s h = let k = two _ _ c in let b = bind-ok (ev e a.0 a.1 v) (λ x. cond (eqb x 0) (exec e q a) (exec e p a)) s h in go (quiet-own e j p k.0 a s) (quiet-own e j q k.1 a s) (eqb b.0 0) b.2
+  where
+    go : (exec e p a ≡ ok s → Own2 j a s) → (exec e q a ≡ ok s → Own2 j a s) → (t : Bool) → cond t (exec e q a) (exec e p a) ≡ ok s → Own2 j a s
+    go kp kq true z = kq z
+    go kp kq false z = kp z
+quiet-own e j (fail x) c a s h = absurd cc
+quiet-own e j (wfld i w o v) c a s h =
+  let b = bind-ok (ev e a.0 a.1 o) _ s h in let b2 = bind-ok (ev e a.0 a.1 v) _ s b.2 in let d = withDb-ok a.1 _ s b2.2 in let f = wdata-ok e a.0 d.0 i w b.0 b2.0 d.1 in
+  ap (λ t. (t.0 j).owner) (sym d.2) ∙ ap (λ t. (t j).owner) (sym f.3) ∙ svm.Account.put-owner w a.0 (key e.ix i) b.0 b2.0 j
+quiet-own e j (wkey i o r) c a s h =
+  let b = bind-ok (kref e a.0 r) _ s h in let d = withDb-ok a.1 _ s b.2 in let f = wdata-ok e a.0 d.0 i 32 o b.0 d.1 in
+  ap (λ t. (t.0 j).owner) (sym d.2) ∙ ap (λ t. (t j).owner) (sym f.3) ∙ svm.Account.put-owner 32 a.0 (key e.ix i) o b.0 j
+quiet-own e j (wlam i v) c a s h =
+  let b = bind-ok (ev e a.0 a.1 v) _ s h in let b2 = bind-ok (svm.sBPF.Prog.accChk e.ix i) _ s b.2 in
+  ap (λ t. (t.0 j).owner) (sym (ok-inj _ _ b2.2)) ∙ up b2.0 b.0 (eqb j b2.0) refl
+  where
+    up : (k x : ℕ) (t : Bool) → eqb j k ≡ t → (svm.Account.upd a.0 k (record (a.0 k) { lamports = x }) j).owner ≡ (a.0 j).owner
+    up k x true z = rw ((eqb-eq-true_iff j k).0 z, svm.Account.upd-same a.0 k (record (a.0 k) { lamports = x })) refl
+    up k x false z = rw (svm.Account.upd-other a.0 k j (record (a.0 k) { lamports = x }) ((eqb-eq-false_iff j k).0 z)) refl
+quiet-own e j (loop n k b) c a s h = loop-own (λ t. exec e b t) j n k (λ a s h. quiet-own e j b c a s h) n (a.0, setL a.1 k 0) s h
+quiet-own e j (clock x y) c a s h = ap (λ t. (t.0 j).owner) (sym (ok-inj _ _ h))
+quiet-own e j (log5 x b y d f) c a s h = ap (λ t. (t.0 j).owner) (sym (ok-inj _ _ h))
+quiet-own e j (invoke p ms ds sd) c a s h = absurd cc
+
+pick : {A : Type 0} (a b : Bool) → a || b ≡ true → (a ≡ true → A) → (b ≡ true → A) → A
+pick true b h f g = f refl
+pick false b h f g = g h
+
+changed : (e : Env) (d : Db) (k : ℕ) → canChange e d 0 k ≡ true → (d k).owner ≡ e.ix.prog
+unfolding canChange
+changed e d k h = (eqb-eq-true_iff _ _).0 (two _ _ (two _ _ h).0).1
+
+pub ours-only : (e : Env) (p : Prog) → writes p ≡ true → (a s : PS) → exec e p a ≡ ok s → (a.0 (key e.ix 0)).owner ≡ e.ix.prog
+unfolding exec writes
+ours-only e skip c a s h = absurd cc
+ours-only e (seq p q) c a s h =
+  let b = bind-ok (exec e p a) (λ t. exec e q t) s h in
+  pick (writes p) (quiet p && writes q) c (λ z. ours-only e p z a b.0 b.1) (λ z. let k = two _ _ z in sym (quiet-own e (key e.ix 0) p k.0 a b.0 b.1) ∙ ours-only e q k.1 b.0 s b.2)
+ours-only e (set n v) c a s h = absurd cc
+ours-only e (ite v p q) c a s h = let k = two _ _ c in let b = bind-ok (ev e a.0 a.1 v) (λ x. cond (eqb x 0) (exec e q a) (exec e p a)) s h in go (ours-only e p k.0 a s) (ours-only e q k.1 a s) (eqb b.0 0) b.2
+  where
+    go : (exec e p a ≡ ok s → (a.0 (key e.ix 0)).owner ≡ e.ix.prog) → (exec e q a ≡ ok s → (a.0 (key e.ix 0)).owner ≡ e.ix.prog) → (t : Bool) → cond t (exec e q a) (exec e p a) ≡ ok s → (a.0 (key e.ix 0)).owner ≡ e.ix.prog
+    go kp kq true z = kq z
+    go kp kq false z = kp z
+ours-only e (fail x) c a s h = absurd cc
+ours-only e (wfld i w o v) c a s h =
+  let b = bind-ok (ev e a.0 a.1 o) _ s h in let b2 = bind-ok (ev e a.0 a.1 v) _ s b.2 in let d = withDb-ok a.1 _ s b2.2 in let f = wdata-ok e a.0 d.0 i w b.0 b2.0 d.1 in
+  let z : i ≡ 0 = (eqb-eq-true_iff i 0).0 c in changed e a.0 (key e.ix 0) (subst (λ j. canChange e a.0 j (key e.ix j) ≡ true) z f.1)
+ours-only e (wkey i o r) c a s h =
+  let b = bind-ok (kref e a.0 r) _ s h in let d = withDb-ok a.1 _ s b.2 in let f = wdata-ok e a.0 d.0 i 32 o b.0 d.1 in
+  let z : i ≡ 0 = (eqb-eq-true_iff i 0).0 c in changed e a.0 (key e.ix 0) (subst (λ j. canChange e a.0 j (key e.ix j) ≡ true) z f.1)
+ours-only e (wlam i v) c a s h = absurd cc
+ours-only e (loop n k b) c a s h = absurd cc
+ours-only e (clock x y) c a s h = absurd cc
+ours-only e (log5 x b y d f) c a s h = absurd cc
+ours-only e (invoke p ms ds sd) c a s h = absurd cc
+
+all-write : writes swapP ≡ true
+unfolding writes quiet swapP otherP sellP buyP outP liqP headP feeP openAllP swap.Swap.openP swap.Swap.markP swap.Swap.handP swap.Swap.firstP swap.Swap.coinP swap.Swap.sqrtP svm.sBPF.MulDiv.limbsP swap.Swap.mathP swap.Swap.roundP swap.Swap.addP swap.Swap.mintP swap.Swap.removeP
+  swap.Swap.burnP swap.Swap.backP swap.Swap.tailP swap.Swap.callP swap.Swap.call22P swap.Swap.kindP swap.Swap.classicP swap.Swap.token22P swap.Swap.isP quickP seqs svm.sBPF.MulDivF.mulDivF
+all-write = refl
+pub ours-run : (e : Env) (a s : PS) → exec e swapP a ≡ ok s → (a.0 (key e.ix 0)).owner ≡ e.ix.prog
+ours-run e a s h = ours-only e swapP all-write a s h
+
+-- ==== NOTHING THERE ====
+mul-l : (y : ℕ) → wmul 0 y ≡ 0
+unfolding wmul
+mul-l y = rw (native.Nat.zero-mul y) refl
+mul-r : (y : ℕ) → wmul y 0 ≡ 0
+unfolding wmul
+mul-r y = omega
+none-of : (d : ℕ) → binop odiv 0 d ≡ 0
+unfolding binop
+none-of d = go (eqb d 0)
+  where
+    go : (b : Bool) → cond b 0 (0 / d) ≡ 0
+    go true = refl
+    go false = native.Nat.zero-div d
+sub-0 : wsub 0 0 ≡ 0
+unfolding wsub
+sub-0 = refl
+minus-0 : (c : ℕ) → c < U → wsub c 0 ≡ c
+unfolding wsub
+minus-0 c h = omega (h)
+add-0 : wadd 0 0 ≡ 0
+unfolding wadd
+add-0 = refl
+-- the short division of a product that is 0
+zero-price : (f g d f1 g1 d1 u : ℕ) → wmul f1 g1 ≡ 0 → wmul f g ≡ 0 → wadd (wmul (binop odiv (wmul f1 g1) d1) u) (binop odiv (wsub (wmul f g) (wmul (wmul (binop odiv (wmul f1 g1) d1) u) d)) d) ≡ 0
+zero-price f g d f1 g1 d1 u a b = rw (a, none-of d1, mul-l u, b, mul-l d, sub-0, none-of d, add-0) refl
+
+no-left : (g l p c : ℕ) → g ≡ 0 → l ≡ 0 → p ≡ 0 → c ≡ 0 → wsub (wsub (wsub g (wadd (wmul g l) 9999 / 10000)) (wadd (wmul g p) 9999 / 10000)) (wadd (wmul g c) 9999 / 10000) ≡ 0
+unfolding wsub wadd wmul
+no-left g l p c a b x y = rw (a, b, x, y) refl
+
+pub no-sale : (e : Env) (d : Db) (L : Loc) (s : PS) → ((o : ℕ) → num o (d (key e.ix 0)) ≡ 0) → exec e sellP (d, L) ≡ ok s → ⊥
+unfolding sellP seqs evL kL svm.Account.fld binop setL
+no-sale e d L s z h =
+  let h1 = i-same h in let h2 = i-same h1.1 in let h3 = i-keq h2.1 in let h4 = i-apart h3.1 in let h5 = i-apart h4.1 in
+  let h7 = i-lt (i-set (i-set (i-set h5.1))) in let h8 = i-set h7.1 in
+  let c : ℕ = num 64 (d (key e.ix 1)) in
+  let cu : c < U = rd8-lt _ 64 in
+  let some : 0 < c = omega (h7.0) in
+  let w : wsub c (num 16 (d (key e.ix 0))) ≡ c = ap (λ i. wsub c i) (z 16) ∙ minus-0 c cu in
+  let p = swapproof.Sell.i-sellprice h8 (rw (z 8) omega) (rw w omega) cu some in
+  let v : p.0 10 ≡ 0 = p.1.is ∙ rw (z 8) (rw (native.Nat.zero-mul _) (native.Nat.zero-div _)) in
+  let h9 = i-set (i-set (i-set (i-set p.3))) in let h10 = i-no h9 in let h11 = i-req h10.1 in
+  (eqb-eq-false_iff _ _).0 h11.0 (no-left _ _ _ _ v (z 160) (z 168) (z 176))
+
+low-any : {e : Env} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (ite (swap.Swap.vlt (loc 11) (loc 5)) (set 5 (loc 11)) skip) R) (db, L) ≡ ok s → L 11 < U → L 5 < U → (K : Loc) × (K 5 < U) × (K 1 ≡ L 1) × (K 0 ≡ L 0) × (exec e R (db, K) ≡ ok s)
+unfolding evL setL
+low-any {e} {R} {db} {L} {s} h a b = go (i-ite h)
+  where
+    go : {A B : Type 0} → (A × (exec e (seq (set 5 (loc 11)) R) (db, L) ≡ ok s)) ⊎ (B × (exec e (seq skip R) (db, L) ≡ ok s)) → (K : Loc) × (K 5 < U) × (K 1 ≡ L 1) × (K 0 ≡ L 0) × (exec e R (db, K) ≡ ok s)
+    go (inl q) = (_, a, refl, refl, i-set q.1)
+    go (inr q) = (L, b, refl, refl, i-skp q.1)
+div-lt : (a b : ℕ) → a < U → binop odiv a b < U
+unfolding binop
+div-lt a b h = go (eqb b 0)
+  where
+    go : (t : Bool) → cond t 0 (a / b) < U
+    go true = omega
+    go false = let q = native.Nat.div-le_self a b in omega (q, h)
+mul-lt : (a b : ℕ) → wmul a b < U
+unfolding wmul
+mul-lt a b = omega
+
+no-price : {e : Env} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (ite (swap.Swap.large 9 1) (svm.sBPF.MulDivF.mulDivF 5 1 9 10 swap.Swap.E_MATH) (quickP 5 1 9 12 18)) R) (db, L) ≡ ok s
+  → L 1 ≡ 0 → L 5 < U → L 9 < U → (K : Loc) × (K 10 ≡ 0) × (exec e R (db, K) ≡ ok s)
+unfolding quickP evL binop setL
+no-price {e} {R} {db} {L} {s} h y a b = go (i-ite h)
+  where
+    go : {A B : Type 0} → (A × (exec e (seq (svm.sBPF.MulDivF.mulDivF 5 1 9 10 swap.Swap.E_MATH) R) (db, L) ≡ ok s)) ⊎ (B × (exec e (seq (quickP 5 1 9 12 18) R) (db, L) ≡ ok s)) → (K : Loc) × (K 10 ≡ 0) × (exec e R (db, K) ≡ ok s)
+    go (inl q) = let m = i-muldiv q.1 omega omega omega omega a (rw y omega) b in (m.0, m.1.is ∙ rw y (rw (native.Nat.mul-zero (L 5)) (native.Nat.zero-div (L 9))), m.2)
+    go (inr q) = let k = i-set (i-set (i-assoc q.1)) in (_, zero-price (L 5) (L 1) (L 9) (L 5 / 4096) (L 1 / 262144) (wadd (L 9 / 4096) 1) 262144 (rw y (mul-r (L 5 / 4096))) (rw y (mul-r (L 5))), k)
+
+pub no-purchase : (e : Env) (d : Db) (L : Loc) (s : PS) → ((o : ℕ) → num o (d (key e.ix 0)) ≡ 0) → exec e buyP (d, L) ≡ ok s → ⊥
+unfolding buyP outP seqs into evL kL svm.Account.fld binop setL
+no-purchase e d L s z h =
+  let h1 = i-same (i-in outL h) in let h2 = i-keq h1.1 in let h3 = i-apart h2.1 in
+  let h4 = i-set (i-set (i-set (i-set (i-set h3.1)))) in
+  let h5 = i-set (i-set (i-set (i-set (i-set (i-set (i-set (i-set h4))))))) in
+  let h6 = i-no h5 in
+  let lo = low-any h6.1 (swapproof.Walk.wsub-lt _ _) (div-lt _ _ (mul-lt _ _)) in
+  let p = no-price (i-set lo.4) (lo.2 ∙ z 16) lo.1 (swapproof.Walk.wadd-lt _ _) in
+  (eqb-eq-false_iff _ _).0 (i-req p.2).0 p.1
+
+-- ==== ONLY AN OPENING ====
+magic1 : (e : Env) (d : Db) (L : Loc) (s : PS) → exec e liqP (d, L) ≡ ok s → num 0 (d (key e.ix 0)) ≡ MAGIC
+unfolding liqP headP seqs into evL svm.Account.fld
+magic1 e d L s h = (i-same (i-same (i-same (i-no (i-set (i-in headL h))).1).1).1).0
+magic2 : (e : Env) (d : Db) (L : Loc) (s : PS) → exec e feeP (d, L) ≡ ok s → num 0 (d (key e.ix 0)) ≡ MAGIC
+unfolding feeP seqs evL svm.Account.fld
+magic2 e d L s h = (i-same (i-same h).1).0
+pub only-open : {me auth : ℕ} (e : Env) (d : Db) (s : PS) → e.ix.prog ≡ me → Sound me auth d → (IsPool me d (key e.ix 0) → ⊥) → exec e swapP (d, λ j. 0) ≡ ok s → (trade e.ix ≡ false) × (exec e openAllP (d, λ j. 0) ≡ ok s)
+unfolding swapP otherP evL binop
+only-open {me} {auth} e d s pe S n h = go (i-ite (i-end h))
+  where
+    own : (d (key e.ix 0)).owner ≡ me
+    own = ours-run e (d, λ j. 0) s h ∙ pe
+    z : (o : ℕ) → num o (d (key e.ix 0)) ≡ 0
+    z = S.empty (key e.ix 0) own (λ m. n (own, m))
+    x3 : {a b : ℕ} → bit_xor a b ≡ 0 → a ≡ b
+    x3 q = (native.Bits.bit_xor-eq-zero_iff _ _).0 q
+    x4 : {a b : ℕ} → (bit_xor a b ≡ 0 → ⊥) → a ≡ b → ⊥
+    x4 q k = q ((native.Bits.bit_xor-eq-zero_iff _ _).1 k)
+    both : (nAccs e.ix ≡ 3 → ⊥) → (rd 1 e.ix.ixd 0 ≡ 1 → ⊥) → trade e.ix ≡ false
+    both a b = rw ((eqb-eq-false_iff _ _).1 a, (eqb-eq-false_iff _ _).1 b) refl
+    magic-l : exec e liqP (d, λ j. 0) ≡ ok s → num 0 (d (key e.ix 0)) ≡ MAGIC
+    magic-l k = magic1 e d (λ j. 0) s k
+    go3 : {A B : Type 0} → (A × (exec e (seq liqP skip) (d, λ j. 0) ≡ ok s)) ⊎ (B × (exec e (seq feeP skip) (d, λ j. 0) ≡ ok s)) → ⊥
+    go3 (inl q) = n (own, magic-l (un q.1))
+    go3 (inr q) = n (own, magic2 e d (λ j. 0) s (un q.1))
+    go2 : (nAccs e.ix ≡ 3 → ⊥) → (rd 1 e.ix.ixd 0 ≡ 1 → ⊥) → {A B : Type 0} → (A × (exec e (seq (ite (vxor nacc (lit 2)) liqP feeP) skip) (d, λ j. 0) ≡ ok s)) ⊎ (B × (exec e (seq openAllP skip) (d, λ j. 0) ≡ ok s)) → (trade e.ix ≡ false) × (exec e openAllP (d, λ j. 0) ≡ ok s)
+    go2 a b (inl q) = absurd (go3 (i-ite q.1))
+    go2 a b (inr q) = (both a b, un q.1)
+    go1 : (nAccs e.ix ≡ 3 → ⊥) → ((bit_xor (rd 1 e.ix.ixd 0) 1 ≡ 0 → ⊥) × (exec e (seq otherP skip) (d, λ j. 0) ≡ ok s)) ⊎ ((bit_xor (rd 1 e.ix.ixd 0) 1 ≡ 0) × (exec e (seq buyP skip) (d, λ j. 0) ≡ ok s)) → (trade e.ix ≡ false) × (exec e openAllP (d, λ j. 0) ≡ ok s)
+    go1 a (inl q) = go2 a (x4 q.0) (i-ite (i-end (un q.1)))
+    go1 a (inr q) = absurd (no-purchase e d (λ j. 0) s z (un q.1))
+    go : ((bit_xor (nAccs e.ix) 3 ≡ 0 → ⊥) × (exec e (seq (ite (vxor (ixd 1 (lit 0)) (lit 1)) otherP buyP) skip) (d, λ j. 0) ≡ ok s)) ⊎ ((bit_xor (nAccs e.ix) 3 ≡ 0) × (exec e (seq sellP skip) (d, λ j. 0) ≡ ok s)) → (trade e.ix ≡ false) × (exec e openAllP (d, λ j. 0) ≡ ok s)
+    go (inl q) = go1 (x4 q.0) (i-ite q.1)
+    go (inr q) = absurd (no-sale e d (λ j. 0) s z (un q.1))

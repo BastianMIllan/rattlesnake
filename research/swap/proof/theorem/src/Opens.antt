@@ -1,0 +1,487 @@
+-- THE OPENING, the last field of `Parts` for the program in Prog: after an `open` that goes through the pool is whole, the authority alone holds the vault and prints the shares, no pool before had this vault or this
+-- mint, and at least 1,000 shares are locked for ever: `opening-run`. (Up to "NEW" the lemmas are those of Open.antt, which are private there; the root also keeps local 5, and the address that is written is told.)
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from svm.Bytes use rd, le
+from svm.Account use Account, Db, Ix, key, isSigner, fld, put, Res, ok, err, bind, bind-ok
+from svm.sBPF.Isa use wadd, wsub, wmul
+from svm.sBPF.Prog use Prog, Val, KRef, Env, Loc, PS, exec, ev, kref, iterL, seq, set, ite, skip, fail, wkey, loop, log5, invoke, setL, binop, loc, cpiIx
+from svm.sBPF.ProgSpec use evL, kL
+from svm.sBPF.Examples use seqs, req
+from svm.sBPF.MulDiv use limbsP
+from swap.Config use MAGIC, DEPOSIT, LOCKED, SEED, BUMP, A0, A1, A2, A3, C0, C1, C2, C3, K0, K1, K2, K3
+from swap.Swap use openAllP, openP, openL, markP, handP, firstP, sqrtP, coinP, isP, classicP, token22P
+from swapproof.Rules use U
+from swapproof.Walk use withDb-ok, wdata-ok, into, i-in, i-seq, i-same, i-keq, i-apart, i-set, i-lt, i-req, i-no, i-ite, i-log, i-wfld, i-skip, ok-inj, wsub-is, wsub-lt, rd8-lt, puts, look, inside, Hit, ifso, rd-puts, puts-other, puts-lam, puts-own, puts-len
+from swapproof.Program use num, Address, acc, Called
+from swapproof.Buy use i-invoke, i-is, no-more
+from swapproof.Remove use pos
+from swapproof.Every use Order
+from swapproof.Root use bodyL, or-lt, root-done
+
+from svm.Spl use TOKEN_PROGRAM, TOKEN_2022_PROGRAM
+from swap.Swap use mint22L, vault22L, kindL
+from swapproof.Open use open-orders
+from swapproof.Screen use adr, IsPool, vaultOf, mintOf, coins, supply, Plain, IsToken, Held, Prints, Tokens, none, Less
+from swapproof.Join use InOrder, at, Whole, Kinds, Rest, Opened
+from swapproof.Today use Call, TokenProg, Works, Own, is-token, aside, then, rest-then, rest-own, rest-call, not-me
+
+-- ---- a piece that writes no account and not the local m
+calm : ℕ → Prog → Bool
+calm m skip = true
+calm m (seq p q) = calm m p && calm m q
+calm m (set n v) = not (eqb m n)
+calm m (ite v p q) = calm m p && calm m q
+calm m (fail c) = true
+calm m (svm.sBPF.Prog.wfld i w o v) = false
+calm m (wkey i o r) = false
+calm m (svm.sBPF.Prog.wlam i v) = false
+calm m (loop n k b) = not (eqb m k) && calm m b
+calm m (svm.sBPF.Prog.clock a b) = false
+calm m (log5 a b c d f) = true
+calm m (invoke p ms ds sd) = false
+
+Same : ℕ → PS → PS → Type 0
+Same m a s = (s.0 ≡ a.0) × (s.1 m ≡ a.1 m)
+
+both-true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both-true true true h = (refl, refl)
+both-true true false h = absurd cc
+both-true false b h = absurd cc
+
+not-same : (m n : ℕ) (L : Loc) (x : ℕ) → not (eqb m n) ≡ true → setL L n x m ≡ L m
+unfolding setL
+not-same m n L x h = go (eqb m n) refl
+  where
+    go : (b : Bool) → eqb m n ≡ b → cond (eqb m n) x (L m) ≡ L m
+    go true q = absurd (let z : not true ≡ true = rw q at h in cc)
+    go false q = rw q refl
+
+calm-loop : (f : PS → Res PS) (m n k : ℕ) → not (eqb m k) ≡ true → ((a s : PS) → f a ≡ ok s → Same m a s) → (fu : ℕ) (a s : PS) → iterL f n k fu a ≡ ok s → Same m a s
+unfolding iterL Same
+calm-loop f m n k nk g zero a s h = let q = ok-inj _ _ h in (ap (λ t. t.0) (sym q), ap (λ t. t.1 m) (sym q))
+calm-loop f m n k nk g (suc fu) a s h = go (λ b h. calm-loop f m n k nk g fu b s h) (ltb (a.1 k) n) refl
+  where
+    go : ((b : PS) → iterL f n k fu b ≡ ok s → Same m b s) → (b : Bool) → ltb (a.1 k) n ≡ b → Same m a s
+    go rec true q =
+      let h1 : bind (f a) (λ u. iterL f n k fu (u.0, setL u.1 k (wadd (u.1 k) 1))) ≡ ok s = rw q at h in
+      let b = bind-ok (f a) (λ u. iterL f n k fu (u.0, setL u.1 k (wadd (u.1 k) 1))) s h1 in
+      let x = g a b.0 b.1 in let y = rec _ b.2 in
+      (y.0 ∙ x.0, y.1 ∙ not-same m k b.0.1 _ nk ∙ x.1)
+    go rec false q = let h1 : ok a ≡ ok s = rw q at h in let z = ok-inj _ _ h1 in (ap (λ t. t.0) (sym z), ap (λ t. t.1 m) (sym z))
+
+calm-ok : (e : Env) (m : ℕ) (p : Prog) → calm m p ≡ true → (a s : PS) → exec e p a ≡ ok s → Same m a s
+unfolding exec calm Same
+calm-ok e m skip c a s h = let q = ok-inj _ _ h in (ap (λ t. t.0) (sym q), ap (λ t. t.1 m) (sym q))
+calm-ok e m (seq p q) c a s h =
+  let k = both-true _ _ c in let b = bind-ok (exec e p a) (λ t. exec e q t) s h in
+  let x = calm-ok e m p k.0 a b.0 b.1 in let y = calm-ok e m q k.1 b.0 s b.2 in (y.0 ∙ x.0, y.1 ∙ x.1)
+calm-ok e m (set n v) c a s h =
+  let b = bind-ok (ev e a.0 a.1 v) (λ x. ok (a.0, setL a.1 n x)) s h in let q = ok-inj _ _ b.2 in
+  (ap (λ t. t.0) (sym q), ap (λ t. t.1 m) (sym q) ∙ not-same m n a.1 b.0 c)
+calm-ok e m (ite v p q) c a s h =
+  let k = both-true _ _ c in let b = bind-ok (ev e a.0 a.1 v) (λ x. cond (eqb x 0) (exec e q a) (exec e p a)) s h in
+  go (calm-ok e m p k.0 a s) (calm-ok e m q k.1 a s) (eqb b.0 0) b.2
+  where
+    go : (exec e p a ≡ ok s → Same m a s) → (exec e q a ≡ ok s → Same m a s) → (t : Bool) → cond t (exec e q a) (exec e p a) ≡ ok s → Same m a s
+    go kp kq true z = kq z
+    go kp kq false z = kp z
+calm-ok e m (fail c1) c a s h = absurd cc
+calm-ok e m (svm.sBPF.Prog.wfld i w o v) c a s h = absurd cc
+calm-ok e m (wkey i o r) c a s h = absurd cc
+calm-ok e m (svm.sBPF.Prog.wlam i v) c a s h = absurd cc
+calm-ok e m (loop n k b) c a s h =
+  let z = both-true _ _ c in let y = calm-loop (λ t. exec e b t) m n k z.0 (λ a s h. calm-ok e m b z.1 a s h) n (a.0, setL a.1 k 0) s h in
+  (y.0, y.1 ∙ not-same m k a.1 0 z.0)
+calm-ok e m (svm.sBPF.Prog.clock x b) c a s h = absurd cc
+calm-ok e m (log5 x b c1 d f) c a s h = let q = ok-inj _ _ h in (ap (λ t. t.0) (sym q), ap (λ t. t.1 m) (sym q))
+calm-ok e m (invoke p ms ds sd) c a s h = absurd cc
+
+-- pass over such a piece
+past : {e : Env} (p : Prog) {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq p R) (db, L) ≡ ok s → calm 0 p ≡ true
+  → (L' : Loc) × ((m : ℕ) → calm m p ≡ true → L' m ≡ L m) × (exec e R (db, L') ≡ ok s)
+unfolding Same
+past {e} p {R} {db} {L} {s} h c =
+  let a = i-seq {e = e} {p = p} {R = R} {a = (db, L)} h in
+  let z = calm-ok e 0 p c (db, L) a.0 a.1 in
+  (a.0.1, (λ m q. (calm-ok e m p q (db, L) a.0 a.1).1), rw z.0 at a.2)
+
+-- ---- the root stays below 2^64, whatever the loop finds
+loop-18 : (f : PS → Res PS) → ((a s : PS) → f a ≡ ok s → a.1 18 < U → s.1 18 < U) → (fu : ℕ) (a s : PS) → iterL f 64 19 fu a ≡ ok s → a.1 18 < U → s.1 18 < U
+unfolding iterL
+loop-18 f g zero a s h l = rw (← ap (λ t. t.1 18) (ok-inj _ _ h)) l
+loop-18 f g (suc fu) a s h l = go (λ b h l. loop-18 f g fu b s h l) (ltb (a.1 19) 64) refl
+  where
+    go : ((b : PS) → iterL f 64 19 fu b ≡ ok s → b.1 18 < U → s.1 18 < U) → (b : Bool) → ltb (a.1 19) 64 ≡ b → s.1 18 < U
+    go rec true q =
+      let h1 : bind (f a) (λ u. iterL f 64 19 fu (u.0, setL u.1 19 (wadd (u.1 19) 1))) ≡ ok s = rw q at h in
+      let b = bind-ok (f a) (λ u. iterL f 64 19 fu (u.0, setL u.1 19 (wadd (u.1 19) 1))) s h1 in
+      rec _ b.2 (rw (not-same 18 19 b.0.1 (wadd (b.0.1 19) 1) refl) (g a b.0 b.1 l))
+    go rec false q = let h1 : ok a ≡ ok s = rw q at h in rw (← ap (λ t. t.1 18) (ok-inj _ _ h1)) l
+
+body-18 : (e : Env) (a s : PS) → exec e (seqs bodyL) a ≡ ok s → a.1 18 < U → s.1 18 < U
+unfolding seqs evL binop setL calm limbsP
+body-18 e a s h l =
+  let h1 = i-set (i-set {e = e} {db = a.0} {L = a.1} h) in
+  let q = past limbsP h1 refl in
+  let v = Prim.Native.Nat.bit_or (a.1 18) (9223372036854775808 / 2 ^ (a.1 19 % 64)) in
+  let vl : v < U = or-lt _ _ l (half (2 ^ (a.1 19 % 64))) in
+  go q.0 (rw (q.1 18 refl) l) (rw (q.1 37 refl) vl) (i-ite q.2)
+  where
+    half : (d : ℕ) → 9223372036854775808 / d < U
+    half zero = omega
+    half (suc d) = let k : 9223372036854775808 / suc d ≤ 9223372036854775808 = native.Nat.div-le_self _ _ in omega k
+    go : {A B : Type 0} (M : Loc) → M 18 < U → M 37 < U → (A × (exec e (seq (set 18 (loc 37)) skip) (a.0, M) ≡ ok s)) ⊎ (B × (exec e (seq skip skip) (a.0, M) ≡ ok s)) → s.1 18 < U
+    go M l1 l2 (inl z) = rw (← ap (λ t. t.1 18) (i-skip (i-set z.1))) l2
+    go M l1 l2 (inr z) = rw (← ap (λ t. t.1 18) (i-skip (swapproof.Walk.i-skp z.1))) l1
+
+root-lt : (e : Env) (db : Db) (L : Loc) (s : PS) → exec e sqrtP (db, L) ≡ ok s → s.1 18 < U
+unfolding sqrtP seqs evL setL calm limbsP
+root-lt e db L s h =
+  let q = past limbsP (i-set (i-set h)) refl in
+  let h1 = i-set (i-set (i-set q.2)) in
+  let b = i-seq h1 in
+  let f : s ≡ b.0 = sym (i-skip b.2) in
+  rw (ap (λ t. t.1 18) f) (loop-18 (λ t. exec e (seqs bodyL) t) (λ a s h l. body-18 e a s h l) 64 _ b.0 (unl b.1) omega)
+  where
+    unl : {a t : PS} → exec e (loop 64 19 (seqs bodyL)) a ≡ ok t → iterL (λ t. exec e (seqs bodyL) t) 64 19 64 (a.0, setL a.1 19 0) ≡ ok t
+    unl k = unfold exec in k
+
+-- the whole root: the locals 0 and 1 stay, and local 18 is below 2^64
+root-past : {e : Env} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq sqrtP R) (db, L) ≡ ok s
+  → (L' : Loc) × (L' 0 ≡ L 0) × (L' 1 ≡ L 1) × (L' 18 < U) × (exec e R (db, L') ≡ ok s) × (L' 5 ≡ L 5) × (L 0 < U → L 1 < U → (L' 18 * L' 18 ≤ L 0 * L 1) × (L 0 * L 1 < (L' 18 + 1) * (L' 18 + 1)))
+unfolding Same calm limbsP seqs sqrtP exec setL
+root-past {e} {R} {db} {L} {s} h =
+  let a = i-seq {e = e} {p = sqrtP} {R = R} {a = (db, L)} h in
+  let k0 = calm-ok e 0 sqrtP refl (db, L) a.0 a.1 in let k1 = calm-ok e 1 sqrtP refl (db, L) a.0 a.1 in
+  (a.0.1, k0.1, k1.1, root-lt e db L a.0 a.1, rw k0.0 at a.2, (calm-ok e 5 sqrtP refl (db, L) a.0 a.1).1, λ u v. root-done e db L a.0 u v a.1)
+
+told : (cs : List (Bool × ℕ)) (v x : ℕ) → svm.sBPF.ProgSpec.gthen cs (ok v) ≡ ok x → v ≡ x
+unfolding svm.sBPF.ProgSpec.gthen
+told [] v x h = ok-inj _ _ h
+told ((true, c) ∷ cs) v x h = told cs v x h
+told ((false, c) ∷ cs) v x h = absurd cc
+-- an address is written into the pool
+i-wkey : {e : Env} {i o : ℕ} {r : KRef} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (wkey i o r) R) (db, L) ≡ ok s
+  → (x : ℕ) × (exec e R (put 32 db (key e.ix i) o x, L) ≡ ok s) × ((kL e db r).1 ≡ x)
+unfolding exec
+i-wkey {e} {i} {o} {r} {R} {db} {L} {s} h =
+  let a = bind-ok (exec e (wkey i o r) (db, L)) (λ t. exec e R t) s h in
+  let b = bind-ok (kref e db r) _ a.0 a.1 in
+  let d = withDb-ok L (svm.sBPF.Prog.wdata e db i 32 o b.0) a.0 b.2 in
+  let f = wdata-ok e db d.0 i 32 o b.0 d.1 in
+  (b.0, rw (f.3, d.2) a.2, told _ _ _ (sym (svm.sBPF.ProgSpec.kref-kL e db r) ∙ b.1))
+
+
+-- ==== NEW ==== WHAT IS TAKEN FOR GRANTED, ONLY FOR THE OPENING: SetAuthority changes exactly the one right that it names
+pub record Sets (me auth : ℕ) (callee : Ix → Db → Res Db) : Type 0 where
+  -- the vault's close authority becomes `auth`
+  pub close : (c : Ix) (a : ℕ) (d d' : Db) → TokenProg c.prog → c.accs ≡ [ a, auth ] → c.ixd ≡ le 1 6 ++ (le 1 3 ++ (le 1 1 ++ le 32 auth)) → Call me callee c d d'
+    → ((j : ℕ) → (j ≡ a → ⊥) → d' j ≡ d j) × ((d' a).owner ≡ (d a).owner) × ((w o : ℕ) → o + w ≤ 129 → rd w (d' a).bytes o ≡ rd w (d a).bytes o) × (rd 4 (d' a).bytes 129 ≡ 1) × (adr 133 (d' a) ≡ auth)
+  -- the right to print the mint m goes to `auth`
+  pub give : (c : Ix) (m : ℕ) (d d' : Db) → TokenProg c.prog → key c 0 ≡ m → c.ixd ≡ le 1 6 ++ (le 1 0 ++ (le 1 1 ++ le 32 auth)) → Call me callee c d d'
+    → ((j : ℕ) → (j ≡ m → ⊥) → d' j ≡ d j) × ((d' m).owner ≡ (d m).owner) × (length (d' m).bytes ≡ length (d m).bytes) × ((w o : ℕ) → 36 ≤ o → rd w (d' m).bytes o ≡ rd w (d m).bytes o) × (rd 4 (d' m).bytes 0 ≡ 1) × (adr 4 (d' m) ≡ auth)
+
+-- the address with four words, and only one with 32 bytes has them
+abbrev pub address : ℕ → ℕ → ℕ → ℕ → ℕ
+address a b c d = a + 18446744073709551616 * (b + 18446744073709551616 * (c + 18446744073709551616 * d))
+that-one : (x a b c d : ℕ) → x < 2 ^ 256 → Address x a b c d → x ≡ address a b c d
+that-one x a b c d h A = omega (h, A.0, A.1, A.2, A.3)
+
+far0 : (w : ℕ) (b : List ℕ) (o : ℕ) → length b ≤ o → rd w b o ≡ 0
+unfolding rd svm.Bytes.byte
+far0 zero b o h = refl
+far0 (suc w) b o h = rw (native.List.get_or-eq_default b 0 h, far0 w b (suc o) (omega (h))) refl
+
+-- the coin: which token program, a plain mint, and the length of the vault
+pub record Coin (e : Env) (db : Db) (K : Loc) : Type 0 where
+  pub which : ((K 5 ≡ 0) × Address (key e.ix 4) C0 C1 C2 C3 × (length (db (key e.ix 1)).bytes ≡ 165)) ⊎ ((K 5 ≡ 1) × Address (key e.ix 4) K0 K1 K2 K3 × (length (db (key e.ix 1)).bytes ≡ 170) × (rd 4 (db (key e.ix 1)).bytes 166 ≡ 7))
+  pub size : (length (db (key e.ix 2)).bytes ≡ 82) ⊎ ((rd 4 (db (key e.ix 2)).bytes 166 ≡ 4194322) × ((length (db (key e.ix 2)).bytes ≡ 234) ⊎ (rd 2 (db (key e.ix 2)).bytes 234 ≡ 19)))
+  pub owner : (db (key e.ix 2)).owner ≡ key e.ix 4
+  pub ready : rd 1 (db (key e.ix 2)).bytes 45 ≡ 1
+  pub print : rd 4 (db (key e.ix 2)).bytes 0 ≡ 0
+  pub freeze : rd 4 (db (key e.ix 2)).bytes 46 ≡ 0
+
+abbrev way22 : List Prog
+way22 = [ token22P, set 5 (svm.sBPF.Prog.lit 1), ite (swap.Swap.vxor (svm.sBPF.Prog.dlen 2) (svm.sBPF.Prog.lit 82)) (seqs mint22L) skip, seqs vault22L ]
+abbrev way0 : List Prog
+way0 = [ classicP, set 5 (svm.sBPF.Prog.lit 0), swap.Swap.same (svm.sBPF.Prog.dlen 2) (svm.sBPF.Prog.lit 82) swap.Swap.E_MINT, swap.Swap.same (svm.sBPF.Prog.dlen 1) (svm.sBPF.Prog.lit 165) swap.Swap.E_VAULT ]
+
+xor-0 : {a b : ℕ} → Prim.Native.Nat.bit_xor a b ≡ 0 → a ≡ b
+xor-0 h = (native.Bits.bit_xor-eq-zero_iff _ _).0 h
+
+coin-does : {e : Env} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq coinP R) (db, L) ≡ ok s → (K : Loc) × Coin e db K × (exec e R (db, K) ≡ ok s)
+unfolding coinP token22P classicP seqs into evL kL fld binop setL
+coin-does {e} {R} {db} {L} {s} h = let g = go (i-ite (i-in kindL h)) in rest g.0 g.1 g.2 g.3
+  where
+    M : Account
+    M = db (key e.ix 2)
+    rest : (K : Loc) → ((K 5 ≡ 0) × Address (key e.ix 4) C0 C1 C2 C3 × (length (db (key e.ix 1)).bytes ≡ 165)) ⊎ ((K 5 ≡ 1) × Address (key e.ix 4) K0 K1 K2 K3 × (length (db (key e.ix 1)).bytes ≡ 170) × (rd 4 (db (key e.ix 1)).bytes 166 ≡ 7))
+      → (length M.bytes ≡ 82) ⊎ ((rd 4 M.bytes 166 ≡ 4194322) × ((length M.bytes ≡ 234) ⊎ (rd 2 M.bytes 234 ≡ 19)))
+      → exec e (seq (req (svm.sBPF.Prog.keq (svm.sBPF.Prog.kOwner 2) (svm.sBPF.Prog.kKey 4)) swap.Swap.E_MINT) (seq (swap.Swap.same (svm.sBPF.Prog.dat 2 1 (svm.sBPF.Prog.lit 45)) (svm.sBPF.Prog.lit 1) swap.Swap.E_MINT)
+          (seq (swap.Swap.no (svm.sBPF.Prog.dat 2 4 (svm.sBPF.Prog.lit 0)) swap.Swap.E_MINT) (seq (swap.Swap.no (svm.sBPF.Prog.dat 2 4 (svm.sBPF.Prog.lit 46)) swap.Swap.E_MINT) R)))) (db, K) ≡ ok s
+      → (K : Loc) × Coin e db K × (exec e R (db, K) ≡ ok s)
+    rest K w z h = let a = i-keq h in let b = i-same a.1 in let c = i-no b.1 in let f = i-no c.1 in
+      (K, record { which = w; size = z; owner = a.0; ready = b.0; print = c.0; freeze = f.0 }, f.1)
+    ext : {A : Type 0} {Q : Prog} {K : Loc} → (A × (exec e (seq (seq (swap.Swap.same (svm.sBPF.Prog.dat 2 2 (svm.sBPF.Prog.lit 234)) (svm.sBPF.Prog.lit 19) swap.Swap.E_MINT)
+        (swap.Swap.same (swap.Swap.vadd (svm.sBPF.Prog.dat 2 2 (svm.sBPF.Prog.lit 236)) (svm.sBPF.Prog.lit 238)) (svm.sBPF.Prog.dlen 2) swap.Swap.E_MINT)) Q) (db, K) ≡ ok s))
+      ⊎ ((Prim.Native.Nat.bit_xor (length M.bytes) 234 ≡ 0) × (exec e (seq skip Q) (db, K) ≡ ok s)) → ((length M.bytes ≡ 234) ⊎ (rd 2 M.bytes 234 ≡ 19)) × (exec e Q (db, K) ≡ ok s)
+    ext (inl q) = let a = i-same (swapproof.Sell.i-assoc q.1) in (inr a.0, (i-same a.1).1)
+    ext (inr q) = (inl (xor-0 q.0), swapproof.Walk.i-skp q.1)
+    size : {A : Type 0} {Q : Prog} {K : Loc} → (A × (exec e (seq (seqs mint22L) Q) (db, K) ≡ ok s)) ⊎ ((Prim.Native.Nat.bit_xor (length M.bytes) 82 ≡ 0) × (exec e (seq skip Q) (db, K) ≡ ok s))
+      → ((length M.bytes ≡ 82) ⊎ ((rd 4 M.bytes 166 ≡ 4194322) × ((length M.bytes ≡ 234) ⊎ (rd 2 M.bytes 234 ≡ 19)))) × (exec e Q (db, K) ≡ ok s)
+    size (inl q) = let a = swapproof.Walk.i-le (i-in mint22L q.1) in let b = i-same a.1 in let c = i-same b.1 in let x = ext (i-ite c.1) in (inr (c.0, x.0), x.1)
+    size (inr q) = (inl (xor-0 q.0), swapproof.Walk.i-skp q.1)
+    go : {A B : Type 0} {Q : Prog} → (A × (exec e (seq (seqs way22) Q) (db, L) ≡ ok s)) ⊎ (B × (exec e (seq (seqs way0) Q) (db, L) ≡ ok s))
+      → (K : Loc) × (((K 5 ≡ 0) × Address (key e.ix 4) C0 C1 C2 C3 × (length (db (key e.ix 1)).bytes ≡ 165)) ⊎ ((K 5 ≡ 1) × Address (key e.ix 4) K0 K1 K2 K3 × (length (db (key e.ix 1)).bytes ≡ 170) × (rd 4 (db (key e.ix 1)).bytes 166 ≡ 7)))
+        × ((length M.bytes ≡ 82) ⊎ ((rd 4 M.bytes 166 ≡ 4194322) × ((length M.bytes ≡ 234) ⊎ (rd 2 M.bytes 234 ≡ 19)))) × (exec e Q (db, K) ≡ ok s)
+    go (inl q) = let a = i-is (i-in way22 q.1) in let c = size (i-ite (i-set a.1)) in let d1 = i-same (i-in vault22L c.1) in let d2 = i-same d1.1 in let d3 = i-same d2.1 in
+      (setL L 5 1, inr (refl, a.0, d1.0, d3.0), c.0, d3.1)
+    go (inr q) = let a = i-is (i-in way0 q.1) in let c = i-same (i-set a.1) in let d1 = i-same c.1 in (setL L 5 0, inl (refl, a.0, d1.0), inl c.0, d1.1)
+
+-- what a run of `open` has asked, and what it has done: d the pool is written, d1 the vault is marked, d2 the right to print is handed over, d3 the first shares are printed
+pub record Did (e : Env) (db d3 : Db) : Type 0 where
+  pub own : (db (key e.ix 0)).owner ≡ e.ix.prog
+  pub len : length (db (key e.ix 0)).bytes ≡ 256
+  pub signs : isSigner e.ix 5 ≡ true
+  pub K : Loc
+  pub coin : Coin e db K
+  pub v_owner : (db (key e.ix 1)).owner ≡ key e.ix 4
+  pub v_coin : adr 0 (db (key e.ix 1)) ≡ key e.ix 2
+  pub v_auth : adr 32 (db (key e.ix 1)) ≡ key e.ix 3
+  pub v_free : (rd 4 (db (key e.ix 1)).bytes 72 ≡ 0) × (rd 1 (db (key e.ix 1)).bytes 108 ≡ 1) × (rd 4 (db (key e.ix 1)).bytes 129 ≡ 0)
+  pub auth : Address (key e.ix 3) A0 A1 A2 A3
+  pub bump : rd 1 e.ix.ixd 1 ≡ BUMP
+  pub outside : isSigner e.ix 3 ≡ false
+  pub token : Address (key e.ix 8) C0 C1 C2 C3
+  pub m_owner : (db (key e.ix 6)).owner ≡ key e.ix 8
+  pub m_len : length (db (key e.ix 6)).bytes ≡ 82
+  pub m_auth : (rd 4 (db (key e.ix 6)).bytes 0 ≡ 1) × (adr 4 (db (key e.ix 6)) ≡ key e.ix 5)
+  pub m_none : num 36 (db (key e.ix 6)) ≡ 0
+  pub m_ready : (rd 1 (db (key e.ix 6)).bytes 45 ≡ 1) × (rd 4 (db (key e.ix 6)).bytes 46 ≡ 0)
+  pub S : ℕ
+  pub S_big : (LOCKED < S) × (S < U)
+  pub ws : List (ℕ × ℕ × ℕ)
+  pub at16 : rd 8 (puts ws db (key e.ix 0) (key e.ix 0)).bytes 16 ≡ num 64 (db (key e.ix 1))
+  pub at40 : rd 8 (puts ws db (key e.ix 0) (key e.ix 0)).bytes 40 ≡ S
+  pub at56 : rd 8 (puts ws db (key e.ix 0) (key e.ix 0)).bytes 56 ≡ K 5
+  pub at64 : key e.ix 1 < 2 ^ 256 → rd 32 (puts ws db (key e.ix 0) (key e.ix 0)).bytes 64 ≡ key e.ix 1
+  pub at184 : (key e.ix 2 ≡ key e.ix 0 → ⊥) → rd 8 (puts ws db (key e.ix 0) (key e.ix 0)).bytes 184 ≡ rd 1 (db (key e.ix 2)).bytes 44
+  pub at192 : rd 8 (puts ws db (key e.ix 0) (key e.ix 0)).bytes 192 ≡ SEED
+  pub at200 : rd 1 (puts ws db (key e.ix 0) (key e.ix 0)).bytes 200 ≡ 121
+  pub at201 : rd 1 (puts ws db (key e.ix 0) (key e.ix 0)).bytes 201 ≡ BUMP
+  pub at208 : key e.ix 6 < 2 ^ 256 → rd 32 (puts ws db (key e.ix 0) (key e.ix 0)).bytes 208 ≡ key e.ix 6
+  pub d1 : Db
+  pub c1 : Ix
+  pub mark : Called e c1 (puts ws db (key e.ix 0)) d1
+  pub c1_is : (c1.prog ≡ key e.ix 4) × (c1.accs ≡ [ key e.ix 1, key e.ix 3 ]) × (c1.ixd ≡ le 1 6 ++ (le 1 3 ++ (le 1 1 ++ le 32 (key e.ix 3))))
+  pub d2 : Db
+  pub c2 : Ix
+  pub hand : Called e c2 d1 d2
+  pub c2_is : (c2.prog ≡ key e.ix 8) × (key c2 0 ≡ key e.ix 6) × (c2.ixd ≡ le 1 6 ++ (le 1 0 ++ (le 1 1 ++ le 32 (key e.ix 3))))
+  pub c3 : Ix
+  pub first : Called e c3 d2 d3
+  pub c3_is : (c3.prog ≡ key e.ix 8) × (key c3 0 ≡ key e.ix 6) × (c3.ixd ≡ le 1 7 ++ le 8 (S - LOCKED))
+
+kind-small : {e : Env} {db : Db} {K : Loc} → Coin e db K → K 5 < U
+kind-small c = go c.which
+  where
+    go : {A B C D E : Type 0} {n : ℕ} → ((n ≡ 0) × A × B) ⊎ ((n ≡ 1) × C × D × E) → n < U
+    go (inl z) = omega (z.0)
+    go (inr z) = omega (z.0)
+
+ends : {e : Env} {c : Ix} {d x y : Db} → Called e c d x → x ≡ y → Called e c d y
+ends {e} {c} {d} h q = subst (λ i. Called e c d i) q h
+
+b2n-1 : (b : Bool) → (svm.sBPF.Prog.b2n b ≡ 0 → ⊥) → b ≡ true
+b2n-1 b h = swapproof.Walk.b2n-yes b h
+
+did : (e : Env) (db : Db) (L : Loc) (s : PS) → exec e openAllP (db, L) ≡ ok s → Did e db s.0
+unfolding openAllP openP markP handP firstP cpiIx svm.sBPF.ProgSpec.dataL svm.sBPF.Prog.pick swapproof.Walk.keysOf seqs into evL kL fld binop setL puts look inside Hit ifso key
+did e db L s h =
+  let p : ℕ = key e.ix 0 in
+  let h1 = i-same (i-in openL h) in let h2 = i-same h1.1 in let h3 = i-keq h2.1 in let h4 = i-same h3.1 in
+  let z0 = i-no h4.1 in let z1 = i-no z0.1 in let z2 = i-no z1.1 in let q1 = i-req z2.1 in let q2 = i-req q1.1 in let q3 = i-apart q2.1 in
+  let co = coin-does q3.1 in
+  let v1 = i-keq co.2 in let v2 = i-keq v1.1 in let v3 = i-keq v2.1 in let v4 = i-no v3.1 in let v5 = i-same v4.1 in let v6 = i-no v5.1 in let v7 = i-no v6.1 in
+  let b0 = i-is v7.1 in let b1 = i-same b0.1 in let u0 = i-no b1.1 in let u1 = i-is u0.1 in
+  let m1 = i-keq u1.1 in let m2 = i-same m1.1 in let m3 = i-same m2.1 in let m4 = i-keq m3.1 in let m5 = i-no m4.1 in let m6 = i-same m5.1 in let m7 = i-same m6.1 in let m8 = i-no m7.1 in
+  let r = i-lt m8.1 in let r1 = i-req (i-set (i-set r.1)) in
+  let sq = root-past r1.1 in let S : Loc = sq.0 in let big = i-lt sq.4 in
+  let w1 = i-wfld (i-set big.1) in let w2 = i-wfld w1.3 in let w3 = i-wfld w2.3 in let w4 = i-wfld w3.3 in let w5 = i-wfld w4.3 in let w6 = i-wfld w5.3 in
+  let k1 = i-wkey w6.3 in let k2 = i-wkey k1.1 in let k3 = i-wkey k2.1 in
+  let w7 = i-wfld k3.1 in let w8 = i-wfld w7.3 in let w9 = i-wfld w8.3 in
+  let dec : ℕ = rd 1 (puts [ (8, 0, MAGIC), (8, 8, S 0), (8, 16, S 1), (8, 40, S 18), (8, 48, DEPOSIT), (8, 56, S 5), (32, 64, k1.0), (32, 96, k2.0), (32, 128, k3.0), (8, 160, 20), (8, 168, 5), (8, 176, 5) ] db p (key e.ix 2)).bytes 44 in
+  let w10 = i-wfld w9.3 in let w11 = i-wfld w10.3 in let w12 = i-wfld w11.3 in let w13 = i-wfld w12.3 in
+  let k4 = i-wkey w13.3 in
+  let W : List (ℕ × ℕ × ℕ) = [ (8, 0, MAGIC), (8, 8, S 0), (8, 16, S 1), (8, 40, S 18), (8, 48, DEPOSIT), (8, 56, S 5), (32, 64, k1.0), (32, 96, k2.0), (32, 128, k3.0)
+    , (8, 160, 20), (8, 168, 5), (8, 176, 5), (8, 184, dec), (8, 192, SEED), (1, 200, 121), (1, 201, rd 1 e.ix.ixd 1), (32, 208, k4.0) ] in
+  let g = i-invoke (i-log k4.1) in let g2 = i-invoke g.2 in let g3 = i-invoke g2.2 in
+  let en : g3.0 ≡ s.0 = ap (λ t. t.0) (i-skip g3.2) in
+  let yl : S 1 < U = rw sq.2 (rd8-lt (db (key e.ix 1)).bytes 64) in
+  let sz : length (db p).bytes ≡ 256 = h4.0 in
+  let five : S 5 ≡ co.0 5 = sq.5 in
+  let small5 : S 5 < U = rw five (kind-small co.1) in
+  let bu : rd 1 e.ix.ixd 1 ≡ BUMP = b1.0 in
+  record
+    { own = h3.0; len = sz; signs = b2n-1 _ ((eqb-eq-false_iff _ _).0 q2.0); K = co.0; coin = co.1; v_owner = v1.0; v_coin = v2.0; v_auth = v3.0; v_free = (v4.0, v5.0, v7.0)
+    ; auth = b0.0; bump = bu; outside = swapproof.Walk.b2n-not _ u0.0; token = u1.0; m_owner = m1.0; m_len = m2.0; m_auth = (m3.0, m4.0); m_none = m5.0; m_ready = (m7.0, m8.0)
+    ; S = S 18; S_big = (big.0, sq.3); ws = W
+    ; at16 = rd-puts 8 16 W db p sz refl (yl, omega) ∙ sq.2
+    ; at40 = rd-puts 8 40 W db p sz refl (sq.3, omega)
+    ; at56 = rd-puts 8 56 W db p sz refl (small5, omega) ∙ five
+    ; at64 = λ l. rd-puts 32 64 W db p sz refl (rw⁻¹ k1.2 l, omega) ∙ sym k1.2
+    ; at184 = λ n. rd-puts 8 184 W db p sz refl (byte-lt _ 44, omega) ∙ ap (λ a. rd 1 a.bytes 44) (puts-other [ (8, 0, MAGIC), (8, 8, S 0), (8, 16, S 1), (8, 40, S 18), (8, 48, DEPOSIT), (8, 56, S 5), (32, 64, k1.0), (32, 96, k2.0), (32, 128, k3.0), (8, 160, 20), (8, 168, 5), (8, 176, 5) ] db p (key e.ix 2) n)
+    ; at192 = rd-puts 8 192 W db p sz refl (omega, omega)
+    ; at200 = rd-puts 1 200 W db p sz refl (omega, omega)
+    ; at201 = rd-puts 1 201 W db p sz refl (svm.Bytes.rd-lt 1 e.ix.ixd 1, omega) ∙ bu
+    ; at208 = λ l. rd-puts 32 208 W db p sz refl (rw⁻¹ k4.2 l, omega) ∙ sym k4.2
+    ; d1 = g.0; c1 = _; c1_is = (refl, refl, ap (λ t. le 1 6 ++ (le 1 3 ++ (le 1 1 ++ t))) (no-more _)); mark = g.1
+    ; d2 = g2.0; c2 = _; c2_is = (refl, refl, ap (λ t. le 1 6 ++ (le 1 0 ++ (le 1 1 ++ t))) (no-more _)); hand = g2.1
+    ; c3 = _; c3_is = (refl, refl, ap (λ t. le 1 7 ++ t) (no-more _) ∙ ap (λ t. le 1 7 ++ le 8 t) (wsub-is (S 18) LOCKED (omega big.0) sq.3)); first = ends {e = e} g3.1 en }
+  where
+    byte-lt : (b : List ℕ) (o : ℕ) → rd 1 b o < 256 ^ 8
+    byte-lt b o = let z = svm.Bytes.rd-lt 1 b o in omega (z)
+
+-- a token account and a coin that aren't touched stay as they are
+kept-held : {auth : ℕ} {d d' : Db} (a : ℕ) → d' a ≡ d a → d' (adr 0 (d a)) ≡ d (adr 0 (d a)) → Held auth d a
+  → Held auth d' a × (adr 0 (d' a) ≡ adr 0 (d a)) × (coins d a ≤ coins d' a + 0) × ((d' a).owner ≡ (d a).owner) × (rd 1 (d' (adr 0 (d a))).bytes 44 ≡ rd 1 (d (adr 0 (d a))).bytes 44)
+kept-held {auth} {d} {d'} a q c H =
+  let m : adr 0 (d' a) ≡ adr 0 (d a) = ap (λ i. adr 0 i) q in
+  let cc1 : d' (adr 0 (d' a)) ≡ d (adr 0 (d a)) = ap d' m ∙ c in
+  (record { token = subst (λ i. IsToken i.owner) (sym q) H.token; same = ap (λ i. i.owner) cc1 ∙ H.same ∙ ap (λ i. i.owner) (sym q); coin = subst Plain (sym cc1) H.coin; owner = ap (λ i. adr 32 i) q ∙ H.owner
+          ; free = subst (λ i. (rd 4 i.bytes 72 ≡ 0) × (rd 1 i.bytes 108 ≡ 1) × (rd 4 i.bytes 129 ≡ 1) × (adr 133 i ≡ auth)) (sym q) H.free }
+  , m, rw q omega, ap (λ i. i.owner) q, ap (λ i. rd 1 i.bytes 44) c)
+
+-- a call that changes one account x, and x was neither a vault of ours, nor the coin of one, nor one of our mints
+one-off : {auth : ℕ} {d d' : Db} (x : ℕ) → ((j : ℕ) → (j ≡ x → ⊥) → d' j ≡ d j) → ((a : ℕ) → Held auth d a → a ≡ x → ⊥) → ((a : ℕ) → Held auth d a → adr 0 (d a) ≡ x → ⊥) → ((m : ℕ) → Prints auth d m → m ≡ x → ⊥)
+  → Tokens auth none none none d d'
+one-off {auth} {d} {d'} x f v c m = record
+  { vaults = λ a H. kept-held a (f a (v a H)) (f (adr 0 (d a)) (c a H)) H
+  ; mints = λ j P. let q = f j (m j P) in (subst (λ i. (i.owner ≡ TOKEN_PROGRAM) × (length i.bytes ≡ 82) × (rd 4 i.bytes 0 ≡ 1) × (adr 4 i ≡ auth) × (rd 1 i.bytes 45 ≡ 1) × (rd 4 i.bytes 46 ≡ 0)) (sym q) P, rw q omega) }
+
+pub opening-run : {me auth : ℕ} (e : Env) (d d3 : Db) (L : Loc) (s : PS) → Own me → Works me auth e.callee → Sets me auth e.callee → auth ≡ address A0 A1 A2 A3 → e.ix.prog ≡ me → ((i : ℕ) → key e.ix i < 2 ^ 256) → Less d
+  → exec e openAllP (d, L) ≡ ok s → s.0 ≡ d3 → Opened me auth d d3 (key e.ix 0)
+unfolding isSigner
+opening-run {me} {auth} e db d3 L s own C G au pe ks Q h en =
+  let D : Did e db d3 = subst (Did e db) en (did e db L s h) in
+  let p : ℕ = key e.ix 0 in let v : ℕ = key e.ix 1 in let q : ℕ = key e.ix 2 in let m : ℕ = key e.ix 6 in
+  let k3 : key e.ix 3 ≡ auth = that-one _ _ _ _ _ (ks 3) D.auth ∙ sym au in
+  let k4 : IsToken (key e.ix 4) = token4 D.coin (ks 4) in
+  let k8 : key e.ix 8 ≡ TOKEN_PROGRAM = that-one _ _ _ _ _ (ks 8) D.token in
+  let t4 : TokenProg (key e.ix 4) = is-token _ k4 in let t8 : TokenProg (key e.ix 8) = inr D.token in
+  let n4 = not-me own t4 in let n8 = not-me own t8 in
+  let ok0 : (db p).owner ≡ me = D.own ∙ pe in
+  let vp : v ≡ p → ⊥ = λ z. n4 (sym D.v_owner ∙ ap (λ i. (db i).owner) z ∙ ok0) in
+  let qp : q ≡ p → ⊥ = λ z. n4 (sym D.coin.owner ∙ ap (λ i. (db i).owner) z ∙ ok0) in
+  let mp : m ≡ p → ⊥ = λ z. n8 (sym D.m_owner ∙ ap (λ i. (db i).owner) z ∙ ok0) in
+  let m108 : rd 1 (db m).bytes 108 ≡ 0 = far0 1 (db m).bytes 108 (omega (D.m_len)) in
+  let vm : v ≡ m → ⊥ = λ z. absurd (omega (sym D.v_free.1 ∙ ap (λ i. rd 1 (db i).bytes 108) z ∙ m108)) in
+  let qm : q ≡ m → ⊥ = λ z. absurd (omega (sym D.coin.print ∙ ap (λ i. rd 4 (db i).bytes 0) z ∙ D.m_auth.0)) in
+  let pq : Plain (db q) = (D.coin.print, D.coin.freeze, D.coin.ready, D.coin.size) in
+  let vno : Plain (db v) → ⊥ = no-coin D.coin in
+  let qv : q ≡ v → ⊥ = λ z. vno (subst (λ i. Plain (db i)) z pq) in
+  let ws = D.ws in let d0 : Db = puts ws db p in
+  let o0 : (j : ℕ) → (j ≡ p → ⊥) → d0 j ≡ db j = λ j n. puts-other ws db p j n in
+  -- the vault is marked
+  let y1 : Call me e.callee D.c1 d0 D.d1 = subst (λ i. svm.Cpi.invoke e.callee i D.c1 d0 ≡ ok D.d1) pe D.mark in
+  let c1t : TokenProg D.c1.prog = subst TokenProg (sym D.c1_is.0) t4 in
+  let M1 = G.close D.c1 v d0 D.d1 c1t (D.c1_is.1 ∙ ap (λ i. [ v, i ]) k3) (D.c1_is.2 ∙ ap (λ i. le 1 6 ++ (le 1 3 ++ (le 1 1 ++ le 32 i))) k3) y1 in
+  -- the right to print goes to the authority
+  let y2 : Call me e.callee D.c2 D.d1 D.d2 = subst (λ i. svm.Cpi.invoke e.callee i D.c2 D.d1 ≡ ok D.d2) pe D.hand in
+  let c2t : TokenProg D.c2.prog = subst TokenProg (sym D.c2_is.0) t8 in
+  let M2 = G.give D.c2 m D.d1 D.d2 c2t D.c2_is.1 (D.c2_is.2 ∙ ap (λ i. le 1 6 ++ (le 1 0 ++ (le 1 1 ++ le 32 i))) k3) y2 in
+  -- the first shares
+  let n : ℕ = D.S - LOCKED in
+  let y3 : Call me e.callee D.c3 D.d2 d3 = subst (λ i. svm.Cpi.invoke e.callee i D.c3 D.d2 ≡ ok d3) pe D.first in
+  let c3t : TokenProg D.c3.prog = subst TokenProg (sym D.c3_is.0) t8 in
+  let T3 : Tokens auth none (at m n) none D.d2 d3 = subst (λ i. Tokens auth none (at i n) none D.d2 d3) D.c3_is.1 (C.prints D.c3 n D.d2 d3 c3t D.c3_is.2 y3) in
+  -- the vault, the coin and the mint before the first shares
+  let e2v : D.d2 v ≡ D.d1 v = M2.0 v vm in
+  let e1m : D.d1 m ≡ db m = M1.0 m (λ z. vm (sym z)) ∙ o0 m mp in
+  let e2q : D.d2 q ≡ db q = M2.0 q qm ∙ M1.0 q qv ∙ o0 q qp in
+  let sees : (w o : ℕ) → o + w ≤ 129 → rd w (D.d2 v).bytes o ≡ rd w (db v).bytes o = λ w o l. ap (λ i. rd w i.bytes o) e2v ∙ M1.2 w o l ∙ ap (λ i. rd w i.bytes o) (o0 v vp) in
+  let ow : (D.d2 v).owner ≡ key e.ix 4 = ap (λ i. i.owner) e2v ∙ M1.1 ∙ ap (λ i. i.owner) (o0 v vp) ∙ D.v_owner in
+  let a0 : adr 0 (D.d2 v) ≡ q = sees 32 0 omega ∙ D.v_coin in
+  let cq : D.d2 (adr 0 (D.d2 v)) ≡ db q = ap D.d2 a0 ∙ e2q in
+  let H2 : Held auth D.d2 v = record
+    { token = subst IsToken (sym ow) k4; same = ap (λ i. i.owner) cq ∙ D.coin.owner ∙ sym ow; coin = subst Plain (sym cq) pq; owner = sees 32 32 omega ∙ D.v_auth ∙ k3
+    ; free = (sees 4 72 omega ∙ D.v_free.0, sees 1 108 omega ∙ D.v_free.1, ap (λ i. rd 4 i.bytes 129) e2v ∙ M1.3, ap (λ i. adr 133 i) e2v ∙ M1.4) } in
+  let seem : (w o : ℕ) → 36 ≤ o → rd w (D.d2 m).bytes o ≡ rd w (db m).bytes o = λ w o l. M2.3 w o l ∙ ap (λ i. rd w i.bytes o) e1m in
+  let P2 : Prints auth D.d2 m = (M2.1 ∙ ap (λ i. i.owner) e1m ∙ D.m_owner ∙ k8, M2.2 ∙ ap (λ i. length i.bytes) e1m ∙ D.m_len, M2.4, M2.5, seem 1 45 omega ∙ D.m_ready.0, seem 4 46 omega ∙ D.m_ready.1) in
+  let v3 = T3.vaults v H2 in let m3 = T3.mints m P2 in
+  -- the pool's own bytes stay
+  let u1 = svm.Cpi.invoke-caller-owned e.callee me D.c1 d0 D.d1 p y1 (puts-own ws db p p ∙ ok0) (not-me own c1t) in
+  let u2 = svm.Cpi.invoke-caller-owned e.callee me D.c2 D.d1 D.d2 p y2 (u1.1 ∙ puts-own ws db p p ∙ ok0) (not-me own c2t) in
+  let u3 = svm.Cpi.invoke-caller-owned e.callee me D.c3 D.d2 d3 p y3 (u2.1 ∙ u1.1 ∙ puts-own ws db p p ∙ ok0) (not-me own c3t) in
+  let bb : (d3 p).bytes ≡ (d0 p).bytes = u3.0 ∙ u2.0 ∙ u1.0 in
+  let see : (w o x : ℕ) → rd w (d0 p).bytes o ≡ x → rd w (d3 p).bytes o ≡ x = λ w o x z. ap (λ i. rd w i o) bb ∙ z in
+  let va : vaultOf d3 p ≡ v = see 32 64 v (D.at64 (ks 1)) in let mi : mintOf d3 p ≡ m = see 32 208 m (D.at208 (ks 6)) in
+  let O = open-orders e db L s (record { lam_64 = omega (Q p) }) (λ z. n4 (z ∙ pe)) (λ z. n8 (z ∙ pe)) (λ c a b y l. C.u64 c a b (subst (λ i. svm.Cpi.invoke e.callee i c a ≡ ok b) pe y) p l) h in
+  let O3 : Order e d3 = subst (λ i. Order e i) en O.0 in
+  let mn : at m n m ≡ n = rw ((eqb-eq-true_iff m m).1 refl) refl in
+  let W3 : Whole me auth d3 p = record
+    { order = record { ready = O3.ready; magic = O3.magic; some = O3.some; own = O3.own ∙ pe }
+    ; vault = subst (λ i. Held auth d3 i) (sym va) v3.0; mint = subst (λ i. Prints auth d3 i) (sym mi) m3.0
+    ; full = subst (λ i. num 16 (d3 p) ≤ coins d3 i) (sym va) (let z = see 8 16 _ D.at16 in omega (z, v3.2, sees 8 64 omega))
+    ; counted = subst (λ i. supply d3 i + 1000 ≤ num 40 (d3 p)) (sym mi) (let z = see 8 40 _ D.at40 in omega (z, m3.1, mn, seem 8 36 omega, D.m_none, D.S_big.0))
+    ; kind = (subst (λ i. ((num 56 (d3 p) ≡ 0) × ((d3 i).owner ≡ TOKEN_PROGRAM)) ⊎ ((num 56 (d3 p) ≡ 1) × ((d3 i).owner ≡ TOKEN_2022_PROGRAM))) (sym va) (which D.coin (ks 4) (see 8 56 _ D.at56) (v3.3 ∙ ow))
+             , see 8 184 _ (D.at184 qp) ∙ ap (λ i. rd 1 i.bytes 44) (sym cq) ∙ sym v3.4 ∙ ap (λ i. rd 1 (d3 i).bytes 44) (sym v3.1) ∙ ap (λ i. rd 1 (d3 (adr 0 (d3 i))).bytes 44) (sym va)
+             , see 8 192 _ D.at192, see 1 200 _ D.at200, see 1 201 _ D.at201) } in
+  -- nobody else's vault, coin or mint was touched
+  let i0 : d0 v ≡ db v = o0 v vp in
+  let T0 : Tokens auth none none none db d0 = aside {me = me} own (λ j. side j (eqb j p) refl ok0 (o0 j)) in
+  let T1 : Tokens auth none none none d0 D.d1 = one-off v M1.0 (λ a H z. absurd (omega (sym H.free.2 ∙ ap (λ i. rd 4 (d0 i).bytes 129) z ∙ ap (λ i. rd 4 i.bytes 129) i0 ∙ D.v_free.2)))
+        (λ a H z. vno (subst Plain (ap d0 z ∙ i0) H.coin)) (λ j P z. no-82 D.coin (ap (λ i. length i.bytes) (sym i0 ∙ ap d0 (sym z)) ∙ P.1)) in
+  let T2 : Tokens auth none none none D.d1 D.d2 = one-off m M2.0 (λ a H z. absurd (omega (sym H.free.1 ∙ ap (λ i. rd 1 (D.d1 i).bytes 108) z ∙ ap (λ i. rd 1 i.bytes 108) e1m ∙ m108)))
+        (λ a H z. absurd (omega (sym H.coin.0 ∙ ap (λ i. rd 4 (D.d1 i).bytes 0) z ∙ ap (λ i. rd 4 i.bytes 0) e1m ∙ D.m_auth.0))) (λ j P z. creator (sym D.m_auth.1 ∙ ap (λ i. adr 4 i) (sym e1m) ∙ ap (λ i. adr 4 (D.d1 i)) (sym z) ∙ P.3 ∙ sym k3) D.signs D.outside) in
+  let mint-new : Prints auth db m → ⊥ = λ P. creator (sym D.m_auth.1 ∙ P.3 ∙ sym k3) D.signs D.outside in
+  let T : Tokens auth none (at m n) none db d3 = then _ _ _ (then none none none (then none none none T0 T1 (λ i. omega) (λ i. omega) (λ i. omega)) T2 (λ i. omega) (λ i. omega) (λ i. omega)) T3 (λ i. omega) (λ i. omega) (λ i. omega) in
+  let R0 : Rest me p db d0 = rest-own ok0 (λ j x. rw (o0 j x) (refl, refl, omega)) in
+  let R1 : Rest me p db D.d1 = rest-then R0 (rest-call C own c1t y1) (λ j x z. x (sym (puts-own ws db p j) ∙ z)) in
+  let R2 : Rest me p db D.d2 = rest-then R1 (rest-call C own c2t y2) (λ j x z. C.fresh D.c1 d0 D.d1 c1t y1 j (λ w. x (sym (puts-own ws db p j) ∙ w)) z) in
+  let R3 : Rest me p db d3 = rest-then R2 (rest-call C own c3t y3) (λ j x z. C.fresh D.c2 D.d1 D.d2 c2t y2 j (λ u. C.fresh D.c1 d0 D.d1 c1t y1 j (λ w. x (sym (puts-own ws db p j) ∙ w)) u) z) in
+  record
+    { was = ok0; whole = W3
+    ; vault_new = λ H. let H1 = subst (λ i. Held auth db i) va H in absurd (omega (H1.free.2, D.v_free.2))
+    ; mint_new = λ P. mint-new (subst (λ i. Prints auth db i) mi P)
+    ; tokens = record { vaults = T.vaults; mints = λ j P. let z = T.mints j P in (z.0, let k : at m n j ≡ 0 = rw ((eqb-eq-false_iff j m).1 (λ u. mint-new (subst (λ i. Prints auth db i) u P))) refl in omega (z.1, k)) }
+    ; rest = R3 }
+  where
+    token4 : {K : Loc} → Coin e db K → key e.ix 4 < 2 ^ 256 → IsToken (key e.ix 4)
+    token4 c l = go c.which
+      where
+        go : {A B Z : Type 0} {X Y : Type 0} → (A × Address (key e.ix 4) C0 C1 C2 C3 × X) ⊎ (B × Address (key e.ix 4) K0 K1 K2 K3 × Y × Z) → IsToken (key e.ix 4)
+        go (inl z) = inl (that-one _ _ _ _ _ l z.1)
+        go (inr z) = inr (that-one _ _ _ _ _ l z.1)
+    which : {K : Loc} {f t : ℕ} → Coin e db K → key e.ix 4 < 2 ^ 256 → f ≡ K 5 → t ≡ key e.ix 4 → ((f ≡ 0) × (t ≡ TOKEN_PROGRAM)) ⊎ ((f ≡ 1) × (t ≡ TOKEN_2022_PROGRAM))
+    which {K} {f} {t} c l x y = go c.which
+      where
+        go : {X Y Z : Type 0} → ((K 5 ≡ 0) × Address (key e.ix 4) C0 C1 C2 C3 × X) ⊎ ((K 5 ≡ 1) × Address (key e.ix 4) K0 K1 K2 K3 × Y × Z) → ((f ≡ 0) × (t ≡ TOKEN_PROGRAM)) ⊎ ((f ≡ 1) × (t ≡ TOKEN_2022_PROGRAM))
+        go (inl z) = inl (x ∙ z.0, y ∙ that-one _ _ _ _ _ l z.1)
+        go (inr z) = inr (x ∙ z.0, y ∙ that-one _ _ _ _ _ l z.1)
+    no-82 : {K : Loc} → Coin e db K → length (db (key e.ix 1)).bytes ≡ 82 → ⊥
+    no-82 c l = go c.which
+      where
+        go : {A B X Y Z : Type 0} → (A × X × (length (db (key e.ix 1)).bytes ≡ 165)) ⊎ (B × Y × (length (db (key e.ix 1)).bytes ≡ 170) × Z) → ⊥
+        go (inl z) = absurd (omega (z.2, l))
+        go (inr z) = absurd (omega (z.2, l))
+    no-coin : {K : Loc} → Coin e db K → Plain (db (key e.ix 1)) → ⊥
+    no-coin c P = go P.3
+      where
+        go2 : {A B X Y : Type 0} → rd 4 (db (key e.ix 1)).bytes 166 ≡ 4194322 → (A × X × (length (db (key e.ix 1)).bytes ≡ 165)) ⊎ (B × Y × (length (db (key e.ix 1)).bytes ≡ 170) × (rd 4 (db (key e.ix 1)).bytes 166 ≡ 7)) → ⊥
+        go2 u (inl z) = absurd (omega (sym u ∙ far0 4 (db (key e.ix 1)).bytes 166 (omega (z.2))))
+        go2 u (inr z) = absurd (omega (sym u ∙ z.3))
+        go : {X : Type 0} → (length (db (key e.ix 1)).bytes ≡ 82) ⊎ ((rd 4 (db (key e.ix 1)).bytes 166 ≡ 4194322) × X) → ⊥
+        go (inl z) = no-82 c z
+        go (inr z) = go2 z.0 c.which
+    creator : key e.ix 5 ≡ key e.ix 3 → isSigner e.ix 5 ≡ true → isSigner e.ix 3 ≡ false → ⊥
+    creator z a b = absurd (let y : true ≡ false = sym a ∙ ap (λ i. svm.Account.mem i e.ix.signers) z ∙ b in cc)
+    side : {d' : Account} (j : ℕ) (b : Bool) → eqb j (key e.ix 0) ≡ b → (db (key e.ix 0)).owner ≡ me → ((j ≡ key e.ix 0 → ⊥) → d' ≡ db j) → ((db j).owner ≡ me) ⊎ ((d'.bytes ≡ (db j).bytes) × (d'.owner ≡ (db j).owner))
+    side j true z o f = inl (ap (λ i. (db i).owner) ((eqb-eq-true_iff j (key e.ix 0)).0 z) ∙ o)
+    side j false z o f = let y = f ((eqb-eq-false_iff j (key e.ix 0)).0 z) in inr (ap (λ i. i.bytes) y, ap (λ i. i.owner) y)

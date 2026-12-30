@@ -1,0 +1,200 @@
+-- THE SAME CODE FURTHER BACK IN A FILE. The part for trades was proved with its first instruction at slot 0; in the ONE file 7,073 slots of the compiler stand in front of it. A run of the code alone and a run of
+-- the same code behind ANY other code are the same, state for state, only the place is moved (`run-shift`), as long as the code stays inside a region R of its slots (`allIn`, a Bool that is just computed).
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, leb, eqb, ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff
+from native.Nat use add-suc, suc-add
+from native.List use length
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.sBPF.Isa use Insn, CfgH, StH, Stat, running, halted, faulted, run, step, fetch, exec, jtgt, alu64, alu32, lddw, lddw2, ldx, stx, st, ja, jmp, jmp32, call, syscall, callx, exit, SysRes, sysOk, sysErr, Mem
+
+unfoldable pub to : (ℕ → Bool) → Option ℕ → Bool
+to R none = false
+to R (some t) = R t
+
+-- where instruction i at slot p can go on is in R; no calls inside the program
+unfoldable pub inn : (ℕ → Bool) → ℕ → Insn → Bool
+inn R p (alu64 op d src) = R (suc p)
+inn R p (alu32 op d src) = R (suc p)
+inn R p (lddw d v) = R (suc (suc p))
+inn R p (lddw2 v) = true
+inn R p (ldx w d b off) = R (suc p)
+inn R p (stx w b r off) = R (suc p)
+inn R p (st w b off i) = R (suc p)
+inn R p (ja off) = to R (jtgt p off)
+inn R p (jmp k d src off) = to R (jtgt p off) && R (suc p)
+inn R p (jmp32 k d src off) = to R (jtgt p off) && R (suc p)
+inn R p (call i) = false
+inn R p (syscall h) = R (suc p)
+inn R p (callx d) = false
+inn R p exit = true
+
+unfoldable pub allIn : (ℕ → Bool) → ℕ → List Insn → Bool
+allIn R p [] = true
+allIn R p (i ∷ is) = cond (R p) (inn R p i) true && allIn R (suc p) is
+
+pub all-at : (R : ℕ → Bool) (o : ℕ) (c : List Insn) (p : ℕ) (i : Insn) → allIn R o c ≡ true → R (p + o) ≡ true → fetch c p ≡ some i → inn R (p + o) i ≡ true
+unfolding allIn fetch
+all-at R o [] p i a r f = absurd (let z : none ≡ some i = f in cc)
+all-at R o (x ∷ xs) zero i a r f =
+  let q : x ≡ i = cc in let z : 0 + o ≡ o = omega in let r' : R o ≡ true = ap R (sym z) ∙ r in
+  let a1 : cond (R o) (inn R o x) true ≡ true = svm.sBPF.Correct.and-l a in
+  rw (z, ← q) (rw r' at a1)
+all-at R o (x ∷ xs) (suc p) i a r f =
+  let z : suc p + o ≡ p + suc o = omega in
+  rw z (all-at R (suc o) xs p i (svm.sBPF.Correct.and-r {a = cond (R o) (inn R o x) true} a) (rw z at r) f)
+
+pub fetch-far : (A B : List Insn) (p : ℕ) → fetch (A ++ B) (length A + p) ≡ fetch B p
+unfolding fetch
+fetch-far [] B p = ap (fetch B) (let z : 0 + p ≡ p = omega in z)
+fetch-far (x ∷ A) B p = rw (suc-add (length A) p) (fetch-far A B p)
+
+pub jt : (K p off t : ℕ) → jtgt p off ≡ some t → jtgt (K + p) off ≡ some (K + t)
+unfolding jtgt
+jt K p off t h = go (ltb off 32768) refl
+  where
+    inj : {a b : ℕ} → some a ≡ some b → a ≡ b
+    inj e = cc
+    go : (b : Bool) → ltb off 32768 ≡ b → cond (ltb off 32768) (some (suc (K + p) + off)) (cond (leb (65536 - off) (suc (K + p))) (some (suc (K + p) - (65536 - off))) none) ≡ some (K + t)
+    go true e = let q : suc p + off ≡ t = inj (rw e at h) in rw e (ap some (omega q))
+    go false e = go2 (leb (65536 - off) (suc p)) refl
+      where
+        go2 : (b : Bool) → leb (65536 - off) (suc p) ≡ b → cond (ltb off 32768) (some (suc (K + p) + off)) (cond (leb (65536 - off) (suc (K + p))) (some (suc (K + p) - (65536 - off))) none) ≡ some (K + t)
+        go2 true e2 =
+          let q : suc p - (65536 - off) ≡ t = inj (rw (e, e2) at h) in
+          let l : 65536 - off ≤ suc p = (leb-eq-true_iff _ _).0 e2 in
+          let l2 : leb (65536 - off) (suc (K + p)) ≡ true = (leb-eq-true_iff _ _).1 (omega l) in
+          rw (e, l2) (ap some (omega (q, l)))
+        go2 false e2 = absurd (let z = rw (e, e2) at h in cc)
+
+mod _ {H : Type 0} where
+  -- the same machine with other code in front, and the state that is K slots further on
+  abbrev pub behind : List Insn → CfgH H → CfgH H
+  behind A C = record C { code = A ++ C.code }
+  abbrev pub sh : ℕ → StH H → StH H
+  sh K s = record s { pc = K + s.pc }
+
+  abbrev pub Fine : (ℕ → Bool) → StH H → Type 0
+  Fine R s = (s.frames ≡ []) × (s.stat ≡ running → R s.pc ≡ true)
+
+  not-run : {R : ℕ → Bool} {p : ℕ} → faulted ≡ running → R p ≡ true
+  not-run e = absurd (let z : faulted ≡ running = e in cc)
+  not-run2 : {R : ℕ → Bool} {p : ℕ} → halted ≡ running → R p ≡ true
+  not-run2 e = absurd (let z : halted ≡ running = e in cc)
+
+  abbrev Goal : (ℕ → Bool) → ℕ → StH H → StH H → Type 0
+  Goal R K big small = (big ≡ sh K small) × Fine R small
+
+  pub exec-shift : (R : ℕ → Bool) (C : CfgH H) (A : List Insn) (s : StH H) (i : Insn) → s.frames ≡ [] → inn R s.pc i ≡ true
+    → (exec (behind A C) (sh (length A) s) i ≡ sh (length A) (exec C s i)) × Fine R (exec C s i)
+  unfolding exec inn to svm.sBPF.Isa.setOpt svm.sBPF.Isa.setOptE svm.sBPF.Isa.memOptE svm.sBPF.Isa.goto svm.sBPF.Isa.branch svm.sBPF.Isa.sysRet svm.sBPF.Isa.ret svm.sBPF.Isa.fault
+  exec-shift R C A s (alu64 op d src) f r = so _
+    where
+      so : (o : Option ℕ) → Goal R (length A) (svm.sBPF.Isa.setOpt (sh (length A) s) d o) (svm.sBPF.Isa.setOpt s d o)
+      so (some v) = (rw (add-suc (length A) s.pc) refl, (f, λ e. r))
+      so none = (refl, (f, λ e. not-run {R = R} {p = s.pc} e))
+  exec-shift R C A s (alu32 op d src) f r = so _
+    where
+      so : (o : Option ℕ) → Goal R (length A) (svm.sBPF.Isa.setOpt (sh (length A) s) d o) (svm.sBPF.Isa.setOpt s d o)
+      so (some v) = (rw (add-suc (length A) s.pc) refl, (f, λ e. r))
+      so none = (refl, (f, λ e. not-run {R = R} {p = s.pc} e))
+  exec-shift R C A s (lddw d v) f r = (rw (add-suc (length A) (suc s.pc), add-suc (length A) s.pc) refl, (f, λ e. r))
+  exec-shift R C A s (lddw2 v) f r = (refl, (f, λ e. not-run {R = R} {p = s.pc} e))
+  exec-shift R C A s (ldx w d b off) f r = rw (svm.sBPF.Proc.load-code C (A ++ C.code) s.hs s.mem w (svm.sBPF.Isa.wadd (s.regs b) (svm.sBPF.Isa.sext16 off))) (so _)
+    where
+      so : (o : Option ℕ) → let c = C.faultCode s.hs (svm.sBPF.Isa.wadd (s.regs b) (svm.sBPF.Isa.sext16 off)) w false in Goal R (length A) (svm.sBPF.Isa.setOptE (sh (length A) s) d c o) (svm.sBPF.Isa.setOptE s d c o)
+      so (some v) = (rw (add-suc (length A) s.pc) refl, (f, λ e. r))
+      so none = (refl, (f, λ e. not-run {R = R} {p = s.pc} e))
+  exec-shift R C A s (stx w b q off) f r = rw (svm.sBPF.Proc.store-code C (A ++ C.code) s.hs s.mem w (svm.sBPF.Isa.wadd (s.regs b) (svm.sBPF.Isa.sext16 off)) (s.regs q)) (so _)
+    where
+      so : (o : Option Mem) → let c = C.faultCode s.hs (svm.sBPF.Isa.wadd (s.regs b) (svm.sBPF.Isa.sext16 off)) w true in Goal R (length A) (svm.sBPF.Isa.memOptE (sh (length A) s) c o) (svm.sBPF.Isa.memOptE s c o)
+      so (some v) = (rw (add-suc (length A) s.pc) refl, (f, λ e. r))
+      so none = (refl, (f, λ e. not-run {R = R} {p = s.pc} e))
+  exec-shift R C A s (st w b off i) f r = rw (svm.sBPF.Proc.store-code C (A ++ C.code) s.hs s.mem w (svm.sBPF.Isa.wadd (s.regs b) (svm.sBPF.Isa.sext16 off)) (svm.sBPF.Isa.sext32 i)) (so _)
+    where
+      so : (o : Option Mem) → let c = C.faultCode s.hs (svm.sBPF.Isa.wadd (s.regs b) (svm.sBPF.Isa.sext16 off)) w true in Goal R (length A) (svm.sBPF.Isa.memOptE (sh (length A) s) c o) (svm.sBPF.Isa.memOptE s c o)
+      so (some v) = (rw (add-suc (length A) s.pc) refl, (f, λ e. r))
+      so none = (refl, (f, λ e. not-run {R = R} {p = s.pc} e))
+  exec-shift R C A s (ja off) f r = go (jtgt s.pc off) refl
+    where
+      go : (o : Option ℕ) → jtgt s.pc off ≡ o → Goal R (length A) (svm.sBPF.Isa.goto (sh (length A) s) (jtgt (length A + s.pc) off)) (svm.sBPF.Isa.goto s (jtgt s.pc off))
+      go (some t) e = rw (e, jt (length A) s.pc off t e) (refl, (f, λ x. rw e at r))
+      go none e = absurd (svm.sBPF.CorrectI.ff (rw e at r))
+  exec-shift R C A s (jmp k d src off) f r = br _
+    where
+      br : (b : Bool) → Goal R (length A) (svm.sBPF.Isa.branch (sh (length A) s) b off) (svm.sBPF.Isa.branch s b off)
+      br false = (rw (add-suc (length A) s.pc) refl, (f, λ e. svm.sBPF.Correct.and-r {a = to R (jtgt s.pc off)} r))
+      br true = go (jtgt s.pc off) refl
+        where
+          go : (o : Option ℕ) → jtgt s.pc off ≡ o → Goal R (length A) (svm.sBPF.Isa.goto (sh (length A) s) (jtgt (length A + s.pc) off)) (svm.sBPF.Isa.goto s (jtgt s.pc off))
+          go (some t) e = rw (e, jt (length A) s.pc off t e) (refl, (f, λ x. rw e at (svm.sBPF.Correct.and-l {a = to R (jtgt s.pc off)} r)))
+          go none e = absurd (svm.sBPF.CorrectI.ff (rw e at (svm.sBPF.Correct.and-l {a = to R (jtgt s.pc off)} r)))
+  exec-shift R C A s (jmp32 k d src off) f r = br _
+    where
+      br : (b : Bool) → Goal R (length A) (svm.sBPF.Isa.branch (sh (length A) s) b off) (svm.sBPF.Isa.branch s b off)
+      br false = (rw (add-suc (length A) s.pc) refl, (f, λ e. svm.sBPF.Correct.and-r {a = to R (jtgt s.pc off)} r))
+      br true = go (jtgt s.pc off) refl
+        where
+          go : (o : Option ℕ) → jtgt s.pc off ≡ o → Goal R (length A) (svm.sBPF.Isa.goto (sh (length A) s) (jtgt (length A + s.pc) off)) (svm.sBPF.Isa.goto s (jtgt s.pc off))
+          go (some t) e = rw (e, jt (length A) s.pc off t e) (refl, (f, λ x. rw e at (svm.sBPF.Correct.and-l {a = to R (jtgt s.pc off)} r)))
+          go none e = absurd (svm.sBPF.CorrectI.ff (rw e at (svm.sBPF.Correct.and-l {a = to R (jtgt s.pc off)} r)))
+  exec-shift R C A s (call i) f r = absurd (svm.sBPF.CorrectI.ff r)
+  exec-shift R C A s (syscall h) f r = so _
+    where
+      so : (o : SysRes H) → Goal R (length A) (svm.sBPF.Isa.sysRet (sh (length A) s) o) (svm.sBPF.Isa.sysRet s o)
+      so (sysOk a m h2) = (rw (add-suc (length A) s.pc) refl, (f, λ e. r))
+      so (sysErr c) = (refl, (f, λ e. not-run {R = R} {p = s.pc} e))
+  exec-shift R C A s (callx d) f r = absurd (svm.sBPF.CorrectI.ff r)
+  exec-shift R C A s exit f r = rw f (refl, (refl, λ e. not-run2 {R = R} {p = s.pc} e))
+
+  pub step-shift : (R : ℕ → Bool) (C : CfgH H) (A : List Insn) (s : StH H) → s.frames ≡ [] → ((i : Insn) → s.stat ≡ running → fetch C.code s.pc ≡ some i → inn R s.pc i ≡ true)
+    → (step (behind A C) (sh (length A) s) ≡ sh (length A) (step C s)) × Fine R (step C s)
+  unfolding step
+  step-shift R C A s f r = go s.stat refl (fetch C.code s.pc) refl
+    where
+      go : (z : Stat) → s.stat ≡ z → (o : Option Insn) → fetch C.code s.pc ≡ o → (step (behind A C) (sh (length A) s) ≡ sh (length A) (step C s)) × Fine R (step C s)
+      go halted es o e = rw es (refl, (f, λ x. not-run2 {R = R} {p = s.pc} x))
+      go faulted es o e = rw es (refl, (f, λ x. not-run {R = R} {p = s.pc} x))
+      go running es none e = rw (es, fetch-far A C.code s.pc, e) (refl, (f, λ x. not-run {R = R} {p = s.pc} x))
+      go running es (some i) e = tk (C.tick s.hs) refl
+        where
+          tk : (t : Option H) → C.tick s.hs ≡ t → (step (behind A C) (sh (length A) s) ≡ sh (length A) (step C s)) × Fine R (step C s)
+          tk none et = rw (es, fetch-far A C.code s.pc, e, et) (refl, (f, λ x. not-run {R = R} {p = s.pc} x))
+          tk (some h) et = rw (es, fetch-far A C.code s.pc, e, et) (exec-shift R C A (record s { hs = h; stat = running }) i f (r i es e))
+
+  -- THE RUN: n steps of the code alone are n steps of the same code behind A
+  pub run-shift : (R : ℕ → Bool) (C : CfgH H) (A : List Insn) → allIn R 0 C.code ≡ true → (n : ℕ) (s : StH H) → Fine R s
+    → (run (behind A C) n (sh (length A) s) ≡ sh (length A) (run C n s)) × Fine R (run C n s)
+  unfolding run
+  run-shift R C A a zero s f = (refl, f)
+  run-shift R C A a (suc n) s f =
+    let z : s.pc + 0 ≡ s.pc = omega in
+    let g = step-shift R C A s f.0 (λ i e q. rw z at (all-at R 0 C.code s.pc i a (rw z (f.1 e)) q)) in
+    let k = run-shift R C A a n (step C s) g.1 in
+    (ap (run (behind A C) n) g.0 ∙ k.0, k.1)
+
+-- a Bool of every instruction of a list, computed once
+unfoldable pub each : (ℕ → Insn → Bool) → ℕ → List Insn → Bool
+each f p [] = true
+each f p (i ∷ is) = f p i && each f (suc p) is
+
+pub each-at : (f : ℕ → Insn → Bool) (o : ℕ) (c : List Insn) (p : ℕ) (i : Insn) → each f o c ≡ true → fetch c p ≡ some i → f (p + o) i ≡ true
+unfolding each fetch
+each-at f o [] p i a h = absurd (let z : none ≡ some i = h in cc)
+each-at f o (x ∷ xs) zero i a h =
+  let q : x ≡ i = cc in let z : 0 + o ≡ o = omega in
+  let a1 : f o x ≡ true = svm.sBPF.Correct.and-l a in rw (z, ← q) a1
+each-at f o (x ∷ xs) (suc p) i a h = let z : suc p + o ≡ p + suc o = omega in rw z (each-at f (suc o) xs p i (svm.sBPF.Correct.and-r {a = f o x} a) h)
+
+mod _ {H : Type 0} where
+  -- the same run further back, when it's known where the run is
+  pub run-along : (C : CfgH H) (A : List Insn) (n : ℕ) (s : StH H) → s.frames ≡ []
+    → ((k : ℕ) → k < n → (run C k s).stat ≡ running → (i : Insn) → fetch C.code (run C k s).pc ≡ some i → inn (λ p. true) (run C k s).pc i ≡ true)
+    → run (behind A C) n (sh (length A) s) ≡ sh (length A) (run C n s)
+  unfolding run
+  run-along C A zero s f h = refl
+  run-along C A (suc n) s f h =
+    let g = step-shift (λ p. true) C A s f (λ i e q. h 0 omega e i q) in
+    ap (run (behind A C) n) g.0 ∙ run-along C A n (step C s) g.1.0 (λ k l. h (suc k) (omega l))

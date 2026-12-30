@@ -1,0 +1,233 @@
+-- `sell` DOES EXACTLY ONE STEP OF Rules.antt: `sell-does`.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_or
+from native.Nat use div-eq_of_lt, div-lt_iff_lt-mul
+from native.Bool use ltb, leb, eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd
+from svm.Account use Account, Db, Ix, key, fld, put, Res, ok, err
+from svm.sBPF.Isa use wadd, wsub, wmul
+from svm.sBPF.Prog use Prog, Env, Loc, PS, exec, seq, set, ite, skip, setL, binop, odiv, loc, wlam, bin
+from svm.sBPF.ProgSpec use evL, kL
+from svm.sBPF.Examples use seqs
+from svm.sBPF.MulDivF use mulDivF
+from swap.Swap use sellP, quickP, large, no, E_MATH
+from swapproof.Rules use U, TOP, Rates, Pool, Pays, cut, cuts, worth, paidCoins, sold, sell
+from swapproof.Claims use pass-lt, pass-le, part-lt, part-le
+from swapproof.Quick use short-buy, short-sell
+from swapproof.Walk use i-seq, i-same, i-keq, i-kne, i-apart, i-set, i-lt, i-le, i-req, i-no, i-ite, i-log, i-wfld, i-wlam, i-skip, i-skp, i-muldiv, Divided, bind-assoc, wadd-is, wsub-is, wadd-lt, wsub-lt, rd8-lt, puts, look, inside, Hit, ifso, rd-puts, puts-other, puts-lam, puts-own, puts-only, covered, fitsIn, clear, only-rd, only-same, Only, lamTo, lamTo-same, lamTo-other
+from swapproof.Program use num, view, ratesOf, Ready, acc, Sold
+
+pub eq-or : (a b : ℕ) → (a ≡ b) ⊎ (a ≡ b → ⊥)
+eq-or a b = go (eqb a b) refl
+  where
+    go : (t : Bool) → eqb a b ≡ t → (a ≡ b) ⊎ (a ≡ b → ⊥)
+    go true e = inl ((eqb-eq-true_iff a b).0 e)
+    go false e = inr ((eqb-eq-false_iff a b).0 e)
+
+-- ---- both ways to the price: local 10 is floor(f * g / d), and of the locals below 20 only 10 and 11 have changed
+pub record Priced (L L' : Loc) (v : ℕ) : Type 0 where
+  pub is : L' 10 ≡ v
+  pub keep : (m : ℕ) → m < 20 → (m ≡ 10 → ⊥) → (m ≡ 11 → ⊥) → L' m ≡ L m
+
+pub wmul-is : (a b : ℕ) → a * b < U → wmul a b ≡ a * b
+unfolding wmul
+wmul-is a b h = native.Nat.mod-eq_of_lt h
+
+pub odiv-is : (a b : ℕ) → 0 < b → binop odiv a b ≡ a / b
+odiv-is a b h = svm.sBPF.MulDiv.odiv-eq a b h
+
+pub small-both : (a b : ℕ) → bit_or (a / 17592186044416) (b / 1125899906842624) ≡ 0 → (a < 17592186044416) × (b < 1125899906842624)
+small-both a b h = let z = (native.Bits.bit_or-eq-zero_iff _ _).0 h in (omega z.0, omega z.1)
+
+-- the short way of `sell`, as the program writes it
+quick-sell : (f g d : ℕ) → g ≤ d → 0 < d → d < 1125899906842624 → f < 17592186044416
+  → wadd (wmul (binop odiv (wmul (f / 4096) (g / 262144)) (wadd (d / 262144) 1)) 4096)
+      (binop odiv (wsub (wmul f g) (wmul (wmul (binop odiv (wmul (f / 4096) (g / 262144)) (wadd (d / 262144) 1)) 4096) d)) d) ≡ f * g / d
+quick-sell f g d hg hd h1 h2 =
+  let s = short-sell f g d hg hd h1 h2 in
+  let c : wadd (d / 262144) 1 ≡ d / 262144 + 1 = wadd-is _ _ (omega h1) in
+  let m : wmul (f / 4096) (g / 262144) ≡ f / 4096 * (g / 262144) = wmul-is _ _ s.0 in
+  let q : binop odiv (f / 4096 * (g / 262144)) (d / 262144 + 1) ≡ f / 4096 * (g / 262144) / (d / 262144 + 1) = odiv-is _ _ omega in
+  let k : wmul (f / 4096 * (g / 262144) / (d / 262144 + 1)) 4096 ≡ f / 4096 * (g / 262144) / (d / 262144 + 1) * 4096 = wmul-is _ _ s.1 in
+  rw (c, m, q, k, odiv-is (wsub (wmul f g) (wmul (f / 4096 * (g / 262144) / (d / 262144 + 1) * 4096) d)) d hd) s.2
+
+pub i-assoc : {e : Env} {p q R : Prog} {a s : PS} → exec e (seq (seq p q) R) a ≡ ok s → exec e (seq p (seq q R)) a ≡ ok s
+unfolding exec
+i-assoc {e} {p} {q} {R} {a} h = sym (bind-assoc (exec e p a) (λ t. exec e q t) (λ t. exec e R t)) ∙ h
+
+pub i-end : {e : Env} {p : Prog} {a s : PS} → exec e p a ≡ ok s → exec e (seq p skip) a ≡ ok s
+unfolding exec
+i-end {e} {p} {a} h = svm.sBPF.MulDiv.bind-ok-r (exec e p a) ∙ h
+
+pub i-sellprice : {e : Env} {R : Prog} {db : Db} {L : Loc} {s : PS}
+  → exec e (seq (ite (large 0 9) (seq (mulDivF 0 4 9 10 E_MATH) (no (swap.Swap.vshr (loc 10) 50) E_MATH)) (quickP 0 4 9 18 12)) R) (db, L) ≡ ok s
+  → L 0 < U → L 4 ≤ L 9 → L 9 < U → 0 < L 9
+  → (L' : Loc) × Priced L L' (L 0 * L 4 / L 9) × (L 0 * L 4 / L 9 < TOP) × (exec e R (db, L') ≡ ok s)
+unfolding quickP evL binop setL
+i-sellprice {e} {R} {db} {L} {s} h l0 l4 l9 pos = go (i-ite h)
+  where
+    f : ℕ
+    f = L 0
+    g : ℕ
+    g = L 4
+    d : ℕ
+    d = L 9
+    go : (((evL e db L (large 0 9)).1 ≡ 0 → ⊥) × (exec e (seq (seq (mulDivF 0 4 9 10 E_MATH) (no (swap.Swap.vshr (loc 10) 50) E_MATH)) R) (db, L) ≡ ok s))
+      ⊎ (((evL e db L (large 0 9)).1 ≡ 0) × (exec e (seq (quickP 0 4 9 18 12) R) (db, L) ≡ ok s))
+      → (L' : Loc) × Priced L L' (f * g / d) × (f * g / d < TOP) × (exec e R (db, L') ≡ ok s)
+    go (inl z) =
+      let m = i-muldiv (i-assoc z.1) omega omega omega omega l0 (omega (l4, l9)) l9 in
+      let n = i-no m.2 in
+      let t : m.0 10 / 1125899906842624 ≡ 0 = unfold binop in n.0 in
+      (m.0, record { is = m.1.is; keep = λ k l n1 n2. m.1.keep k l n1 }, omega (t, m.1.is), n.1)
+    go (inr z) =
+      let b : (f < 17592186044416) × (d < 1125899906842624) = small-both f d (unfold binop in z.0) in
+      let v = quick-sell f g d l4 pos b.1 b.0 in
+      let w = i-set (i-set (i-assoc z.1)) in
+      let top : f * g / d ≤ f = part-le f g d l4 in
+      (_, record { is = unfold binop setL in v; keep = λ k l n1 n2. unfold setL in rw ((eqb-eq-false_iff k 10).1 n1, (eqb-eq-false_iff k 11).1 n2) refl }, omega (top, b.0), w)
+
+-- what the program calculates for a fee
+pub fee-is : (g r : ℕ) → g < TOP → r ≤ 1000 → wadd (wmul g r) 9999 ≡ g * r + 9999
+fee-is g r h k =
+  let a : g * r ≤ 1125899906842624 * 1000 = (let u : g ≤ 1125899906842624 = omega h in native.Nat.mul-le-mul u k) in
+  let m : wmul g r ≡ g * r = wmul-is g r (omega a) in
+  rw m (wadd-is (g * r) 9999 (omega a))
+
+pub cut-most : (g r : ℕ) → r ≤ 1000 → cut g r ≤ g + 1
+cut-most g r k = let a : g * r ≤ g * 1000 = native.Nat.mul-le-mul_left g k in omega a
+
+-- x lamports go from p to q
+pub record Paid (d d' : Db) (p q x : ℕ) : Type 0 where
+  pub from : (d' p) ≡ record (d p) { lamports = (d p).lamports - x }
+  pub to : (d' q) ≡ record (d q) { lamports = (d q).lamports + x }
+  pub others : (j : ℕ) → (j ≡ p → ⊥) → (j ≡ q → ⊥) → d' j ≡ d j
+
+pub i-pay : {e : Env} {i n : ℕ} {R : Prog} {db : Db} {L : Loc} {s : PS}
+  → exec e (seq (wlam 0 (bin svm.sBPF.Prog.osub (svm.sBPF.Prog.lam 0) (loc n))) (seq (wlam i (bin svm.sBPF.Prog.oadd (svm.sBPF.Prog.lam i) (loc n))) R)) (db, L) ≡ ok s
+  → (db (key e.ix 0)).lamports + (db (key e.ix i)).lamports < U → (key e.ix i ≡ key e.ix 0 → ⊥) → L n ≤ (db (key e.ix 0)).lamports
+  → (d : Db) × Paid db d (key e.ix 0) (key e.ix i) (L n) × (exec e R (d, L) ≡ ok s)
+unfolding evL binop
+i-pay {e} {i} {n} {R} {db} {L} {s} h f ne le =
+  let p = key e.ix 0 in let q = key e.ix i in
+  let a = i-wlam h in
+  let b = i-wlam a.1 in
+  let x = wsub (db p).lamports (L n) in
+  let d1 = lamTo db p x in
+  let y = wadd (d1 q).lamports (L n) in
+  let xe : x ≡ (db p).lamports - L n = wsub-is _ _ le (omega f) in
+  let qe : d1 q ≡ db q = lamTo-other db p x q ne in
+  let ye : y ≡ (db q).lamports + L n = ap (λ t. wadd t.lamports (L n)) qe ∙ wadd-is _ _ (omega (f, le)) in
+  (lamTo d1 q y,
+   record { from = lamTo-other d1 q y p (λ z. ne (sym z)) ∙ lamTo-same db p x ∙ ap (λ t. record (db p) { lamports = t }) xe
+          ; to = lamTo-same d1 q y ∙ ap (λ a. record a { lamports = y }) qe ∙ ap (λ t. record (db q) { lamports = t }) ye
+          ; others = λ j jp jq. lamTo-other d1 q y j jq ∙ lamTo-other db p x j jp },
+   b.1)
+
+-- what is left after the three fees: below 2^50 only if the fees aren't more than n
+pub rest-is : (n a b c : ℕ) → n < TOP → a ≤ n + 1 → b ≤ n + 1 → c ≤ n + 1 → wsub (wsub (wsub n a) b) c / 1125899906842624 ≡ 0
+  → (a + b + c ≤ n) × (wsub (wsub (wsub n a) b) c ≡ n - (a + b + c))
+unfolding wsub
+rest-is n a b c h ha hb hc z = (omega (h, ha, hb, hc, z), omega (h, ha, hb, hc, z))
+
+-- four numbers are written into the pool, at 8, 16, 24 and 32: what it is then
+pub record Stored (a b : Account) (x y u v : ℕ) : Type 0 where
+  pub x_is : num 8 b ≡ x
+  pub y_is : num 16 b ≡ y
+  pub fp_is : num 24 b ≡ u
+  pub fc_is : num 32 b ≡ v
+  pub only : Only a b [ (8, 32) ]
+
+pub stored : (db : Db) (k x y u v : ℕ) → length (db k).bytes ≡ 256 → x < U → y < U → u < U → v < U
+  → Stored (db k) (puts [ (8, 8, x), (8, 16, y), (8, 24, u), (8, 32, v) ] db k k) x y u v
+unfolding puts look inside Hit ifso covered fitsIn
+stored db k x y u v hl hx hy hu hv =
+  let W : List (ℕ × ℕ × ℕ) = [ (8, 8, x), (8, 16, y), (8, 24, u), (8, 32, v) ] in
+  record { x_is = rd-puts 8 8 W db k hl refl (hx, omega); y_is = rd-puts 8 16 W db k hl refl (hy, omega)
+         ; fp_is = rd-puts 8 24 W db k hl refl (hu, omega); fc_is = rd-puts 8 32 W db k hl refl (hv, omega); only = puts-only W db k [ (8, 32) ] refl }
+
+pub sell-does : (e : Env) (o : ℕ) (db : Db) (L : Loc) (s : PS) → Ready (acc e db 0) → (acc e db 0).lamports + (acc e db 2).lamports < U
+  → exec e sellP (db, L) ≡ ok s → Sold e o db s.0
+unfolding sellP seqs evL kL fld binop setL puts look inside Hit ifso clear
+sell-does e o db L s R f h =
+  let p = key e.ix 0 in let k1 = key e.ix 1 in let k2 = key e.ix 2 in
+  let a = db p in let x = num 8 a in let y = num 16 a in let c = num 64 (db k1) in
+  let V : Pool = view o a (db k1) in let r : Rates = ratesOf a in
+  let h1 = i-same h in let tag : rd 1 e.ix.ixd 0 ≡ 2 = h1.0 in
+  let h2 = i-same h1.1 in
+  let h3 = i-keq h2.1 in let vault : k1 ≡ rd 32 a.bytes 64 = h3.0 in
+  let h4 = i-apart h3.1 in let ne : k2 ≡ p → ⊥ = h4.0 in
+  let h5 = i-apart h4.1 in
+  let h7 = i-lt (i-set (i-set (i-set h5.1))) in let some : y < c = h7.0 in
+  let h8 = i-set h7.1 in
+  let cu : c < U = rd8-lt _ 64 in let xu : x < U = rd8-lt _ 8 in
+  let ct : wsub c y ≡ c - y = wsub-is c y (omega some) cu in
+  let yc : y + (c - y) ≡ c = omega some in
+  let pr = i-sellprice h8 xu (rw ct omega) cu (omega some) in
+  let M = pr.0 in let g = worth V (paidCoins V) in
+  let ge : x * wsub c y / c ≡ g = rw (ct, yc) refl in
+  let mg : M 10 ≡ g = pr.1.is ∙ ge in
+  let gt : g < TOP = omega (ge, pr.2) in
+  let gx : g < x = part-lt x (c - y) (y + (c - y)) R.x_pos (omega R.y_pos) in
+  let h11 = i-no (i-set (i-set (i-set (i-set pr.3)))) in
+  let f1 : wadd (wmul (M 10) r.lp) 9999 / 10000 ≡ cut g r.lp = rw (mg, fee-is g r.lp gt R.lp) refl in
+  let f2 : wadd (wmul (M 10) r.pr) 9999 / 10000 ≡ cut g r.pr = rw (mg, fee-is g r.pr gt R.pr) refl in
+  let f3 : wadd (wmul (M 10) r.cr) 9999 / 10000 ≡ cut g r.cr = rw (mg, fee-is g r.cr gt R.cr) refl in
+  let z0 : wsub (wsub (wsub (M 10) (wadd (wmul (M 10) r.lp) 9999 / 10000)) (wadd (wmul (M 10) r.pr) 9999 / 10000)) (wadd (wmul (M 10) r.cr) 9999 / 10000) / 1125899906842624 ≡ 0 = h11.0 in
+  let z1 : wsub (wsub (wsub g (cut g r.lp)) (cut g r.pr)) (cut g r.cr) / 1125899906842624 ≡ 0 = rw (f1, f2, f3, mg) at z0 in
+  let rs = rest-is g (cut g r.lp) (cut g r.pr) (cut g r.cr) gt (cut-most g r.lp R.lp) (cut-most g r.pr R.pr) (cut-most g r.cr R.cr) z1 in
+  let re : wsub (wsub (wsub (M 10) (wadd (wmul (M 10) r.lp) 9999 / 10000)) (wadd (wmul (M 10) r.pr) 9999 / 10000)) (wadd (wmul (M 10) r.cr) 9999 / 10000) ≡ g - cuts r g = rw (f1, f2, f3, mg) rs.1 in
+  let h12 = i-req h11.1 in
+  let n0 : (g - cuts r g ≡ 0) → ⊥ = λ q. (eqb-eq-false_iff _ _).0 h12.0 (re ∙ q) in
+  let nz : cuts r g < g = pos (g - cuts r g) refl n0 in
+  let h13 = i-le h12.1 in let least : rd 8 e.ix.ixd 1 ≤ g - cuts r g = rw re at h13.0 in
+  let m0 : M 0 ≡ x = pr.1.keep 0 omega (λ q. absurd cc) (λ q. absurd cc) in
+  let m9 : M 9 ≡ c = pr.1.keep 9 omega (λ q. absurd cc) (λ q. absurd cc) in
+  let w1 = i-wfld (i-set h13.1) in let w2 = i-wfld w1.3 in let w3 = i-wfld w2.3 in let w4 = i-wfld w3.3 in
+  let v1 = wadd (wsub (M 0) (M 10)) (wadd (wmul (M 10) r.lp) 9999 / 10000) in
+  let v2 = M 9 in
+  let v3 = wadd (fld 8 (puts [ (8, 8, v1), (8, 16, v2) ] db p) p 24) (wadd (wmul (M 10) r.pr) 9999 / 10000) in
+  let v4 = wadd (fld 8 (puts [ (8, 8, v1), (8, 16, v2), (8, 24, v3) ] db p) p 32) (wadd (wmul (M 10) r.cr) 9999 / 10000) in
+  let W : List (ℕ × ℕ × ℕ) = [ (8, 8, v1), (8, 16, v2), (8, 24, v3), (8, 32, v4) ] in
+  let d = puts W db p in
+  let e1 : v1 ≡ x - g + cut g r.lp = rw (m0, mg, fee-is g r.lp gt R.lp, wsub-is x g (omega gx) xu) (wadd-is _ _ (omega (gx, nz, R.holds, R.lam_64))) in
+  let e3 : v3 ≡ num 24 a + cut g r.pr = rw (rd-puts 8 24 [ (8, 8, v1), (8, 16, v2) ] db p R.size refl omega, f2) (wadd-is _ _ (omega (gx, nz, R.holds, R.lam_64))) in
+  let e4 : v4 ≡ num 32 a + cut g r.cr = rw (rd-puts 8 32 [ (8, 8, v1), (8, 16, v2), (8, 24, v3) ] db p R.size refl omega, f3) (wadd-is _ _ (omega (gx, nz, R.holds, R.lam_64))) in
+  let st = stored db p v1 v2 v3 v4 R.size (wadd-lt _ _) (rw m9 cu) (wadd-lt _ _) (wadd-lt _ _) in
+  let dl : (d p).lamports ≡ a.lamports = puts-lam W db p p in
+  let dk : d k2 ≡ db k2 = puts-other W db p k2 ne in
+  let run4 : exec e _ (d, _) ≡ ok s = i-log w4.3 in
+  let py = i-pay run4 (rw (dl, dk) f) ne (rw (re, dl) (omega (gx, R.holds))) in
+  let en : py.0 ≡ s.0 = ap (λ t. t.0) (i-skip py.2) in
+  let b = py.0 p in
+  let bb : b.bytes ≡ (d p).bytes = ap (λ t. t.bytes) py.1.from in
+  let on : Only a b [ (8, 32) ] = only-same st.only bb in
+  let at : (i : ℕ) → num i b ≡ num i (d p) = λ i. ap (λ t. rd 8 t i) bb in
+  let bl : b.lamports ≡ a.lamports - (g - cuts r g) = ap (λ t. t.lamports) py.1.from ∙ (rw (dl, re) refl) in
+  let vb : num 64 (py.0 k1) ≡ c = other k1 (eq-or k1 p) (eq-or k1 k2) (λ j q. rw q (only-rd on 8 64 refl)) (λ j n q. rw q (ap (λ t. num 64 t) py.1.to ∙ ap (λ t. num 64 t) dk)) (λ j n1 n2. ap (λ t. num 64 t) (py.1.others j n1 n2 ∙ puts-other W db p j n1)) in
+  let q : view o b (py.0 k1) ≡ sold r V = rw (only-rd on 8 48 refl, at 8 ∙ st.x_is ∙ e1, at 16 ∙ st.y_is ∙ m9 ∙ sym yc, at 24 ∙ st.fp_is ∙ e3, at 32 ∙ st.fc_is ∙ e4, only-rd on 8 40 refl, bl, vb) refl in
+  let go : sell r (rd 8 e.ix.ixd 1) V ≡ ok (sold r V, record { sol = g - cuts r g; coin = 0 }) = unfold sell in
+    pass-lt y c 1 _ some ∙ pass-lt g TOP 2 _ gt ∙ pass-lt (cuts r g) g 3 _ nz ∙ pass-le (rd 8 e.ix.ixd 1) (g - cuts r g) 4 _ least in
+  rw (← en) (record
+    { tag = tag; vault = vault; another = ne; w = record { sol = g - cuts r g; coin = 0 }
+    ; step = rw q go
+    ; gets = py.1.to ∙ (rw (dk, re) refl)
+    ; only = on
+    ; owner = ap (λ t. t.owner) py.1.from ∙ puts-own W db p p
+    ; others = λ j n1 n2. py.1.others j n1 n2 ∙ puts-other W db p j n1 })
+  where
+    pos : {m n : ℕ} (d : ℕ) → n - m ≡ d → (d ≡ 0 → ⊥) → m < n
+    pos {m} {n} d q z = (native.Bool.ltb-eq-true_iff m n).0 (go (ltb m n) refl)
+      where
+        go : (t : Bool) → ltb m n ≡ t → t ≡ true
+        go true u = refl
+        go false u = absurd (z (let k : n ≤ m = omega ((native.Bool.ltb-eq-false_iff m n).0 u) in omega (q, k)))
+    other : {A : ℕ → Type 0} {p r : ℕ} (j : ℕ) → (j ≡ p) ⊎ (j ≡ p → ⊥) → (j ≡ r) ⊎ (j ≡ r → ⊥)
+      → ((j : ℕ) → j ≡ p → A j) → ((j : ℕ) → (j ≡ p → ⊥) → j ≡ r → A j) → ((j : ℕ) → (j ≡ p → ⊥) → (j ≡ r → ⊥) → A j) → A j
+    other j (inl u) v x y z = x j u
+    other j (inr u) (inl v) x y z = y j u v
+    other j (inr u) (inr v) x y z = z j u v

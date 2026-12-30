@@ -1,0 +1,127 @@
+-- THE COMPILER THEOREM FOR THE WHOLE OF `otherP` (open, add, remove, the two fees), with calls and for every Clock: `whole`. Steps.antt has it for every part but the payment of the
+-- coins, Pay.antt has that one; here they are put together, along the program.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, eqb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Account use Db, Ix, key, nAccs, Res, ok, err
+from svm.sBPF.Isa use Insn
+from svm.sBPF.Hoare use Spec, In, in-l, in-r
+from svm.sBPF.Sim use Ctx, envOf
+from svm.sBPF.Prog use Prog, PS, Loc, Val, invoke, exec, ev, seq, ite, skip, dat, lit, loc, nacc, ixd, sFld
+from svm.sBPF.Compile use cp, cv
+from svm.sBPF.CorrectI use CallAt, CallRef, CallOkI, FailI, costP, noInv, okI, postCl
+from svm.sBPF.CorrectS use pc-seq-all, pc-ite-all
+from svm.Runtime.sBPFHost use rtCfg
+from swap.Swap use vxor, otherP, openAllP, headP, mathP, backP, tailP, feeP, liqP
+from filerest.Clk use Five
+from filerest.Byte use V, dec, sayD, outD
+from filerest.Facts use movesP, paysP, endP, twoP
+
+-- the four accounts and the seeds of the payment
+abbrev pub backM : List (ℕ × ℕ × ℕ)
+backM = [ (1, 1, 0), (9, 0, 0), (2, 1, 0), (3, 0, 1) ]
+abbrev pub backS : List svm.sBPF.Prog.Seed
+backS = [ sFld 0 192 10 ]
+back-is : backP ≡ invoke 4 backM sayD backS
+unfolding backP
+back-is = refl
+
+pub dec-lt : (X : Ctx) (db : Db) (L : Loc) → dec X db L < 256
+unfolding svm.sBPF.CpiEnc.okv
+dec-lt X db L = svm.sBPF.Tail.by-cases (ltb 0 (nAccs X.ix))
+  (λ q. let hi : 0 < nAccs X.ix = (ltb-eq-true_iff _ _).0 q in
+    let e = svm.sBPF.Correct.ev-dat X db L 0 1 (lit 184) 184 (unfold ev in refl) hi in
+    svm.sBPF.Tail.by-cases (native.Bool.leb (184 + 1) (length (db (key X.ix 0)).bytes))
+      (λ t. rw (e ∙ svm.sBPF.Correct.cond-t _ _ _ t) (unfold svm.Account.fld in svm.Bytes.rd-lt 1 (db (key X.ix 0)).bytes 184))
+      (λ t. rw (e ∙ svm.sBPF.Correct.cond-f _ _ _ t) omega))
+  (λ q. let a : svm.sBPF.Prog.accChk X.ix 0 ≡ err svm.sBPF.Prog.E_KEYS = unfold svm.sBPF.Prog.accChk in rw q refl in
+    rw (svm.sBPF.Correct.ev-dat-err X db L 0 1 (lit 184) 184 _ (unfold ev in refl) a) omega)
+
+back-wf : (X : Ctx) (db : Db) (L : Loc) → svm.sBPF.CpiEnc.WfInv 4 backM (outD X db L) backS
+unfolding svm.sBPF.CpiEnc.wfDs svm.sBPF.CpiEnc.wfMs svm.sBPF.CpiEnc.wfSd svm.sBPF.CpiEnc.simpleV svm.sBPF.Correct.isW svm.sBPF.Compile.dataLen svm.sBPF.Correct.wfV
+back-wf X db L = (omega, refl, omega, rw ((ltb-eq-true_iff (dec X db L) svm.sBPF.Isa.U64).1 (omega (dec-lt X db L))) refl, omega, refl, omega)
+
+take-one : (b : Bool) {P Q : Type 0} → P → Q → cond b P Q
+take-one true x y = x
+take-one false x y = y
+
+-- code without calls asks nothing about calls
+pub no-callI : (X : Ctx) (S : svm.Runtime.Pda.Sha) (call : List ℕ → ℕ → Ix → Db → Res (Db × ℕ × List ℕ × ℕ)) (tx stack : List ℕ) (p : Prog) → noInv p ≡ true
+  → (db : Db) (L : Loc) → CallOkI X S call tx stack p db L
+unfolding noInv CallOkI
+no-callI X S call tx stack (seq a b) h db L =
+  (no-callI X S call tx stack a (svm.sBPF.Correct.and-l h) db L, λ r x. no-callI X S call tx stack b (svm.sBPF.Correct.and-r {a = noInv a} h) r.0 r.1)
+no-callI X S call tx stack (ite v a b) h db L = λ x q. take-one (eqb x 0)
+  (no-callI X S call tx stack b (svm.sBPF.Correct.and-r {a = noInv a} h) db L) (no-callI X S call tx stack a (svm.sBPF.Correct.and-l h) db L)
+no-callI X S call tx stack (invoke pid ms ds sd) h db L = svm.sBPF.CorrectI.ff h
+no-callI X S call tx stack p h db L = svm.sBPF.Isa.u0
+
+-- what has to be known about the calls: in `open`; and in add and remove, after `headP` has gone through: the two calls to the token program of the shares, and the payment of the coins
+pub record Calls (X : Ctx) (S : svm.Runtime.Pda.Sha) (call : List ℕ → ℕ → Ix → Db → Res (Db × ℕ × List ℕ × ℕ)) (tx stack : List ℕ) (db : Db) (L : Loc) : Type 0 where
+  pub opens : CallOkI X S call tx stack openAllP db L
+  pub moves : (r : PS) → exec (envOf X) headP (db, L) ≡ ok r → (d : Db) (M : Loc) → CallOkI X S call tx stack movesP d M
+  pub pays : (r : PS) → exec (envOf X) headP (db, L) ≡ ok r → (d : Db) (M : Loc) → CallAt X S call tx stack 4 backM (outD X d M) d M
+
+mod _ (fv : Five) (J : Ctx → Db → Db → Type 0)
+  (jl : (X : Ctx) (p : Prog) → noInv p ≡ true → (A db : Db) (L : Loc) (r : PS) → exec (envOf X) p (db, L) ≡ ok r
+    → svm.sBPF.Sim.Same X.db0 db → svm.sBPF.Sim.Same X.db0 r.0 → J X A db → J X A r.0)
+  (S : svm.Runtime.Pda.Sha) (call : List ℕ → ℕ → Ix → Db → Res (Db × ℕ × List ℕ × ℕ)) (tx stack ro : List ℕ) (X : Ctx) (code : List Insn)
+  (jr : (d : Db) → J X d d) (wx : svm.sBPF.Correct.WfX X) (nx : svm.sBPF.RtLift.NX X.db0 X.ix.prog) (cr : CallRef call X.callee) where
+
+  abbrev pub CP : svm.sBPF.CorrectI.CPT
+  CP = svm.Runtime.CpiGlue.rtCpi S call tx stack ro X.ix X.db0
+  -- the code of p, anywhere in the file, does what p says
+  abbrev pub G : Prog → Bool → Db → Loc → Type 0
+  G p cl db L = (K o : ℕ) → In (rtCfg S code ro) o (cp p)
+    → Spec (rtCfg S code ro) o (cp p) (filerest.Steps.PreI fv J jl false K X CP cl db L) (filerest.Steps.PostI fv J jl false K X CP cl p db L) (FailI false X p db L)
+
+  g-part : (p : Prog) (cl : Bool) (db : Db) (L : Loc) → okI cl p ≡ true → CallOkI X S call tx stack p db L → G p cl db L
+  g-part p cl db L k c = λ K o h. filerest.Steps.cpI-ok fv J jl {K = K} S call tx stack ro X code p o cl db L jr wx nx cr c k h
+
+  g-seq : (a b : Prog) (cl : Bool) (db : Db) (L : Loc) → G a cl db L → ((r : PS) → exec (envOf X) a (db, L) ≡ ok r → G b (postCl cl a) r.0 r.1) → G (seq a b) cl db L
+  unfolding cp
+  g-seq a b cl db L ga gb = λ K o h. filerest.Steps.seqI fv J jl {sm = false} {K = K} S code ro X CP cl a b o db L (pc-seq-all cl a b)
+    (ga K o (in-l (rtCfg S code ro) o (cp a) (cp b) h)) (λ r e. gb r e (K - costP a) (o + length (cp a)) (in-r (rtCfg S code ro) o (cp a) (cp b) h))
+
+  g-ite : (v : Val) (a b : Prog) (cl : Bool) (db : Db) (L : Loc) → svm.sBPF.Correct.wfV v 0 ≡ true → ltb (suc (length (cp a))) 32768 ≡ true → ltb (length (cp b)) 32768 ≡ true
+    → G a cl db L → G b cl db L → G (ite v a b) cl db L
+  unfolding cp
+  g-ite v a b cl db L w la lb ga gb = λ K o h.
+    let C = rtCfg S code ro in let A : List Insn = cv v 0 in
+    let J1 : List Insn = [ svm.sBPF.Isa.jmp svm.sBPF.Isa.jeq 1 (svm.sBPF.Isa.imm 0) (suc (length (cp a))) ] in
+    let hB = in-r C o A (svm.sBPF.Hoare.iteB svm.sBPF.Isa.jeq 1 (svm.sBPF.Isa.imm 0) (cp a) (cp b)) h in
+    filerest.Steps.iteI fv J jl {sm = false} {K = K} S code ro X CP cl v a b o db L wx (pc-ite-all cl v a b) w ((ltb-eq-true_iff _ _).0 la) ((ltb-eq-true_iff _ _).0 lb) h
+      (λ f. ga K (o + length A + 1) (svm.sBPF.Hoare.in-eq C _ _ _ (in-l C (o + length A + 1) (cp a) _ (in-r C (o + length A) J1 _ hB)) refl))
+      (λ f. gb K (o + length A + 1 + length (cp a) + 1) (in-r C _ [ svm.sBPF.Isa.ja (length (cp b)) ] _ (in-r C (o + length A + 1) (cp a) _ (in-r C (o + length A) J1 _ hB))))
+
+  g-back : (db : Db) (L : Loc) → CallAt X S call tx stack 4 backM (outD X db L) db L → G backP true db L
+  g-back db L ca = rw back-is (λ K o h. filerest.Pay.pay-ok fv J jl {K = K} S call tx stack ro X code backM backS o db L jr wx nx (back-wf X db L) cr ca h)
+
+  g-end : (db : Db) (L : Loc) → G endP true db L
+  g-end db L = g-part endP true db L filerest.Facts.ok-end (no-callI X S call tx stack endP filerest.Facts.ni-end db L)
+  g-pays : (db : Db) (L : Loc) → CallAt X S call tx stack 4 backM (outD X db L) db L → G (seq paysP endP) true db L
+  g-pays db L ca = g-seq paysP endP true db L
+    (g-ite (loc 14) backP skip true db L (unfold svm.sBPF.Correct.wfV in refl) filerest.Facts.l-back (unfold cp in refl)
+      (g-back db L ca) (g-part skip true db L (unfold okI in unfold svm.sBPF.CorrectP.wfP in refl) (unfold CallOkI in svm.sBPF.Isa.u0)))
+    (λ r e. rw filerest.Facts.pc-pays (g-end r.0 r.1))
+  g-moves : (db : Db) (L : Loc) → CallOkI X S call tx stack movesP db L → ((d : Db) (M : Loc) → CallAt X S call tx stack 4 backM (outD X d M) d M) → G (seq movesP (seq paysP endP)) true db L
+  g-moves db L c ca = g-seq movesP (seq paysP endP) true db L (g-part movesP true db L filerest.Facts.ok-moves c) (λ r e. rw filerest.Facts.pc-moves (g-pays r.0 r.1 (ca r.0 r.1)))
+  g-math : (db : Db) (L : Loc) → ((d : Db) (M : Loc) → CallOkI X S call tx stack movesP d M) → ((d : Db) (M : Loc) → CallAt X S call tx stack 4 backM (outD X d M) d M)
+    → G (seq mathP (seq movesP (seq paysP endP))) true db L
+  g-math db L c ca = g-seq mathP (seq movesP (seq paysP endP)) true db L (g-part mathP true db L filerest.Facts.ok-math (no-callI X S call tx stack mathP filerest.Facts.ni-math db L))
+    (λ r e. rw filerest.Facts.pc-math (g-moves r.0 r.1 (c r.0 r.1) ca))
+  g-liq : (db : Db) (L : Loc) → Calls X S call tx stack db L → G liqP true db L
+  g-liq db L c = rw filerest.Facts.liq-is (g-seq headP (seq mathP (seq movesP (seq paysP endP))) true db L
+    (g-part headP true db L filerest.Facts.ok-head (no-callI X S call tx stack headP filerest.Facts.ni-head db L))
+    (λ r e. rw filerest.Facts.pc-head (g-math r.0 r.1 (c.moves r e) (c.pays r e))))
+
+  pub whole : (db : Db) (L : Loc) → Calls X S call tx stack db L → G otherP true db L
+  unfolding otherP
+  whole db L c = g-ite (ixd 1 (lit 0)) twoP openAllP true db L (unfold svm.sBPF.Correct.wfV in unfold svm.sBPF.Correct.isW in refl) filerest.Facts.l-two filerest.Facts.l-open
+    (g-ite (vxor nacc (lit 2)) liqP feeP true db L (unfold svm.sBPF.Correct.wfV in refl) filerest.Facts.l-liq filerest.Facts.l-fee
+      (g-liq db L c) (g-part feeP true db L filerest.Facts.ok-fee (no-callI X S call tx stack feeP filerest.Facts.ni-fee db L)))
+    (g-part openAllP true db L filerest.Facts.ok-open c.opens)

@@ -1,0 +1,351 @@
+-- The pieces of a sale put together: from the program's first instruction to its end, for every start.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌
+from std.Path use refl, sym, ap, fun_ext, ◌≡◌, ◌∙◌
+from std.Logic use ◌⊎◌, inl, inr
+from svm.Bytes use rd, wr, rd-lt, rd-wr_other
+from svm.sBPF.Isa use Insn, Cfg, St, Stat, running, halted, faulted, run, One, u0, Mem, wsub
+from bytes.Code use codeL
+from bytes.Pieces use s0
+from bytes.Maths use q-is
+from bytes.Sym use evT, sx, sx-ok, T, E, S, W, Rho, den, wrs, sem, Io, Fit, mc, bcase, may, at_
+from bytes.Vc use Ends, piece, vc, vc-ok
+from bytes.Live use lv, Never, both, Yes, Zero, Order, Fair, Allowed, liveA, liveA2, liveL1, liveD0, liveD1, liveD2, liveB
+from bytes.Sale use xA, yA, dA, gA, f1, f2, f3, least, net, up, after, Right, AtSold, AtSlow, AtLarge, Q1, QN, H1, Q2, Q3, H3, QL1, Digits, Before, Vault, Paid, Sane, pieceA, pieceN, pieceA2, pieceL1, pieceD0, pieceD1, pieceD2, pieceB, pieceB0, sV, rsV, share-le, paid-eq
+
+-- what the pools' invariant says of the numbers before the sale: the vault holds at least Y; the rates are at most 10,000 together; the
+-- pool's lamports cover X and both fees; the pool's and the receiver's lamports together are below 2^64
+pub record Inv (io : Io) (r : Rho) : Type 0 where
+  pub rates : f1 r + f2 r + f3 r ≤ 10000
+  pub covered : xA r + rd 8 r.d 120 + rd 8 r.d 128 ≤ rd 8 r.d 80
+  pub all165 : may io r 8 (at_ 21176) true ≡ true → rd 8 r.d 10680 ≡ 165 → rd 8 r.d 80 + rd 8 r.d 21176 < 18446744073709551616
+  pub all170 : may io r 8 (at_ 21184) true ≡ true → rd 8 r.d 10680 ≡ 170 → rd 8 r.d 80 + rd 8 r.d 21184 < 18446744073709551616
+
+-- THE STEP on the bytes of the input: Y, X, the project's fee, the creator's fee, the pool's lamports, the receiver's lamports (at `to`)
+abbrev pub saleMem : Rho → ℕ → List ℕ
+saleMem r to =
+  wr 8 (wr 8 (wr 8 (wr 8 (wr 8 (wr 8 r.d 112 (dA r)) 104 (xA r - (gA r - up (f1 r) (gA r)))) 120 (rd 8 r.d 120 + up (f2 r) (gA r)))
+    128 (rd 8 r.d 128 + up (f3 r) (gA r))) 80 (rd 8 r.d 80 - net r (gA r))) to (rd 8 r.d to + net r (gA r))
+
+-- a sale that went through
+pub record Sold (io : Io) (r : Rho) (m : List ℕ) : Type 0 where
+  pub right : Right io r
+  pub something : 0 < net r (gA r)
+  pub enough : least r ≤ net r (gA r)
+  pub fees : up (f1 r) (gA r) + up (f2 r) (gA r) + up (f3 r) (gA r) < gA r
+  pub memory : ((rd 8 r.d 10680 ≡ 165) × (may io r 8 (at_ 21176) true ≡ true) × (m ≡ saleMem r 21176)) ⊎ ((rd 8 r.d 10680 ≡ 170) × (may io r 8 (at_ 21184) true ≡ true) × (m ≡ saleMem r 21184))
+
+-- refused: the run ends with a fault or with an error code (the runtime then undoes the whole transaction)
+abbrev pub Refused : St → Type 0
+Refused u = (u.stat ≡ faulted) ⊎ ((u.stat ≡ halted) × (u.regs 0 ≡ 0 → ⊥))
+
+-- how the run of a sale ends
+abbrev pub Out : Io → Rho → St → Type 0
+Out io r u = Refused u ⊎ ((u.stat ≡ halted) × (u.regs 0 ≡ 0) × Sold io r u.mem.input)
+
+-- a write at 112 is seen by nobody else
+abbrev pub d1 : Rho → List ℕ
+d1 r = wr 8 r.d 112 (dA r)
+
+pub lo : (r : Rho) (w o : ℕ) → o + w ≤ 112 → rd w (d1 r) o ≡ rd w r.d o
+lo r w o h = rd-wr_other w 8 r.d 112 (dA r) o (inl h)
+
+pub hi : (r : Rho) (w o : ℕ) → 120 ≤ o → rd w (d1 r) o ≡ rd w r.d o
+hi r w o h = rd-wr_other w 8 r.d 112 (dA r) o (inr h)
+
+-- a state after a piece, seen as the start of the next one
+pub again : (r r' : Rho) (s : S) (pc : ℕ) → s.pc ≡ pc → den r (s.rs 1) ≡ 17179869184 → r'.regs ≡ (λ j. den r (s.rs j)) → wrs r s.ws ≡ r'.d → r'.stk ≡ r.stk → r'.hp ≡ r.hp
+  → sem r s ≡ sem r' (sV pc)
+unfolding sem sV rsV den wrs
+again r r' s pc e1 e2 e3 e4 e5 e6 = rw (e1, e4, e5, e6) (ap (λ g. record { pc = pc; regs = g; mem = record { stack = r.stk; heap = r.hp; input = r'.d }; frames = []; stat = running; hs = u0; ecode = 0 }) (fun_ext go))
+  where
+    go : (j : ℕ) → den r (s.rs j) ≡ den r' (rsV j)
+    go zero = sym (ap (λ g. g 0) e3)
+    go (suc zero) = e2
+    go (suc (suc j)) = sym (ap (λ g. g (suc (suc j))) e3)
+
+-- the same way is gone twice, once for each question. false: what can a run have done? (refused, or ...). true: does a sale in order go
+-- through? (it isn't refused)
+unfoldable pub When : Bool → Type 0 → Type 0
+When true A = A
+When false A = ◌≡◌ {A = ℕ} 0 0
+
+unfoldable pub Bad : Bool → St → Type 0
+Bad true u = ⊥
+Bad false u = Refused u
+
+mod _ (ro : List ℕ) (io : Io) (fc : ℕ → ℕ → Bool → ℕ) (host : ℕ → (ℕ → ℕ) → Mem → One → svm.sBPF.Isa.SysRes One)
+      (hlog : (rs : ℕ → ℕ) (m : Mem) (u : One) → host 1546269048 rs m u ≡ svm.sBPF.Isa.sysOk 0 m u0) where
+
+  abbrev MM : Cfg
+  MM = mc codeL ro io fc host
+
+  abbrev pub nextR : Rho → S → List ℕ → Rho
+  nextR r s d = record { regs = λ j. den r (s.rs j); d = d; p = r.p; stk = r.stk; hp = r.hp }
+
+  -- a start for the last piece: what the pieces before leave there
+  pub record Ready (r r2 : Rho) : Type 0 where
+    pub right : Right io r
+    pub pos : 0 < dA r
+    pub fit : Fit 10300 r2
+    pub p : r2.p ≡ r.p
+    pub d : r2.d ≡ d1 r
+    pub r4 : r2.regs 4 ≡ xA r
+    pub r3 : r2.regs 3 ≡ gA r
+    pub few : gA r < 1125899906842624
+
+  abbrev pub Lv : Bool → Rho → T → Type 0
+  Lv b r t = When b (lv io r Yes (Zero r) t)
+
+  pub on : (b : Bool) {A B : Type 0} → (A → B) → When b A → When b B
+  unfolding When
+  on true f a = f a
+  on false f a = refl
+
+  -- one piece
+  pub drive : (b : Bool) (r : Rho) (stops : List ℕ) (n : ℕ) (s : S) (Q : S → Type 0) → Fit 10300 r → vc io r Q (H1 r) (sx 10300 codeL stops n s) → Lv b r (sx 10300 codeL stops n s)
+    → (m : ℕ) × (m ≤ n) × (Bad b (run MM m (sem r s)) ⊎ ((s2 : S) × (run MM m (sem r s) ≡ sem r s2) × Q s2))
+  unfolding Bad When sem den
+  drive false r stops n s Q f v h = let g = piece codeL ro io fc host hlog 10300 r stops n s Q (H1 r) f v in elim g.2
+    [ inl x ↦ (g.0, g.1, inl (inl x))
+    | inr (inl (s2, e, x)) ↦ (g.0, g.1, inl (rw e (inr (refl, x))))
+    | inr (inr x) ↦ (g.0, g.1, inr x) ]
+  drive true r stops n s Q f v h = let g = sx-ok codeL ro io fc host hlog 10300 r stops n s f in
+    elim (both io fc r Q (H1 r) (Zero r) Yes (sx 10300 codeL stops n s) v h)
+      [ inl (s2, e, x) ↦ (g.0, g.1, inr (s2, g.2 ∙ e, x))
+      | inr (s2, e, x, x2) ↦ absurd (x x2) ]
+
+  -- within n steps: refused, or at `sold` with everything ready
+  abbrev pub ToSold : Bool → Rho → St → ℕ → Type 0
+  ToSold b r u n = (m : ℕ) × (m ≤ n) × (Bad b (run MM m u) ⊎ ((r2 : Rho) × (run MM m u ≡ sem r2 (sV 430)) × Ready r r2))
+
+  pub hop : (b : Bool) (r : Rho) (u v : St) (x y m : ℕ) → m ≤ x → run MM m u ≡ v → ToSold b r v y → ToSold b r u (x + y)
+  hop b r u v x y m h e g = (m + g.0, omega (h, g.1), rw (svm.sBPF.Hoare.run-add MM m g.0 u, e) g.2)
+
+  -- what a piece of the long division leaves, seen as the start of the next one
+  pub dstart : (r2 : Rho) (s : S) (w h : ℕ) → Fit 10300 r2 → Digits r2 s w h → (sem r2 s ≡ sem (nextR r2 s r2.d) (sV w)) × Fit 10300 (nextR r2 s r2.d)
+  dstart r2 s w h f g = (again r2 (nextR r2 s r2.d) s w g.pc g.r1 refl g.mem refl refl, record { behind = f.behind; small = f.small; r2 = g.r2 ∙ f.r2 })
+
+  pub before : (r2 : Rho) (s : S) (w h : ℕ) → Digits r2 s w h → r2.regs 4 < 1125899906842624 → r2.regs 5 < 1125899906842624 → 0 < r2.regs 5 → r2.regs 7 ≤ r2.regs 5 → Before (nextR r2 s r2.d) h
+  before r2 s w h g x d pos p = record { x = rw g.r4 x; d = rw g.r5 d; pos = rw g.r5 pos; p = rw (g.r7, g.r5) p; sum = rw (g.r5, g.r7) g.sum; left = rw g.r5 g.left }
+
+  -- the three numbers that the division starts from stay
+  abbrev pub Same : Rho → Rho → Type 0
+  Same a b = (b.regs 4 ≡ a.regs 4) × (b.regs 5 ≡ a.regs 5) × (b.regs 7 ≡ a.regs 7) × (b.p ≡ a.p) × (b.d ≡ a.d)
+
+  abbrev pub ToDigits : Bool → Rho → St → ℕ → ℕ → ℕ → Type 0
+  ToDigits b r2 u n w h = (m : ℕ) × (m ≤ n) × (Bad b (run MM m u) ⊎ ((r3 : Rho) × (run MM m u ≡ sem r3 (sV w)) × Fit 10300 r3 × Same r2 r3 × Before r3 h))
+
+  -- one digit
+  pub digit : (b : Bool) (r2 : Rho) (a w h0 h : ℕ) → Fit 10300 r2 → Before r2 h0 → vc io r2 (λ s. Digits r2 s w h) (H1 r2) (sx 10300 codeL [ w ] 30 (sV a)) → Lv b r2 (sx 10300 codeL [ w ] 30 (sV a))
+    → ToDigits b r2 (sem r2 (sV a)) 30 w h
+  unfolding sem
+  digit b r2 a w h0 h f c v l = let g = drive b r2 [ w ] 30 (sV a) (λ s. Digits r2 s w h) f v l in
+    elim g.2
+      [ inl x ↦ (g.0, g.1, inl x)
+      | inr (s, e, x) ↦ let z = dstart r2 s w h f x in (g.0, g.1, inr (nextR r2 s r2.d, e ∙ z.0, z.1, (x.r4, x.r5, x.r7, refl, refl), before r2 s w h x c.x c.d c.pos c.p)) ]
+
+  pub thenD : (b : Bool) (r2 : Rho) (u : St) (n k w w' h h' : ℕ) → ToDigits b r2 u n w h → ((r3 : Rho) → Fit 10300 r3 → Same r2 r3 → Before r3 h → ToDigits b r3 (sem r3 (sV w)) k w' h') → ToDigits b r2 u (n + k) w' h'
+  thenD b r2 u n k w w' h h' g f = elim g.2
+    [ inl x ↦ (g.0, omega g.1, inl x)
+    | inr (r3, e, ft, sm, c) ↦ let q = f r3 ft sm c in
+        (g.0 + q.0, omega (g.1, q.1), rw (svm.sBPF.Hoare.run-add MM g.0 q.0 u, e) (elim q.2
+          [ inl x ↦ inl x
+          | inr (r4, e4, f4, s4, b4) ↦ inr (r4, e4, f4, (s4.0 ∙ sm.0, s4.1 ∙ sm.1, s4.2 ∙ sm.2, s4.3 ∙ sm.3, s4.4 ∙ sm.4), b4) ])) ]
+
+  -- the long division: from 494 to `sold`, r3 = floor(r4 * r7 / r5)
+  pub yes : (b : Bool) → When b (◌≡◌ {A = ℕ} 0 0)
+  unfolding When
+  yes true = refl
+  yes false = refl
+
+  -- the numbers of a sale in order
+  abbrev pub Mid : Rho → Type 0
+  Mid r2 = (0 < r2.regs 5) × (r2.regs 5 < 1125899906842624) × (r2.regs 4 < 1125899906842624)
+
+  pub large : (b : Bool) (r2 : Rho) → Fit 10300 r2 → r2.regs 7 ≤ r2.regs 5 → r2.regs 5 < 18446744073709551616 → r2.regs 4 < 18446744073709551616 → When b (Mid r2)
+    → ToDigits b r2 (sem r2 (sV 494)) 150 430 (r2.regs 4)
+  unfolding sem
+  large b r2 f hp hd hx ok =
+    let x = r2.regs 4 in
+    let g = drive b r2 [ 506 ] 60 (sV 494) (QL1 r2) f (pieceL1 io r2 hp hd hx) (on b (λ (z : Mid r2). liveL1 io r2 z.0 z.1 z.2) ok) in
+    let one : ToDigits b r2 (sem r2 (sV 494)) 60 506 (x / 549755813888) = elim g.2
+      [ inl y ↦ (g.0, g.1, inl y)
+      | inr (s, e, y) ↦ let q = y.3 in let z = dstart r2 s 506 (x / 549755813888) f q in
+          (g.0, g.1, inr (nextR r2 s r2.d, e ∙ z.0, z.1, (q.r4, q.r5, q.r7, refl, refl), before r2 s 506 (x / 549755813888) q y.0 y.1 y.2 hp)) ] in
+    let two : ToDigits b r2 (sem r2 (sV 494)) 90 517 (x / 67108864) = thenD b r2 (sem r2 (sV 494)) 60 30 506 517 (x / 549755813888) (x / 67108864) one
+      (λ r3 ft sm c. rw (sym sm.0) (digit b r3 506 517 (r3.regs 4 / 549755813888) (r3.regs 4 / 67108864) ft (rw sm.0 c) (pieceD0 io r3 (rw sm.0 c)) (on b {A = ◌≡◌ {A = ℕ} 0 0} (λ z. liveD0 io r3 c.pos) (yes b)))) in
+    let three : ToDigits b r2 (sem r2 (sV 494)) 120 528 (x / 8192) = thenD b r2 (sem r2 (sV 494)) 90 30 517 528 (x / 67108864) (x / 8192) two
+      (λ r3 ft sm c. rw (sym sm.0) (digit b r3 517 528 (r3.regs 4 / 67108864) (r3.regs 4 / 8192) ft (rw sm.0 c) (pieceD1 io r3 (rw sm.0 c)) (on b {A = ◌≡◌ {A = ℕ} 0 0} (λ z. liveD1 io r3 c.pos) (yes b)))) in
+    thenD b r2 (sem r2 (sV 494)) 120 30 528 430 (x / 8192) x three
+      (λ r3 ft sm c. rw (sym sm.0) (digit b r3 528 430 (r3.regs 4 / 8192) (r3.regs 4) ft (rw sm.0 c) (pieceD2 io r3 (rw sm.0 c)) (on b {A = ◌≡◌ {A = ℕ} 0 0} (λ z. liveD2 io r3 c.pos) (yes b))))
+
+  -- the second and the third way, from any start r2 that holds what piece A left
+  pub slow : (b : Bool) (r r2 : Rho) → Right io r → yA r ≤ dA r → Fit 10300 r2 → r2.p ≡ r.p → r2.d ≡ d1 r → r2.regs 4 ≡ xA r → r2.regs 5 ≡ dA r → r2.regs 7 ≡ wsub (dA r) (yA r) → When b (Mid r2)
+    → ToSold b r (sem r2 (sV 472)) 210
+  unfolding sem
+  slow b r r2 rt hy fit ep ed e4 e5 e7 ok =
+    let du : dA r < 18446744073709551616 = rd-lt 8 r.d 10752 in
+    let e8 : r2.regs 7 ≡ dA r - yA r = e7 ∙ paid-eq (dA r) (yA r) hy du in
+    let hp : r2.regs 7 ≤ r2.regs 5 = omega (e8, e5) in
+    let gg : r2.regs 4 * r2.regs 7 / r2.regs 5 ≡ gA r = rw (e4, e8, e5) refl in
+    let g = drive b r2 [ 430, 494 ] 60 (sV 472) (Q2 r2) fit (pieceA2 io r2 hp (omega (e5, du))) (on b (λ (z : Mid r2). liveA2 io r2 hp z.0 z.1) ok) in
+    elim g.2
+      [ inl f ↦ (g.0, omega g.1, inl f)
+      | inr (s, e, inl q) ↦ (g.0, omega g.1, inr (nextR r2 s r2.d, e ∙ again r2 (nextR r2 s r2.d) s 430 q.0 q.2 refl q.7 refl refl, record
+          { right = rt; pos = rw e5 at q.1; fit = record { behind = fit.behind; small = fit.small; r2 = q.3 ∙ fit.r2 }; p = ep; d = ed; r4 = q.5 ∙ e4; r3 = q.4 ∙ gg; few = rw gg at q.6 }))
+      | inr (s, e, inr q) ↦
+          let r3 = nextR r2 s r2.d in
+          let f3 : Fit 10300 r3 = record { behind = fit.behind; small = fit.small; r2 = q.r2 ∙ fit.r2 } in
+          let xl : r3.regs 4 < 18446744073709551616 = rw (q.r4, e4) (rd-lt 8 r.d 104) in
+          let w = large b r3 f3 (rw (q.r7, q.r5) hp) (rw (q.r5, e5) du) xl (on b (λ (z : Mid r2). rw (q.r5, q.r4) z) ok) in
+          (g.0 + w.0, omega (g.1, w.1), rw (svm.sBPF.Hoare.run-add MM g.0 w.0 (sem r2 (sV 472)), e ∙ again r2 r3 s 494 q.pc q.r1 refl q.mem refl refl) (elim w.2
+            [ inl y ↦ inl y
+            | inr (r4, e', f4, sm, c) ↦
+                let x4 : r4.regs 4 ≡ xA r = sm.0 ∙ q.r4 ∙ e4 in let x5 : r4.regs 5 ≡ dA r = sm.1 ∙ q.r5 ∙ e5 in let x7 : r4.regs 7 ≡ dA r - yA r = sm.2 ∙ q.r7 ∙ e8 in
+                let pos : 0 < dA r = rw x5 at c.pos in
+                let r3' : r4.regs 3 ≡ gA r = q-is (r4.regs 5) (r4.regs 7) (r4.regs 3) (r4.regs 6) (r3.regs 4) c.pos c.left c.sum ∙ rw (x5, x7, q.r4, e4) refl in
+                let xs : r4.regs 4 < 1125899906842624 = c.x in
+                inr (r4, e', record { right = rt; pos = pos; fit = f4; p = sm.3 ∙ ep; d = sm.4 ∙ ed; r4 = x4; r3 = r3'
+                  ; few = omega (share-le (xA r) (dA r - yA r) (dA r) pos omega, rw x4 at xs) }) ])) ]
+
+  -- from the first instruction to `sold`, for every start with three accounts and Y at most what the vault holds
+  pub toSold : (b : Bool) (r : Rho) → rd 8 r.d 0 ≡ 3 → yA r ≤ dA r → Fit 10300 r → When b (Order io r) → ToSold b r (sem r s0) 410
+  unfolding sem
+  toSold b r c3 hy fit ok =
+    let ga = drive b r [ 2, 430, 472 ] 200 s0 (Q1 io r) fit (pieceA io r hy) (on b (liveA io r) ok) in
+    elim ga.2
+      [ inl f ↦ (ga.0, omega ga.1, inl f)
+      | inr (s, e, inl q) ↦ absurd (q.1 c3)
+      | inr (s, e, inr (rt, inl (a, pos))) ↦
+          let r2 = nextR r s (d1 r) in
+          (ga.0, omega ga.1, inr (r2, e ∙ again r r2 s 430 a.pc a.r1 refl a.mem refl refl, record
+            { right = rt; pos = pos; fit = record { behind = fit.behind; small = fit.small; r2 = a.r2 ∙ fit.r2 }; p = refl; d = refl; r4 = a.r4; r3 = a.r3; few = a.few }))
+      | inr (s, e, inr (rt, inr a)) ↦
+          let r2 = nextR r s (d1 r) in
+          let f2 : Fit 10300 r2 = record { behind = fit.behind; small = fit.small; r2 = a.r2 ∙ fit.r2 } in
+          hop b r (sem r s0) (sem r2 (sV 472)) 200 210 ga.0 ga.1 (e ∙ again r r2 s 472 a.pc a.r1 refl a.mem refl refl)
+            (slow b r r2 rt hy f2 refl refl a.r4 a.r5 a.r7 (on b (λ (z : Order io r). (rw a.r5 z.pos, rw a.r5 z.d, rw a.r4 z.x)) ok)) ]
+
+  abbrev pub TB : T
+  TB = sx 10300 codeL [] 60 (sV 430)
+
+  -- from `sold` on
+  pub soldE : (r r2 : Rho) → Inv io r → yA r ≤ dA r → 10300 ≤ r.p → Ready r r2 → Out io r (evT io fc r2 TB)
+  unfolding sem den
+  soldE r r2 inv hy hp w =
+    let ed = w.d in
+    let F1 : f1 r2 ≡ f1 r = ap (λ d. rd 8 d 256) ed ∙ hi r 8 256 omega in
+    let F2 : f2 r2 ≡ f2 r = ap (λ d. rd 8 d 264) ed ∙ hi r 8 264 omega in
+    let F3 : f3 r2 ≡ f3 r = ap (λ d. rd 8 d 272) ed ∙ hi r 8 272 omega in
+    let P1 : rd 8 r2.d 120 ≡ rd 8 r.d 120 = ap (λ d. rd 8 d 120) ed ∙ hi r 8 120 omega in
+    let P2 : rd 8 r2.d 128 ≡ rd 8 r.d 128 = ap (λ d. rd 8 d 128) ed ∙ hi r 8 128 omega in
+    let LA : rd 8 r2.d 80 ≡ rd 8 r.d 80 = ap (λ d. rd 8 d 80) ed ∙ lo r 8 80 omega in
+    let VL : rd 8 r2.d 10680 ≡ rd 8 r.d 10680 = ap (λ d. rd 8 d 10680) ed ∙ hi r 8 10680 omega in
+    let R1 : rd 8 r2.d 21176 ≡ rd 8 r.d 21176 = ap (λ d. rd 8 d 21176) ed ∙ hi r 8 21176 omega in
+    let R2 : rd 8 r2.d 21184 ≡ rd 8 r.d 21184 = ap (λ d. rd 8 d 21184) ed ∙ hi r 8 21184 omega in
+    let LS : least r2 ≡ least r = ap (λ p. rd 8 r2.d (p + 9)) w.p ∙ ap (λ d. rd 8 d (r.p + 9)) ed ∙ hi r 8 (r.p + 9) (omega hp) in
+    let L : native.List.length r2.d ≡ native.List.length r.d = ap native.List.length ed ∙ svm.Bytes.length-wr 8 r.d 112 (dA r) in
+    let M1 : may io r2 8 (at_ 21176) true ≡ may io r 8 (at_ 21176) true = unfold may bytes.Sym.denP in rw L refl in
+    let M2 : may io r2 8 (at_ 21184) true ≡ may io r 8 (at_ 21184) true = unfold may bytes.Sym.denP in rw L refl in
+    let NT : net r2 (gA r) ≡ net r (gA r) = rw (F1, F2, F3) refl in
+    let sane : Sane io r2 (r2.regs 4) (r2.regs 3) = rw (w.r4, w.r3) (record { rates = rw (F1, F2, F3) inv.rates; part = share-le (xA r) (dA r - yA r) (dA r) w.pos omega; few = w.few
+          ; covered = rw (P1, P2, LA) inv.covered; all165 = λ m h. rw (LA, R1) (inv.all165 (sym M1 ∙ m) (sym VL ∙ h)); all170 = λ m h. rw (LA, R2) (inv.all170 (sym M2 ∙ m) (sym VL ∙ h)) }) in
+    let g : Ends r2 Q3 (H3 io r2) (evT io fc r2 TB) = vc-ok io fc r2 Q3 (H3 io r2) TB (pieceB io r2 sane) in
+    elim g
+      [ inl f ↦ inl (inl f)
+      | inr (inr (s, e, q)) ↦ absurd q
+      | inr (inl (s, e, h)) ↦ rw e (bcase (eqb (den r2 (s.rs 0)) 0)
+          (λ y. let z : den r2 (s.rs 0) ≡ 0 = (eqb-eq-true_iff _ _).0 y in
+            let p : Paid io r2 (xA r) (gA r) (wrs r2 s.ws) = rw (w.r4, w.r3) at (h z) in
+            inr (refl, z, record
+              { right = w.right
+              ; something = rw NT at p.0
+              ; enough = rw (NT, LS) at p.1
+              ; fees = rw (F1, F2, F3) at p.2
+              ; memory = elim p.3
+                  [ inl q ↦ inl (sym VL ∙ q.0, sym M1 ∙ q.1, q.2 ∙ rw (F1, F2, F3, P1, P2, LA, R1, ed) refl)
+                  | inr q ↦ inr (sym VL ∙ q.0, sym M2 ∙ q.1, q.2 ∙ rw (F1, F2, F3, P1, P2, LA, R2, ed) refl) ] }))
+          (λ y. inl (inr (refl, (eqb-eq-false_iff _ _).0 y)))) ]
+
+  abbrev pub Gets : Rho → St → ℕ → Type 0
+  Gets r u n = (m : ℕ) × (m ≤ n) × Out io r (run MM m u)
+
+  -- THE SALE: from the first instruction, for every start with three accounts whose numbers keep the invariant
+  pub sale : (r : Rho) → rd 8 r.d 0 ≡ 3 → yA r ≤ dA r → Inv io r → Fit 10300 r → Gets r (sem r s0) 470
+  unfolding Bad When
+  sale r c3 hy inv fit = let g = toSold false r c3 hy fit refl in elim g.2
+    [ inl f ↦ (g.0, omega g.1, inl f)
+    | inr (r2, e, w) ↦ let q = sx-ok codeL ro io fc host hlog 10300 r2 [] 60 (sV 430) w.fit in
+        (g.0 + q.0, omega (g.1, q.1), rw (svm.sBPF.Hoare.run-add MM g.0 q.0 (sem r s0), e, q.2) (soldE r r2 inv hy fit.behind w)) ]
+
+  -- always refused: no right to write into the first account, or the second one isn't the pool's own vault
+  pub never : (r : Rho) → rd 8 r.d 0 ≡ 3 → (rd 8 r.d (r.p + 0) ≡ 9 → may io r 8 (at_ 112) true ≡ true → Vault r → ⊥) → Fit 10300 r → (m : ℕ) × (m ≤ 470) × Refused (run MM m (sem r s0))
+  unfolding sem
+  never r c3 nay fit =
+    let g = piece codeL ro io fc host hlog 10300 r [ 2, 430, 472 ] 200 s0 (QN r) (H1 r) fit (pieceN io r nay) in
+    elim g.2
+      [ inl f ↦ (g.0, omega g.1, inl f)
+      | inr (inl (s, e, h)) ↦ (g.0, omega g.1, rw e (inr (refl, h)))
+      | inr (inr (s, e, q)) ↦ absurd (q.1 c3) ]
+
+  -- always refused: a pool with nothing in it
+  pub nothing : (r : Rho) → rd 8 r.d 0 ≡ 3 → yA r ≤ dA r → gA r ≡ 0 → Fit 10300 r → (m : ℕ) × (m ≤ 470) × Refused (run MM m (sem r s0))
+  unfolding sem Bad When
+  nothing r c3 hy z fit = let g = toSold false r c3 hy fit refl in elim g.2
+    [ inl f ↦ (g.0, omega g.1, f)
+    | inr (r2, e, w) ↦ let q = piece codeL ro io fc host hlog 10300 r2 [] 60 (sV 430) (λ s. ⊥) (H1 r2) w.fit (pieceB0 io r2 (w.r3 ∙ z)) in
+        (g.0 + q.0, omega (g.1, q.1), rw (svm.sBPF.Hoare.run-add MM g.0 q.0 (sem r s0), e) (elim q.2
+          [ inl f ↦ inl f
+          | inr (inl (s, e', h)) ↦ rw e' (inr (refl, h))
+          | inr (inr (s, e', h)) ↦ absurd h ])) ]
+
+  -- after Y has been written the same places are allowed
+  pub kept : (r r2 : Rho) → r2.p ≡ r.p → r2.d ≡ d1 r → Allowed io r → Allowed io r2
+  kept r r2 ep ed al =
+    let L : native.List.length r2.d ≡ native.List.length r.d = ap native.List.length ed ∙ svm.Bytes.length-wr 8 r.d 112 (dA r) in
+    let VL : rd 8 r2.d 10680 ≡ rd 8 r.d 10680 = ap (λ d. rd 8 d 10680) ed ∙ hi r 8 10680 omega in
+    record
+    { count = m L ep 8 (at_ 0) false al.count
+    ; pool = λ o b h1 h2. m L ep 8 (at_ o) b (al.pool o b h1 h2)
+    ; body = λ o b h1 h2. m L ep 8 (at_ o) b (al.body o b h1 h2)
+    ; vault = λ o h1 h2. m L ep 8 (at_ o) false (al.vault o h1 h2)
+    ; coins = λ o h1 h2. m L ep 8 (at_ o) false (al.coins o h1 h2)
+    ; word = m L ep 8 (bytes.Sym.rel 0) false al.word
+    ; tag = m L ep 1 (bytes.Sym.rel 8) false al.tag
+    ; low = m L ep 8 (bytes.Sym.rel 9) false al.low
+    ; to165 = λ b h. m L ep 8 (at_ 21176) b (al.to165 b (sym VL ∙ h))
+    ; to170 = λ b h. m L ep 8 (at_ 21184) b (al.to170 b (sym VL ∙ h)) }
+    where
+      m : native.List.length r2.d ≡ native.List.length r.d → r2.p ≡ r.p → (w : ℕ) (q : bytes.Sym.Pl) (b : Bool) → may io r w q b ≡ true → may io r2 w q b ≡ true
+      m L ep w (at_ o) b h = unfold may bytes.Sym.denP in rw L (unfold may bytes.Sym.denP in h)
+      m L ep w (bytes.Sym.rel k) b h = unfold may bytes.Sym.denP in rw (L, ep) (unfold may bytes.Sym.denP in h)
+
+  pub not-both : (u : St) → u.stat ≡ halted → u.regs 0 ≡ 0 → Refused u → ⊥
+  unfolding svm.sBPF.StepB.stc
+  not-both u h z (inl f) = let z1 : 1 ≡ 2 = ap svm.sBPF.StepB.stc (sym h ∙ f) in absurd (omega z1)
+  not-both u h z (inr e) = e.1 z
+
+  -- A SALE IN ORDER GOES THROUGH: what comes out is above nothing and at least the least, the vault has 165 or 170 bytes
+  pub goes : (r : Rho) → Order io r → Inv io r → Fit 10300 r → yA r ≤ dA r → 0 < net r (gA r) → least r ≤ net r (gA r) → (rd 8 r.d 10680 ≡ 165) ⊎ (rd 8 r.d 10680 ≡ 170)
+    → (m : ℕ) × (m ≤ 470) × (let u = run MM m (sem r s0) in (u.stat ≡ halted) × (u.regs 0 ≡ 0) × Sold io r u.mem.input)
+  unfolding sem Bad When
+  goes r o inv fit hy so en sz = let g = toSold true r o.right.three hy fit o in elim g.2
+    [ inl f ↦ absurd f
+    | inr (r2, e, w) ↦
+        let q = sx-ok codeL ro io fc host hlog 10300 r2 [] 60 (sV 430) w.fit in
+        let fair : Fair r2 (r2.regs 3) = record
+          { rates = rw (F r2 256 w.d omega, F r2 264 w.d omega, F r2 272 w.d omega) inv.rates; few = rw w.r3 w.few
+          ; something = rw (w.r3, F r2 256 w.d omega, F r2 264 w.d omega, F r2 272 w.d omega) so
+          ; enough = rw (w.r3, F r2 256 w.d omega, F r2 264 w.d omega, F r2 272 w.d omega, w.p, F r2 (r.p + 9) w.d (omega fit.behind)) en
+          ; size = elim sz [ inl x ↦ inl (F r2 10680 w.d omega ∙ x) | inr x ↦ inr (F r2 10680 w.d omega ∙ x) ] } in
+        elim (bytes.Live.lv-ok io fc r2 Never (Zero r2) TB (liveB io r2 fair (kept r r2 w.p w.d o.allowed)))
+          [ inl (s, e', x) ↦ absurd x
+          | inr (s, e', z) ↦ (g.0 + q.0, omega (g.1, q.1), rw (svm.sBPF.Hoare.run-add MM g.0 q.0 (sem r s0), e, q.2)
+              (let hh : (evT io fc r2 TB).stat ≡ halted = ap (λ u. u.stat) e' in let zz : (evT io fc r2 TB).regs 0 ≡ 0 = ap (λ u. u.regs 0) e' ∙ z in
+               elim (soldE r r2 inv hy fit.behind w) [ inl f ↦ absurd (not-both (evT io fc r2 TB) hh zz f) | inr x ↦ x ])) ] ]
+    where
+      F : (r2 : Rho) (o : ℕ) → r2.d ≡ d1 r → 120 ≤ o → rd 8 r2.d o ≡ rd 8 r.d o
+      F r2 o e h = ap (λ d. rd 8 d o) e ∙ hi r 8 o h

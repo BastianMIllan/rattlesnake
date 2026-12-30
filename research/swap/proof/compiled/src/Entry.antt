@@ -1,0 +1,257 @@
+-- THE ENTRY: from the file's first instruction (7,073, the part for trades) to instruction 0 (the compiled part), or to a stop with an error. For an instruction that is no trade: it hasn't got
+-- three accounts, and its first byte isn't 1. Every instruction on the way is looked up in the bytes of the part for trades.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, true, false, cond, not, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌, fun_ext
+from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff, eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length
+from svm.Bytes use rd
+from svm.Account use Db, Ix, nAccs, ixLen, ok, Res
+from svm.Serial use image, slots
+from svm.sBPF.Isa use exec, CfgH, Insn, StH, alu64, amov, imm, exit, jmp, jne, jeq, ldx, ja, run, step, fetch, startH, setR, regs0, halted, running
+from svm.sBPF.Hoare use In, Reach, in-at, step-exec, reach-trans, reach-refl
+from svm.sBPF.Lift use isRunning
+from svm.sBPF.Layout use ixdOff, length-image, rd-ixlen, rd-ixd, inOk-tr, inOk-cnt
+from svm.sBPF.Prog use Env
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Machine use endM
+from svm.Runtime.sBPFHost use RtH
+from filerest.Hand use hand
+from filerest.Spec use Input, cfg, lenAt, begin
+from filerest.Begin use at-hand
+from filerest.Shape use Shape
+
+-- the machine has stopped, and not well
+abbrev pub Halts : StH RtH → Type 0
+Halts t = (t.stat ≡ halted) × (eqb (t.regs 0) 0 ≡ false)
+abbrev pub Dead : Ix → Db → StH RtH → Type 0
+Dead ix db t = (isRunning t.stat ≡ false) × ((z : Db × ℕ × List ℕ × ℕ) → endM ix db t ≡ ok z → ⊥)
+
+pub halted-bad : (ix : Ix) (db : Db) (t : StH RtH) → t.stat ≡ halted → eqb (t.regs 0) 0 ≡ false → (z : Db × ℕ × List ℕ × ℕ) → endM ix db t ≡ ok z → ⊥
+unfolding endM
+halted-bad ix db t s n z h = let h2 = rw (s, n) at h in svm.sBPF.CpiDec.err-ok _ z h2
+
+pub is-dead : (ix : Ix) (db : Db) (t : StH RtH) → Halts t → Dead ix db t
+unfolding isRunning
+is-dead ix db t h = (rw h.0 refl, halted-bad ix db t h.0 h.1)
+
+set-again : (f : ℕ → ℕ) (v w : ℕ) → setR (setR f 3 v) 3 w ≡ setR f 3 w
+set-again f v w = fun_ext (λ j. unfold setR in go (eqb j 3) (f j))
+  where
+    go : (b : Bool) (y : ℕ) → cond b w (cond b v y) ≡ cond b w y
+    go true y = refl
+    go false y = refl
+
+no-trade : (n b : ℕ) → (eqb n 3 || eqb b 1) ≡ false → (eqb n 3 ≡ false) × (eqb b 1 ≡ false)
+no-trade n b h = go (eqb n 3) (eqb b 1) h
+  where
+    go : (x y : Bool) → (x || y) ≡ false → (x ≡ false) × (y ≡ false)
+    go false y e = (refl, e)
+    go true y e = absurd (svm.sBPF.CorrectI.ff (sym e))
+
+-- three instructions that go from the part for trades to instruction 0 
+pub regs-back : (v w j : ℕ) → svm.sBPF.Isa.setR (svm.sBPF.Isa.setR (svm.sBPF.Isa.setR (svm.sBPF.Isa.setR svm.sBPF.Isa.regs0 2 v) 3 w) 2 0) 3 0 j ≡ svm.sBPF.Isa.regs0 j
+unfolding svm.sBPF.Isa.setR svm.sBPF.Isa.regs0
+regs-back v w zero = refl
+regs-back v w (suc zero) = refl
+regs-back v w (suc (suc zero)) = refl
+regs-back v w (suc (suc (suc zero))) = refl
+regs-back v w (suc (suc (suc (suc j)))) =
+  let e2 : native.Bool.eqb (suc (suc (suc (suc j)))) 2 ≡ false = (native.Bool.eqb-eq-false_iff _ _).1 (λ q. absurd (omega q)) in
+  let e3 : native.Bool.eqb (suc (suc (suc (suc j)))) 3 ≡ false = (native.Bool.eqb-eq-false_iff _ _).1 (λ q. absurd (omega q)) in
+  rw (e2, e3) refl
+
+mod _ {H : Type 0} where
+  pub back : (C : CfgH H) (h : H) (input : List ℕ) (v w o : ℕ) → svm.sBPF.Hoare.In C o [ svm.sBPF.Isa.alu64 svm.sBPF.Isa.amov 2 (svm.sBPF.Isa.imm 0), svm.sBPF.Isa.alu64 svm.sBPF.Isa.amov 3 (svm.sBPF.Isa.imm 0), svm.sBPF.Isa.ja (65536 - (o + 3)) ]
+    → o + 3 ≤ 32768
+    → Reach C (record (svm.sBPF.Isa.startH h input) { pc = o; regs = svm.sBPF.Isa.setR (svm.sBPF.Isa.setR svm.sBPF.Isa.regs0 2 v) 3 w }) (svm.sBPF.Isa.startH h input)
+  unfolding svm.sBPF.Isa.startH fetch
+  back C h input v w o hi ho =
+    let D : List Insn = [ svm.sBPF.Isa.alu64 svm.sBPF.Isa.amov 2 (svm.sBPF.Isa.imm 0), svm.sBPF.Isa.alu64 svm.sBPF.Isa.amov 3 (svm.sBPF.Isa.imm 0), svm.sBPF.Isa.ja (65536 - (o + 3)) ] in
+    let r1 : ℕ → ℕ = svm.sBPF.Isa.setR (svm.sBPF.Isa.setR svm.sBPF.Isa.regs0 2 v) 3 w in
+    let r2 : ℕ → ℕ = svm.sBPF.Isa.setR r1 2 0 in
+    let r3 : ℕ → ℕ = svm.sBPF.Isa.setR r2 3 0 in
+    let s0 : StH H = record (svm.sBPF.Isa.startH h input) { pc = o; regs = r1 } in
+    let s1 : StH H = record s0 { pc = suc o; regs = r2 } in
+    let s2 : StH H = record s1 { pc = suc (suc o); regs = r3 } in
+    let s3 : StH H = record s2 { pc = 0 } in
+    let mv : svm.sBPF.Isa.sext32 0 ≡ 0 = unfold svm.sBPF.Isa.sext32 in refl in
+    let e1 : step C s0 ≡ s1 = svm.sBPF.Hoare.step-exec C s0 _ hi.1 refl (svm.sBPF.Hoare.in-at C o D 0 s0 hi (let z : o ≡ o + 0 = omega in z) (let z : 0 < 3 = omega in z)) ∙ svm.sBPF.Hoare.exec-alu64 C s0 svm.sBPF.Isa.amov 2 (svm.sBPF.Isa.imm 0) 0 (unfold svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.sext32 in refl) in
+    let e2 : step C s1 ≡ s2 = svm.sBPF.Hoare.step-exec C s1 _ hi.1 refl (svm.sBPF.Hoare.in-at C o D 1 s1 hi (let z : suc o ≡ o + 1 = omega in z) (let z : 1 < 3 = omega in z)) ∙ svm.sBPF.Hoare.exec-alu64 C s1 svm.sBPF.Isa.amov 3 (svm.sBPF.Isa.imm 0) 0 (unfold svm.sBPF.Isa.alu svm.sBPF.Isa.operand svm.sBPF.Isa.sext32 in refl) in
+    let jt : svm.sBPF.Isa.jtgt (suc (suc o)) (65536 - (o + 3)) ≡ some 0 = unfold svm.sBPF.Isa.jtgt in
+      rw ((ltb-eq-false_iff _ _).1 (let z : 32768 ≤ 65536 - (o + 3) = omega ho in z), (native.Bool.leb-eq-true_iff _ _).1 (let z : 65536 - (65536 - (o + 3)) ≤ suc (suc (suc o)) = omega ho in z)) (ap some (omega ho)) in
+    let e3 : step C s2 ≡ s3 = svm.sBPF.Hoare.step-exec C s2 _ hi.1 refl (svm.sBPF.Hoare.in-at C o D 2 s2 hi (let z : suc (suc o) ≡ o + 2 = omega in z) (let z : 2 < 3 = omega in z)) ∙ (unfold exec svm.sBPF.Isa.goto in rw jt refl) in
+    let e4 : r3 ≡ svm.sBPF.Isa.regs0 = std.Path.fun_ext (regs-back v w) in
+    (3, unfold run in rw (e1, e2, e3) (ap (λ g. record (svm.sBPF.Isa.startH h input) { regs = g }) e4))
+
+mod _ (S : Sha) (e : Env) (db : Db) (ro : List ℕ) (h0 : RtH) (inp : Input e db)
+  (reg : (o w : ℕ) (b : Bool) → h0.inOk o w b ≡ svm.sBPF.Load.inOk e.ix db e.ix.prog o w b) where
+  C : svm.sBPF.Isa.CfgH RtH
+  C = cfg S ro
+  im : List ℕ
+  im = image e.ix db
+  abbrev A : ℕ
+  A = 17179869184 + lenAt e.ix db + 8
+  -- what the first byte is for the machine: the byte behind the length word
+  abbrev B : ℕ
+  B = rd 1 (image e.ix db) (lenAt e.ix db + 8)
+
+  -- the machine at instruction k of the part for trades, with v in r3
+  st : ℕ → ℕ → StH RtH
+  st k v = record (startH h0 im) { pc = 7073 + k; regs = setR (setR regs0 2 A) 3 v }
+  mv : (k : ℕ) (g h : ℕ → ℕ) → g ≡ h → ◌≡◌ {A = StH RtH} (record (startH h0 im) { pc = suc (7073 + k); regs = g }) (record (startH h0 im) { pc = 7073 + suc k; regs = h })
+  mv k g h q = let z : suc (7073 + k) ≡ 7073 + suc k = omega in ap (λ p. record (startH h0 im) { pc = p; regs = g }) z ∙ ap (λ f. record (startH h0 im) { pc = 7073 + suc k; regs = f }) q
+
+  sizes : (length im ≡ lenAt e.ix db + 8 + (ixLen e.ix + 32)) × (lenAt e.ix db + 8 + (ixLen e.ix + 32) < 4294967296)
+  unfolding im
+  sizes = let l = length-image e.ix db in let s = inp.small in (l ∙ omega, omega (l, s))
+
+  load-tr : (w p : ℕ) → p + w ≤ 8 + ixLen e.ix + 32 → svm.sBPF.Isa.load C h0 (startH h0 im).mem w (17179869184 + (lenAt e.ix db + p)) ≡ some (rd w im (lenAt e.ix db + p))
+  unfolding startH C im
+  load-tr w p h = svm.sBPF.Hoare.load-input C (startH h0 im).mem w (lenAt e.ix db + p) (rw sizes.0 (omega h)) (omega (h, sizes.1)) (reg _ w false ∙ inOk-tr e.ix db e.ix.prog p w false h)
+
+  -- one instruction, found in the bytes of the part for trades
+  one : (k v : ℕ) (i : Insn) → fetch hand k ≡ some i → k < 563 → step C (st k v) ≡ svm.sBPF.Isa.exec C (st k v) i
+  unfolding st C startH
+  one k v i f l = step-exec C (st k v) i (at-hand S ro).1 refl (in-at C 7073 hand k (st k v) (at-hand S ro) refl (rw size l) ∙ f)
+    where
+      size : length hand ≡ 563
+      size = unfold hand in refl
+
+  ld-byte : (k v : ℕ) → fetch hand k ≡ some (ldx 1 3 2 0) → k < 563 → step C (st k v) ≡ st (suc k) B
+  ld-byte k v f l = one k v _ f l ∙ unfold st in unfold C in unfold startH in unfold im in
+    (svm.sBPF.Hoare.exec-ldx C (st k v) 1 3 2 0 B (ap (svm.sBPF.Isa.load C h0 (startH h0 im).mem 1) at ∙ load-tr 1 8 omega)
+      ∙ mv k _ _ (set-again _ v B))
+    where
+      at : svm.sBPF.Isa.wadd ((st k v).regs 2) (svm.sBPF.Isa.sext16 0) ≡ 17179869184 + (lenAt e.ix db + 8)
+      at = unfold st in unfold setR in unfold svm.sBPF.Isa.wadd in unfold svm.sBPF.Isa.sext16 in omega sizes.1
+
+  ld-len : (k v : ℕ) → fetch hand k ≡ some (ldx 8 3 2 65528) → k < 563 → step C (st k v) ≡ st (suc k) (ixLen e.ix)
+  ld-len k v f l = one k v _ f l ∙ unfold st in unfold C in unfold startH in unfold im in
+    (svm.sBPF.Hoare.exec-ldx C (st k v) 8 3 2 65528 (ixLen e.ix) (ap (svm.sBPF.Isa.load C h0 (startH h0 im).mem 8) at ∙ load-tr 8 0 omega ∙ ap some (rw (native.Nat.add-zero (lenAt e.ix db)) (rd-ixlen e.ix db (omega sizes.1))))
+      ∙ mv k _ _ (set-again _ v (ixLen e.ix)))
+    where
+      at : svm.sBPF.Isa.wadd ((st k v).regs 2) (svm.sBPF.Isa.sext16 65528) ≡ 17179869184 + (lenAt e.ix db + 0)
+      at = unfold st in unfold setR in unfold svm.sBPF.Isa.wadd in unfold svm.sBPF.Isa.sext16 in omega sizes.1
+
+  -- a jump on r3 against a small number
+  ne-yes : (k v n off : ℕ) → fetch hand k ≡ some (jmp jne 3 (imm n) off) → k < 563 → n < 100 → off < 32768 → eqb v n ≡ false → step C (st k v) ≡ st (suc k + off) v
+  ne-yes k v n off f l a b h = one k v _ f l ∙ unfold st in unfold startH in
+    svm.sBPF.Hoare.exec-jmp-t C (st k v) jne 3 (imm n) off (7073 + (suc k + off)) (unfold svm.sBPF.Isa.cnd in unfold svm.sBPF.Isa.operand in unfold setR in rw (svm.sBPF.Correct.sext32-small n (omega a), h) refl)
+      (svm.sBPF.Hoare.jtgt-fwd (7073 + k) off b ∙ ap some omega)
+  ne-no : (k v n off : ℕ) → fetch hand k ≡ some (jmp jne 3 (imm n) off) → k < 563 → n < 100 → eqb v n ≡ true → step C (st k v) ≡ st (suc k) v
+  ne-no k v n off f l a h = one k v _ f l ∙ unfold st in unfold startH in
+    (svm.sBPF.Hoare.exec-jmp-f C (st k v) jne 3 (imm n) off (unfold svm.sBPF.Isa.cnd in unfold svm.sBPF.Isa.operand in unfold setR in rw (svm.sBPF.Correct.sext32-small n (omega a), h) refl) ∙ mv k _ _ refl)
+  eq-no : (k v n off : ℕ) → fetch hand k ≡ some (jmp jeq 3 (imm n) off) → k < 563 → n < 100 → eqb v n ≡ false → step C (st k v) ≡ st (suc k) v
+  eq-no k v n off f l a h = one k v _ f l ∙ unfold st in unfold startH in
+    (svm.sBPF.Hoare.exec-jmp-f C (st k v) jeq 3 (imm n) off (unfold svm.sBPF.Isa.cnd in unfold svm.sBPF.Isa.operand in unfold setR in rw (svm.sBPF.Correct.sext32-small n (omega a), h) refl) ∙ mv k _ _ refl)
+  -- a jump back
+  eq-back : (k v n x t : ℕ) → fetch hand k ≡ some (jmp jeq 3 (imm n) (65536 - x)) → k < 563 → n < 100 → 0 < x → x ≤ suc k → t + x ≡ suc k → eqb v n ≡ true → step C (st k v) ≡ st t v
+  eq-back k v n x t f l a p1 p2 q h = one k v _ f l ∙ unfold st in unfold startH in
+    svm.sBPF.Hoare.exec-jmp-t C (st k v) jeq 3 (imm n) (65536 - x) (7073 + t) (unfold svm.sBPF.Isa.cnd in unfold svm.sBPF.Isa.operand in unfold setR in rw (svm.sBPF.Correct.sext32-small n (omega a), h) refl)
+      (svm.sBPF.Hoare.jtgt-bwd (7073 + k) x p1 (omega (p2, l)) (omega p2) ∙ ap some (omega q))
+
+  -- the four cases that the entry refuses by itself
+  abbrev pub Why : Type 0
+  Why = (nAccs e.ix ≡ 5) ⊎ ((nAccs e.ix ≡ 6) ⊎ ((B ≡ 1) ⊎ (B ≡ 2)))
+
+  -- from s in at most k steps: to the start of the compiled part, or to a stop with an error in one of the four cases
+  G : ℕ → StH RtH → Type 0
+  G k s = (t : StH RtH) × ((n : ℕ) × (run C n s ≡ t) × (n ≤ k)) × ((t ≡ startH h0 im) ⊎ (Halts t × Why))
+
+  go-on : {k : ℕ} (s u : StH RtH) → step C s ≡ u → G k u → G (suc k) s
+  unfolding G run
+  go-on s u h g = (g.0, (suc g.1.0, ap (run C g.1.0) h ∙ g.1.1, omega g.1.2), g.2)
+
+  -- `mov64 r0, n` and `exit`, with n = 1, 2, 3: the instruction is refused
+  stop : (k v n : ℕ) → fetch hand k ≡ some (alu64 amov 0 (imm n)) → fetch hand (suc k) ≡ some exit → suc k < 563 → 0 < n → n < 100 → Why → {m : ℕ} → 2 ≤ m → G m (st k v)
+  unfolding C
+  stop k v n f1 f2 l p q why r =
+    let u : StH RtH = record (startH h0 im) { pc = 7073 + suc k; regs = setR (setR (setR regs0 2 A) 3 v) 0 n } in
+    let a1 : step C (st k v) ≡ u = one k v _ f1 (omega l) ∙ unfold st in unfold startH in
+      svm.sBPF.Hoare.exec-alu64 C (st k v) amov 0 (imm n) n (unfold svm.sBPF.Isa.alu in unfold svm.sBPF.Isa.operand in ap some (rw (svm.sBPF.Correct.sext32-small n (omega q)) (omega q))) ∙ mv k _ _ refl in
+    let a2 : step C u ≡ record u { stat = halted } = unfold startH in (step-exec C u exit (at-hand S ro).1 refl
+      (in-at C 7073 hand (suc k) u (at-hand S ro) refl (rw size l) ∙ f2) ∙ svm.sBPF.Hoare.exec-exit C u refl) in
+    unfold G in (record u { stat = halted }, (2, unfold run in rw (a1, a2) refl, r), inr ((refl, unfold setR in (eqb-eq-false_iff n 0).1 (λ z. absurd (omega (z, p)))), why))
+    where
+      size : length hand ≡ 563
+      size = unfold hand in refl
+
+  at-home : In C 7633 [ alu64 amov 2 (imm 0), alu64 amov 3 (imm 0), ja 57900 ]
+  unfolding C hand
+  at-home = svm.sBPF.Hoare.in-r C 7073 (native.List.take 560 hand) [ alu64 amov 2 (imm 0), alu64 amov 3 (imm 0), ja 57900 ] (std.Path.subst (λ c. In C 7073 c) cut (at-hand S ro))
+    where
+      cut : hand ≡ native.List.take 560 hand ++ [ alu64 amov 2 (imm 0), alu64 amov 3 (imm 0), ja 57900 ]
+      cut = unfold hand in refl
+
+  home : (v : ℕ) → G 3 (st 560 v)
+  unfolding back
+  home v = unfold G in unfold st in (startH h0 im, (let r = back C h0 im A v 7633 at-home omega in (r.0, r.1, omega)), inl refl)
+
+  -- the first byte is read, and 1 and 2 are refused here too
+  last : (v : ℕ) → G 6 (st 557 v)
+  unfolding hand fetch
+  last v = go-on _ _ (ld-byte 557 v refl omega) (go (eqb B 1) refl)
+    where
+      go2 : (b : Bool) → eqb B 2 ≡ b → G 4 (st 559 B)
+      go2 true q = go-on _ _ (eq-back 559 B 2 21 539 refl omega omega omega omega refl q) (stop 539 B 1 refl refl omega omega omega (inr (inr (inr ((eqb-eq-true_iff _ _).0 q)))) omega)
+      go2 false q = go-on _ _ (eq-no 559 B 2 65515 refl omega omega q) (home B)
+      go : (b : Bool) → eqb B 1 ≡ b → G 5 (st 558 B)
+      go true q = go-on _ _ (eq-back 558 B 1 20 539 refl omega omega omega omega refl q) (stop 539 B 1 refl refl omega omega omega (inr (inr (inl ((eqb-eq-true_iff _ _).0 q)))) omega)
+      go false q = go-on _ _ (eq-no 558 B 1 65516 refl omega omega q) (go2 (eqb B 2) refl)
+
+  first-byte : ixLen e.ix ≡ 9 → B ≡ rd 1 e.ix.ixd 0
+  first-byte n = ap (rd 1 (image e.ix db)) omega ∙ rd-ixd e.ix db 1 0 (rw n omega)
+
+  -- five accounts, or six: a purchase, so without its first byte the instruction is refused
+  five : (v : ℕ) → eqb (rd 1 e.ix.ixd 0) 1 ≡ false → Why → G 7 (st 3 v)
+  unfolding hand fetch
+  five v nb w = go-on _ _ (ld-len 3 v refl omega) (go (eqb (ixLen e.ix) 9) refl)
+    where
+      go : (b : Bool) → eqb (ixLen e.ix) 9 ≡ b → G 6 (st 4 (ixLen e.ix))
+      go false q = go-on _ _ (ne-yes 4 _ 9 536 refl omega omega omega q) (stop 541 _ 2 refl refl omega omega omega w omega)
+      go true q = go-on _ _ (ne-no 4 _ 9 536 refl omega omega q) (go-on _ _ (ld-byte 5 _ refl omega)
+        (go-on _ _ (ne-yes 6 B 1 536 refl omega omega omega (rw (first-byte ((eqb-eq-true_iff _ _).0 q)) nb)) (stop 543 B 3 refl refl omega omega omega w omega)))
+  six : (v : ℕ) → eqb (rd 1 e.ix.ixd 0) 1 ≡ false → Why → G 6 (st 195 v)
+  unfolding hand fetch
+  six v nb w = go-on _ _ (ld-len 195 v refl omega) (go (eqb (ixLen e.ix) 9) refl)
+    where
+      go : (b : Bool) → eqb (ixLen e.ix) 9 ≡ b → G 5 (st 196 (ixLen e.ix))
+      go false q = go-on _ _ (ne-yes 196 _ 9 344 refl omega omega omega q) (stop 541 _ 2 refl refl omega omega omega w omega)
+      go true q = go-on _ _ (ne-no 196 _ 9 344 refl omega omega q) (go-on _ _ (ld-byte 197 _ refl omega)
+        (go-on _ _ (ne-yes 198 B 1 344 refl omega omega omega (rw (first-byte ((eqb-eq-true_iff _ _).0 q)) nb)) (stop 543 B 3 refl refl omega omega omega w omega)))
+
+  -- THE FILE'S FIRST INSTRUCTIONS: at most ten steps, to the start of the compiled part or to a stop with an error
+  pub entry : (eqb (nAccs e.ix) 3 || eqb (rd 1 e.ix.ixd 0) 1) ≡ false
+    → (t : StH RtH) × ((n : ℕ) × (run (cfg S ro) n (begin e 7073 h0 db) ≡ t) × (n ≤ 10)) × ((t ≡ startH h0 (image e.ix db)) ⊎ (Halts t × Why))
+  unfolding hand fetch G C im
+  entry nt = let w = no-trade _ _ nt in
+    go-on _ (st 1 (nAccs e.ix)) cnt (go-on _ _ (eq-no 1 _ 3 389 refl omega omega w.0) (go w.1 (eqb (nAccs e.ix) 5) refl))
+    where
+      cnt : step C (begin e 7073 h0 db) ≡ st 1 (nAccs e.ix)
+      cnt = step-exec C (begin e 7073 h0 db) (ldx 8 3 1 0) (at-hand S ro).1 (unfold startH in refl) (in-at C 7073 hand 0 (begin e 7073 h0 db) (at-hand S ro) refl omega)
+        ∙ unfold startH in unfold st in svm.sBPF.Hoare.exec-ldx C (begin e 7073 h0 db) 8 3 1 0 (nAccs e.ix)
+          (ap (svm.sBPF.Isa.load C h0 (startH h0 im).mem 8) (unfold setR in unfold regs0 in unfold svm.sBPF.Isa.wadd in unfold svm.sBPF.Isa.sext16 in refl)
+            ∙ svm.sBPF.Hoare.load-input C (startH h0 im).mem 8 0 (unfold startH in rw sizes.0 omega) omega (reg 0 8 false ∙ inOk-cnt e.ix db e.ix.prog)
+            ∙ ap some (rd-count))
+        where
+          rd-count : rd 8 (image e.ix db) 0 ≡ nAccs e.ix
+          rd-count = unfold image in svm.Bytes.rd-app-l 8 (svm.Bytes.le 8 (nAccs e.ix)) _ 0 (rw (svm.Bytes.length-le 8 (nAccs e.ix)) omega) ∙ svm.Bytes.rd-le 8 (nAccs e.ix) (omega inp.few)
+      go2 : eqb (rd 1 e.ix.ixd 0) 1 ≡ false → (b : Bool) → eqb (nAccs e.ix) 6 ≡ b → G 7 (st 194 (nAccs e.ix))
+      go2 nb true q = go-on _ _ (ne-no 194 _ 6 362 refl omega omega q) (six _ nb (inr (inl ((eqb-eq-true_iff _ _).0 q))))
+      go2 nb false q = go-on _ _ (ne-yes 194 _ 6 362 refl omega omega omega q) (last _)
+      go : eqb (rd 1 e.ix.ixd 0) 1 ≡ false → (b : Bool) → eqb (nAccs e.ix) 5 ≡ b → G 8 (st 2 (nAccs e.ix))
+      go nb true q = go-on _ _ (ne-no 2 _ 5 191 refl omega omega q) (five _ nb (inl ((eqb-eq-true_iff _ _).0 q)))
+      go nb false q = go-on _ _ (ne-yes 2 _ 5 191 refl omega omega omega q) (go2 nb (eqb (nAccs e.ix) 6) refl)
+
+  -- what goes through in `otherP` isn't refused here
+  pub not-why : Shape e → Why → ⊥
+  not-why h w = elim w
+    [ inl z ↦ h.1 z
+    | inr w2 ↦ elim w2 [ inl z ↦ h.2 z | inr w3 ↦ elim w3 [ inl z ↦ h.3 (sym (same-byte h.0) ∙ z) | inr z ↦ h.4 (sym (same-byte h.0) ∙ z) ] ] ]
+    where
+      same-byte : 1 ≤ ixLen e.ix → B ≡ rd 1 e.ix.ixd 0
+      same-byte n = ap (rd 1 (image e.ix db)) omega ∙ rd-ixd e.ix db 1 0 (omega n)

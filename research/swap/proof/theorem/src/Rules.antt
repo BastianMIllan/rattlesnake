@@ -1,0 +1,264 @@
+-- THE SWAP AS FUNCTIONS ON NATURAL NUMBERS: one step for each instruction of program/src/Swap.antt, with every refusal. No accounts, no program: that is Buy.antt and Sell.antt.
+-- What is proved about it is in Claims.antt. Whoever wants to know what the theorems say reads this file.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+from svm.Account use Res, ok, err
+
+abbrev pub U : ℕ
+U = 18446744073709551616
+-- the most that a buy takes: 2^50 lamports, a million SOL
+abbrev pub TOP : ℕ
+TOP = 1125899906842624
+-- what a wallet needs so that it may exist, in lamports
+abbrev pub RENT : ℕ
+RENT = 890880
+-- the shares that nobody ever gets
+abbrev pub LOCKED : ℕ
+LOCKED = 1000
+
+-- the three fees in 1/10,000: for the holders of shares, the project and the creator
+pub record Rates : Type 0 where
+  pub lp : ℕ
+  pub pr : ℕ
+  pub cr : ℕ
+
+-- the placeholders of the program. No theorem needs these numbers
+abbrev pub PLACEHOLDER : Rates
+PLACEHOLDER = record { lp = 20; pr = 5; cr = 5 }
+
+-- a pool, and what really is there: `lam` lamports in its account, `coins` in its vault, `out` shares in the hands of people (the supply of their mint)
+pub record Pool : Type 0 where
+  pub dep : ℕ
+  pub X : ℕ
+  pub Y : ℕ
+  pub fp : ℕ
+  pub fc : ℕ
+  pub S : ℕ
+  pub lam : ℕ
+  pub coins : ℕ
+  pub out : ℕ
+
+-- what leaves in a step: SOL and coins, to whoever the instruction names
+pub record Pays : Type 0 where
+  pub sol : ℕ
+  pub coin : ℕ
+
+-- what the pool's account has to hold, and what lies there above it: that was just paid
+abbrev pub need : Pool → ℕ
+need p = p.dep + p.X + p.fp + p.fc
+abbrev pub paidSol : Pool → ℕ
+paidSol p = p.lam - need p
+abbrev pub paidCoins : Pool → ℕ
+paidCoins p = p.coins - p.Y
+
+-- a fee of r ten-thousandths of n, rounded up; the smaller of two; a / b rounded up
+abbrev pub cut : ℕ → ℕ → ℕ
+cut n r = (n * r + 9999) / 10000
+unfoldable pub low : ℕ → ℕ → ℕ
+low a b = cond (ltb a b) a b
+abbrev pub up : ℕ → ℕ → ℕ
+up a b = (a + (b - 1)) / b
+
+abbrev pub cuts : Rates → ℕ → ℕ
+cuts r n = cut n r.lp + cut n r.pr + cut n r.cr
+
+-- the step goes on if b holds, else it is refused with the number c and nothing changes
+unfoldable pub ask : {A : Type 0} → Bool → ℕ → Res A → Res A
+ask b c x = cond b x (err c)
+
+-- ---- 0 open. The square root, rounded down, by halving (64 rounds are enough for a product of two u64: `root-is` in Claims.antt)
+unfoldable pub half : ℕ → ℕ → ℕ
+half r n = cond (leb ((2 * r + 1) * (2 * r + 1)) n) (2 * r + 1) (2 * r)
+unfoldable pub root : ℕ → ℕ → ℕ
+root zero n = 0
+root (suc k) n = half (root k (n / 4)) n
+
+-- dep: the deposit; lam, coins: what is there already
+abbrev pub opened : ℕ → ℕ → ℕ → Pool
+opened dep lam coins = record { dep = dep; X = lam - dep; Y = coins; fp = 0; fc = 0; S = root 64 ((lam - dep) * coins); lam = lam; coins = coins; out = root 64 ((lam - dep) * coins) - LOCKED }
+unfoldable pub start : ℕ → ℕ → ℕ → Res Pool
+start dep lam coins = ask (ltb dep lam) 1 (ask (ltb LOCKED (root 64 ((lam - dep) * coins))) 2 (ok (opened dep lam coins)))
+
+-- ---- 1 buy
+-- the part of the payment without the fees, first by division; then not more than what the fees leave
+abbrev pub net0 : Rates → ℕ → ℕ
+net0 r paid = paid * 10000 / (r.lp + r.pr + r.cr + 10000)
+abbrev pub net : Rates → ℕ → ℕ
+net r paid = low (paid - cuts r (net0 r paid)) (net0 r paid)
+-- the coins for q lamports, by the formula
+abbrev pub gives : Pool → ℕ → ℕ
+gives p q = p.Y * q / (p.X + q)
+abbrev pub bought : Rates → Pool → Pool
+bought r p = record p
+  { X = p.X + net r (paidSol p) + cut (net0 r (paidSol p)) r.lp; Y = p.Y - gives p (net r (paidSol p))
+  ; fp = p.fp + cut (net0 r (paidSol p)) r.pr; fc = p.fc + cut (net0 r (paidSol p)) r.cr; coins = p.coins - gives p (net r (paidSol p)) }
+unfoldable pub buy : Rates → ℕ → Pool → Res (Pool × Pays)
+buy r least p =
+  ask (leb (need p) p.lam) 1 (ask (ltb (paidSol p) TOP) 2 (ask (leb (cuts r (net0 r (paidSol p))) (paidSol p)) 3
+    (ask (ltb 0 (gives p (net r (paidSol p)))) 4 (ask (leb least (gives p (net r (paidSol p)))) 5
+      (ok (bought r p, record { sol = 0; coin = gives p (net r (paidSol p)) }))))))
+
+-- ---- 2 sell
+-- the SOL for t coins before the fees, by the formula
+abbrev pub worth : Pool → ℕ → ℕ
+worth p t = p.X * t / (p.Y + t)
+abbrev pub sold : Rates → Pool → Pool
+sold r p = record p
+  { X = p.X - worth p (paidCoins p) + cut (worth p (paidCoins p)) r.lp; Y = p.Y + paidCoins p
+  ; fp = p.fp + cut (worth p (paidCoins p)) r.pr; fc = p.fc + cut (worth p (paidCoins p)) r.cr
+  ; lam = p.lam - (worth p (paidCoins p) - cuts r (worth p (paidCoins p))) }
+unfoldable pub sell : Rates → ℕ → Pool → Res (Pool × Pays)
+sell r least p =
+  ask (ltb p.Y p.coins) 1 (ask (ltb (worth p (paidCoins p)) TOP) 2 (ask (ltb (cuts r (worth p (paidCoins p))) (worth p (paidCoins p))) 3
+    (ask (leb least (worth p (paidCoins p) - cuts r (worth p (paidCoins p)))) 4
+      (ok (sold r p, record { sol = worth p (paidCoins p) - cuts r (worth p (paidCoins p)); coin = 0 })))))
+
+-- ---- 3 add: as many shares as both payments are enough for, and what they need of each, rounded up. The rest goes back
+abbrev pub forSol : Pool → ℕ
+forSol p = p.S * paidSol p / p.X
+abbrev pub forCoins : Pool → ℕ
+forCoins p = p.S * paidCoins p / p.Y
+abbrev pub shares : Pool → ℕ
+shares p = low (forSol p) (forCoins p)
+abbrev pub asksSol : Pool → ℕ → ℕ
+asksSol p n = up (p.X * n) p.S
+abbrev pub asksCoins : Pool → ℕ → ℕ
+asksCoins p n = up (p.Y * n) p.S
+abbrev pub added : Pool → Pool
+added p = record p
+  { X = p.X + asksSol p (shares p); Y = p.Y + asksCoins p (shares p); S = p.S + shares p; out = p.out + shares p
+  ; lam = p.lam - (paidSol p - asksSol p (shares p)); coins = p.coins - (paidCoins p - asksCoins p (shares p)) }
+unfoldable pub add : ℕ → Pool → Res (Pool × Pays)
+add least p =
+  ask (leb (need p) p.lam) 1 (ask (leb p.Y p.coins) 2 (ask (ltb (forSol p) U) 3 (ask (ltb (forCoins p) U) 4
+    (ask (ltb 0 (shares p)) 5 (ask (leb least (shares p)) 6 (ask (ltb (p.S + shares p) U) 7
+      (ok (added p, record { sol = paidSol p - asksSol p (shares p); coin = paidCoins p - asksCoins p (shares p) }))))))))
+
+-- ---- 4 remove n shares. That the holder has them is the token program's part: it burns them, so there are at least n
+abbrev pub partSol : Pool → ℕ → ℕ
+partSol p n = p.X * n / p.S
+abbrev pub partCoins : Pool → ℕ → ℕ
+partCoins p n = p.Y * n / p.S
+abbrev pub removed : Pool → ℕ → Pool
+removed p n = record p
+  { X = p.X - partSol p n; Y = p.Y - partCoins p n; S = p.S - n; out = p.out - n; lam = p.lam - partSol p n; coins = p.coins - partCoins p n }
+unfoldable pub remove : ℕ → ℕ → ℕ → Pool → Res (Pool × Pays)
+remove n leastSol leastCoins p =
+  ask (ltb 0 n) 4 (ask (leb n p.out) 1 (ask (leb leastSol (partSol p n)) 2 (ask (leb leastCoins (partCoins p n)) 3
+    (ok (removed p n, record { sol = partSol p n; coin = partCoins p n })))))
+
+-- ---- 5 and 6: the fees are paid out. `has`: the lamports of the receiver before
+unfoldable pub payProject : ℕ → Pool → Res (Pool × Pays)
+payProject has p = ask (ltb 0 p.fp) 1 (ask (leb RENT (has + p.fp)) 2 (ok (record p { fp = 0; lam = p.lam - p.fp }, record { sol = p.fp; coin = 0 })))
+unfoldable pub payCreator : ℕ → Pool → Res (Pool × Pays)
+payCreator has p = ask (ltb 0 p.fc) 1 (ask (leb RENT (has + p.fc)) 2 (ok (record p { fc = 0; lam = p.lam - p.fc }, record { sol = p.fc; coin = 0 })))
+
+-- ==== ANY STEP ==== The six instructions for a pool that is open, and what everybody can do without our program: send SOL to the pool, send coins to the vault, burn shares of his own.
+pub data Ins : Type 0 where
+  buys : ℕ → Ins
+  sells : ℕ → Ins
+  adds : ℕ → Ins
+  removes : ℕ → ℕ → ℕ → Ins
+  paysProject : ℕ → Ins
+  paysCreator : ℕ → Ins
+  sendsSol : ℕ → Ins
+  sendsCoins : ℕ → Ins
+  burns : ℕ → Ins
+
+abbrev pub nothing : Pays
+nothing = record { sol = 0; coin = 0 }
+
+unfoldable pub step : Rates → Ins → Pool → Res (Pool × Pays)
+step r (buys l) p = buy r l p
+step r (sells l) p = sell r l p
+step r (adds l) p = add l p
+step r (removes n a b) p = remove n a b p
+step r (paysProject h) p = payProject h p
+step r (paysCreator h) p = payCreator h p
+-- (an account of Solana can't have 2^64 of anything)
+step r (sendsSol n) p = ask (ltb (p.lam + n) U) 1 (ok (record p { lam = p.lam + n }, nothing))
+step r (sendsCoins n) p = ask (ltb (p.coins + n) U) 1 (ok (record p { coins = p.coins + n }, nothing))
+step r (burns n) p = ask (leb n p.out) 1 (ok (record p { out = p.out - n }, nothing))
+
+-- the pool after a step: as before if it was refused; and after many
+unfoldable pub kept : Pool → Res (Pool × Pays) → Pool
+kept p (ok s) = s.0
+kept p (err c) = p
+unfoldable pub runs : Rates → List Ins → Pool → Pool
+runs r [] p = p
+runs r (i ∷ l) p = runs r l (kept p (step r i p))
+
+-- ==== WHAT IS CLAIMED ====
+
+-- a pool in order (claim 4, and that all numbers fit into 64 bits)
+pub record Fine (p : Pool) : Type 0 where
+  pub x_pos : 0 < p.X
+  pub y_pos : 0 < p.Y
+  pub sol : need p ≤ p.lam
+  pub coin : p.Y ≤ p.coins
+  pub held : p.out + LOCKED ≤ p.S
+  pub lam_64 : p.lam < U
+  pub coins_64 : p.coins < U
+  pub s_64 : p.S < U
+
+-- claim 3: a share of q isn't worth less than a share of p. (X' * Y') * S^2 >= (X * Y) * S'^2
+abbrev pub NotLess : Pool → Pool → Type 0
+NotLess p q = p.X * p.Y * (q.S * q.S) ≤ q.X * q.Y * (p.S * p.S)
+
+-- claims 1 and 2: the most SOL and the most coins that a step lets out
+unfoldable pub mostSol : Ins → Pool → ℕ
+mostSol (buys l) p = 0
+mostSol (sells l) p = p.X * paidCoins p / (p.Y + paidCoins p)
+mostSol (adds l) p = paidSol p
+mostSol (removes n a b) p = p.X * n / p.S
+mostSol (paysProject h) p = p.fp
+mostSol (paysCreator h) p = p.fc
+mostSol (sendsSol n) p = 0
+mostSol (sendsCoins n) p = 0
+mostSol (burns n) p = 0
+
+unfoldable pub mostCoins : Ins → Pool → ℕ
+mostCoins (buys l) p = p.Y * paidSol p / (p.X + paidSol p)
+mostCoins (sells l) p = 0
+mostCoins (adds l) p = paidCoins p
+mostCoins (removes n a b) p = p.Y * n / p.S
+mostCoins (paysProject h) p = 0
+mostCoins (paysCreator h) p = 0
+mostCoins (sendsSol n) p = 0
+mostCoins (sendsCoins n) p = 0
+mostCoins (burns n) p = 0
+
+unfoldable pub inSol : Ins → ℕ
+inSol (sendsSol n) = n
+inSol (buys l) = 0
+inSol (sells l) = 0
+inSol (adds l) = 0
+inSol (removes n a b) = 0
+inSol (paysProject h) = 0
+inSol (paysCreator h) = 0
+inSol (sendsCoins n) = 0
+inSol (burns n) = 0
+unfoldable pub inCoins : Ins → ℕ
+inCoins (sendsCoins n) = n
+inCoins (buys l) = 0
+inCoins (sells l) = 0
+inCoins (adds l) = 0
+inCoins (removes n a b) = 0
+inCoins (paysProject h) = 0
+inCoins (paysCreator h) = 0
+inCoins (sendsSol n) = 0
+inCoins (burns n) = 0
+
+-- all of it about one step from p to q that lets w out
+pub record Good (i : Ins) (p q : Pool) (w : Pays) : Type 0 where
+  pub fine : Fine q
+  pub worth : NotLess p q
+  pub sol_most : w.sol ≤ mostSol i p
+  pub coins_most : w.coin ≤ mostCoins i p
+  -- nothing gets lost and nothing comes from nowhere
+  pub sol_all : q.lam + w.sol ≡ p.lam + inSol i
+  pub coins_all : q.coins + w.coin ≡ p.coins + inCoins i
+  pub deposit : q.dep ≡ p.dep

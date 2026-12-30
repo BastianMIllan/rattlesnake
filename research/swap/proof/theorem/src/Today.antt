@@ -1,0 +1,394 @@
+-- HOW MUCH OF `Parts` (Join.antt) IS PROVED FOR THE PROGRAM IN PROG (program/src/Swap.antt, `swapP`), from the proofs next to it. What is still missing is listed at the end.
+from Prim.Native.Nat use ℕ, suc, ◌^◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, leb-eq-true_iff, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from svm.Bytes use rd, le, rd-lt
+from svm.Account use Account, Db, Ix, Res, key, isSigner, nAccs, ok
+from svm.Spl use TOKEN_PROGRAM, TOKEN_2022_PROGRAM
+from svm.sBPF.Prog use Env, Loc, PS, exec, runP
+from svm.sBPF.Isa use wadd
+from swap.Config use MAGIC, C0, C1, C2, C3, K0, K1, K2, K3
+from swap.Swap use swapP, otherP
+from swapproof.Rules use U, Pool, Pays, Fine, Good, NotLess, paidSol, paidCoins, buys, sells, adds, removes, paysProject, paysCreator, mostSol, mostCoins, inSol, inCoins, step, sold, bought
+from swapproof.Claims use step-good
+from swapproof.Walk use Only, only-rd, clear, rd8-lt, wadd-is
+from swapproof.Program use num, view, ratesOf, Ready, acc, Address, Called, Sold, Bought, Hands, classic, token22, transferIx, checkedIx
+from swapproof.Fees use FeePaid, FeeOnly
+from swapproof.Remove use TookOut, PaidOut, Back, backIx, burnIx
+from swapproof.Add use PutIn, mintIx
+from swapproof.Every use Worth, Order, World, Kept, Kind, every-run
+from swapproof.Screen use adr, Program, IsPool, vaultOf, mintOf, coins, supply, pool, Plain, IsToken, Held, Prints, Tokens, none, Others, Less, Ran, HoldsCoin, Together, nobody-yet, one-more, Sums, May, sale, purchase, change, share, project, creator, nothing
+from swapproof.Join use InOrder, at, Whole, Sound, Rest, Step, Opened, trade, Parts
+
+-- ==== WHAT IS TAKEN FOR GRANTED ABOUT THE CALLS ==== a call of our program into another one: the runtime's rules (svm.Cpi.invoke) are svm-antt's; what the two token programs do is this
+abbrev pub Call : ℕ → (Ix → Db → Res Db) → Ix → Db → Db → Type 0
+Call me callee c d d' = svm.Cpi.invoke callee me c d ≡ ok d'
+abbrev pub TokenProg : ℕ → Type 0
+TokenProg p = Address p K0 K1 K2 K3 ⊎ Address p C0 C1 C2 C3
+abbrev pub Asks : Ix → Type 0
+Asks c = rd 1 c.ixd 0 < 16
+pub record Works (me auth : ℕ) (callee : Ix → Db → Res Db) : Type 0 where
+  -- (Asks: one of the old instructions 0 to 15, not a batch of many) no account gets more lamports than one other has; nobody makes accounts that belong to us
+  pub sol : (c : Ix) (d d' : Db) → TokenProg c.prog → Asks c → Call me callee c d d' → (j : ℕ) → (a : ℕ) × ((d' j).lamports ≤ (d j).lamports + (d a).lamports)
+  pub u64 : (c : Ix) (d d' : Db) → Call me callee c d d' → (k : ℕ) → (d k).lamports < U → (d' k).lamports < U
+  pub fresh : (c : Ix) (d d' : Db) → TokenProg c.prog → Call me callee c d d' → (k : ℕ) → ((d k).owner ≡ me → ⊥) → (d' k).owner ≡ me → ⊥
+  -- Transfer of n (3) and TransferChecked of n (12) take at most n, and only from the first account; MintTo (7) prints at most n, and only at its first account; Burn (8) burns n of the mint, its second account (said only for a mint of shares, so no vault loses anything)
+  -- no call makes more coins than there are, and sends and burns lean on it: the classic program doesn't look whether a sum runs over
+  pub sums : (c : Ix) (d d' : Db) → TokenProg c.prog → Asks c → Call me callee c d d' → Sums d → Sums d'
+  pub sends : (c : Ix) (n x : ℕ) (d d' : Db) → TokenProg c.prog → Sums d → (c.ixd ≡ le 1 3 ++ le 8 n) ⊎ (c.ixd ≡ le 1 12 ++ (le 8 n ++ le 1 x)) → Call me callee c d d' → Tokens auth (at (key c 0) n) none none d d'
+  pub prints : (c : Ix) (n : ℕ) (d d' : Db) → TokenProg c.prog → c.ixd ≡ le 1 7 ++ le 8 n → Call me callee c d d' → Tokens auth none (at (key c 0) n) none d d'
+  pub burns : (c : Ix) (n : ℕ) (d d' : Db) → TokenProg c.prog → Sums d → Prints auth d (key c 1) → n < U → c.ixd ≡ le 1 8 ++ le 8 n → Call me callee c d d' → Tokens auth none none (at (key c 1) n) d d'
+
+-- our program has an address of its own
+abbrev pub Own : ℕ → Type 0
+Own me = TokenProg me → ⊥
+
+-- the program in Prog, as a program
+unfoldable pub prog : (Ix → Db → Res Db) → ℕ → Program
+prog callee ts ix d = runP (record { ix = ix; ts = ts; callee = callee }) swapP d
+
+-- ==== SMALL STEPS ====
+pub is-token : (t : ℕ) → IsToken t → TokenProg t
+is-token t (inl e) = inr (rw e (refl, refl, refl, refl))
+is-token t (inr e) = inl (rw e (refl, refl, refl, refl))
+
+-- what our program writes into its own accounts, and lamports, are nothing to the token accounts
+pub aside : {me auth : ℕ} {d d' : Db} → Own me → ((j : ℕ) → ((d j).owner ≡ me) ⊎ (((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner))) → Tokens auth none none none d d'
+aside {me} {auth} {d} {d'} own h = record { vaults = va; mints = mi }
+  where
+    same : (j : ℕ) → IsToken (d j).owner → ((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner)
+    same j t = go (h j)
+      where
+        go : ((d j).owner ≡ me) ⊎ (((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner)) → ((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner)
+        go (inl e) = absurd (own (subst TokenProg e (is-token _ t)))
+        go (inr e) = e
+    va : (a : ℕ) → Held auth d a → Held auth d' a × (adr 0 (d' a) ≡ adr 0 (d a)) × (coins d a ≤ coins d' a + none a) × ((d' a).owner ≡ (d a).owner) × (rd 1 (d' (adr 0 (d a))).bytes 44 ≡ rd 1 (d (adr 0 (d a))).bytes 44)
+    va a H =
+      let p = same a H.token in let c = same (adr 0 (d a)) (rw H.same H.token) in
+      let m : adr 0 (d' a) ≡ adr 0 (d a) = ap (λ t. rd 32 t 0) p.0 in
+      (record { token = rw p.1 H.token
+              ; same = ap (λ i. (d' i).owner) m ∙ c.1 ∙ H.same ∙ sym p.1
+              ; coin = subst (λ i. Plain (d' i)) (sym m) (subst (λ b. (rd 4 b 0 ≡ 0) × (rd 4 b 46 ≡ 0) × (rd 1 b 45 ≡ 1) × ((length b ≡ 82) ⊎ ((rd 4 b 166 ≡ 4194322) × ((length b ≡ 234) ⊎ (rd 2 b 234 ≡ 19))))) (sym c.0) H.coin)
+              ; owner = ap (λ t. rd 32 t 32) p.0 ∙ H.owner
+              ; free = subst (λ b. (rd 4 b 72 ≡ 0) × (rd 1 b 108 ≡ 1) × (rd 4 b 129 ≡ 1) × (rd 32 b 133 ≡ auth)) (sym p.0) H.free }
+      , m, rw p.0 omega, p.1, ap (λ t. rd 1 t 44) c.0)
+    mi : (m : ℕ) → Prints auth d m → Prints auth d' m × (supply d' m + none m ≤ supply d m + none m)
+    mi m P = let p = same m (inl P.0) in
+      let f = subst (λ b. (length b ≡ 82) × (rd 4 b 0 ≡ 1) × (rd 32 b 4 ≡ auth) × (rd 1 b 45 ≡ 1) × (rd 4 b 46 ≡ 0)) (sym p.0) (P.1, P.2, P.3, P.4, P.5) in
+      ((p.1 ∙ P.0, f.0, f.1, f.2, f.3, f.4), rw p.0 omega)
+
+-- one after the other
+pub then : {auth : ℕ} {o1 n1 b1 o2 n2 b2 : ℕ → ℕ} {d d1 d2 : Db} (o n b : ℕ → ℕ) → Tokens auth o1 n1 b1 d d1 → Tokens auth o2 n2 b2 d1 d2
+  → ((a : ℕ) → o1 a + o2 a ≤ o a) → ((m : ℕ) → n1 m + n2 m ≤ n m) → ((m : ℕ) → b m ≤ b1 m + b2 m) → Tokens auth o n b d d2
+then {d = d} {d1 = d1} {d2 = d2} o n b S T ho hn hb = record
+  { vaults = λ a H. let x = S.vaults a H in let y = T.vaults a x.0 in (y.0, y.1 ∙ x.1, omega (x.2, y.2, ho a), y.3 ∙ x.3, ap (λ i. rd 1 (d2 i).bytes 44) (sym x.1) ∙ y.4 ∙ ap (λ i. rd 1 (d1 i).bytes 44) x.1 ∙ x.4)
+  ; mints = λ m P. let x = S.mints m P in let y = T.mints m x.0 in (y.0, omega (x.1, y.1, hn m, hb m)) }
+
+pub rest-then : {me k : ℕ} {d d1 d2 : Db} → Rest me k d d1 → Rest me k d1 d2 → ((j : ℕ) → ((d j).owner ≡ me → ⊥) → (d1 j).owner ≡ me → ⊥) → Rest me k d d2
+rest-then {me} {k} {d} {d1} {d2} R S n = record
+  { ours = λ j e o. let a = R.ours j e o in let b = S.ours j e a.1 in (b.0 ∙ a.0, b.1, omega (a.2, b.2))
+  ; fresh = λ j o q. S.fresh j (n j o) q }
+
+-- our own writes: every other account is as before, but for lamports that it got
+pub rest-own : {me k : ℕ} {d d' : Db} → (d k).owner ≡ me → ((j : ℕ) → (j ≡ k → ⊥) → ((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner) × ((d j).lamports ≤ (d' j).lamports)) → Rest me k d d'
+rest-own {me} {k} {d} {d'} ok0 h = record { ours = λ j n o. let a = h j n in (a.0, a.1 ∙ o, a.2); fresh = λ j n o. absurd (go j n o (eqb j k) refl) }
+  where
+    go : (j : ℕ) → ((d j).owner ≡ me → ⊥) → (d' j).owner ≡ me → (b : Bool) → eqb j k ≡ b → ⊥
+    go j n o true e = n (ap (λ i. (d i).owner) ((eqb-eq-true_iff j k).0 e) ∙ ok0)
+    go j n o false e = n (sym (h j ((eqb-eq-false_iff j k).0 e)).1 ∙ o)
+
+pub rest-call : {me auth k : ℕ} {callee : Ix → Db → Res Db} {c : Ix} {d d' : Db} → Works me auth callee → Own me → TokenProg c.prog → Call me callee c d d' → Rest me k d d'
+rest-call {me} {auth} {k} {callee} {c} {d} {d'} W own t h = record
+  { ours = λ j n o. let q = svm.Cpi.invoke-caller-owned callee me c d d' j h o (λ z. own (subst TokenProg z t)) in (q.0, q.1 ∙ o, q.2)
+  ; fresh = λ j n o. absurd (W.fresh c d d' t h j n o) }
+
+-- bytes from 48 on aren't in the pieces that a run writes
+far : {w : ℕ} (o p n : ℕ) → p + n ≤ o → clear w o [ (p, n) ] ≡ true
+unfolding clear
+far {w} o p n h = rw ((leb-eq-true_iff (p + n) o).1 h) (go (leb (o + w) p))
+  where
+    go : (b : Bool) → (b || true) && true ≡ true
+    go true = refl
+    go false = refl
+
+-- ==== THE POOL OF THE RUN AS A POOL OF Rules.antt ====
+fine : {me auth : ℕ} {d : Db} {k v : ℕ} → Whole me auth d k → v ≡ vaultOf d k → Fine (view (supply d (mintOf d k)) (d k) (d v))
+fine {me} {auth} {d} {k} {v} W e = let R = W.order.ready in
+  record { x_pos = R.x_pos; y_pos = R.y_pos; sol = R.holds; coin = rw e W.full; held = W.counted; lam_64 = R.lam_64; coins_64 = rd8-lt _ 64; s_64 = rd8-lt _ 40 }
+
+-- ==== A SALE ====
+-- what our program writes into its own accounts, and lamports, leave everybody's coins alone
+sums-aside : {me : ℕ} {d d' : Db} → Own me → ((j : ℕ) → ((d' j).owner ≡ me) ⊎ (((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner))) → Sums d → Sums d'
+sums-aside {me} {d} {d'} own h S m b n T = all T
+  where
+    same : (j : ℕ) → IsToken (d' j).owner → ((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner)
+    same j t = go (h j)
+      where
+        go : ((d' j).owner ≡ me) ⊎ (((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner)) → ((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner)
+        go (inl e) = absurd (own (subst TokenProg e (is-token _ t)))
+        go (inr e) = e
+    one : (a : ℕ) → HoldsCoin d' m a → HoldsCoin d m a × (coins d' a ≡ coins d a)
+    one a H = let p = same a H.0 in let c = same m (subst IsToken (sym H.1) H.0) in
+      ((subst IsToken p.1 H.0, sym c.1 ∙ H.1 ∙ p.1, ap (λ t. rd 32 t 0) (sym p.0) ∙ H.2, subst (λ t. (length t ≡ 165) ⊎ ((rd 1 t 165 ≡ 2) × (length t ≡ 355 → ⊥))) p.0 H.3), ap (λ t. rd 8 t 64) p.0)
+    back : {c x : ℕ} → Together d' m c x → Together d m c x
+    back nobody-yet = nobody-yet
+    back (one-more {n = x} t a l H) = let z = one a H in subst (λ i. Together d m (suc a) (x + i)) (sym z.1) (one-more (back t) a l z.0)
+    all : {c x : ℕ} → Together d' m c x → (x < 2 ^ 64) × (rd 4 (d' m).bytes 0 ≡ 1 → x ≤ supply d' m)
+    all nobody-yet = (omega, λ z. omega)
+    all (one-more {n = x} t a l H) = let c = same m (subst IsToken (sym H.1) H.0) in subst (λ i. (x + coins d' a < 2 ^ 64) × (rd 4 i 0 ≡ 1 → x + coins d' a ≤ rd 8 i 36)) (sym c.0) (S m _ _ (back (one-more t a l H)))
+pub sums-one : {me : ℕ} {d d1 : Db} (k : ℕ) → Own me → (d k).owner ≡ me → (d1 k).owner ≡ (d k).owner → ((j : ℕ) → (j ≡ k → ⊥) → d1 j ≡ d j) → Sums d → Sums d1
+sums-one {me} {d} {d1} k own o o1 r S = sums-aside own (λ j. go j (eqb j k) refl) S
+  where
+    go : (j : ℕ) (x : Bool) → eqb j k ≡ x → ((d1 j).owner ≡ me) ⊎ (((d1 j).bytes ≡ (d j).bytes) × ((d1 j).owner ≡ (d j).owner))
+    go j true q = inl (rw ((eqb-eq-true_iff j k).0 q) (o1 ∙ o))
+    go j false q = inr (rw (r j ((eqb-eq-false_iff j k).0 q)) (refl, refl))
+
+pub sold-part : {me auth : ℕ} (e : Env) (d d' : Db) → Own me → e.ix.prog ≡ me → Less d → (W : Whole me auth d (key e.ix 0)) → InOrder me (d' (key e.ix 0)) → Worth (d (key e.ix 0)) (d' (key e.ix 0))
+  → Sold e (supply d (mintOf d (key e.ix 0))) d d' → Step me auth e.ix d d' (key e.ix 0)
+unfolding mostSol mostCoins inSol inCoins step clear
+sold-part {me} {auth} e d d' own pe Q W I J h =
+  let k = key e.ix 0 in let o = supply d (mintOf d k) in let V = view o (d k) (d (key e.ix 1)) in
+  let G = step-good (ratesOf (d k)) (sells (rd 8 e.ix.ixd 1)) V (view o (d' k) (d' (key e.ix 1)), h.w) (fine W h.vault) h.step in
+  let pv : V ≡ pool d k = ap (λ i. view o (d k) (d i)) h.vault in
+  let rest : (j : ℕ) → (j ≡ k → ⊥) → ((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner) × ((d j).lamports ≤ (d' j).lamports) = λ j n. pick j n (eqb j (key e.ix 2)) refl in
+  record
+    { sol = h.w.sol; coin = 0; new = 0; burnt = 0
+    ; may = sale (subst (λ p. h.w.sol ≤ p.X * paidCoins p / (p.Y + paidCoins p)) pv G.sol_most) refl
+    ; order = I; worth = J
+    ; fixed = λ i l. only-rd h.only 8 i (far i 8 32 (omega l))
+    ; vault = only-rd h.only 32 64 refl; mint = only-rd h.only 32 208 refl
+    ; gone = omega (G.sol_all)
+    ; books = subst (λ i. num 16 (d' k) + 0 ≤ coins d i) h.vault (omega (G.fine.coin, G.coins_all))
+    ; shares = rw (only-rd h.only 8 40 refl) omega
+    ; tokens = then _ _ _ (aside {me = me} {auth = auth} own (λ j. side j (eqb j k) refl)) (aside {me = me} {auth = auth} {d = d'} {d' = d'} own (λ j. inr (refl, refl))) (λ a. omega) (λ a. omega) (λ a. zero-at _ a)
+    ; rest = rest-own W.order.own rest }
+  where
+    pick : (j : ℕ) → (j ≡ key e.ix 0 → ⊥) → (b : Bool) → eqb j (key e.ix 2) ≡ b → ((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner) × ((d j).lamports ≤ (d' j).lamports)
+    pick j n true q = let z = (eqb-eq-true_iff j (key e.ix 2)).0 q in rw (z, h.gets) (refl, refl, omega)
+    pick j n false q = rw (h.others j n ((eqb-eq-false_iff j (key e.ix 2)).0 q)) (refl, refl, omega)
+    side : (j : ℕ) → (b : Bool) → eqb j (key e.ix 0) ≡ b → ((d j).owner ≡ me) ⊎ (((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner))
+    side j true q = inl (rw ((eqb-eq-true_iff j (key e.ix 0)).0 q) W.order.own)
+    side j false q = let z = pick j ((eqb-eq-false_iff j (key e.ix 0)).0 q) (eqb j (key e.ix 2)) refl in inr (z.0, z.1)
+    zero-at : (m a : ℕ) → at m 0 a ≤ 0 + 0
+    zero-at m a = go (eqb a m)
+      where
+        go : (b : Bool) → cond b 0 0 ≤ 0 + 0
+        go true = omega
+        go false = omega
+
+-- ==== A PURCHASE ====
+pub not-me : {me t : ℕ} → Own me → TokenProg t → t ≡ me → ⊥
+not-me own t e = own (subst TokenProg e t)
+
+at-le : (k n a : ℕ) → 0 + at k n a ≤ at k n a
+at-le k n a = omega
+zero-at : (m a : ℕ) → at m 0 a ≤ 0
+zero-at m a = go (eqb a m)
+  where
+    go : (b : Bool) → cond b 0 0 ≤ 0
+    go true = omega
+    go false = omega
+
+pub bought-part : {me auth : ℕ} (e : Env) (d d' : Db) → Own me → Works me auth e.callee → e.ix.prog ≡ me → Sums d → (W : Whole me auth d (key e.ix 0)) → InOrder me (d' (key e.ix 0)) → Worth (d (key e.ix 0)) (d' (key e.ix 0))
+  → Bought e (supply d (mintOf d (key e.ix 0))) d d' → Step me auth e.ix d d' (key e.ix 0)
+unfolding mostSol mostCoins inSol inCoins step clear key
+bought-part {me} {auth} e d d' own C pe SU W I J h =
+  let k = key e.ix 0 in let o = supply d (mintOf d k) in let V = view o (d k) (d (key e.ix 1)) in
+  let G = step-good (ratesOf (d k)) (buys (rd 8 e.ix.ixd 1)) V (h.q, h.w) (fine W h.vault) h.step in
+  let pv : V ≡ pool d k = ap (λ i. view o (d k) (d i)) h.vault in
+  let c = called h.call in
+  let un = svm.Cpi.invoke-caller-owned e.callee me c.0 h.d d' k c.1 (h.owner ∙ W.order.own) (not-me own c.2) in
+  let rest1 : Rest me k d h.d = rest-own W.order.own (λ j n. rw (h.others j n) (refl, refl, omega)) in
+  record
+    { sol = 0; coin = h.w.coin; new = 0; burnt = 0
+    ; may = purchase refl (subst (λ p. h.w.coin ≤ p.Y * paidSol p / (p.X + paidSol p)) pv G.coins_most)
+    ; order = I; worth = J
+    ; fixed = λ i l. ap (λ t. rd 8 t i) un.0 ∙ only-rd h.only 8 i (far i 8 32 (omega l))
+    ; vault = ap (λ t. rd 32 t 64) un.0 ∙ only-rd h.only 32 64 refl; mint = ap (λ t. rd 32 t 208) un.0 ∙ only-rd h.only 32 208 refl
+    ; gone = omega (G.sol_all, un.2, h.lam)
+    ; books = subst (λ i. num 16 (d' k) + h.w.coin ≤ coins d i) h.vault (let y : num 16 (d' k) ≡ num 16 (h.d k) = ap (λ t. rd 8 t 16) un.0 in omega (y, h.y, G.fine.coin, G.coins_all))
+    ; shares = rw (ap (λ t. rd 8 t 40) un.0 ∙ only-rd h.only 8 40 refl) omega
+    ; tokens = then _ _ _ (aside {me = me} {auth = auth} own (λ j. side j (eqb j k) refl)) (subst (λ i. Tokens auth (at i h.w.coin) none none h.d d') h.vault c.3) (λ a. omega) (λ a. omega) (λ a. omega (zero-at (mintOf d k) a))
+    ; rest = rest-then rest1 (rest-call C own c.2 c.1) (λ j n q. n (keep j q (eqb j k) refl)) }
+  where
+    SD : Sums h.d
+    SD = sums-one (key e.ix 0) own W.order.own h.owner h.others SU
+    called : {a : Account} → Hands e h.w.coin a h.d d' → (c : Ix) × Call me e.callee c h.d d' × TokenProg c.prog × Tokens auth (at (key e.ix 1) h.w.coin) none none h.d d'
+    called {a} (classic t x) = let y = subst (λ m. svm.Cpi.invoke e.callee m (transferIx e.ix h.w.coin) h.d ≡ ok d') pe x in
+      (transferIx e.ix h.w.coin, y, inr t, C.sends (transferIx e.ix h.w.coin) h.w.coin 0 h.d d' (inr t) SD (inl refl) y)
+    called {a} (token22 t x) = let c = checkedIx e.ix h.w.coin (rd 1 a.bytes 184) in let y = subst (λ m. svm.Cpi.invoke e.callee m c h.d ≡ ok d') pe x in
+      (c, y, inl t, C.sends c h.w.coin (rd 1 a.bytes 184) h.d d' (inl t) SD (inr refl) y)
+    side : (j : ℕ) → (b : Bool) → eqb j (key e.ix 0) ≡ b → ((d j).owner ≡ me) ⊎ (((h.d j).bytes ≡ (d j).bytes) × ((h.d j).owner ≡ (d j).owner))
+    side j true q = inl (rw ((eqb-eq-true_iff j (key e.ix 0)).0 q) W.order.own)
+    side j false q = inr (rw (h.others j ((eqb-eq-false_iff j (key e.ix 0)).0 q)) (refl, refl))
+    keep : (j : ℕ) → (h.d j).owner ≡ me → (b : Bool) → eqb j (key e.ix 0) ≡ b → (d j).owner ≡ me
+    keep j o true q = rw ((eqb-eq-true_iff j (key e.ix 0)).0 q) W.order.own
+    keep j o false q = ap (λ t. t.owner) (sym (h.others j ((eqb-eq-false_iff j (key e.ix 0)).0 q))) ∙ o
+
+-- ==== A FEE ====
+pub fee-part : {me auth : ℕ} (e : Env) (d d' : Db) → Own me → (W : Whole me auth d (key e.ix 0)) → InOrder me (d' (key e.ix 0)) → Worth (d (key e.ix 0)) (d' (key e.ix 0))
+  → FeePaid e (supply d (mintOf d (key e.ix 0))) d d' → FeeOnly e d d' → Step me auth e.ix d d' (key e.ix 0)
+unfolding mostSol mostCoins inSol inCoins step
+fee-part {me} {auth} e d d' own W I J f h = go f
+  where
+    k : ℕ
+    k = key e.ix 0
+    v : Account
+    v = d (vaultOf d k)
+    low : h.off + 8 ≤ 40
+    low = go1 h.which
+      where
+        go1 : (h.off ≡ 24) ⊎ (h.off ≡ 32) → h.off + 8 ≤ 40
+        go1 (inl q) = omega (q)
+        go1 (inr q) = omega (q)
+    pick : (j : ℕ) → (j ≡ k → ⊥) → (b : Bool) → eqb j (key e.ix 1) ≡ b → ((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner) × ((d j).lamports ≤ (d' j).lamports)
+    pick j n true q = let z = (eqb-eq-true_iff j (key e.ix 1)).0 q in rw (z, h.gets) (refl, refl, omega)
+    pick j n false q = rw (h.others j n ((eqb-eq-false_iff j (key e.ix 1)).0 q)) (refl, refl, omega)
+    side : (j : ℕ) → (b : Bool) → eqb j k ≡ b → ((d j).owner ≡ me) ⊎ (((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner))
+    side j true q = inl (rw ((eqb-eq-true_iff j k).0 q) W.order.own)
+    side j false q = let z = pick j ((eqb-eq-false_iff j k).0 q) (eqb j (key e.ix 1)) refl in inr (z.0, z.1)
+    make : (sol : ℕ) → May e.ix d d' k (pool d k) sol 0 → (d' k).lamports + sol ≡ (d k).lamports → num 16 (d' k) ≤ coins d (vaultOf d k) → num 40 (d' k) ≡ num 40 (d k) → Step me auth e.ix d d' k
+    make sol m g y s = record
+      { sol = sol; coin = 0; new = 0; burnt = 0; may = m; order = I; worth = J
+      ; fixed = λ i l. only-rd h.only 8 i (far i h.off 8 (omega (l, low)))
+      ; vault = only-rd h.only 32 64 (far 64 h.off 8 (omega low)); mint = only-rd h.only 32 208 (far 208 h.off 8 (omega low))
+      ; gone = omega g; books = omega y; shares = omega s
+      ; tokens = then _ _ _ (aside {me = me} {auth = auth} own (λ j. side j (eqb j k) refl)) (aside {me = me} {auth = auth} {d = d'} {d' = d'} own (λ j. inr (refl, refl))) (λ a. omega) (λ a. omega) (λ a. omega (zero-at (mintOf d k) a))
+      ; rest = rest-own W.order.own (λ j n. pick j n (eqb j (key e.ix 1)) refl) }
+    go : FeePaid e (supply d (mintOf d k)) d d' → Step me auth e.ix d d' k
+    go (swapproof.Fees.project t a s) = let G = step-good (ratesOf (d k)) (paysProject (d (key e.ix 1)).lamports) _ _ (fine W refl) (s v) in
+      make (num 24 (d k)) (project omega refl a) (omega G.sol_all) G.fine.coin (only-rd h.only 8 40 (far 40 h.off 8 low))
+    go (swapproof.Fees.creator t a s) = let G = step-good (ratesOf (d k)) (paysCreator (d (key e.ix 1)).lamports) _ _ (fine W refl) (s v) in
+      make (num 32 (d k)) (creator omega refl a) (omega G.sol_all) G.fine.coin (only-rd h.only 8 40 (far 40 h.off 8 low))
+
+-- ==== REMOVE AND ADD: our own writes, a call for the shares, perhaps a call for the coins, and the lamports ====
+first : (n : ℕ) (xs : List ℕ) → n < 16 → rd 1 (le 1 n ++ xs) 0 < 16
+unfolding rd le svm.Bytes.byte svm.Bytes.wr native.List.replicate
+first n xs h = omega (h)
+
+call-side : {me auth : ℕ} (e : Env) (b x : ℕ) {d d' : Db} → Own me → Works me auth e.callee → e.ix.prog ≡ me → TokenProg (key e.ix 4) → Sums d → Back e b d d'
+  → Tokens auth (at (key e.ix 1) b) none none d d' × ((j : ℕ) → (a : ℕ) × ((d' j).lamports ≤ (d j).lamports + (d a).lamports)) × ((k : ℕ) → Rest me k d d') × ((k : ℕ) → (d k).owner ≡ me → ((d' k).bytes ≡ (d k).bytes) × ((d' k).owner ≡ me) × ((d k).lamports ≤ (d' k).lamports))
+unfolding key
+call-side {me} {auth} e b x {d} {d'} own C pe t SU (swapproof.Remove.none z q) = subst (λ i. Tokens auth (at (key e.ix 1) b) none none d i × ((j : ℕ) → (a : ℕ) × ((i j).lamports ≤ (d j).lamports + (d a).lamports)) × ((k : ℕ) → Rest me k d i) × ((k : ℕ) → (d k).owner ≡ me → ((i k).bytes ≡ (d k).bytes) × ((i k).owner ≡ me) × ((d k).lamports ≤ (i k).lamports))) (sym q)
+  (then _ _ _ (aside {me = me} {auth = auth} {d = d} {d' = d} own (λ j. inr (refl, refl))) (aside {me = me} {auth = auth} {d = d} {d' = d} own (λ j. inr (refl, refl))) (λ a. omega) (λ a. omega) (λ a. omega)
+  , (λ j. (j, omega)), (λ k. record { ours = λ j n o. (refl, o, omega); fresh = λ j n o. absurd (n o) }), λ k o. (refl, o, omega))
+call-side {me} {auth} e b x {d} {d'} own C pe t SU (swapproof.Remove.sent z h) =
+  let c = backIx e.ix b (rd 1 (acc e d 0).bytes 184) in
+  let y : Call me e.callee c d d' = subst (λ m. svm.Cpi.invoke e.callee m c d ≡ ok d') pe h in
+  let ne = not-me own t in
+  (C.sends c b (rd 1 (acc e d 0).bytes 184) d d' t SU (inr refl) y, C.sol c d d' t (first 12 _ omega) y, (λ k. rest-call C own t y), λ k o. let q = svm.Cpi.invoke-caller-owned e.callee me c d d' k y o ne in (q.0, q.1 ∙ o, q.2))
+
+-- d: before, d1: the pool is written, d2: after the call for the shares, d3: after the coins, d': the lamports are paid
+four : {me auth : ℕ} {new burnt : ℕ → ℕ} (e : Env) (b a : ℕ) (c : Ix) (d d1 d2 d3 d' : Db) → Own me → Works me auth e.callee → e.ix.prog ≡ me → Less d → Sums d → (d (key e.ix 0)).owner ≡ me
+  → (d1 (key e.ix 0)).owner ≡ (d (key e.ix 0)).owner → (d1 (key e.ix 0)).lamports ≡ (d (key e.ix 0)).lamports → ((j : ℕ) → (j ≡ key e.ix 0 → ⊥) → d1 j ≡ d j)
+  → TokenProg c.prog → Asks c → Call me e.callee c d1 d2 → Tokens auth none new burnt d1 d2 → TokenProg (key e.ix 4) → Back e b d2 d3 → PaidOut e d3 d' a → a ≤ (d (key e.ix 0)).lamports
+  → Tokens auth (at (key e.ix 1) b) new burnt d d' × Rest me (key e.ix 0) d d'
+four {me} {auth} {new} {burnt} e b a c d d1 d2 d3 d' own C pe L SU ok0 o1 l1 rest1 tc ak y T2 t4 B P al =
+  let ne = not-me own tc in
+  let L1 : Less d1 = λ i. rw (lam1 i (eqb i k) refl) (L i) in
+  let B1 = call-side e b 0 own C pe t4 (C.sums c d1 d2 tc ak y (sums-one (key e.ix 0) own ok0 o1 rest1 SU)) B in let S2 = C.sol c d1 d2 tc ak y in
+  let q = svm.Cpi.invoke-caller-owned e.callee me c d1 d2 k y (o1 ∙ ok0) ne in
+  let q3 = B1.3 k (q.1 ∙ o1 ∙ ok0) in
+  let sum : (d3 (key e.ix 7)).lamports + a < U = let x = B1.1 (key e.ix 7) in let x1 = S2 (key e.ix 7) in let x2 = S2 x.0 in omega (x.1, x1.1, x2.1, L1 (key e.ix 7), L1 x1.0, L1 x.0, L1 x2.0, L k, al) in
+  let last : (j : ℕ) → (j ≡ k → ⊥) → ((d' j).bytes ≡ (d3 j).bytes) × ((d' j).owner ≡ (d3 j).owner) × ((d3 j).lamports ≤ (d' j).lamports) = λ j n. pay sum j n (eqb j (key e.ix 7)) refl in
+  let T4 : Tokens auth none none none d3 d' = aside {me = me} {auth = auth} own (λ j. inr (whole-side sum j (eqb j k) refl)) in
+  let T1 : Tokens auth none none none d d1 = aside {me = me} {auth = auth} own (λ j. side j (eqb j k) refl) in
+  let T12 : Tokens auth none new burnt d d2 = then _ _ _ T1 T2 (λ i. omega) (λ i. omega) (λ i. omega) in
+  let T13 : Tokens auth (at (key e.ix 1) b) new burnt d d3 = then _ _ _ T12 B1.0 (λ i. omega) (λ i. omega) (λ i. omega) in
+  let R1 : Rest me k d d1 = rest-own ok0 (λ j n. rw (rest1 j n) (refl, refl, omega)) in
+  let R2 : Rest me k d d2 = rest-then R1 (rest-call C own tc y) (λ j n z. n (keep1 j z (eqb j k) refl)) in
+  let R3 : Rest me k d d3 = rest-then R2 (B1.2 k) (λ j n z. C.fresh c d1 d2 tc y j (λ w. n (keep1 j w (eqb j k) refl)) z) in
+  (then _ _ _ T13 T4 (λ i. omega) (λ i. omega) (λ i. omega),
+   record { ours = λ j n o. let x = R3.ours j n o in let z = last j n in (z.0 ∙ x.0, z.1 ∙ x.1, omega (x.2, z.2))
+          ; fresh = λ j n o i. ap (λ t. rd 8 t i) (whole-side sum j (eqb j k) refl).0 ∙ R3.fresh j n (back sum j o (eqb j k) refl) i })
+  where
+    k : ℕ
+    k = key e.ix 0
+    lam1 : (j : ℕ) (x : Bool) → eqb j k ≡ x → (d1 j).lamports ≡ (d j).lamports
+    lam1 j true q = rw ((eqb-eq-true_iff j k).0 q) l1
+    lam1 j false q = ap (λ t. t.lamports) (rest1 j ((eqb-eq-false_iff j k).0 q))
+    keep1 : (j : ℕ) → (d1 j).owner ≡ me → (x : Bool) → eqb j k ≡ x → (d j).owner ≡ me
+    keep1 j o true q = rw ((eqb-eq-true_iff j k).0 q) ok0
+    keep1 j o false q = ap (λ t. t.owner) (sym (rest1 j ((eqb-eq-false_iff j k).0 q))) ∙ o
+    side : (j : ℕ) (x : Bool) → eqb j k ≡ x → ((d j).owner ≡ me) ⊎ (((d1 j).bytes ≡ (d j).bytes) × ((d1 j).owner ≡ (d j).owner))
+    side j true q = inl (rw ((eqb-eq-true_iff j k).0 q) ok0)
+    side j false q = inr (rw (rest1 j ((eqb-eq-false_iff j k).0 q)) (refl, refl))
+    pay : (d3 (key e.ix 7)).lamports + a < U → (j : ℕ) → (j ≡ k → ⊥) → (x : Bool) → eqb j (key e.ix 7) ≡ x → ((d' j).bytes ≡ (d3 j).bytes) × ((d' j).owner ≡ (d3 j).owner) × ((d3 j).lamports ≤ (d' j).lamports)
+    pay s j n true q = let z = (eqb-eq-true_iff j (key e.ix 7)).0 q in rw (z, P.to, wadd-is (d3 (key e.ix 7)).lamports a s) (refl, refl, omega)
+    pay s j n false q = rw (P.others j n ((eqb-eq-false_iff j (key e.ix 7)).0 q)) (refl, refl, omega)
+    whole-side : (d3 (key e.ix 7)).lamports + a < U → (j : ℕ) (x : Bool) → eqb j k ≡ x → ((d' j).bytes ≡ (d3 j).bytes) × ((d' j).owner ≡ (d3 j).owner)
+    whole-side s j true q = rw ((eqb-eq-true_iff j k).0 q, P.from) (refl, refl)
+    whole-side s j false q = let z = pay s j ((eqb-eq-false_iff j k).0 q) (eqb j (key e.ix 7)) refl in (z.0, z.1)
+    back : (d3 (key e.ix 7)).lamports + a < U → (j : ℕ) → (d' j).owner ≡ me → (x : Bool) → eqb j k ≡ x → (d3 j).owner ≡ me
+    back s j o x q = sym (whole-side s j x q).1 ∙ o
+
+pub took-part : {me auth : ℕ} (e : Env) (d d' : Db) → Own me → Works me auth e.callee → e.ix.prog ≡ me → Less d → Sums d → (W : Whole me auth d (key e.ix 0)) → InOrder me (d' (key e.ix 0)) → Worth (d (key e.ix 0)) (d' (key e.ix 0))
+  → TookOut e d d' → Step me auth e.ix d d' (key e.ix 0)
+unfolding mostSol mostCoins inSol inCoins step clear key
+took-part {me} {auth} e d d' own C pe L SU W I J h =
+  let k = key e.ix 0 in let o = supply d (mintOf d k) in let V = view o (d k) (d (key e.ix 1)) in
+  let c = burnIx e.ix h.n in
+  let y : Call me e.callee c h.d1 h.d2 = subst (λ m. svm.Cpi.invoke e.callee m c h.d1 ≡ ok h.d2) pe h.burned in
+  let nu : h.n < U = rw h.asked (rd8-lt _ 1) in
+  let t8 : TokenProg c.prog = inr h.classic8 in
+  let mk : mintOf d k ≡ k → ⊥ = λ z. own (is-token me (inl (sym W.order.own ∙ sym (ap (λ i. (d i).owner) z) ∙ W.mint.0))) in
+  let PR : Prints auth h.d1 (key e.ix 5) = subst (λ i. Prints auth h.d1 i) (sym h.share) (subst (λ i. (i.owner ≡ TOKEN_PROGRAM) × (length i.bytes ≡ 82) × (rd 4 i.bytes 0 ≡ 1) × (adr 4 i ≡ auth) × (rd 1 i.bytes 45 ≡ 1) × (rd 4 i.bytes 46 ≡ 0)) (sym (h.wrote.others (mintOf d k) mk)) W.mint) in
+  let T2 : Tokens auth none none (at (mintOf d k) h.n) h.d1 h.d2 = subst (λ i. Tokens auth none none (at i h.n) h.d1 h.d2) h.share (C.burns c h.n h.d1 h.d2 t8 (sums-one k own W.order.own h.wrote.owner h.wrote.others SU) PR nu refl y) in
+  let F = four e h.b h.a c d h.d1 h.d2 h.d3 d' own C pe L SU W.order.own h.wrote.owner h.wrote.lam h.wrote.others t8 (first 8 _ omega) y T2 h.token h.coins h.paid
+        (let z = swapproof.Claims.part-lt (num 8 (d k)) h.n (num 40 (d k)) W.order.ready.x_pos h.less in omega (z, h.a_is, W.order.ready.holds)) in
+  let fall = (F.0.mints (mintOf d k) W.mint).1 in
+  let same : at (mintOf d k) h.n (mintOf d k) ≡ h.n = rw ((eqb-eq-true_iff (mintOf d k) (mintOf d k)).1 refl) refl in
+  let G = step-good (ratesOf (d k)) (removes h.n (rd 8 e.ix.ixd 9) (rd 8 e.ix.ixd 17)) V _ (fine W h.vault) (h.step o (omega (fall, same))) in
+  record
+    { sol = h.a; coin = h.b; new = 0; burnt = h.n
+    ; may = share h.n (omega h.a_is) (omega h.b_is) (omega (fall, same)) h.signs h.holder
+    ; order = I; worth = J
+    ; fixed = λ i l. ap (λ t. rd 8 t i) h.bytes ∙ only-rd h.wrote.only 8 i (rw ((leb-eq-true_iff 24 i).1 (omega l), (leb-eq-true_iff 48 i).1 l) (tt2 (leb (i + 8) 8) (leb (i + 8) 40)))
+    ; vault = ap (λ t. rd 32 t 64) h.bytes ∙ only-rd h.wrote.only 32 64 refl; mint = ap (λ t. rd 32 t 208) h.bytes ∙ only-rd h.wrote.only 32 208 refl
+    ; gone = h.lam
+    ; books = subst (λ i. num 16 (d' k) + h.b ≤ coins d i) h.vault (let z : num 16 (d' k) ≡ num 16 (h.d1 k) = ap (λ t. rd 8 t 16) h.bytes in omega (z, h.wrote.y, G.fine.coin, G.coins_all))
+    ; shares = let z : num 40 (d' k) ≡ num 40 (h.d1 k) = ap (λ t. rd 8 t 40) h.bytes in omega (z, h.wrote.s, h.less)
+    ; tokens = then _ _ _ (subst (λ i. Tokens auth (at i h.b) none (at (mintOf d k) h.n) d d') h.vault F.0) (aside {me = me} {auth = auth} {d = d'} {d' = d'} own (λ j. inr (refl, refl))) (λ i. omega) (λ i. omega) (λ i. omega)
+    ; rest = F.1 }
+  where
+    tt2 : (a b : Bool) → (a || true) && ((b || true) && true) ≡ true
+    tt2 true true = refl
+    tt2 true false = refl
+    tt2 false true = refl
+    tt2 false false = refl
+
+pub added-part : {me auth : ℕ} (e : Env) (d d' : Db) → Own me → Works me auth e.callee → e.ix.prog ≡ me → Less d → Sums d → (W : Whole me auth d (key e.ix 0)) → InOrder me (d' (key e.ix 0)) → Worth (d (key e.ix 0)) (d' (key e.ix 0))
+  → PutIn e d d' → Step me auth e.ix d d' (key e.ix 0)
+unfolding mostSol mostCoins inSol inCoins step clear key
+added-part {me} {auth} e d d' own C pe L SU W I J h =
+  let k = key e.ix 0 in let o = supply d (mintOf d k) in let V = view o (d k) (d (key e.ix 1)) in
+  let c = mintIx e.ix h.n in
+  let y : Call me e.callee c h.d1 h.d2 = subst (λ m. svm.Cpi.invoke e.callee m c h.d1 ≡ ok h.d2) pe h.minted in
+  let t8 : TokenProg c.prog = inr h.classic8 in
+  let T2 : Tokens auth none (at (mintOf d k) h.n) none h.d1 h.d2 = subst (λ i. Tokens auth none (at i h.n) none h.d1 h.d2) h.share (C.prints c h.n h.d1 h.d2 t8 refl y) in
+  let F = four e h.w.coin h.w.sol c d h.d1 h.d2 h.d3 d' own C pe L SU W.order.own h.wrote.owner h.wrote.lam h.wrote.others t8 (first 7 _ omega) y T2 h.token h.coins h.paid (omega (h.back_sol)) in
+  let st = h.step o in
+  let G = step-good (ratesOf (d k)) (adds (rd 8 e.ix.ixd 1)) V _ (fine W h.vault) st.0 in
+  let pv : V ≡ pool d k = ap (λ i. view o (d k) (d i)) h.vault in
+  record
+    { sol = h.w.sol; coin = h.w.coin; new = h.n; burnt = 0
+    ; may = change (subst (λ p. h.w.sol ≤ paidSol p) pv G.sol_most) (subst (λ p. h.w.coin ≤ paidCoins p) pv G.coins_most)
+    ; order = I; worth = J
+    ; fixed = λ i l. ap (λ t. rd 8 t i) h.bytes ∙ only-rd h.wrote.only 8 i (rw ((leb-eq-true_iff 24 i).1 (omega l), (leb-eq-true_iff 48 i).1 l) (tt2 (leb (i + 8) 8) (leb (i + 8) 40)))
+    ; vault = ap (λ t. rd 32 t 64) h.bytes ∙ only-rd h.wrote.only 32 64 refl; mint = ap (λ t. rd 32 t 208) h.bytes ∙ only-rd h.wrote.only 32 208 refl
+    ; gone = h.lam
+    ; books = subst (λ i. num 16 (d' k) + h.w.coin ≤ coins d i) h.vault (let z : num 16 (d' k) ≡ num 16 (h.d1 k) = ap (λ t. rd 8 t 16) h.bytes in
+        let b1 : h.b ≡ swapproof.Rules.asksCoins V (swapproof.Rules.shares V) = st.3 ∙ ap (λ i. swapproof.Rules.asksCoins V i) st.1 in omega (z, h.wrote.y, b1, G.fine.coin, G.coins_all))
+    ; shares = let z : num 40 (d' k) ≡ num 40 (h.d1 k) = ap (λ t. rd 8 t 40) h.bytes in omega (z, h.wrote.s)
+    ; tokens = then _ _ _ (subst (λ i. Tokens auth (at i h.w.coin) (at (mintOf d k) h.n) none d d') h.vault F.0) (aside {me = me} {auth = auth} {d = d'} {d' = d'} own (λ j. inr (refl, refl))) (λ i. omega) (λ i. omega) (λ i. omega (zero-at (mintOf d k) i))
+    ; rest = F.1 }
+  where
+    tt2 : (a b : Bool) → (a || true) && ((b || true) && true) ≡ true
+    tt2 true true = refl
+    tt2 true false = refl
+    tt2 false true = refl
+    tt2 false false = refl

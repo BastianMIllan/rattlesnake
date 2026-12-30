@@ -1,0 +1,76 @@
+-- THE SHORT DIVISION (`quickP` in Swap.antt), PROVED: it gives floor(f * g / d) exactly, although its products run over 2^64.
+-- It guesses a quotient q from the upper bits, h * 2^u, never above the right one, and what is left, f * g - q * d, is below 2^64. So the lower 64 bits of both products are enough.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Nat use mul-le-mul_left, mul-le-mul_right, mul-le-mul, div-mul-le_self, lt-div-mul-add, le_trans, le_of_mul-le-mul_right, mul-add-div_right
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.sBPF.Isa use wadd, wsub, wmul
+from swapproof.Rules use U
+
+-- a = f / A, b = g / B, c = d / D + 1, h = a * b / c, with A * B = D * W. (The numbers are powers of two in the program; here they are any.)
+-- never above: h * W * d <= f * g
+below : (f g d a b c h A B D W : ℕ) → a * A ≤ f → b * B ≤ g → d ≤ c * D → h * c ≤ a * b → A * B ≡ D * W → h * W * d ≤ f * g
+below f g d a b c h A B D W ha hb hd hh e =
+  let m1 : (a * A) * (b * B) ≤ f * g = mul-le-mul ha hb in
+  let m2 : (h * W) * d ≤ (h * W) * (c * D) = mul-le-mul_left (h * W) hd in
+  let m3 : (h * c) * (D * W) ≤ (a * b) * (D * W) = mul-le-mul_right (D * W) hh in
+  let m4 : (a * b) * (A * B) ≡ (a * b) * (D * W) = ap (λ z. a * b * z) e in
+  omega (m1, m2, m3, m4)
+
+-- what is left is at most the four errors of rounding
+left : (f g d a b c h A B D W : ℕ) → f < a * A + A → g < b * B + B → b * B ≤ g → c * D ≤ d + D → a * b < h * c + c → A * B ≡ D * W
+  → f * g ≤ h * W * d + (f * B + g * A + h * W * D + d * W)
+left f g d a b c h A B D W hf hg hb hc hh e =
+  -- f * g = f * (b * B) + f * (rest of g), and f * (b * B) <= a * A * b * B + A * b * B
+  let n1 : f * g ≤ f * (b * B + B) = mul-le-mul_left f (omega hg) in
+  let n2 : f * (b * B) ≤ (a * A + A) * (b * B) = mul-le-mul_right (b * B) (omega hf) in
+  let n3 : A * (b * B) ≤ A * g = mul-le-mul_left A hb in
+  let n4 : (a * b + 1) * (D * W) ≤ (h * c + c) * (D * W) = mul-le-mul_right (D * W) (omega hh) in
+  let n5 : ((h + 1) * W) * (c * D) ≤ ((h + 1) * W) * (d + D) = mul-le-mul_left ((h + 1) * W) hc in
+  let n6 : (a * b) * (A * B) ≡ (a * b) * (D * W) = ap (λ z. a * b * z) e in
+  omega (n1, n2, n3, n4, n5, n6)
+
+-- the difference of two products that have run over is right when the true one is below 2^64
+wrapped : (m n : ℕ) → n ≤ m → m - n < U → wsub (m % U) (n % U) ≡ m - n
+unfolding wsub
+wrapped m n h l = omega (h, l)
+
+finish : (f g d q : ℕ) → 0 < d → q * d ≤ f * g → f * g - q * d < U → f * g / d < U → (q < U) × (wadd q (wsub (wmul f g) (wmul q d) / d) ≡ f * g / d)
+unfolding wmul wadd
+finish f g d q hd a b c =
+  let r = f * g - q * d in
+  let e : wsub (f * g % U) (q * d % U) ≡ r = wrapped (f * g) (q * d) a b in
+  let k : q * d + r ≡ f * g = omega a in
+  let v : f * g / d ≡ q + r / d = ap (λ z. z / d) (sym k) ∙ mul-add-div_right hd q r in
+  (omega (v, c), rw e (omega (v, c)))
+
+-- `buy`: f is the net SOL, g is Y, d is X + net. D = 2^12, W = 2^18
+pub short-buy : (f g d : ℕ) → f ≤ d → 0 < d → d < 17592186044416 → g < 1125899906842624
+  → (f / 4096 * (g / 262144) < U) × (f / 4096 * (g / 262144) / (d / 4096 + 1) * 262144 < U)
+  × (wadd (f / 4096 * (g / 262144) / (d / 4096 + 1) * 262144) (wsub (wmul f g) (wmul (f / 4096 * (g / 262144) / (d / 4096 + 1) * 262144) d) / d) ≡ f * g / d)
+short-buy f g d hf hd h1 h2 =
+  let a = f / 4096 in let b = g / 262144 in let c = d / 4096 + 1 in let h = a * b / c in
+  let lh : h * c ≤ a * b = div-mul-le_self (a * b) c in let uh : a * b < h * c + c = lt-div-mul-add omega in
+  let lo = below f g d a b c h 4096 262144 4096 262144 omega omega omega lh refl in
+  let hi = left f g d a b c h 4096 262144 4096 262144 omega omega omega omega uh refl in
+  let fd : f * g ≤ g * d = (let z : f * g ≤ d * g = mul-le-mul_right g hf in omega z) in
+  let qg : h * 262144 ≤ g = le_of_mul-le-mul_right (le_trans lo fd) hd in
+  let top : f * g / d ≤ g = native.Nat.div-le_of_le-mul d (omega fd) in
+  let m : a * b ≤ 4294967295 * 4294967295 = (let ma : a ≤ 4294967295 = omega (hf, h1) in let mb : b ≤ 4294967295 = omega h2 in mul-le-mul ma mb) in
+  let z = finish f g d (h * 262144) hd lo (omega (hi, qg, hf, h1, h2)) (omega (top, h2)) in
+  (omega m, z.0, z.1)
+
+-- `sell`: f is X, g are the coins that have come, d is Y with them. D = 2^18, W = 2^12
+pub short-sell : (f g d : ℕ) → g ≤ d → 0 < d → d < 1125899906842624 → f < 17592186044416
+  → (f / 4096 * (g / 262144) < U) × (f / 4096 * (g / 262144) / (d / 262144 + 1) * 4096 < U)
+  × (wadd (f / 4096 * (g / 262144) / (d / 262144 + 1) * 4096) (wsub (wmul f g) (wmul (f / 4096 * (g / 262144) / (d / 262144 + 1) * 4096) d) / d) ≡ f * g / d)
+short-sell f g d hg hd h1 h2 =
+  let a = f / 4096 in let b = g / 262144 in let c = d / 262144 + 1 in let h = a * b / c in
+  let lh : h * c ≤ a * b = div-mul-le_self (a * b) c in let uh : a * b < h * c + c = lt-div-mul-add omega in
+  let lo = below f g d a b c h 4096 262144 262144 4096 omega omega omega lh refl in
+  let hi = left f g d a b c h 4096 262144 262144 4096 omega omega omega omega uh refl in
+  let fd : f * g ≤ f * d = mul-le-mul_left f hg in
+  let qg : h * 4096 ≤ f = le_of_mul-le-mul_right (le_trans lo fd) hd in
+  let top : f * g / d ≤ f = native.Nat.div-le_of_le-mul d (omega fd) in
+  let m : a * b ≤ 4294967295 * 4294967295 = (let ma : a ≤ 4294967295 = omega h2 in let mb : b ≤ 4294967295 = omega (hg, h1) in mul-le-mul ma mb) in
+  let z = finish f g d (h * 4096) hd lo (omega (hi, qg, hg, h1, h2)) (omega (top, h2)) in
+  (omega m, z.0, z.1)

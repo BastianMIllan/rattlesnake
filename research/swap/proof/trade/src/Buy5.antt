@@ -1,0 +1,571 @@
+-- THE PURCHASE, 5 accounts: what the pieces of code show, up to the first write into the program's own memory.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, bit_and
+from native.Nat use mod-eq_of_lt
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, leb-eq-false_iff, leb-eq-true_iff
+from std.Bool use Bool, true, false, cond, not
+from std.List use List, [], ◌∷◌
+from std.Option use some, none
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.Logic use ◌⊎◌, inl, inr
+from svm.Bytes use rd, wr, rd-lt, rd-wr_other
+from svm.sBPF.Isa use Cfg, St, Mem, One, u0, run, cnd, wadd, wsub, wmul, slt64
+from bytes.Code use codeL
+from bytes.Pieces use s0, rs0
+from bytes.Maths use and13, digit-ok, q-small, q-is, quick-buy, wadd-small, wmul-small
+from bytes.Sym use S, Rho, den, wrs, sx, orZ, Io, may, at_, sem, mc, Fit
+from bytes.Vc use vc
+from bytes.Whole use Refused, again
+from bytes.Live use ne-t
+from bytes.Sale use xA, yA, f1, f2, f3, least, up, H1, sV, rsV, ne-f, ge-f, nz-pos, quot, mquot, small-product, fee-small
+from bytes.BuyMath use lA, rentA, pA, cA, qA, n0A, nA, uA, qw-is, n0-is, n0-le, net-is
+
+-- the call is right: the count, nine bytes that begin with a 1, the pool's own vault, both coin accounts really there with the usual size
+pub record RightB (io : Io) (r : Rho) : Type 0 where
+  pub count : rd 8 r.d 0 ≡ 5
+  pub nine : rd 8 r.d (r.p + 0) ≡ 9
+  pub one : rd 1 r.d (r.p + 8) ≡ 1
+  pub key0 : rd 8 r.d 10608 ≡ rd 8 r.d 160
+  pub vmark : rd 1 r.d 10600 ≡ 255
+  pub vsize : rd 8 r.d 10680 ≡ 165
+  pub rmark : rd 1 r.d 21104 ≡ 255
+  pub rsize : rd 8 r.d 21184 ≡ 165
+
+-- the books cover what they say, the rates are at most 10,000 together
+pub record Cover (r : Rho) : Type 0 where
+  pub covered : rentA r + xA r + pA r + cA r ≤ lA r
+  pub rates : f1 r + f2 r + f3 r ≤ 10000
+
+-- the two fees are written
+abbrev pub m1 : Rho → List ℕ
+m1 r = wr 8 (wr 8 r.d 120 (pA r + uA r (f2 r))) 128 (cA r + uA r (f3 r))
+
+-- r9 = the net SOL that counts, r0 = the pool's own fee
+pub record AtNet (r : Rho) (s : S) : Type 0 where
+  pub pc : s.pc ≡ 57
+  pub r10 : den r (s.rs 10) ≡ r.regs 10
+  pub r0 : den r (s.rs 0) ≡ uA r (f1 r)
+  pub r1 : den r (s.rs 1) ≡ 17179869184
+  pub r2 : den r (s.rs 2) ≡ r.regs 2
+  pub r4 : den r (s.rs 4) ≡ xA r
+  pub r9 : den r (s.rs 9) ≡ nA r
+  pub q : qA r < 17179869184
+  pub mem : wrs r s.ws ≡ m1 r
+
+pub record AtBig (r : Rho) (s : S) : Type 0 where
+  pub pc : s.pc ≡ 94
+  pub r10 : den r (s.rs 10) ≡ r.regs 10
+  pub r1 : den r (s.rs 1) ≡ 17179869184
+  pub r2 : den r (s.rs 2) ≡ r.regs 2
+  pub r3 : den r (s.rs 3) ≡ qA r
+  pub r4 : den r (s.rs 4) ≡ xA r
+  pub r5 : den r (s.rs 5) ≡ pA r
+  pub r6 : den r (s.rs 6) ≡ cA r
+  pub mem : wrs r s.ws ≡ r.d
+
+abbrev pub Q1 : Io → Rho → S → Type 0
+Q1 io r s = (rd 8 r.d 0 ≡ 5 → ⊥) ⊎ (RightB io r × (AtNet r s ⊎ AtBig r s))
+
+pub fee-le : (f g : ℕ) → f ≤ 10000 → up f g ≤ g
+fee-le f g h = let z : f * g ≤ 10000 * g = native.Nat.mul-le-mul_right g h in omega z
+
+pub wsub-mod : (a b : ℕ) → wsub a b % 18446744073709551616 ≡ wsub a b
+unfolding wsub
+wsub-mod a b = omega
+
+pub wmul-mod : (a b : ℕ) → wmul a b % 18446744073709551616 ≡ wmul a b
+unfolding wmul
+wmul-mod a b = omega
+
+pub gt-f : (a b : ℕ) → ltb b a ≡ false → a ≤ b
+gt-f a b h = (native.Bool.ltb-eq-false_iff b a).0 h
+
+pub not-t : (b : Bool) → not b ≡ true → b ≡ false
+not-t true h = bytes.Sym.ff h
+not-t false h = refl
+
+pub not-f : (b : Bool) → not b ≡ false → b ≡ true
+not-f true h = refl
+not-f false h = bytes.Sym.ff (sym h)
+
+-- the machine's numbers are the formula's: for every purchase below 2^50 lamports
+pub record Same (r : Rho) (q : ℕ) : Type 0 where
+  pub n0 : wmul q 10000 / wadd (wadd (wadd (f1 r) (f2 r)) (f3 r)) 10000 ≡ n0A r
+  pub u1 : wadd (wmul (f1 r) (n0A r)) 9999 / 10000 ≡ uA r (f1 r)
+  pub u2 : wadd (wmul (f2 r) (n0A r)) 9999 / 10000 ≡ uA r (f2 r)
+  pub u3 : wadd (wmul (f3 r) (n0A r)) 9999 / 10000 ≡ uA r (f3 r)
+  pub p : wadd (pA r) (uA r (f2 r)) ≡ pA r + uA r (f2 r)
+  pub c : wadd (cA r) (uA r (f3 r)) ≡ cA r + uA r (f3 r)
+
+pub same : (r : Rho) → Cover r → qA r < 1125899906842624 → Same r (qA r)
+same r cv hq =
+  let nq : n0A r ≤ qA r = n0-le _ _ in let rt = cv.rates in let co = cv.covered in let ll : lA r < 18446744073709551616 = rd-lt 8 r.d 80 in
+  let v2 : uA r (f2 r) ≤ n0A r = fee-le (f2 r) (n0A r) (omega rt) in let v3 : uA r (f3 r) ≤ n0A r = fee-le (f3 r) (n0A r) (omega rt) in
+  record { n0 = n0-is _ _ _ _ rt hq; u1 = fee-small _ _ (omega rt) (omega (nq, hq)); u2 = fee-small _ _ (omega rt) (omega (nq, hq)); u3 = fee-small _ _ (omega rt) (omega (nq, hq))
+         ; p = wadd-small _ _ (omega (v2, nq, co, ll)); c = wadd-small _ _ (omega (v3, nq, co, ll)) }
+
+pub pieceA : (io : Io) (r : Rho) → Cover r → vc io r (Q1 io r) (H1 r) (sx 10300 codeL [ 57, 94, 391, 194 ] 200 s0)
+unfolding sx vc cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch rs0 s0 wadd
+pieceA io r cv =
+  let qe : wsub (wsub (wsub (wsub (lA r) (rentA r)) (xA r)) (pA r)) (cA r) ≡ qA r = qw-is _ _ _ _ _ cv.covered (rd-lt 8 r.d 80) in
+  λ a0. (λ c. inl (λ e. absurd (omega (e, (eqb-eq-true_iff _ _).0 c))), λ c3. (λ c5. inl (λ e. absurd (ne-t _ _ c5 e)), λ c5 a1.
+   ((λ y e. absurd (omega e)), λ l a2. ((λ y e. absurd (omega e)), λ t a3 a4. ((λ y e. absurd (omega e)), λ k a5. ((λ y e. absurd (omega e)), λ vm a6. ((λ y e. absurd (omega e)), λ vs a7. ((λ y e. absurd (omega e)), λ rm a8. ((λ y e. absurd (omega e)), λ rs b1 b2 b3 b4 b5.
+    let rt : RightB io r = record { count = ne-f _ _ c5; nine = ne-f _ _ l; one = ne-f _ _ t; key0 = ne-f _ _ k; vmark = ne-f _ _ vm; vsize = ne-f _ _ vs; rmark = ne-f _ _ rm; rsize = ne-f _ _ rs } in
+    (λ y. inr (rt, inr (record { pc = refl; r10 = refl; r1 = refl; r2 = refl; r3 = qe; r4 = refl; r5 = refl; r6 = refl; mem = refl }))
+    , λ hq b6 b7 b8 n1 b9 n2 n3 n4 w1 w2.
+      let q34 : qA r < 17179869184 = rw qe at (ge-f _ _ hq) in
+      let sm = same r cv (omega q34) in let qu : qA r % 18446744073709551616 ≡ qA r = mod-eq_of_lt (omega q34) in
+      let nt = net-is (qA r) (f1 r) (f2 r) (f3 r) cv.rates (omega q34) in
+      (λ y. inr (rt, inl (record { pc = refl; r10 = refl; r0 = rw (qe, qu, quot, sm.n0) sm.u1; r1 = refl; r2 = refl; r4 = refl; q = q34
+             ; r9 = rw (qe, qu, quot, sm.n0) (sym (nt.0 (not-t _ (rw (qe, qu, quot, sm.n0, sm.u1, sm.u2, sm.u3) at y)))); mem = rw (qe, qu, quot, sm.n0, sm.u2, sm.u3, sm.p, sm.c) refl }))
+      , λ y. ((λ y e. absurd (omega e)), λ y2. inr (rt, inl (record { pc = refl; r10 = refl; r0 = rw (qe, qu, quot, sm.n0) sm.u1; r1 = refl; r2 = refl; r4 = refl; q = q34
+             ; r9 = rw (qe, qu, quot, sm.n0, sm.u1, sm.u2, sm.u3, wsub-mod) (sym (nt.1 (not-f _ (rw (qe, qu, quot, sm.n0, sm.u1, sm.u2, sm.u3) at y)) (rw (qe, qu, quot, sm.n0, sm.u1, sm.u2, sm.u3, wsub-mod) at y2)))
+             ; mem = rw (qe, qu, quot, sm.n0, sm.u2, sm.u3, sm.p, sm.c) refl }))))))))))))))
+
+-- ---- a first account that the program may not write to: whatever stands in it, the program is refused before anything goes out
+pub record AtB (r : Rho) (s : S) : Type 0 where
+  pub pc : s.pc ≡ 94
+  pub r1 : den r (s.rs 1) ≡ 17179869184
+  pub r2 : den r (s.rs 2) ≡ r.regs 2
+  pub mem : wrs r s.ws ≡ r.d
+
+pub pieceS : (io : Io) (r : Rho) → (may io r 8 (at_ 120) true ≡ true → ⊥) → vc io r (λ s. (rd 8 r.d 0 ≡ 5 → ⊥) ⊎ AtB r s) (H1 r) (sx 10300 codeL [ 57, 94, 391, 194 ] 200 s0)
+unfolding sx vc cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch rs0 s0 wadd
+pieceS io r nay =
+  λ a0. (λ c. inl (λ e. absurd (omega (e, (eqb-eq-true_iff _ _).0 c))), λ c3. (λ c5. inl (λ e. absurd (ne-t _ _ c5 e)), λ c5 a1.
+   ((λ y e. absurd (omega e)), λ l a2. ((λ y e. absurd (omega e)), λ t a3 a4. ((λ y e. absurd (omega e)), λ k a5. ((λ y e. absurd (omega e)), λ vm a6. ((λ y e. absurd (omega e)), λ vs a7. ((λ y e. absurd (omega e)), λ rm a8. ((λ y e. absurd (omega e)), λ rs b1 b2 b3 b4 b5.
+    (λ y. inr (record { pc = refl; r1 = refl; r2 = refl; mem = refl })
+    , λ hq b6 b7 b8 n1 b9 n2 n3 n4 w1 w2. absurd (nay w1)))))))))))
+
+pub pieceS2 : (io : Io) (r : Rho) → (may io r 8 (at_ 120) true ≡ true → ⊥) → vc io r (λ s. ⊥) (H1 r) (sx 10300 codeL [ 128 ] 120 (sV 94))
+unfolding sx vc cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch rsV sV wadd
+pieceS2 io r nay = ((λ y e. absurd (omega e)), λ a b6 b7 b8 n1 b9 n2 n3 n4 w1 w2. absurd (nay w1))
+
+-- ---- the paid SOL is large (2^34 lamports and more): the same numbers once more, up to `mid`
+pub record AtMid (r : Rho) (s : S) (z d y n : ℕ) (m : List ℕ) : Type 0 where
+  pub pc : s.pc ≡ 128
+  pub r10 : den r (s.rs 10) ≡ r.regs 10
+  pub r0 : den r (s.rs 0) ≡ z
+  pub r1 : den r (s.rs 1) ≡ 17179869184
+  pub r2 : den r (s.rs 2) ≡ r.regs 2
+  pub r4 : den r (s.rs 4) ≡ d
+  pub r5 : den r (s.rs 5) ≡ y
+  pub r9 : den r (s.rs 9) ≡ n
+  pub mem : wrs r s.ws ≡ m
+
+-- the pool's own fee and the net together aren't more than what was paid
+pub net-fee : (q a b c : ℕ) → a + b + c ≤ 10000 → bytes.BuyMath.netB q a b c + up a (bytes.BuyMath.net0 q (a + b + c)) ≤ q
+net-fee q a b c hr = let n = bytes.BuyMath.net0 q (a + b + c) in let l = q - (up a n + up b n + up c n) in
+  bytes.Sym.bcase (leb n l) (λ y. rw y (let z : n ≤ l = (leb-eq-true_iff _ _).0 y in one n (up a n) (up b n) (up c n) q z (big a n))) (λ y. rw y (two (up a n) (up b n) (up c n) q (small a n q (n0-le q (a + b + c)) hr')))
+  where
+    hr' : a ≤ 10000
+    hr' = omega hr
+    big : (a n : ℕ) → (up a n ≡ 0) ⊎ (0 < n)
+    big a zero = inl omega
+    big a (suc n) = inr omega
+    small : (a n q : ℕ) → n ≤ q → a ≤ 10000 → up a n ≤ q
+    small a n q h1 h2 = omega (h1, fee-le a n h2)
+    one : (n x y z q : ℕ) → n ≤ q - (x + y + z) → (x ≡ 0) ⊎ (0 < n) → n + x ≤ q
+    one n x y z q h1 (inl e) = omega (h1, e)
+    one n x y z q h1 (inr e) = omega (h1, e)
+    two : (x y z q : ℕ) → x ≤ q → q - (x + y + z) + x ≤ q
+    two x y z q h = omega h
+
+pub net-le : (q a b c : ℕ) → bytes.BuyMath.netB q a b c ≤ q
+net-le q a b c = let n = bytes.BuyMath.net0 q (a + b + c) in let l = q - (up a n + up b n + up c n) in
+  bytes.Sym.bcase (leb n l) (λ y. rw y (n0-le q _)) (λ y. rw y (let z : l ≤ q = omega in z))
+
+pub pieceBig : (io : Io) (r : Rho) → Cover r → r.regs 3 ≡ qA r → r.regs 4 ≡ xA r → r.regs 5 ≡ pA r → r.regs 6 ≡ cA r
+  → vc io r (λ s. (qA r < 1125899906842624) × AtMid r s (uA r (f1 r)) (xA r + nA r) (yA r) (nA r) (m1 r)) (H1 r) (sx 10300 codeL [ 128 ] 120 (sV 94))
+unfolding sx vc cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch rsV sV wadd
+pieceBig io r cv h3 h4 h5 h6 = ((λ y e. absurd (omega e)), λ a b6 b7 b8 n1 b9 n2 n3 n4 w1 w2.
+    let ll : lA r < 18446744073709551616 = rd-lt 8 r.d 80 in
+    let qu : qA r % 18446744073709551616 ≡ qA r = mod-eq_of_lt (omega ll) in
+    let z5 : qA r / 1125899906842624 ≡ 0 = rw (h3, qu, qu) at (ne-f _ _ a) in
+    let q50 : qA r < 1125899906842624 = omega z5 in
+    let sm = same r cv q50 in
+    let nt = net-is (qA r) (f1 r) (f2 r) (f3 r) cv.rates q50 in
+    let nq : nA r ≤ qA r = net-le _ _ _ _ in
+    let dd : wadd (xA r) (nA r) ≡ xA r + nA r = wadd-small _ _ (omega (nq, cv.covered, ll)) in
+    (λ y w3. (q50, record { pc = refl; r10 = refl; r0 = rw (h3, qu, quot, sm.n0) sm.u1; r1 = refl; r2 = refl; r5 = refl
+             ; r9 = rw (h3, qu, quot, sm.n0) (sym (nt.0 (not-t _ (rw (h3, qu, quot, sm.n0, sm.u1, sm.u2, sm.u3) at y))))
+             ; r4 = rw (h4, h3, qu, quot, sm.n0) (ap (λ z. wadd (xA r) z) (sym (nt.0 (not-t _ (rw (h3, qu, quot, sm.n0, sm.u1, sm.u2, sm.u3) at y)))) ∙ dd)
+             ; mem = rw (h3, h5, h6, qu, quot, sm.n0, sm.u2, sm.u3, sm.p, sm.c) refl })
+    , λ y. ((λ y e. absurd (omega e)), λ y2 w3.
+             let e9 = nt.1 (not-f _ (rw (h3, qu, quot, sm.n0, sm.u1, sm.u2, sm.u3) at y)) (rw (h3, qu, quot, sm.n0, sm.u1, sm.u2, sm.u3, wsub-mod) at y2) in
+             (q50, record { pc = refl; r10 = refl; r0 = rw (h3, qu, quot, sm.n0) sm.u1; r1 = refl; r2 = refl; r5 = refl
+             ; r9 = rw (h3, qu, quot, sm.n0, sm.u1, sm.u2, sm.u3, wsub-mod) (sym e9)
+             ; r4 = rw (h4, h3, qu, quot, sm.n0, sm.u1, sm.u2, sm.u3, wsub-mod) (ap (λ z. wadd (xA r) z) (sym e9) ∙ dd)
+             ; mem = rw (h3, h5, h6, qu, quot, sm.n0, sm.u2, sm.u3, sm.p, sm.c) refl }))))
+
+-- ---- the coins that go out: three ways, all of them exactly floor(Y * net / (X + net))
+pub record AtBought (r : Rho) (s : S) (d y n : ℕ) : Type 0 where
+  pub pc : s.pc ≡ 74
+  pub r10 : den r (s.rs 10) ≡ r.regs 10
+  pub r0 : den r (s.rs 0) ≡ r.regs 0
+  pub r1 : den r (s.rs 1) ≡ 17179869184
+  pub r2 : den r (s.rs 2) ≡ r.regs 2
+  pub r3 : den r (s.rs 3) ≡ y * n / d
+  pub r4 : den r (s.rs 4) ≡ d
+  pub r5 : den r (s.rs 5) ≡ y
+  pub mem : wrs r s.ws ≡ r.d
+
+pub pieceQuick : (io : Io) (r : Rho) → r.regs 9 < 17179869184 → r.regs 4 + r.regs 9 < 18446744073709551616
+  → vc io r (λ s. AtBought r s (r.regs 4 + r.regs 9) (rd 8 r.d 112) (r.regs 9) ⊎ AtMid r s (r.regs 0) (r.regs 4 + r.regs 9) (rd 8 r.d 112) (r.regs 9) r.d)
+       (H1 r) (sx 10300 codeL [ 74, 128 ] 60 (sV 57))
+unfolding sx vc cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch rsV sV wadd
+pieceQuick io r hn hd = λ a1. (λ y. inr (record { pc = refl; r10 = refl; r0 = refl; r1 = refl; r2 = refl; r4 = dd; r5 = refl; r9 = refl; mem = refl })
+    , λ hh. (λ y. inr (record { pc = refl; r10 = refl; r0 = refl; r1 = refl; r2 = refl; r4 = dd; r5 = refl; r9 = refl; mem = refl })
+    , λ hy n1 n2.
+      let y = rd 8 r.d 112 in let n = r.regs 9 in let d = r.regs 4 + r.regs 9 in
+      let yl : y < 18446744073709551616 = rd-lt 8 r.d 112 in
+      let yu : y % 18446744073709551616 ≡ y = mod-eq_of_lt yl in
+      let pos : 0 < d = nz-pos _ (rw dd at n1) in
+      let top : d ≤ 17575006175232 = rw dd at (gt-f _ _ hh) in
+      let ys : y / 1048576 < 1073741824 = rw (yu, yu) at (ge-f _ _ hy) in
+      let nw : y / 1048576 * n < 18446744073709551616 = small-product _ _ 1073741824 17179869184 ys hn in
+      let qm : wmul (wmul (y / 1048576) n / d) 1048576 % 18446744073709551616 ≡ wmul (wmul (y / 1048576) n / d) 1048576 = wmul-mod _ _ in
+      inl (record { pc = refl; r10 = refl; r0 = refl; r1 = refl; r2 = refl; r4 = dd; r5 = refl; mem = refl
+        ; r3 = rw (dd, yu, yu, quot (wmul (y / 1048576) n) d, qm, quot (wsub (wmul n y) (wmul (wmul (wmul (y / 1048576) n / d) 1048576) d)) d)
+                 (quick-buy 1048576 y n d omega pos omega yl nw (omega (top, hn))) })))
+  where
+    dd : wadd (r.regs 4) (r.regs 9) ≡ r.regs 4 + r.regs 9
+    dd = wadd-small _ _ hd
+
+-- the second way: Y in two parts, Y = (Y / D) * D + the rest
+pub mid-ok : (d y n : ℕ) → 0 < d → d < 4398046511104 → n ≤ d → y < 18446744073709551616
+  → let m = y % d in let q = wmul (wmul (n / 2097152) m / d) 2097152 in wadd (wadd q (wsub (wmul m n) (wmul q d) / d)) (wmul (y / d) n) ≡ y * n / d
+mid-ok d y n pos hd hn hy =
+  let m = y % d in
+  let ml : m < d = native.Nat.mod-lt y pos in
+  let nw : n / 2097152 * m < 18446744073709551616 = omega (small-product (n / 2097152) m 2097152 4398046511104 (omega (hn, hd)) (omega (ml, hd))) in
+  let e1 = quick-buy 2097152 n m d omega pos (omega ml) (omega (hn, hd)) nw (omega (ml, hd)) in
+  let sp : y ≡ y / d * d + m = omega (native.Nat.div-add-mod y d) in
+  let top : y / d * n ≤ y = let z : y / d * n ≤ y / d * d = native.Nat.mul-le-mul_left (y / d) hn in omega (z, sp) in
+  let e2 : y * n ≡ y / d * n * d + n * m = ap (λ z. z * n) sp ∙ split (y / d) d m n in
+  let e3 : y * n / d ≡ y / d * n + n * m / d = ap (λ z. z / d) e2 ∙ native.Nat.mul-add-div_right pos (y / d * n) (n * m) in
+  let all : y * n / d ≤ y = native.Nat.div-le_of_le-mul d (let z : y * n ≤ y * d = native.Nat.mul-le-mul_left y hn in omega z) in
+  rw (e1, wmul-small (y / d) n (omega (top, hy))) (wadd-small _ _ (omega (e3, all, hy)) ∙ (let c : n * m / d + y / d * n ≡ y / d * n + n * m / d = omega in c) ∙ sym e3)
+  where
+    split : (a d m n : ℕ) → (a * d + m) * n ≡ a * n * d + n * m
+    split a d m n = omega
+
+pub record AtLarge (r : Rho) (s : S) : Type 0 where
+  pub pc : s.pc ≡ 149
+  pub r10 : den r (s.rs 10) ≡ r.regs 10
+  pub r0 : den r (s.rs 0) ≡ r.regs 0
+  pub r1 : den r (s.rs 1) ≡ 17179869184
+  pub r2 : den r (s.rs 2) ≡ r.regs 2
+  pub r4 : den r (s.rs 4) ≡ r.regs 4
+  pub r5 : den r (s.rs 5) ≡ r.regs 5
+  pub r9 : den r (s.rs 9) ≡ r.regs 9
+  pub mem : wrs r s.ws ≡ r.d
+
+pub pieceMid : (io : Io) (r : Rho) → r.regs 9 ≤ r.regs 4 → r.regs 5 < 18446744073709551616
+  → vc io r (λ s. AtBought r s (r.regs 4) (r.regs 5) (r.regs 9) ⊎ AtLarge r s) (H1 r) (sx 10300 codeL [ 74, 149 ] 60 (sV 128))
+unfolding sx vc cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch rsV sV wadd
+pieceMid io r hn hy = (λ y. inr (record { pc = refl; r10 = refl; r0 = refl; r1 = refl; r2 = refl; r4 = refl; r5 = refl; r9 = refl; mem = refl })
+    , λ hh n1 n2 n3 n4.
+      let y = r.regs 5 in let n = r.regs 9 in let d = r.regs 4 in
+      let ds : d < 4398046511104 = ge-f _ _ hh in
+      let yu : y % 18446744073709551616 ≡ y = mod-eq_of_lt hy in
+      let nu : n % 18446744073709551616 ≡ n = mod-eq_of_lt (omega (hn, ds)) in
+      let pos : 0 < d = nz-pos _ n1 in
+      let q = wmul (wmul (n / 2097152) (y % d) / d) 2097152 in
+      inl (record { pc = refl; r10 = refl; r0 = refl; r1 = refl; r2 = refl; r4 = refl; r5 = refl; mem = refl
+        ; r3 = rw (yu, nu, nu, quot y d, mquot y d pos, quot (wmul (n / 2097152) (y % d)) d, wmul-mod (wmul (n / 2097152) (y % d) / d) 2097152, quot (wsub (wmul (y % d) n) (wmul q d)) d)
+                 (mid-ok d y n pos ds hn hy) }))
+
+-- the third way: thirteen bits of Y at a time; r3 the result so far, r6 what is left
+pub record Digits (r : Rho) (s : S) (w h : ℕ) : Type 0 where
+  pub pc : s.pc ≡ w
+  pub r10 : den r (s.rs 10) ≡ r.regs 10
+  pub r0 : den r (s.rs 0) ≡ r.regs 0
+  pub r1 : den r (s.rs 1) ≡ 17179869184
+  pub r2 : den r (s.rs 2) ≡ r.regs 2
+  pub r4 : den r (s.rs 4) ≡ r.regs 4
+  pub r5 : den r (s.rs 5) ≡ r.regs 5
+  pub r9 : den r (s.rs 9) ≡ r.regs 9
+  pub mem : wrs r s.ws ≡ r.d
+  pub sum : den r (s.rs 3) * r.regs 4 + den r (s.rs 6) ≡ h * r.regs 9
+  pub left : den r (s.rs 6) < r.regs 4
+
+pub first : (x p d : ℕ) → 0 < d → d < 1125899906842624 → p ≤ d → x < 4503599627370496
+  → let t = wmul (x % 18446744073709551616 % 18446744073709551616 / 549755813888) p in
+    (orZ (cond (eqb d 0) none (some (t % 18446744073709551616 / d))) * d + orZ (cond (eqb d 0) none (some (t % d))) ≡ x / 549755813888 * p)
+    × (orZ (cond (eqb d 0) none (some (t % d))) < d)
+unfolding wmul
+first x p d hd hds hp hx =
+  let xu : x % 18446744073709551616 ≡ x = mod-eq_of_lt (omega hx) in
+  let sm : x / 549755813888 * p < 8192 * 1125899906842624 = small-product _ _ 8192 1125899906842624 (omega hx) (omega (hp, hds)) in
+  let tu : x / 549755813888 * p % 18446744073709551616 ≡ x / 549755813888 * p = mod-eq_of_lt (omega sm) in
+  rw (quot, mquot _ d hd, xu, xu, tu, tu) (sym (omega (native.Nat.div-add-mod (x / 549755813888 * p) d)), native.Nat.mod-lt _ hd)
+
+pub pieceL1 : (io : Io) (r : Rho) → r.regs 9 ≤ r.regs 4 → r.regs 4 < 18446744073709551616 → r.regs 5 < 18446744073709551616
+  → vc io r (λ s. (r.regs 5 < 4503599627370496) × (r.regs 4 < 1125899906842624) × (0 < r.regs 4) × Digits r s 161 (r.regs 5 / 549755813888)) (H1 r) (sx 10300 codeL [ 161 ] 60 (sV 149))
+unfolding sx vc cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch rsV sV wadd
+pieceL1 io r hp hd hx = ((λ y e. absurd (omega e)), λ a. ((λ y e. absurd (omega e)), λ b n1 n2.
+    let du : r.regs 4 % 18446744073709551616 ≡ r.regs 4 = mod-eq_of_lt hd in
+    let xu : r.regs 5 % 18446744073709551616 ≡ r.regs 5 = mod-eq_of_lt hx in
+    let d5 : r.regs 4 / 1125899906842624 ≡ 0 = rw (du, du) at (ne-f _ _ a) in
+    let x5 : r.regs 5 / 4503599627370496 ≡ 0 = rw (xu, xu) at (ne-f _ _ b) in
+    let pos : 0 < r.regs 4 = nz-pos _ n1 in
+    let g = first (r.regs 5) (r.regs 9) (r.regs 4) pos (omega d5) hp (omega x5) in
+    (omega x5, omega d5, pos, record { pc = refl; r10 = refl; r0 = refl; r1 = refl; r2 = refl; r4 = refl; r5 = refl; r9 = refl; mem = refl; sum = g.0; left = g.1 })))
+
+pub record Before (r : Rho) (h : ℕ) : Type 0 where
+  pub x : r.regs 5 < 4503599627370496
+  pub d : r.regs 4 < 1125899906842624
+  pub pos : 0 < r.regs 4
+  pub p : r.regs 9 ≤ r.regs 4
+  pub sum : r.regs 3 * r.regs 4 + r.regs 6 ≡ h * r.regs 9
+  pub left : r.regs 6 < r.regs 4
+
+pub pieceD0 : (io : Io) (r : Rho) → Before r (r.regs 5 / 549755813888) → vc io r (λ s. Digits r s 172 (r.regs 5 / 67108864)) (H1 r) (sx 10300 codeL [ 172 ] 30 (sV 161))
+unfolding sx vc cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch rsV sV wadd
+pieceD0 io r w = λ n1 n2.
+    let x = r.regs 5 in
+    let xu : x % 18446744073709551616 ≡ x = mod-eq_of_lt (omega w.x) in
+    let hh : x / 549755813888 * 8192 + x / 67108864 % 8192 ≡ x / 67108864 = omega in
+    let cc : bit_and (x % 18446744073709551616 % 18446744073709551616 / 67108864) 8191 % 18446744073709551616 ≡ x / 67108864 % 8192 = rw (xu, xu) (bytes.Sale.cut _) in
+    let g = bytes.Sale.next x (r.regs 9) (r.regs 4) (r.regs 3) (r.regs 6) (x / 549755813888) (x / 67108864 % 8192) _ w.pos w.d w.p w.x (omega hh) omega cc w.left w.sum in
+    record { pc = refl; r10 = refl; r0 = refl; r1 = refl; r2 = refl; r4 = refl; r5 = refl; r9 = refl; mem = refl; sum = g.0 ∙ ap (λ z. z * r.regs 9) hh; left = g.1 }
+
+pub pieceD1 : (io : Io) (r : Rho) → Before r (r.regs 5 / 67108864) → vc io r (λ s. Digits r s 183 (r.regs 5 / 8192)) (H1 r) (sx 10300 codeL [ 183 ] 30 (sV 172))
+unfolding sx vc cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch rsV sV wadd
+pieceD1 io r w = λ n1 n2.
+    let x = r.regs 5 in
+    let xu : x % 18446744073709551616 ≡ x = mod-eq_of_lt (omega w.x) in
+    let hh : x / 67108864 * 8192 + x / 8192 % 8192 ≡ x / 8192 = omega in
+    let cc : bit_and (x % 18446744073709551616 % 18446744073709551616 / 8192) 8191 % 18446744073709551616 ≡ x / 8192 % 8192 = rw (xu, xu) (bytes.Sale.cut _) in
+    let g = bytes.Sale.next x (r.regs 9) (r.regs 4) (r.regs 3) (r.regs 6) (x / 67108864) (x / 8192 % 8192) _ w.pos w.d w.p w.x (omega hh) omega cc w.left w.sum in
+    record { pc = refl; r10 = refl; r0 = refl; r1 = refl; r2 = refl; r4 = refl; r5 = refl; r9 = refl; mem = refl; sum = g.0 ∙ ap (λ z. z * r.regs 9) hh; left = g.1 }
+
+pub pieceD2 : (io : Io) (r : Rho) → Before r (r.regs 5 / 8192) → vc io r (λ s. Digits r s 74 (r.regs 5)) (H1 r) (sx 10300 codeL [ 74 ] 30 (sV 183))
+unfolding sx vc cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch rsV sV wadd
+pieceD2 io r w = λ n1 n2.
+    let x = r.regs 5 in
+    let xu : x % 18446744073709551616 ≡ x = mod-eq_of_lt (omega w.x) in
+    let hh : x / 8192 * 8192 + x % 8192 ≡ x = omega in
+    let cc : bit_and (x % 18446744073709551616) 8191 % 18446744073709551616 ≡ x % 8192 = rw xu (bytes.Sale.cut _) in
+    let g = bytes.Sale.next x (r.regs 9) (r.regs 4) (r.regs 3) (r.regs 6) (x / 8192) (x % 8192) _ w.pos w.d w.p w.x (omega hh) omega cc w.left w.sum in
+    record { pc = refl; r10 = refl; r0 = refl; r1 = refl; r2 = refl; r4 = refl; r5 = refl; r9 = refl; mem = refl; sum = g.0 ∙ ap (λ z. z * r.regs 9) hh; left = g.1 }
+
+-- ---- the last tests, and the books: at 81 the pool's account is as it stays
+pub record AtStore (r : Rho) (s : S) : Type 0 where
+  pub pc : s.pc ≡ 81
+  pub r10 : den r (s.rs 10) ≡ r.regs 10
+  pub r1 : den r (s.rs 1) ≡ 17179869184
+  pub r3 : den r (s.rs 3) ≡ r.regs 3
+  pub something : 0 < r.regs 3
+  pub enough : least r ≤ r.regs 3
+  pub mem : wrs r s.ws ≡ wr 8 (wr 8 r.d 104 (r.regs 4 + r.regs 0)) 112 (r.regs 5 - r.regs 3)
+
+pub pieceEnd : (io : Io) (r : Rho) → r.regs 4 + r.regs 0 < 18446744073709551616 → r.regs 3 ≤ r.regs 5 → r.regs 5 < 18446744073709551616
+  → vc io r (AtStore r) (H1 r) (sx 10300 codeL [ 81 ] 30 (sV 74))
+unfolding sx vc cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch rsV sV wadd
+pieceEnd io r h1 h2 h3 = ((λ y e. absurd (omega e)), λ a a1. ((λ y e. absurd (omega e)), λ b w1 w2.
+    record { pc = refl; r10 = refl; r1 = refl; r3 = refl; something = nz-pos _ a; enough = (native.Bool.ltb-eq-false_iff _ _).0 b
+           ; mem = rw (wadd-small _ _ h1, bytes.Sale.wsub-is _ _ h2 h3) refl }))
+
+-- ---- the pieces put together
+-- the formula: what goes out, and the books afterwards
+abbrev pub oA : Rho → ℕ
+oA r = yA r * nA r / (xA r + nA r)
+abbrev pub buyMem : Rho → List ℕ
+buyMem r = wr 8 (wr 8 (m1 r) 104 (xA r + nA r + uA r (f1 r))) 112 (yA r - oA r)
+
+pub m1-far : (r : Rho) (w o : ℕ) → (o + w ≤ 120) ⊎ (136 ≤ o) → rd w (m1 r) o ≡ rd w r.d o
+m1-far r w o h = rd-wr_other w 8 _ 128 _ o (elim h [ inl a ↦ inl (omega a) | inr a ↦ inr (omega a) ]) ∙ rd-wr_other w 8 _ 120 _ o (elim h [ inl a ↦ inl (omega a) | inr a ↦ inr (omega a) ])
+
+mod _ (ro : List ℕ) (io : Io) (fc : ℕ → ℕ → Bool → ℕ) (host : ℕ → (ℕ → ℕ) → Mem → One → svm.sBPF.Isa.SysRes One)
+      (hlog : (rs : ℕ → ℕ) (m : Mem) (u : One) → host 1546269048 rs m u ≡ svm.sBPF.Isa.sysOk 0 m u0) where
+
+  abbrev MM : Cfg
+  MM = mc codeL ro io fc host
+
+  abbrev pub nx : Rho → S → List ℕ → Rho
+  nx r s d = record { regs = λ j. den r (s.rs j); d = d; p = r.p; stk = r.stk; hp = r.hp }
+
+  -- within n steps: refused, or at `pc` with Z
+  abbrev pub To : St → ℕ → (Rho → Type 0) → ℕ → Type 0
+  To u n Z pc = (m : ℕ) × (m ≤ n) × (Refused (run MM m u) ⊎ ((r2 : Rho) × (run MM m u ≡ sem r2 (sV pc)) × Fit 10300 r2 × Z r2))
+
+  pub thenT : (u : St) (n k pc pc2 : ℕ) (Z Z2 : Rho → Type 0) → To u n Z pc → ((r2 : Rho) → Fit 10300 r2 → Z r2 → To (sem r2 (sV pc)) k Z2 pc2) → To u (n + k) Z2 pc2
+  thenT u n k pc pc2 Z Z2 g f = elim g.2
+    [ inl x ↦ (g.0, omega g.1, inl x)
+    | inr (r2, e, ft, z) ↦ let q = f r2 ft z in (g.0 + q.0, omega (g.1, q.1), rw (svm.sBPF.Hoare.run-add MM g.0 q.0 u, e) q.2) ]
+
+  pub drive : (r : Rho) (stops : List ℕ) (n : ℕ) (s : S) (Q : S → Type 0) → Fit 10300 r → vc io r Q (H1 r) (sx 10300 codeL stops n s)
+    → (m : ℕ) × (m ≤ n) × (Refused (run MM m (sem r s)) ⊎ ((s2 : S) × (run MM m (sem r s) ≡ sem r s2) × Q s2))
+  unfolding sem den
+  drive r stops n s Q f v = let g = bytes.Vc.piece codeL ro io fc host hlog 10300 r stops n s Q (H1 r) f v in elim g.2
+    [ inl x ↦ (g.0, g.1, inl (inl x))
+    | inr (inl (s2, e, x)) ↦ (g.0, g.1, inl (rw e (inr (refl, x))))
+    | inr (inr x) ↦ (g.0, g.1, inr x) ]
+
+  -- what stays the same on the way, and what the numbers are at `mid`, at `bought` and at the end
+  pub record Way (r r2 : Rho) : Type 0 where
+    pub right : RightB io r
+    pub q : qA r < 1125899906842624
+    pub p : r2.p ≡ r.p
+    pub stk : r2.stk ≡ r.stk
+    pub hp : r2.hp ≡ r.hp
+    pub r10 : r2.regs 10 ≡ r.regs 10
+
+  pub record ZMid (r r2 : Rho) : Type 0 where
+    pub way : Way r r2
+    pub r0 : r2.regs 0 ≡ uA r (f1 r)
+    pub r4 : r2.regs 4 ≡ xA r + nA r
+    pub r5 : r2.regs 5 ≡ yA r
+    pub r9 : r2.regs 9 ≡ nA r
+    pub d : r2.d ≡ m1 r
+
+  pub record ZBought (r r2 : Rho) : Type 0 where
+    pub way : Way r r2
+    pub r0 : r2.regs 0 ≡ uA r (f1 r)
+    pub r3 : r2.regs 3 ≡ oA r
+    pub r4 : r2.regs 4 ≡ xA r + nA r
+    pub r5 : r2.regs 5 ≡ yA r
+    pub d : r2.d ≡ m1 r
+
+  pub record ZStore (r r2 : Rho) : Type 0 where
+    pub way : Way r r2
+    pub r3 : r2.regs 3 ≡ oA r
+    pub something : 0 < oA r
+    pub enough : least r ≤ oA r
+    pub d : r2.d ≡ buyMem r
+
+  pub fitN : (r : Rho) (s : S) (d : List ℕ) → Fit 10300 r → den r (s.rs 2) ≡ r.regs 2 → Fit 10300 (nx r s d)
+  fitN r s d f e = record { behind = f.behind; small = f.small; r2 = e ∙ f.r2 }
+
+  -- D and what else can't run over
+  pub sums : (r : Rho) → Cover r → (xA r + nA r < 18446744073709551616) × (xA r + nA r + uA r (f1 r) < 18446744073709551616) × (nA r ≤ xA r + nA r)
+  sums r cv = let ll : lA r < 18446744073709551616 = rd-lt 8 r.d 80 in
+    let nq : nA r ≤ qA r = net-le _ _ _ _ in
+    let k : nA r + uA r (f1 r) ≤ qA r = net-fee (qA r) (f1 r) (f2 r) (f3 r) cv.rates in
+    (omega (nq, cv.covered, ll), omega (k, cv.covered, ll), omega)
+
+  -- from the first instruction to `mid` or `bought`
+  pub front : (r : Rho) → rd 8 r.d 0 ≡ 5 → Cover r → Fit 10300 r → (m : ℕ) × (m ≤ 320) × (Refused (run MM m (sem r s0))
+      ⊎ ((r2 : Rho) × (((run MM m (sem r s0) ≡ sem r2 (sV 128)) × Fit 10300 r2 × ZMid r r2) ⊎ ((run MM m (sem r s0) ≡ sem r2 (sV 74)) × Fit 10300 r2 × ZBought r r2))))
+  front r cn cv f =
+    let yb : rd 8 (m1 r) 112 ≡ yA r = m1-far r 8 112 (inl omega) in
+    let sm = sums r cv in
+    let g = drive r [ 57, 94, 391, 194 ] 200 s0 (Q1 io r) f (pieceA io r cv) in elim g.2
+      [ inl x ↦ (g.0, omega g.1, inl x)
+      | inr (s, e, inl no') ↦ absurd (no' cn)
+      | inr (s, e, inr (rt, inl a)) ↦
+          let r2 = nx r s (m1 r) in let f2 = fitN r s (m1 r) f a.r2 in
+          let e2 = e ∙ again r r2 s 57 a.pc a.r1 refl a.mem refl refl in
+          let w : Way r r2 = record { right = rt; q = omega a.q; p = refl; stk = refl; hp = refl; r10 = a.r10 } in
+          let nq : nA r ≤ qA r = net-le _ _ _ _ in
+          let h = drive r2 [ 74, 128 ] 60 (sV 57) _ f2 (pieceQuick io r2 (rw a.r9 (omega (nq, a.q))) (rw (a.r4, a.r9) sm.0)) in
+          (g.0 + h.0, omega (g.1, h.1), rw (svm.sBPF.Hoare.run-add MM g.0 h.0 (sem r s0), e2) (elim h.2
+            [ inl x ↦ inl x
+            | inr (s3, e3, inl b) ↦ inr (nx r2 s3 (m1 r), inr (e3 ∙ again r2 (nx r2 s3 (m1 r)) s3 74 b.pc b.r1 refl b.mem refl refl, fitN r2 s3 (m1 r) f2 b.r2, record
+                { way = record { right = rt; q = omega a.q; p = refl; stk = refl; hp = refl; r10 = b.r10 ∙ a.r10 }; r0 = b.r0 ∙ a.r0; r4 = b.r4 ∙ rw (a.r4, a.r9) refl; r5 = b.r5 ∙ yb; d = refl
+                ; r3 = b.r3 ∙ rw (yb, a.r4, a.r9) refl }))
+            | inr (s3, e3, inr b) ↦ inr (nx r2 s3 (m1 r), inl (e3 ∙ again r2 (nx r2 s3 (m1 r)) s3 128 b.pc b.r1 refl b.mem refl refl, fitN r2 s3 (m1 r) f2 b.r2, record
+                { way = record { right = rt; q = omega a.q; p = refl; stk = refl; hp = refl; r10 = b.r10 ∙ a.r10 }; r0 = b.r0 ∙ a.r0; r4 = b.r4 ∙ rw (a.r4, a.r9) refl; r5 = b.r5 ∙ yb; r9 = b.r9 ∙ a.r9; d = refl })) ]))
+      | inr (s, e, inr (rt, inr a)) ↦
+          let r2 = nx r s r.d in let f2 = fitN r s r.d f a.r2 in
+          let e2 = e ∙ again r r2 s 94 a.pc a.r1 refl a.mem refl refl in
+          let h = drive r2 [ 128 ] 120 (sV 94) _ f2 (pieceBig io r2 (record { covered = cv.covered; rates = cv.rates }) a.r3 a.r4 a.r5 a.r6) in
+          (g.0 + h.0, omega (g.1, h.1), rw (svm.sBPF.Hoare.run-add MM g.0 h.0 (sem r s0), e2) (elim h.2
+            [ inl x ↦ inl x
+            | inr (s3, e3, (q5, b)) ↦ inr (nx r2 s3 (m1 r), inl (e3 ∙ again r2 (nx r2 s3 (m1 r)) s3 128 b.pc b.r1 refl b.mem refl refl, fitN r2 s3 (m1 r) f2 b.r2, record
+                { way = record { right = rt; q = q5; p = refl; stk = refl; hp = refl; r10 = b.r10 ∙ a.r10 }; r0 = b.r0; r4 = b.r4; r5 = b.r5; r9 = b.r9; d = refl })) ])) ]
+
+  -- a first account that the program may not write to
+  pub stranger : (r : Rho) → rd 8 r.d 0 ≡ 5 → (may io r 8 (at_ 120) true ≡ true → ⊥) → Fit 10300 r → (m : ℕ) × (m ≤ 320) × Refused (run MM m (sem r s0))
+  unfolding may bytes.Sym.denP
+  stranger r cn nay f =
+    let g = drive r [ 57, 94, 391, 194 ] 200 s0 (λ s. (rd 8 r.d 0 ≡ 5 → ⊥) ⊎ AtB r s) f (pieceS io r nay) in elim g.2
+      [ inl x ↦ (g.0, omega g.1, x)
+      | inr (s, e, inl no') ↦ absurd (no' cn)
+      | inr (s, e, inr a) ↦
+          let r2 = nx r s r.d in let f2 = fitN r s r.d f a.r2 in
+          let e2 = e ∙ again r r2 s 94 a.pc a.r1 refl a.mem refl refl in
+          let h = drive r2 [ 128 ] 120 (sV 94) (λ s. ⊥) f2 (pieceS2 io r2 nay) in
+          (g.0 + h.0, omega (g.1, h.1), rw (svm.sBPF.Hoare.run-add MM g.0 h.0 (sem r s0), e2) (elim h.2 [ inl x ↦ x | inr (s3, e3, x) ↦ absurd x ])) ]
+
+  -- the long division, digit after digit
+  abbrev pub Dig : Rho → ℕ → Rho → Type 0
+  Dig r h r2 = Before r2 h × ZMid r r2
+
+  pub dstart : (r r2 : Rho) (s : S) (w h : ℕ) → Fit 10300 r2 → Digits r2 s w h → r2.regs 5 < 4503599627370496 → r2.regs 4 < 1125899906842624 → 0 < r2.regs 4 → r2.regs 9 ≤ r2.regs 4 → ZMid r r2
+    → (r3 : Rho) × (sem r2 s ≡ sem r3 (sV w)) × Fit 10300 r3 × Dig r h r3 × (r3.regs 5 ≡ r2.regs 5)
+  dstart r r2 s w h f g x d pos p z = let r3 = nx r2 s r2.d in
+    (r3, again r2 r3 s w g.pc g.r1 refl g.mem refl refl, fitN r2 s r2.d f g.r2
+    , (record { x = rw g.r5 x; d = rw g.r4 d; pos = rw g.r4 pos; p = rw (g.r9, g.r4) p; sum = rw (g.r4, g.r9) g.sum; left = rw g.r4 g.left }
+      , record { way = record { right = z.way.right; q = z.way.q; p = z.way.p; stk = z.way.stk; hp = z.way.hp; r10 = g.r10 ∙ z.way.r10 }; r0 = g.r0 ∙ z.r0; r4 = g.r4 ∙ z.r4; r5 = g.r5 ∙ z.r5; r9 = g.r9 ∙ z.r9; d = z.d })
+    , g.r5)
+
+  pub digit : (r r2 : Rho) (a w h0 h : ℕ) → Fit 10300 r2 → Before r2 h0 → ZMid r r2 → vc io r2 (λ s. Digits r2 s w h) (H1 r2) (sx 10300 codeL [ w ] 30 (sV a))
+    → To (sem r2 (sV a)) 30 (Dig r h) w
+  digit r r2 a w h0 h f c z v = let g = drive r2 [ w ] 30 (sV a) (λ s. Digits r2 s w h) f v in elim g.2
+    [ inl x ↦ (g.0, g.1, inl x)
+    | inr (s, e, x) ↦ let y = dstart r r2 s w h f x c.x c.d c.pos c.p z in (g.0, g.1, inr (y.0, e ∙ y.1, y.2, y.3)) ]
+
+  pub large : (r r2 : Rho) → Fit 10300 r2 → ZMid r r2 → yA r < 18446744073709551616 → r2.regs 9 ≤ r2.regs 4 → r2.regs 4 < 18446744073709551616 → To (sem r2 (sV 149)) 150 (ZBought r) 74
+  large r r2 f z hy hp hd =
+    let y = yA r in
+    let hx : r2.regs 5 < 18446744073709551616 = rw z.r5 hy in
+    let g = drive r2 [ 161 ] 60 (sV 149) _ f (pieceL1 io r2 hp hd hx) in
+    let one : To (sem r2 (sV 149)) 60 (Dig r (y / 549755813888)) 161 = elim g.2
+      [ inl x ↦ (g.0, g.1, inl x)
+      | inr (s, e, x) ↦ let q = dstart r r2 s 161 (r2.regs 5 / 549755813888) f x.3 x.0 x.1 x.2 hp z in (g.0, g.1, inr (q.0, e ∙ q.1, q.2, rw z.r5 at q.3)) ] in
+    let two : To (sem r2 (sV 149)) 90 (Dig r (y / 67108864)) 172 = thenT _ 60 30 161 172 (Dig r (y / 549755813888)) (Dig r (y / 67108864)) one
+      (λ r3 ft c. digit r r3 161 172 (y / 549755813888) (y / 67108864) ft c.0 c.1 (rw c.1.r5 at (pieceD0 io r3 (rw c.1.r5 c.0)))) in
+    let three : To (sem r2 (sV 149)) 120 (Dig r (y / 8192)) 183 = thenT _ 90 30 172 183 (Dig r (y / 67108864)) (Dig r (y / 8192)) two
+      (λ r3 ft c. digit r r3 172 183 (y / 67108864) (y / 8192) ft c.0 c.1 (rw c.1.r5 at (pieceD1 io r3 (rw c.1.r5 c.0)))) in
+    let four : To (sem r2 (sV 149)) 150 (Dig r y) 74 = thenT _ 120 30 183 74 (Dig r (y / 8192)) (Dig r y) three
+      (λ r3 ft c. digit r r3 183 74 (y / 8192) y ft c.0 c.1 (rw c.1.r5 at (pieceD2 io r3 (rw c.1.r5 c.0)))) in
+    (four.0, four.1, elim four.2
+      [ inl x ↦ inl x
+      | inr (r3, e, ft, (b, m)) ↦ inr (r3, e, ft, record { way = m.way; r0 = m.r0; r4 = m.r4; r5 = m.r5; d = m.d
+          ; r3 = q-is (r3.regs 4) (r3.regs 9) (r3.regs 3) (r3.regs 6) y b.pos b.left b.sum ∙ rw (m.r9, m.r4) refl }) ])
+
+  pub middle : (r r2 : Rho) → Cover r → Fit 10300 r2 → ZMid r r2 → To (sem r2 (sV 128)) 210 (ZBought r) 74
+  middle r r2 cv f z =
+    let sm = sums r cv in
+    let hp : r2.regs 9 ≤ r2.regs 4 = rw (z.r9, z.r4) sm.2 in
+    let hy : yA r < 18446744073709551616 = rd-lt 8 r.d 112 in
+    let g = drive r2 [ 74, 149 ] 60 (sV 128) _ f (pieceMid io r2 hp (rw z.r5 hy)) in elim g.2
+      [ inl x ↦ (g.0, omega g.1, inl x)
+      | inr (s, e, inl b) ↦ (g.0, omega g.1, inr (nx r2 s r2.d, e ∙ again r2 (nx r2 s r2.d) s 74 b.pc b.r1 refl b.mem refl refl, fitN r2 s r2.d f b.r2, record
+          { way = record { right = z.way.right; q = z.way.q; p = z.way.p; stk = z.way.stk; hp = z.way.hp; r10 = b.r10 ∙ z.way.r10 }; r0 = b.r0 ∙ z.r0; r4 = b.r4 ∙ z.r4; r5 = b.r5 ∙ z.r5; d = z.d; r3 = b.r3 ∙ rw (z.r4, z.r5, z.r9) refl }))
+      | inr (s, e, inr b) ↦ let r3 = nx r2 s r2.d in
+          let h = large r r3 (fitN r2 s r2.d f b.r2) (record
+            { way = record { right = z.way.right; q = z.way.q; p = z.way.p; stk = z.way.stk; hp = z.way.hp; r10 = b.r10 ∙ z.way.r10 }; r0 = b.r0 ∙ z.r0; r4 = b.r4 ∙ z.r4; r5 = b.r5 ∙ z.r5; r9 = b.r9 ∙ z.r9; d = z.d })
+            hy (rw (b.r9, b.r4) hp) (rw (b.r4, z.r4) sm.0) in
+          (g.0 + h.0, omega (g.1, h.1), rw (svm.sBPF.Hoare.run-add MM g.0 h.0 (sem r2 (sV 128)), e ∙ again r2 r3 s 149 b.pc b.r1 refl b.mem refl refl) h.2) ]
+
+  -- refused, or at the first write into the program's own memory
+  abbrev pub ToEnd : Rho → St → ℕ → Type 0
+  ToEnd r u n = (m : ℕ) × (m ≤ n) × (Refused (run MM m u) ⊎ ((r2 : Rho) × (run MM m u ≡ sem r2 (sV 81)) × ZStore r r2))
+
+  pub finish : (r r2 : Rho) → Cover r → Fit 10300 r → Fit 10300 r2 → ZBought r r2 → ToEnd r (sem r2 (sV 74)) 30
+  finish r r2 cv f0 f z =
+    let sm = sums r cv in
+    let hy : yA r < 18446744073709551616 = rd-lt 8 r.d 112 in
+    let oy : oA r ≤ yA r = native.Nat.div-le_of_le-mul (xA r + nA r) (let a : yA r * nA r ≤ yA r * (xA r + nA r) = native.Nat.mul-le-mul_left (yA r) sm.2 in omega a) in
+    let g = drive r2 [ 81 ] 30 (sV 74) _ f (pieceEnd io r2 (rw (z.r4, z.r0) sm.1) (rw (z.r3, z.r5) oy) (rw z.r5 hy)) in
+    let ls : least r2 ≡ least r = ap (λ p. rd 8 r2.d (p + 9)) z.way.p ∙ ap (λ d. rd 8 d (r.p + 9)) z.d ∙ m1-far r 8 (r.p + 9) (inr (omega f0.behind)) in
+    (g.0, g.1, elim g.2
+      [ inl x ↦ inl x
+      | inr (s, e, b) ↦ let me : wrs r2 s.ws ≡ buyMem r = b.mem ∙ rw (z.d, z.r4, z.r0, z.r5, z.r3) refl in
+          inr (nx r2 s (buyMem r), e ∙ again r2 (nx r2 s (buyMem r)) s 81 b.pc b.r1 refl me refl refl, record
+          { way = record { right = z.way.right; q = z.way.q; p = z.way.p; stk = z.way.stk; hp = z.way.hp; r10 = b.r10 ∙ z.way.r10 }; r3 = b.r3 ∙ z.r3; something = rw z.r3 at b.something
+          ; enough = rw (ls, z.r3) at b.enough; d = refl }) ])
+
+  -- from the first instruction to the first write into the program's own memory: refused, or the books are the formula's
+  pub toStore : (r : Rho) → rd 8 r.d 0 ≡ 5 → Cover r → Fit 10300 r → ToEnd r (sem r s0) 560
+  toStore r cn cv f = let g = front r cn cv f in elim g.2
+    [ inl x ↦ (g.0, omega g.1, inl x)
+    | inr (r2, inr (e, ft, z)) ↦ let h = finish r r2 cv f ft z in (g.0 + h.0, omega (g.1, h.1), rw (svm.sBPF.Hoare.run-add MM g.0 h.0 (sem r s0), e) h.2)
+    | inr (r2, inl (e, ft, z)) ↦
+        let h = middle r r2 cv ft z in elim h.2
+          [ inl x ↦ (g.0 + h.0, omega (g.1, h.1), inl (rw (svm.sBPF.Hoare.run-add MM g.0 h.0 (sem r s0), e) x))
+          | inr (r3, e3, f3, z3) ↦ let k = finish r r3 cv f f3 z3 in
+              (g.0 + (h.0 + k.0), omega (g.1, h.1, k.1), rw (svm.sBPF.Hoare.run-add MM g.0 (h.0 + k.0) (sem r s0), e, svm.sBPF.Hoare.run-add MM h.0 k.0 (sem r2 (sV 128)), e3) k.2) ] ]

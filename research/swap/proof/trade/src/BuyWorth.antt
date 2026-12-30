@@ -1,0 +1,133 @@
+-- NO PURCHASE MAKES THE POOL WORTH LESS. What the step of a purchase does to the accounts, joined to what the file does (BuyAcc): X * Y never
+-- falls, the pool's lamports still cover the deposit, the reserve and both fees, and nothing else in the accounts changes before the call.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Nat use mul-le-mul_left, mul-le-mul_right, div-mul-le_self
+from native.Bool use leb, leb-eq-true_iff
+from native.List use length
+from std.Bool use true, false
+from std.List use List
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.Logic use ◌⊎◌, inl, inr
+from svm.Bytes use rd, wr, rd-wr_same, rd-wr_other
+from svm.Account use Db, Ix, key, isDup, nAccs, fld, put, put-same, put-other, put-lamports
+from svm.sBPF.Isa use St, run, SysRes, One, Mem
+from bytes.Sale use up
+from bytes.BuyMath use net0, netB
+from bytes.Start use startV
+from bytes.Whole use Refused
+from bytes.Accounts use Blank, P, Loader, Pool, put-len
+from bytes.BuyAcc use PoolB, bQ, b0, bNet, bOut, buyDb, caller, buy-len, buy-far
+
+buy-core : (x z o q f : ℕ) → o * (x + q) ≤ (z + o) * q → x * (z + o) ≤ (x + q + f) * z
+buy-core x z o q f h = omega
+
+pub out-le : (y q d : ℕ) → q ≤ d → y * q / d ≤ y
+out-le y q d h = native.Nat.div-le_of_le-mul d (let a : y * q ≤ y * d = mul-le-mul_left y h in omega a)
+
+pub buy-worth : (x y q f : ℕ) → x * y ≤ (x + q + f) * (y - y * q / (x + q))
+buy-worth x y q f =
+  let o = y * q / (x + q) in
+  let l : o ≤ y = out-le y q (x + q) omega in
+  let e : y - o + o ≡ y = omega l in
+  let a : o * (x + q) ≤ y * q = div-mul-le_self (y * q) (x + q) in
+  let b : o * (x + q) ≤ (y - o + o) * q = rw e a in
+  rw e at (buy-core x (y - o) o q f b)
+
+-- the net that counts and all three fees together aren't more than what was paid
+pub all-fees : (q a b c : ℕ) → 0 < netB q a b c → let n = net0 q (a + b + c) in netB q a b c + (up a n + up b n + up c n) ≤ q
+all-fees q a b c h = let n = net0 q (a + b + c) in let l = q - (up a n + up b n + up c n) in
+  bytes.Sym.bcase (leb n l) (λ y. rw y (one n _ q ((leb-eq-true_iff n l).0 y) (rw y at h))) (λ y. rw y (two _ q (rw y at h)))
+  where
+    one : (n f q : ℕ) → n ≤ q - f → 0 < n → n + f ≤ q
+    one n f q h1 h2 = omega (h1, h2)
+    two : (f q : ℕ) → 0 < q - f → q - f + f ≤ q
+    two f q h = omega h
+
+mod _ (ix : Ix) (db : Db) where
+  abbrev k : ℕ
+  k = P ix
+  abbrev p2 : ℕ
+  p2 = fld 8 db k 24 + up (fld 8 db k 168) (b0 ix db)
+  abbrev c2 : ℕ
+  c2 = fld 8 db k 32 + up (fld 8 db k 176) (b0 ix db)
+  abbrev x2 : ℕ
+  x2 = fld 8 db k 8 + bNet ix db + up (fld 8 db k 160) (b0 ix db)
+  abbrev y2 : ℕ
+  y2 = fld 8 db k 16 - bOut ix db
+  abbrev a1 : Db
+  a1 = put 8 db k 24 p2
+  abbrev a2 : Db
+  a2 = put 8 a1 k 32 c2
+  abbrev a3 : Db
+  a3 = put 8 a2 k 8 x2
+
+  put-at : (d : Db) (o v : ℕ) → o + 8 ≤ length (d k).bytes → v < 2 ^ 64 → fld 8 (put 8 d k o v) k o ≡ v
+  unfolding fld
+  put-at d o v h l = rw (put-same 8 d k o v) (rd-wr_same 8 (d k).bytes o v h (omega l))
+
+  put-off : (d : Db) (w o v p : ℕ) → (p + w ≤ o) ⊎ (o + 8 ≤ p) → fld w (put 8 d k o v) k p ≡ fld w d k p
+  unfolding fld
+  put-off d w o v p h = rw (put-same 8 d k o v) (rd-wr_other w 8 (d k).bytes o v p h)
+
+  pub record Kept : Type 0 where
+    -- X * Y didn't fall
+    pub worth : fld 8 db k 8 * fld 8 db k 16 ≤ fld 8 (buyDb ix db) k 8 * fld 8 (buyDb ix db) k 16
+    -- the coins that go out are what leaves the books, and never more than the books have
+    pub coins : fld 8 (buyDb ix db) k 16 + bOut ix db ≡ fld 8 db k 16
+    -- the lamports still cover the deposit, the reserve and both fees
+    pub deposit : fld 8 (buyDb ix db) k 48 + fld 8 (buyDb ix db) k 8 + fld 8 (buyDb ix db) k 24 + fld 8 (buyDb ix db) k 32 ≤ (buyDb ix db k).lamports
+    -- nothing else changed: no lamports, no other account, no other bytes of the pool
+    pub lamports : (j : ℕ) → (buyDb ix db j).lamports ≡ (db j).lamports
+    pub bytes : (j : ℕ) → (j ≡ k → ⊥) → (buyDb ix db j).bytes ≡ (db j).bytes
+    pub rest : (w o : ℕ) → (o + w ≤ 8) ⊎ (40 ≤ o) → fld w (buyDb ix db) k o ≡ fld w db k o
+
+  pub keeps : PoolB db k → (db k).lamports < 2 ^ 64 → 0 < bOut ix db → Kept
+  keeps po ll some =
+    let X = fld 8 db k 8 in let Y = fld 8 db k 16 in let n = bNet ix db in
+    let np : 0 < n = pos n (λ e. zout Y (X + n) n e some) in
+    let af = all-fees (bQ ix db) (fld 8 db k 160) (fld 8 db k 168) (fld 8 db k 176) np in
+    let dp = po.deposit in
+    let ol : bOut ix db ≤ Y = out-le Y n (X + n) omega in
+    let yl : Y < 2 ^ 64 = svm.Account.fld-lt 8 db k 16 in
+    let l0 : length (db k).bytes ≡ 256 = po.pool.size in
+    let l1 : length (a1 k).bytes ≡ 256 = put-len 8 db k 24 p2 k ∙ l0 in
+    let l2 : length (a2 k).bytes ≡ 256 = put-len 8 a1 k 32 c2 k ∙ l1 in
+    let l3 : length (a3 k).bytes ≡ 256 = put-len 8 a2 k 8 x2 k ∙ l2 in
+    let far : (w o : ℕ) → (o + w ≤ 8) ⊎ (40 ≤ o) → fld w (buyDb ix db) k o ≡ fld w db k o = λ w o h.
+          put-off a3 w 16 y2 o (elim h [ inl a ↦ inl (omega a) | inr a ↦ inr (omega a) ]) ∙ put-off a2 w 8 x2 o (elim h [ inl a ↦ inl a | inr a ↦ inr (omega a) ])
+          ∙ put-off a1 w 32 c2 o (elim h [ inl a ↦ inl (omega a) | inr a ↦ inr (omega a) ]) ∙ put-off db w 24 p2 o (elim h [ inl a ↦ inl (omega a) | inr a ↦ inr (omega a) ]) in
+    let sums : x2 + p2 + c2 + fld 8 db k 48 ≤ (db k).lamports = add _ _ _ _ _ _ _ _ _ dp af in
+    let xe : fld 8 (buyDb ix db) k 8 ≡ x2 = put-off a3 8 16 y2 8 (inl omega) ∙ put-at a2 8 x2 (rw l2 omega) (omega (sums, ll)) in
+    let ye : fld 8 (buyDb ix db) k 16 ≡ y2 = put-at a3 16 y2 (rw l3 omega) (omega yl) in
+    let pe : fld 8 (buyDb ix db) k 24 ≡ p2 = put-off a3 8 16 y2 24 (inr omega) ∙ put-off a2 8 8 x2 24 (inr omega) ∙ put-off a1 8 32 c2 24 (inl omega) ∙ put-at db 24 p2 (rw l0 omega) (omega (sums, ll)) in
+    let ce : fld 8 (buyDb ix db) k 32 ≡ c2 = put-off a3 8 16 y2 32 (inr omega) ∙ put-off a2 8 8 x2 32 (inr omega) ∙ put-at a1 32 c2 (rw l1 omega) (omega (sums, ll)) in
+    let lm : (j : ℕ) → (buyDb ix db j).lamports ≡ (db j).lamports = λ j. put-lamports 8 a3 k 16 _ j ∙ put-lamports 8 a2 k 8 _ j ∙ put-lamports 8 a1 k 32 _ j ∙ put-lamports 8 db k 24 _ j in
+    record
+    { worth = rw (xe, ye) (buy-worth X Y n (up (fld 8 db k 160) (b0 ix db)))
+    ; coins = rw ye (omega ol)
+    ; deposit = rw (xe, pe, ce, far 8 48 (inr omega), lm k) (omega sums)
+    ; lamports = lm
+    ; bytes = λ j h. ap (λ a. a.bytes) (put-other 8 a3 k 16 _ j h ∙ put-other 8 a2 k 8 _ j h ∙ put-other 8 a1 k 32 _ j h ∙ put-other 8 db k 24 _ j h)
+    ; rest = far }
+    where
+      pos : (n : ℕ) → (n ≡ 0 → ⊥) → 0 < n
+      pos zero h = absurd (h refl)
+      pos (suc n) h = omega
+      zout : (y d n : ℕ) → n ≡ 0 → 0 < y * n / d → ⊥
+      zout y d n e h = let z : y * n ≡ 0 = rw e omega in let w : 0 < 0 / d = rw z at h in omega (w, bytes.Accounts.zdiv d)
+      add : (l s x p c n f g h : ℕ) → s + x + p + c ≤ l → n + (f + g + h) ≤ l - (s + x + p + c) → x + n + f + (p + g) + (c + h) + s ≤ l
+      add l s x p c n f g h h1 h2 = omega (h1, h2)
+
+-- the SPL Token program: the file and the rule together
+pub buy : (ix : Ix) (db : Db) (inv : (ℕ → ℕ) → Mem → SysRes One) → Loader ix db → nAccs ix ≡ 5 → ((db (P ix)).owner ≡ ix.prog → PoolB db (P ix) ⊎ Blank db (P ix))
+  → (m : ℕ) × (m ≤ 580) × (let u = run (caller ix db inv) m (startV ix db) in Refused u ⊎ (bytes.BuyAcc.ClassicAcc.BuyDone ix db inv u × Kept ix db))
+buy ix db inv ld n own = let g = bytes.BuyAcc.ClassicAcc.file-buy ix db inv ld n own in (g.0, g.1, elim g.2
+  [ inl f ↦ inl f
+  | inr s ↦ inr (s, keeps ix db s.pool (ld.sol1 (P ix)) s.something) ])
+
+-- Token-2022: the file and the rule together
+pub buy22 : (ix : Ix) (db : Db) (inv : (ℕ → ℕ) → Mem → SysRes One) → Loader ix db → nAccs ix ≡ 6 → ((db (P ix)).owner ≡ ix.prog → PoolB db (P ix) ⊎ Blank db (P ix))
+  → (m : ℕ) × (m ≤ 580) × (let u = run (caller ix db inv) m (startV ix db) in Refused u ⊎ (bytes.BuyAcc.NewAcc.BuyDone ix db inv u × Kept ix db))
+buy22 ix db inv ld n own = let g = bytes.BuyAcc.NewAcc.file-buy ix db inv ld n own in (g.0, g.1, elim g.2
+  [ inl f ↦ inl f
+  | inr s ↦ inr (s, keeps ix db s.pool (ld.sol1 (P ix)) s.something) ])

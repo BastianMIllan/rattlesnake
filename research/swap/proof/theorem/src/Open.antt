@@ -1,0 +1,247 @@
+-- INSTRUCTION 0 OF THE WHOLE SWAP (program/src/Swap.antt, `openAllP`): when an opening goes through, the pool is in order (`open-orders`). So every pool that this program has opened starts where
+-- Every.antt goes on. The first shares are more than 1,000, and they are the square root of X * Y, rounded down (`open-root`, with Root.antt).
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb, eqb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Bytes use rd
+from svm.Account use Account, Db, Ix, key, fld, put, Res, ok, err, bind, bind-ok
+from svm.sBPF.Isa use wadd, wsub, wmul
+from svm.sBPF.Prog use Prog, Val, KRef, Env, Loc, PS, exec, ev, kref, iterL, seq, set, ite, skip, fail, wkey, loop, log5, invoke, setL, binop, loc, cpiIx
+from svm.sBPF.ProgSpec use evL, kL
+from svm.sBPF.Examples use seqs, req
+from svm.sBPF.MulDiv use limbsP
+from swap.Config use MAGIC, DEPOSIT, LOCKED
+from swap.Swap use openAllP, openP, openL, markP, handP, firstP, sqrtP, coinP, isP, classicP, token22P
+from swapproof.Rules use U
+from swapproof.Walk use withDb-ok, wdata-ok, into, i-in, i-seq, i-same, i-keq, i-apart, i-set, i-lt, i-req, i-no, i-ite, i-log, i-wfld, i-skip, ok-inj, wsub-is, wsub-lt, rd8-lt, puts, look, inside, Hit, ifso, rd-puts, puts-other, puts-lam, puts-own, puts-len
+from swapproof.Program use num, view, Ready, acc, Called
+from swapproof.Buy use i-invoke
+from swapproof.Remove use pos
+from swapproof.Every use Order
+from swapproof.Root use bodyL, or-lt, root-done
+
+-- ---- a piece that writes no account and not the local m
+calm : ℕ → Prog → Bool
+calm m skip = true
+calm m (seq p q) = calm m p && calm m q
+calm m (set n v) = not (eqb m n)
+calm m (ite v p q) = calm m p && calm m q
+calm m (fail c) = true
+calm m (svm.sBPF.Prog.wfld i w o v) = false
+calm m (wkey i o r) = false
+calm m (svm.sBPF.Prog.wlam i v) = false
+calm m (loop n k b) = not (eqb m k) && calm m b
+calm m (svm.sBPF.Prog.clock a b) = false
+calm m (log5 a b c d f) = true
+calm m (invoke p ms ds sd) = false
+
+Same : ℕ → PS → PS → Type 0
+Same m a s = (s.0 ≡ a.0) × (s.1 m ≡ a.1 m)
+
+both-true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both-true true true h = (refl, refl)
+both-true true false h = absurd cc
+both-true false b h = absurd cc
+
+not-same : (m n : ℕ) (L : Loc) (x : ℕ) → not (eqb m n) ≡ true → setL L n x m ≡ L m
+unfolding setL
+not-same m n L x h = go (eqb m n) refl
+  where
+    go : (b : Bool) → eqb m n ≡ b → cond (eqb m n) x (L m) ≡ L m
+    go true q = absurd (let z : not true ≡ true = rw q at h in cc)
+    go false q = rw q refl
+
+calm-loop : (f : PS → Res PS) (m n k : ℕ) → not (eqb m k) ≡ true → ((a s : PS) → f a ≡ ok s → Same m a s) → (fu : ℕ) (a s : PS) → iterL f n k fu a ≡ ok s → Same m a s
+unfolding iterL Same
+calm-loop f m n k nk g zero a s h = let q = ok-inj _ _ h in (ap (λ t. t.0) (sym q), ap (λ t. t.1 m) (sym q))
+calm-loop f m n k nk g (suc fu) a s h = go (λ b h. calm-loop f m n k nk g fu b s h) (ltb (a.1 k) n) refl
+  where
+    go : ((b : PS) → iterL f n k fu b ≡ ok s → Same m b s) → (b : Bool) → ltb (a.1 k) n ≡ b → Same m a s
+    go rec true q =
+      let h1 : bind (f a) (λ u. iterL f n k fu (u.0, setL u.1 k (wadd (u.1 k) 1))) ≡ ok s = rw q at h in
+      let b = bind-ok (f a) (λ u. iterL f n k fu (u.0, setL u.1 k (wadd (u.1 k) 1))) s h1 in
+      let x = g a b.0 b.1 in let y = rec _ b.2 in
+      (y.0 ∙ x.0, y.1 ∙ not-same m k b.0.1 _ nk ∙ x.1)
+    go rec false q = let h1 : ok a ≡ ok s = rw q at h in let z = ok-inj _ _ h1 in (ap (λ t. t.0) (sym z), ap (λ t. t.1 m) (sym z))
+
+calm-ok : (e : Env) (m : ℕ) (p : Prog) → calm m p ≡ true → (a s : PS) → exec e p a ≡ ok s → Same m a s
+unfolding exec calm Same
+calm-ok e m skip c a s h = let q = ok-inj _ _ h in (ap (λ t. t.0) (sym q), ap (λ t. t.1 m) (sym q))
+calm-ok e m (seq p q) c a s h =
+  let k = both-true _ _ c in let b = bind-ok (exec e p a) (λ t. exec e q t) s h in
+  let x = calm-ok e m p k.0 a b.0 b.1 in let y = calm-ok e m q k.1 b.0 s b.2 in (y.0 ∙ x.0, y.1 ∙ x.1)
+calm-ok e m (set n v) c a s h =
+  let b = bind-ok (ev e a.0 a.1 v) (λ x. ok (a.0, setL a.1 n x)) s h in let q = ok-inj _ _ b.2 in
+  (ap (λ t. t.0) (sym q), ap (λ t. t.1 m) (sym q) ∙ not-same m n a.1 b.0 c)
+calm-ok e m (ite v p q) c a s h =
+  let k = both-true _ _ c in let b = bind-ok (ev e a.0 a.1 v) (λ x. cond (eqb x 0) (exec e q a) (exec e p a)) s h in
+  go (calm-ok e m p k.0 a s) (calm-ok e m q k.1 a s) (eqb b.0 0) b.2
+  where
+    go : (exec e p a ≡ ok s → Same m a s) → (exec e q a ≡ ok s → Same m a s) → (t : Bool) → cond t (exec e q a) (exec e p a) ≡ ok s → Same m a s
+    go kp kq true z = kq z
+    go kp kq false z = kp z
+calm-ok e m (fail c1) c a s h = absurd cc
+calm-ok e m (svm.sBPF.Prog.wfld i w o v) c a s h = absurd cc
+calm-ok e m (wkey i o r) c a s h = absurd cc
+calm-ok e m (svm.sBPF.Prog.wlam i v) c a s h = absurd cc
+calm-ok e m (loop n k b) c a s h =
+  let z = both-true _ _ c in let y = calm-loop (λ t. exec e b t) m n k z.0 (λ a s h. calm-ok e m b z.1 a s h) n (a.0, setL a.1 k 0) s h in
+  (y.0, y.1 ∙ not-same m k a.1 0 z.0)
+calm-ok e m (svm.sBPF.Prog.clock x b) c a s h = absurd cc
+calm-ok e m (log5 x b c1 d f) c a s h = let q = ok-inj _ _ h in (ap (λ t. t.0) (sym q), ap (λ t. t.1 m) (sym q))
+calm-ok e m (invoke p ms ds sd) c a s h = absurd cc
+
+-- pass over such a piece
+past : {e : Env} (p : Prog) {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq p R) (db, L) ≡ ok s → calm 0 p ≡ true
+  → (L' : Loc) × ((m : ℕ) → calm m p ≡ true → L' m ≡ L m) × (exec e R (db, L') ≡ ok s)
+unfolding Same
+past {e} p {R} {db} {L} {s} h c =
+  let a = i-seq {e = e} {p = p} {R = R} {a = (db, L)} h in
+  let z = calm-ok e 0 p c (db, L) a.0 a.1 in
+  (a.0.1, (λ m q. (calm-ok e m p q (db, L) a.0 a.1).1), rw z.0 at a.2)
+
+-- ---- the root stays below 2^64, whatever the loop finds
+loop-18 : (f : PS → Res PS) → ((a s : PS) → f a ≡ ok s → a.1 18 < U → s.1 18 < U) → (fu : ℕ) (a s : PS) → iterL f 64 19 fu a ≡ ok s → a.1 18 < U → s.1 18 < U
+unfolding iterL
+loop-18 f g zero a s h l = rw (← ap (λ t. t.1 18) (ok-inj _ _ h)) l
+loop-18 f g (suc fu) a s h l = go (λ b h l. loop-18 f g fu b s h l) (ltb (a.1 19) 64) refl
+  where
+    go : ((b : PS) → iterL f 64 19 fu b ≡ ok s → b.1 18 < U → s.1 18 < U) → (b : Bool) → ltb (a.1 19) 64 ≡ b → s.1 18 < U
+    go rec true q =
+      let h1 : bind (f a) (λ u. iterL f 64 19 fu (u.0, setL u.1 19 (wadd (u.1 19) 1))) ≡ ok s = rw q at h in
+      let b = bind-ok (f a) (λ u. iterL f 64 19 fu (u.0, setL u.1 19 (wadd (u.1 19) 1))) s h1 in
+      rec _ b.2 (rw (not-same 18 19 b.0.1 (wadd (b.0.1 19) 1) refl) (g a b.0 b.1 l))
+    go rec false q = let h1 : ok a ≡ ok s = rw q at h in rw (← ap (λ t. t.1 18) (ok-inj _ _ h1)) l
+
+body-18 : (e : Env) (a s : PS) → exec e (seqs bodyL) a ≡ ok s → a.1 18 < U → s.1 18 < U
+unfolding seqs evL binop setL calm limbsP
+body-18 e a s h l =
+  let h1 = i-set (i-set {e = e} {db = a.0} {L = a.1} h) in
+  let q = past limbsP h1 refl in
+  let v = Prim.Native.Nat.bit_or (a.1 18) (9223372036854775808 / 2 ^ (a.1 19 % 64)) in
+  let vl : v < U = or-lt _ _ l (half (2 ^ (a.1 19 % 64))) in
+  go q.0 (rw (q.1 18 refl) l) (rw (q.1 37 refl) vl) (i-ite q.2)
+  where
+    half : (d : ℕ) → 9223372036854775808 / d < U
+    half zero = omega
+    half (suc d) = let k : 9223372036854775808 / suc d ≤ 9223372036854775808 = native.Nat.div-le_self _ _ in omega k
+    go : {A B : Type 0} (M : Loc) → M 18 < U → M 37 < U → (A × (exec e (seq (set 18 (loc 37)) skip) (a.0, M) ≡ ok s)) ⊎ (B × (exec e (seq skip skip) (a.0, M) ≡ ok s)) → s.1 18 < U
+    go M l1 l2 (inl z) = rw (← ap (λ t. t.1 18) (i-skip (i-set z.1))) l2
+    go M l1 l2 (inr z) = rw (← ap (λ t. t.1 18) (i-skip (swapproof.Walk.i-skp z.1))) l1
+
+root-lt : (e : Env) (db : Db) (L : Loc) (s : PS) → exec e sqrtP (db, L) ≡ ok s → s.1 18 < U
+unfolding sqrtP seqs evL setL calm limbsP
+root-lt e db L s h =
+  let q = past limbsP (i-set (i-set h)) refl in
+  let h1 = i-set (i-set (i-set q.2)) in
+  let b = i-seq h1 in
+  let f : s ≡ b.0 = sym (i-skip b.2) in
+  rw (ap (λ t. t.1 18) f) (loop-18 (λ t. exec e (seqs bodyL) t) (λ a s h l. body-18 e a s h l) 64 _ b.0 (unl b.1) omega)
+  where
+    unl : {a t : PS} → exec e (loop 64 19 (seqs bodyL)) a ≡ ok t → iterL (λ t. exec e (seqs bodyL) t) 64 19 64 (a.0, setL a.1 19 0) ≡ ok t
+    unl k = unfold exec in k
+
+-- the whole root: the locals 0 and 1 stay, and local 18 is below 2^64
+root-past : {e : Env} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq sqrtP R) (db, L) ≡ ok s
+  → (L' : Loc) × (L' 0 ≡ L 0) × (L' 1 ≡ L 1) × (L' 18 < U) × (exec e R (db, L') ≡ ok s) × (L 0 < U → L 1 < U → (L' 18 * L' 18 ≤ L 0 * L 1) × (L 0 * L 1 < (L' 18 + 1) * (L' 18 + 1)))
+unfolding Same calm limbsP seqs sqrtP exec setL
+root-past {e} {R} {db} {L} {s} h =
+  let a = i-seq {e = e} {p = sqrtP} {R = R} {a = (db, L)} h in
+  let k0 = calm-ok e 0 sqrtP refl (db, L) a.0 a.1 in let k1 = calm-ok e 1 sqrtP refl (db, L) a.0 a.1 in
+  (a.0.1, k0.1, k1.1, root-lt e db L a.0 a.1, rw k0.0 at a.2, λ u v. root-done e db L a.0 u v a.1)
+
+-- an address is written into the pool
+i-wkey : {e : Env} {i o : ℕ} {r : KRef} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (wkey i o r) R) (db, L) ≡ ok s
+  → (x : ℕ) × (exec e R (put 32 db (key e.ix i) o x, L) ≡ ok s)
+unfolding exec
+i-wkey {e} {i} {o} {r} {R} {db} {L} {s} h =
+  let a = bind-ok (exec e (wkey i o r) (db, L)) (λ t. exec e R t) s h in
+  let b = bind-ok (kref e db r) _ a.0 a.1 in
+  let d = withDb-ok L (svm.sBPF.Prog.wdata e db i 32 o b.0) a.0 b.2 in
+  let f = wdata-ok e db d.0 i 32 o b.0 d.1 in
+  (b.0, rw (f.3, d.2) a.2)
+
+-- a write whose value doesn't matter here
+i-wany : {e : Env} {i w : ℕ} {o v : Val} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (svm.sBPF.Prog.wfld i w o v) R) (db, L) ≡ ok s
+  → (x : ℕ) × (exec e R (put w db (key e.ix i) (evL e db L o).1 x, L) ≡ ok s)
+i-wany h = let a = i-wfld h in (_, a.3)
+
+-- `open` writes nothing at 24 and 32, where the two fees are counted: it refuses an account that has something there
+pub record Fresh (e : Env) (db : Db) : Type 0 where
+  pub lam_64 : (acc e db 0).lamports < U
+
+pub open-all : (e : Env) (db : Db) (L : Loc) (s : PS) → Fresh e db → (key e.ix 4 ≡ e.ix.prog → ⊥) → (key e.ix 8 ≡ e.ix.prog → ⊥)
+  → ((c : Ix) (d d' : Db) → Called e c d d' → (acc e d 0).lamports < U → (acc e d' 0).lamports < U)
+  → exec e openAllP (db, L) ≡ ok s → Order e s.0 × (LOCKED < num 40 (acc e s.0 0))
+    × (num 40 (acc e s.0 0) * num 40 (acc e s.0 0) ≤ num 8 (acc e s.0 0) * num 16 (acc e s.0 0)) × (num 8 (acc e s.0 0) * num 16 (acc e s.0 0) < (num 40 (acc e s.0 0) + 1) * (num 40 (acc e s.0 0) + 1))
+unfolding openAllP openP markP handP firstP cpiIx seqs into evL kL fld binop setL calm coinP sqrtP limbsP isP classicP token22P puts look inside Hit ifso
+open-all e db L s F ne4 ne8 cap h =
+  let p = key e.ix 0 in let a = db p in
+  let h1 = i-same (i-in openL h) in let h2 = i-same h1.1 in let h3 = i-keq h2.1 in let h4 = i-same h3.1 in
+  let z0 = i-no h4.1 in let z1 = i-no z0.1 in let z2 = i-no z1.1 in
+  let q1 = past _ z2.1 refl in let q2 = past _ q1.2 refl in let q3 = past _ q2.2 refl in
+  let c0 = past coinP q3.2 refl in
+  let v1 = past _ c0.2 refl in let v2 = past _ v1.2 refl in let v3 = past _ v2.2 refl in let v4 = past _ v3.2 refl in let v5 = past _ v4.2 refl in let v6 = past _ v5.2 refl in let v7 = past _ v6.2 refl in
+  let b0 = past _ v7.2 refl in let b1 = past _ b0.2 refl in
+  let u0 = past _ b1.2 refl in let u1 = past _ u0.2 refl in
+  let m1 = past _ u1.2 refl in let m2 = past _ m1.2 refl in let m3 = past _ m2.2 refl in let m4 = past _ m3.2 refl in let m5 = past _ m4.2 refl in let m6 = past _ m5.2 refl in let m7 = past _ m6.2 refl in let m8 = past _ m7.2 refl in
+  let r = i-lt m8.2 in
+  let r1 = i-req (i-set (i-set r.1)) in
+  let sq = root-past r1.1 in let S = sq.0 in
+  let big = i-lt sq.4 in
+  let w1 = i-wfld (i-set big.1) in let w2 = i-wfld w1.3 in let w3 = i-wfld w2.3 in let w4 = i-wfld w3.3 in let w5 = i-wfld w4.3 in let w6 = i-wfld w5.3 in
+  let k1 = i-wkey w6.3 in let k2 = i-wkey k1.1 in let k3 = i-wkey k2.1 in
+  let w7 = i-wfld k3.1 in let w8 = i-wfld w7.3 in let w9 = i-wfld w8.3 in let w10 = i-wany w9.3 in let w11 = i-wfld w10.1 in let w12 = i-wfld w11.3 in let w13 = i-wfld w12.3 in
+  let k4 = i-wkey w13.3 in
+  let x0 = wsub a.lamports DEPOSIT in let y0 = num 64 (acc e db 1) in
+  let W : List (ℕ × ℕ × ℕ) = [ (8, 0, MAGIC), (8, 8, S 0), (8, 16, S 1), (8, 40, S 18), (8, 48, DEPOSIT), (8, 56, S 5), (32, 64, k1.0), (32, 96, k2.0), (32, 128, k3.0)
+    , (8, 160, 20), (8, 168, 5), (8, 176, 5), (8, 184, w10.0), (8, 192, swap.Config.SEED), (1, 200, 121), (1, 201, rd 1 e.ix.ixd 1), (32, 208, k4.0) ] in
+  let d = puts W db p in
+  let g = i-invoke (i-log k4.1) in let g2 = i-invoke g.2 in let g3 = i-invoke g2.2 in
+  let en : g3.0 ≡ s.0 = ap (λ t. t.0) (i-skip g3.2) in
+  let size : length a.bytes ≡ 256 = h4.0 in
+  let au : a.lamports < U = F.lam_64 in
+  let xe : S 0 ≡ a.lamports - DEPOSIT = sq.1 ∙ wsub-is a.lamports DEPOSIT (omega (r.0)) au in
+  let ye : S 1 ≡ y0 = sq.2 in
+  let yp : 0 < y0 = pos y0 ((eqb-eq-false_iff _ _).0 r1.0) in
+  let sb : LOCKED < S 18 = big.0 in
+  let dl : (d p).lamports ≡ a.lamports = puts-lam W db p p in
+  let o0 : (d p).owner ≡ e.ix.prog = puts-own W db p p ∙ h3.0 in
+  let t1 = svm.Cpi.invoke-caller-owned e.callee e.ix.prog _ d g.0 p g.1 o0 ne4 in let o1 : (g.0 p).owner ≡ e.ix.prog = t1.1 ∙ o0 in
+  let t2 = svm.Cpi.invoke-caller-owned e.callee e.ix.prog _ g.0 g2.0 p g2.1 o1 ne8 in let o2 : (g2.0 p).owner ≡ e.ix.prog = t2.1 ∙ o1 in
+  let t3 = svm.Cpi.invoke-caller-owned e.callee e.ix.prog _ g2.0 g3.0 p g3.1 o2 ne8 in
+  let l1 : (g.0 p).lamports < U = cap _ d g.0 g.1 (omega (dl, au)) in let l2 : (g2.0 p).lamports < U = cap _ g.0 g2.0 g2.1 l1 in let l3 : (g3.0 p).lamports < U = cap _ g2.0 g3.0 g3.1 l2 in
+  let bb : (g3.0 p).bytes ≡ (d p).bytes = t3.0 ∙ t2.0 ∙ t1.0 in
+  let at : (i : ℕ) → num i (g3.0 p) ≡ num i (d p) = λ i. ap (λ t. rd 8 t i) bb in
+  let xl : S 0 < U = omega (xe, au) in let yl : S 1 < U = omega (ye, rd8-lt (acc e db 1).bytes 64) in
+  let n0 : num 0 (g3.0 p) ≡ MAGIC = at 0 ∙ rd-puts 8 0 W db p size refl (omega, omega) in
+  let n8 : num 8 (g3.0 p) ≡ S 0 = at 8 ∙ rd-puts 8 8 W db p size refl (xl, omega) in
+  let n16 : num 16 (g3.0 p) ≡ S 1 = at 16 ∙ rd-puts 8 16 W db p size refl (yl, omega) in
+  let n24 : num 24 (g3.0 p) ≡ 0 = at 24 ∙ rd-puts 8 24 W db p size refl omega ∙ z1.0 in
+  let n32 : num 32 (g3.0 p) ≡ 0 = at 32 ∙ rd-puts 8 32 W db p size refl omega ∙ z2.0 in
+  let sl : S 18 < U = sq.3 in
+  let rr : (S 18 * S 18 ≤ S 0 * S 1) × (S 0 * S 1 < (S 18 + 1) * (S 18 + 1)) = rw (sq.1, sq.2) (sq.5 (rw sq.1 at xl) (rw sq.2 at yl)) in
+  let n40 : num 40 (g3.0 p) ≡ S 18 = at 40 ∙ rd-puts 8 40 W db p size refl (sl, omega) in
+  let n48 : num 48 (g3.0 p) ≡ DEPOSIT = at 48 ∙ rd-puts 8 48 W db p size refl (omega, omega) in
+  let n160 : num 160 (g3.0 p) ≡ 20 = at 160 ∙ rd-puts 8 160 W db p size refl (omega, omega) in
+  let n168 : num 168 (g3.0 p) ≡ 5 = at 168 ∙ rd-puts 8 168 W db p size refl (omega, omega) in
+  let n176 : num 176 (g3.0 p) ≡ 5 = at 176 ∙ rd-puts 8 176 W db p size refl (omega, omega) in
+  rw (← en) (record
+    { ready = record { size = ap (λ t. length t) bb ∙ puts-len W db p p ∙ size; x_pos = omega (n8, xe, r.0); y_pos = omega (n16, ye, yp)
+                     ; holds = omega (n48, n8, n24, n32, xe, r.0, dl, t1.2, t2.2, t3.2); lam_64 = l3; lp = omega n160; pr = omega n168; cr = omega n176 }
+    ; magic = n0; some = omega (n40, sb); own = t3.1 ∙ o2 }, omega (n40, sb), rw (n40, n8, n16) rr.0, rw (n40, n8, n16) rr.1)
+
+pub open-orders : (e : Env) (db : Db) (L : Loc) (s : PS) → Fresh e db → (key e.ix 4 ≡ e.ix.prog → ⊥) → (key e.ix 8 ≡ e.ix.prog → ⊥)
+  → ((c : Ix) (d d' : Db) → Called e c d d' → (acc e d 0).lamports < U → (acc e d' 0).lamports < U)
+  → exec e openAllP (db, L) ≡ ok s → Order e s.0 × (LOCKED < num 40 (acc e s.0 0))
+open-orders e db L s F a b c h = let z = open-all e db L s F a b c h in (z.0, z.1)
+
+-- the first shares are the square root of X * Y, rounded down
+pub open-root : (e : Env) (db : Db) (L : Loc) (s : PS) → Fresh e db → (key e.ix 4 ≡ e.ix.prog → ⊥) → (key e.ix 8 ≡ e.ix.prog → ⊥)
+  → ((c : Ix) (d d' : Db) → Called e c d d' → (acc e d 0).lamports < U → (acc e d' 0).lamports < U)
+  → exec e openAllP (db, L) ≡ ok s → let p = acc e s.0 0 in (num 40 p * num 40 p ≤ num 8 p * num 16 p) × (num 8 p * num 16 p < (num 40 p + 1) * (num 40 p + 1))
+open-root e db L s F a b c h = let z = open-all e db L s F a b c h in (z.2, z.3)

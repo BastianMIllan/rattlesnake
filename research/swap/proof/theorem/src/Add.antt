@@ -1,0 +1,204 @@
+-- INSTRUCTION 3 OF THE WHOLE SWAP (program/src/Swap.antt, `liqP`): whenever an `add` goes through on a pool in order, it is exactly the step `add` of Rules.antt: the shares are the smaller of what
+-- the SOL and what the coins are worth, what they cost is rounded up, exactly these shares are minted with one call, and all that was too much goes back: `add-does`.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_xor
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from svm.Bytes use rd, le
+from svm.Account use Account, Db, Ix, key, fld, isSigner, ok
+from svm.sBPF.Isa use wadd, wsub, wmul
+from svm.sBPF.Prog use Prog, Val, Env, Loc, PS, exec, seq, set, ite, skip, wfld, wlam, log5, setL, b2n, binop, loc, lit, ixd, cpiIx, pick
+from svm.sBPF.ProgSpec use evL, kL, dataL
+from svm.sBPF.Examples use seqs, req
+from swap.Config use C0, C1, C2, C3, K0, K1, K2, K3, MAGIC
+from swap.Swap use liqP, headP, headL, mathP, removeP, burnP, addP, mintP, backP, tailP, classicP, token22P, vle, vsub, vadd, wnum, E_LEAST
+from swapproof.Rules use U, Pool, Pays, low, need, paidSol, paidCoins, forSol, forCoins, shares, asksSol, asksCoins, added, add
+from swapproof.Claims use pass-lt, pass-le, low-le, asks-paid
+from swapproof.Walk use into, i-in, i-same, i-keq, i-apart, i-set, i-le, i-lt, i-req, i-no, i-ite, i-log, i-wfld, i-wlam, i-skip, i-skp, keysOf, wsub-is, wsub-lt, wadd-is, wadd-lt, rd8-lt, puts, look, inside, Hit, ifso, covered, fitsIn, rd-puts, puts-other, puts-lam, puts-own, puts-only, b2n-yes, Only, only-same, lamTo-same, lamTo-other
+from swapproof.Program use num, view, Ready, acc, Address, Called
+from swapproof.Sell use i-assoc, i-end
+from swapproof.Buy use i-is, i-invoke, no-more
+from swapproof.Rounds use i-not
+from swapproof.Math use Math, math-add
+from swapproof.Remove use Back, sent, none, PaidOut, pos, i-which, back-call, pay-out, back-keeps
+
+abbrev pub mintIx : Ix → ℕ → Ix
+mintIx ix n = record { prog = key ix 8; accs = [ key ix 5, key ix 6, key ix 3 ]; signers = [ key ix 3 ]; writable = [ key ix 5, key ix 6 ]
+  ; ixd = le 1 7 ++ le 8 n; slot = ix.slot; slot_ok = ix.slot_ok }
+
+abbrev paidS : Env → Db → ℕ
+paidS e db = paidSol (view 0 (acc e db 0) (acc e db 1))
+abbrev paidC : Env → Db → ℕ
+paidC e db = paidCoins (view 0 (acc e db 0) (acc e db 1))
+
+record Checked (e : Env) (db : Db) (M : Loc) : Type 0 where
+  vault : key e.ix 1 ≡ rd 32 (acc e db 0).bytes 64
+  share : key e.ix 5 ≡ rd 32 (acc e db 0).bytes 208
+  token : Address (key e.ix 4) K0 K1 K2 K3 ⊎ Address (key e.ix 4) C0 C1 C2 C3
+  classic8 : Address (key e.ix 8) C0 C1 C2 C3
+  another : key e.ix 7 ≡ key e.ix 0 → ⊥
+  there : num 16 (acc e db 0) ≤ num 64 (acc e db 1)
+  m0 : M 0 ≡ num 8 (acc e db 0)
+  m1 : M 1 ≡ num 16 (acc e db 0)
+  m2 : M 2 ≡ num 40 (acc e db 0)
+  m3 : M 3 ≡ paidS e db
+  m4 : M 4 ≡ paidC e db
+  m13 : M 13 ≡ 0
+
+abbrev paidL : List Prog
+paidL = [ set 3 (vadd (vadd (vadd (swap.Swap.num 48) (loc 0)) (swap.Swap.num 24)) (swap.Swap.num 32)), set 4 (svm.sBPF.Prog.dat 1 8 (lit 64)), req (vle (loc 3) (svm.sBPF.Prog.lam 0)) swap.Swap.E_PAID, req (vle (loc 1) (loc 4)) swap.Swap.E_PAID
+        , set 3 (vsub (svm.sBPF.Prog.lam 0) (loc 3)), set 4 (vsub (loc 4) (loc 1)) ]
+
+sum-is : (d x u v l : ℕ) → d + x + u + v ≤ l → l < U → wadd (wadd (wadd d x) u) v ≡ d + x + u + v
+unfolding wadd
+sum-is d x u v l h k = omega (h, k)
+
+head-add : {e : Env} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq headP R) (db, L) ≡ ok s → rd 1 e.ix.ixd 0 ≡ 3 → Ready (acc e db 0)
+  → (M : Loc) × Checked e db M × (exec e R (db, M) ≡ ok s)
+unfolding headP seqs into evL kL fld binop setL
+head-add {e} {R} {db} {L} {s} h tag Y =
+  let a = acc e db 0 in
+  let w : wsub (rd 1 e.ix.ixd 0) 3 ≡ 0 = rw tag (wsub-is 3 3 omega omega) in
+  let h1 = i-no (i-set (i-in headL h)) in
+  let h2 = i-same h1.1 in let h3 = i-same h2.1 in let h4 = i-same h3.1 in
+  let h5 = i-keq h4.1 in let h6 = i-keq h5.1 in
+  let h7 = i-which h6.1 in
+  let h8 = i-is h7.1 in
+  let h9 = i-apart h8.1 in let h10 = i-apart h9.1 in
+  let h11 = i-set (i-set (i-set h10.1)) in
+  let h12 = i-in paidL (i-not h11 w) in
+  let h13 = i-le (i-set (i-set h12)) in let h14 = i-le h13.1 in
+  let q = sum-is (num 48 a) (num 8 a) (num 24 a) (num 32 a) a.lamports Y.holds Y.lam_64 in
+  (_, record { vault = h5.0; share = h6.0; token = h7.0; classic8 = h8.0; another = h10.0; there = h14.0
+             ; m0 = refl; m1 = refl; m2 = refl; m3 = rw q (wsub-is _ _ Y.holds Y.lam_64); m4 = wsub-is _ _ h14.0 (rd8-lt _ 64); m13 = w }, i-set (i-set h14.1))
+
+abbrev addL : List Prog
+addL =
+  [ req (loc 5) swap.Swap.E_SMALL
+  , req (vle (ixd 8 (lit 1)) (loc 5)) E_LEAST
+  , set 0 (vadd (loc 0) (loc 6)), set 1 (vadd (loc 1) (loc 7)), set 8 (vadd (loc 2) (loc 5))
+  , req (swap.Swap.vlt (loc 2) (loc 8)) swap.Swap.E_MATH
+  , wnum 8 (loc 0), wnum 16 (loc 1), wnum 40 (loc 8)
+  , set 15 (vsub (loc 3) (loc 6)), set 14 (vsub (loc 4) (loc 7))
+  , log5 (lit 3) (loc 5) (loc 6) (loc 7) (loc 8) ]
+
+pub record Grew (e : Env) (db d : Db) (n a b : ℕ) : Type 0 where
+  pub x : num 8 (acc e d 0) ≡ num 8 (acc e db 0) + a
+  pub y : num 16 (acc e d 0) ≡ num 16 (acc e db 0) + b
+  pub s : num 40 (acc e d 0) ≡ num 40 (acc e db 0) + n
+  pub only : Only (acc e db 0) (acc e d 0) [ (8, 16), (40, 8) ]
+  pub owner : (acc e d 0).owner ≡ (acc e db 0).owner
+  pub lam : (acc e d 0).lamports ≡ (acc e db 0).lamports
+  pub others : (j : ℕ) → (j ≡ key e.ix 0 → ⊥) → d j ≡ db j
+
+no-wrap : (x n : ℕ) → x < U → n < U → x < wadd x n → x + n < U
+unfolding wadd
+no-wrap x n h k l = omega (h, k, l)
+
+write-add : {e : Env} {R : Prog} {db : Db} {M : Loc} {s : PS} {n a b g c : ℕ} → exec e (seq addP R) (db, M) ≡ ok s → length (acc e db 0).bytes ≡ 256
+  → M 0 ≡ num 8 (acc e db 0) → M 1 ≡ num 16 (acc e db 0) → M 2 ≡ num 40 (acc e db 0) → M 5 ≡ n → M 6 ≡ a → M 7 ≡ b → M 3 ≡ g → M 4 ≡ c
+  → num 8 (acc e db 0) + a < U → num 16 (acc e db 0) + b < U → n < U → a ≤ g → g < U → b ≤ c → c < U
+  → (d : Db) × (N : Loc) × Grew e db d n a b × ((0 < n) × (rd 8 e.ix.ixd 1 ≤ n) × (num 40 (acc e db 0) + n < U)) × ((N 5 ≡ n) × (N 14 ≡ c - b) × (N 15 ≡ g - a)) × (exec e R (d, N) ≡ ok s)
+unfolding addP seqs into evL fld binop setL puts look inside Hit ifso covered fitsIn
+write-add {e} {R} {db} {M} {s} {n} {a} {b} {g} {c} h size m0 m1 m2 m5 m6 m7 m3 m4 xa yb nu ag gu bc cu =
+  let p = key e.ix 0 in
+  let h1 = i-req (i-in addL h) in let h2 = i-le h1.1 in
+  let h3 = i-lt (i-set (i-set (i-set h2.1))) in
+  let w1 = i-wfld h3.1 in let w2 = i-wfld w1.3 in let w3 = i-wfld w2.3 in
+  let v1 = wadd (M 0) (M 6) in let v2 = wadd (M 1) (M 7) in let v3 = wadd (M 2) (M 5) in
+  let W : List (ℕ × ℕ × ℕ) = [ (8, 8, v1), (8, 16, v2), (8, 40, v3) ] in
+  let sn : num 40 (db p) + n < U = no-wrap _ n (rd8-lt _ 40) nu (rw (m2, m5) at h3.0) in
+  let e1 : v1 ≡ num 8 (db p) + a = rw (m0, m6) (wadd-is _ _ xa) in
+  let e2 : v2 ≡ num 16 (db p) + b = rw (m1, m7) (wadd-is _ _ yb) in
+  let e3 : v3 ≡ num 40 (db p) + n = rw (m2, m5) (wadd-is _ _ sn) in
+  (puts W db p, _,
+   record { x = rd-puts 8 8 W db p size refl (wadd-lt _ _, omega) ∙ e1; y = rd-puts 8 16 W db p size refl (wadd-lt _ _, omega) ∙ e2; s = rd-puts 8 40 W db p size refl (wadd-lt _ _, omega) ∙ e3
+          ; only = puts-only W db p [ (8, 16), (40, 8) ] refl; owner = puts-own W db p p; lam = puts-lam W db p p; others = λ j q. puts-other W db p j q },
+   (pos n (λ u. (eqb-eq-false_iff _ _).0 h1.0 (m5 ∙ u)), (rw m5 at h2.0), sn),
+   (m5, (rw (m4, m7) (wsub-is _ _ bc cu)), (rw (m3, m6) (wsub-is _ _ ag gu))), i-log (i-set (i-set w3.3)))
+
+mint-call : {e : Env} {R : Prog} {d : Db} {N : Loc} {s : PS} {n : ℕ} → exec e (seq mintP R) (d, N) ≡ ok s → N 5 ≡ n
+  → (d2 : Db) × Called e (mintIx e.ix n) d d2 × (exec e R (d2, N) ≡ ok s)
+unfolding mintP cpiIx pick keysOf dataL evL fld
+mint-call {e} {R} {d} {N} {s} {n} h m =
+  let c = i-invoke h in
+  let q : le 8 (N 5) ++ [] ≡ le 8 n = no-more _ ∙ ap (λ z. le 8 z) m in
+  (c.0, rw q at c.1, c.2)
+
+-- THE STATEMENT. db is before, db' after. a and b are what the n shares cost; w is what goes back
+pub record PutIn (e : Env) (db db' : Db) : Type 0 where
+  pub n : ℕ
+  pub a : ℕ
+  pub b : ℕ
+  pub w : Pays
+  pub vault : key e.ix 1 ≡ rd 32 (acc e db 0).bytes 64
+  pub share : key e.ix 5 ≡ rd 32 (acc e db 0).bytes 208
+  pub token : Address (key e.ix 4) K0 K1 K2 K3 ⊎ Address (key e.ix 4) C0 C1 C2 C3
+  pub classic8 : Address (key e.ix 8) C0 C1 C2 C3
+  pub step : (o : ℕ) → let V = view o (acc e db 0) (acc e db 1) in (add (rd 8 e.ix.ixd 1) V ≡ ok (added V, w)) × (n ≡ shares V) × (a ≡ asksSol V n) × (b ≡ asksCoins V n)
+  -- d1: the pool is written. d2: the shares are minted. d3: the coins that were too much are back. db': the SOL that was too much is back
+  pub d1 : Db
+  pub wrote : Grew e db d1 n a b
+  pub d2 : Db
+  pub minted : Called e (mintIx e.ix n) d1 d2
+  pub d3 : Db
+  pub coins : Back e w.coin d2 d3
+  pub paid : PaidOut e d3 db' w.sol
+  pub bytes : (acc e db' 0).bytes ≡ (acc e d1 0).bytes
+  pub owner : (acc e db' 0).owner ≡ e.ix.prog
+  pub lam : (acc e db 0).lamports ≤ (acc e db' 0).lamports + w.sol
+  pub lam_64 : (acc e db' 0).lamports < U
+  pub back_sol : w.sol ≡ paidSol (view 0 (acc e db 0) (acc e db 1)) - a
+  pub a_most : a ≤ paidSol (view 0 (acc e db 0) (acc e db 1))
+
+pub add-does : (e : Env) (db : Db) (L : Loc) (s : PS) → Ready (acc e db 0) → 0 < num 40 (acc e db 0) → (acc e db 0).owner ≡ e.ix.prog → (key e.ix 4 ≡ e.ix.prog → ⊥) → (key e.ix 8 ≡ e.ix.prog → ⊥)
+  → ((c : Ix) (d d' : Db) → Called e c d d' → (acc e d 0).lamports < U → (acc e d' 0).lamports < U)
+  → rd 1 e.ix.ixd 0 ≡ 3 → exec e liqP (db, L) ≡ ok s → PutIn e db s.0
+unfolding liqP seqs evL
+add-does e db L s R sp own ne4 ne8 cap tag h =
+  let p = key e.ix 0 in let S0 = num 40 (db p) in let x = num 8 (db p) in let y = num 16 (db p) in
+  let g = paidS e db in let k = paidC e db in
+  let n1 = S0 * g / x in let n2 = S0 * k / y in let n = low n1 n2 in
+  let a = swapproof.Rules.up (x * n) S0 in let b = swapproof.Rules.up (y * n) S0 in
+  let c = head-add h tag R in let M = c.0 in let C = c.1 in
+  let xu : x < U = rd8-lt _ 8 in let yu : y < U = rd8-lt _ 16 in let su : S0 < U = rd8-lt _ 40 in let ku : num 64 (acc e db 1) < U = rd8-lt _ 64 in
+  let gu : g < U = omega (R.lam_64) in let cu : k < U = omega ku in
+  let m = math-add c.2 C.m13 (omega (C.m0, xu)) (omega (C.m1, yu)) (omega (C.m2, su)) (omega (C.m3, gu)) (omega (C.m4, cu)) (omega (C.m0, R.x_pos)) (omega (C.m1, R.y_pos)) (omega (C.m2, sp)) in
+  let K = m.0 in let Q = m.1 in
+  let n1u : n1 < U = rw (C.m2, C.m3, C.m0) at m.2 in let n2u : n2 < U = rw (C.m2, C.m4, C.m1) at m.3 in
+  let k5 : K 5 ≡ n = Q.shares ∙ (rw (C.m2, C.m3, C.m0, C.m4, C.m1) refl) in
+  let k6 : K 6 ≡ a = Q.sol ∙ (rw (C.m2, C.m3, C.m0, C.m4, C.m1) refl) in
+  let k7 : K 7 ≡ b = Q.coin ∙ (rw (C.m2, C.m3, C.m0, C.m4, C.m1) refl) in
+  let nl : (n ≤ n1) × (n ≤ n2) = low-le _ _ in
+  let ag : a ≤ g = asks-paid x S0 g n R.x_pos sp nl.0 in let bk : b ≤ k = asks-paid y S0 k n R.y_pos sp nl.1 in
+  let h1 = i-assoc (i-not m.4 (Q.kind ∙ C.m13)) in
+  let w = write-add h1 R.size (Q.keep 0 omega ∙ C.m0) (Q.keep 1 omega ∙ C.m1) (Q.keep 2 omega ∙ C.m2) k5 k6 k7 (Q.keep 3 omega ∙ C.m3) (Q.keep 4 omega ∙ C.m4)
+            (omega (ag, R.holds, R.lam_64)) (omega (bk, C.there, ku)) (omega (nl.0, n1u)) ag gu bk cu in
+  let d1 = w.0 in let N = w.1 in let W = w.2 in let ns = w.4 in
+  let bu = mint-call w.5 ns.0 in let d2 = bu.0 in
+  let ba = back-call bu.2 ns.1 in let d3 = ba.0 in
+  let o1 : (d1 p).owner ≡ e.ix.prog = W.owner ∙ own in
+  let u1 = svm.Cpi.invoke-caller-owned e.callee e.ix.prog (mintIx e.ix n) d1 d2 p bu.1 o1 ne8 in
+  let o2 : (d2 p).owner ≡ e.ix.prog = u1.1 ∙ o1 in
+  let u2 = back-keeps ba.1 o2 ne4 in
+  let c1 : (d1 p).lamports < U = rw W.lam R.lam_64 in
+  let c2 : (d2 p).lamports < U = cap (mintIx e.ix n) d1 d2 bu.1 c1 in
+  let c3 : (d3 p).lamports < U = capped ba.1 c2 in
+  let more : (db p).lamports ≤ (d3 p).lamports = omega (W.lam, u1.2, u2.2) in
+  let al : g - a ≤ (d3 p).lamports = omega (more) in
+  let P = pay-out ba.2 ns.2 al c3 C.another in
+  record
+    { n = n; a = a; b = b; w = record { sol = g - a; coin = k - b }; vault = C.vault; share = C.share; token = C.token; classic8 = C.classic8
+    ; step = λ o. ((unfold add in pass-le (need (view o (db p) (acc e db 1))) (db p).lamports 1 _ R.holds ∙ pass-le y (num 64 (acc e db 1)) 2 _ C.there ∙ pass-lt n1 U 3 _ n1u ∙ pass-lt n2 U 4 _ n2u
+                     ∙ pass-lt 0 n 5 _ w.3.0 ∙ pass-le (rd 8 e.ix.ixd 1) n 6 _ w.3.1 ∙ pass-lt (S0 + n) U 7 _ w.3.2), refl, refl, refl)
+    ; d1 = d1; wrote = W; d2 = d2; minted = bu.1; d3 = d3; coins = ba.1; paid = P
+    ; bytes = ap (λ t. t.bytes) P.from ∙ u2.0 ∙ u1.0
+    ; owner = ap (λ t. t.owner) P.from ∙ u2.1 ∙ o2
+    ; lam = omega (ap (λ t. t.lamports) P.from, more, al); lam_64 = omega (ap (λ t. t.lamports) P.from, c3); back_sol = refl; a_most = ag }
+  where
+    capped : {b : ℕ} {d d' : Db} → Back e b d d' → (acc e d 0).lamports < U → (acc e d' 0).lamports < U
+    capped (none z q) l = rw q l
+    capped {b} {d} {d'} (sent z k) l = cap _ d d' k l

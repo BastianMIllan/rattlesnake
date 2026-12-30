@@ -1,0 +1,41 @@
+-- From a tree to what has to be shown: `vc` reads a tree and gives the list of facts that have to be proved, with the answers to all
+-- questions on the way as facts in hand; `piece` ties it to the machine.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, true, false, cond
+from std.List use List
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.Logic use ◌⊎◌, inl, inr
+from svm.sBPF.Isa use Insn, Cnd, St, Stat, running, halted, faulted, run, cnd, One, u0, Mem
+from bytes.Sym use E, S, T, leaf, test, acc, nz, Rho, den, denP, sem, evT, may, Io, Fit, sx, sx-ok, mc, bcase, Good
+
+unfoldable pub vc : Io → Rho → (S → Type 0) → (S → Type 0) → T → Type 0
+vc io r Q H (leaf running s) = Q s
+vc io r Q H (leaf halted s) = H s
+vc io r Q H (leaf faulted s) = One
+vc io r Q H (test k a b t f) = ((cnd k (den r a) (den r b) ≡ true) → vc io r Q H t) × ((cnd k (den r a) (den r b) ≡ false) → vc io r Q H f)
+vc io r Q H (acc w q b s t) = (may io r w q b ≡ true) → vc io r Q H t
+vc io r Q H (nz e s t) = (eqb (den r e) 0 ≡ false) → vc io r Q H t
+
+-- how a piece can end: refused by a fault; by `exit` in a state with H; still running, at a place where we stopped, in a state with Q
+abbrev pub Ends : Rho → (S → Type 0) → (S → Type 0) → St → Type 0
+Ends r Q H u = (u.stat ≡ faulted) ⊎ (((s : S) × (u ≡ record (sem r s) { stat = halted }) × H s) ⊎ ((s : S) × (u ≡ sem r s) × Q s))
+
+pub vc-ok : (io : Io) (fc : ℕ → ℕ → Bool → ℕ) (r : Rho) (Q H : S → Type 0) (t : T) → vc io r Q H t → Ends r Q H (evT io fc r t)
+unfolding vc evT sem
+vc-ok io fc r Q H (leaf running s) h = inr (inr (s, refl, h))
+vc-ok io fc r Q H (leaf halted s) h = inr (inl (s, refl, h))
+vc-ok io fc r Q H (leaf faulted s) h = inl refl
+vc-ok io fc r Q H (test k a b t f) h = bcase (cnd k (den r a) (den r b)) (λ y. rw y (vc-ok io fc r Q H t (h.0 y))) (λ y. rw y (vc-ok io fc r Q H f (h.1 y)))
+vc-ok io fc r Q H (acc w q b s t) h = bcase (may io r w q b) (λ y. rw y (vc-ok io fc r Q H t (h y))) (λ y. rw y (inl refl))
+vc-ok io fc r Q H (nz e s t) h = bcase (eqb (den r e) 0) (λ y. rw y (inl refl)) (λ y. rw y (vc-ok io fc r Q H t (h y)))
+
+mod _ (code : List Insn) (ro : List ℕ) (io : Io) (fc : ℕ → ℕ → Bool → ℕ) (host : ℕ → (ℕ → ℕ) → Mem → One → svm.sBPF.Isa.SysRes One)
+      (hlog : (rs : ℕ → ℕ) (m : Mem) (u : One) → host 1546269048 rs m u ≡ svm.sBPF.Isa.sysOk 0 m u0) where
+
+  -- a piece of code, run by the machine from any start: at most n steps, and it ends as the facts say
+  pub piece : (lim : ℕ) (r : Rho) (stops : List ℕ) (n : ℕ) (s : S) (Q H : S → Type 0) → Fit lim r → vc io r Q H (sx lim code stops n s)
+    → (m : ℕ) × (m ≤ n) × Ends r Q H (run (mc code ro io fc host) m (sem r s))
+  piece lim r stops n s Q H f h =
+    let g = sx-ok code ro io fc host hlog lim r stops n s f in
+    (g.0, g.1, rw g.2 (vc-ok io fc r Q H (sx lim code stops n s) h))

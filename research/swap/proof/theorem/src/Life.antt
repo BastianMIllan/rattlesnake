@@ -1,0 +1,70 @@
+-- THE LIFE OF A POOL OF THE WHOLE SWAP: from its opening on, after any runs of the program by anybody in any order, with other transactions in between, the pool is in order, and a share is never worth
+-- less than at any earlier moment: `life` and `from-opening`. (program/src/Swap.antt; about the program as it is written, not about the bytes)
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from svm.Bytes use rd
+from svm.Account use Account, Db, Ix, key, ok
+from svm.sBPF.Prog use Env, Loc, PS, exec
+from swap.Config use MAGIC
+from swap.Swap use swapP, openAllP
+from swapproof.Rules use U
+from swapproof.Claims use worth-trans
+from swapproof.Program use num, Ready, acc, Called
+from swapproof.Every use Order, World, Worth, every-run
+from swapproof.Open use Fresh, open-orders
+
+pub record InOrder (me : ℕ) (a : Account) : Type 0 where
+  pub ready : Ready a
+  pub magic : num 0 a ≡ MAGIC
+  pub some : 0 < num 40 a
+  pub own : a.owner ≡ me
+
+-- what can happen to the pool k of the program me: a run of the program that goes through, or something else on the chain. Solana lets only the owner of an account change its data or take lamports from
+-- it, so all that others can do is to send it lamports
+pub data Life (me k : ℕ) (d0 : Db) : Db → Type 0 where
+  now : Life me k d0 d0
+  run : {d : Db} → Life me k d0 d → (e : Env) (o : ℕ) (L : Loc) (s : PS) → key e.ix 0 ≡ k → e.ix.prog ≡ me → World e d → exec e swapP (d, L) ≡ ok s → Life me k d0 s.0
+  others : {d : Db} → Life me k d0 d → (d' : Db) → (d' k).bytes ≡ (d k).bytes → (d' k).owner ≡ (d k).owner → (d k).lamports ≤ (d' k).lamports → (d' k).lamports < U → Life me k d0 d'
+
+worth-same : (a : Account) → Worth a a
+unfolding Worth
+worth-same a = native.Nat.le_refl _
+
+worth-chain : (a b c : Account) → 0 < num 40 b → Worth a b → Worth b c → Worth a c
+unfolding Worth
+worth-chain a b c h p q = worth-trans (num 8 a * num 16 a) (num 8 c * num 16 c) (num 40 a) (num 8 b * num 16 b) (num 40 b) (num 40 c) h p q
+
+-- somebody sends lamports
+sent-more : {me : ℕ} (a b : Account) → InOrder me a → b.bytes ≡ a.bytes → b.owner ≡ a.owner → a.lamports ≤ b.lamports → b.lamports < U → InOrder me b × Worth a b
+unfolding Worth
+sent-more {me} a b I q o l u =
+  let R = I.ready in let at : (i : ℕ) → num i b ≡ num i a = λ i. ap (λ t. rd 8 t i) q in
+  (record { ready = record { size = ap (λ t. native.List.length t) q ∙ R.size; x_pos = rw (at 8) R.x_pos; y_pos = rw (at 16) R.y_pos
+                           ; holds = omega (at 48, at 8, at 24, at 32, l, R.holds); lam_64 = u; lp = rw (at 160) R.lp; pr = rw (at 168) R.pr; cr = rw (at 176) R.cr }
+          ; magic = at 0 ∙ I.magic; some = rw (at 40) I.some; own = o ∙ I.own },
+   rw (at 8, at 16, at 40) (native.Nat.le_refl _))
+
+pub life : (me k : ℕ) (d0 d : Db) → InOrder me (d0 k) → Life me k d0 d → InOrder me (d k) × Worth (d0 k) (d k)
+unfolding swapproof.Every.Kept
+life me k d0 d I now = (I, worth-same _)
+life me k d0 d I (run {d = d1} l e o L s ke pe W h) =
+  let r = life me k d0 d1 I l in
+  let J : InOrder me (acc e d1 0) = subst (λ i. InOrder me (d1 i)) (sym ke) r.0 in
+  let O : Order e d1 = record { ready = J.ready; magic = J.magic; some = J.some; own = J.own ∙ sym pe } in
+  let z = (every-run e o d1 L s O W h).1 in
+  let N : InOrder me (acc e s.0 0) = record { ready = z.0.ready; magic = z.0.magic; some = z.0.some; own = z.0.own ∙ pe } in
+  let w : Worth (d1 k) (s.0 k) = subst (λ i. Worth (d1 i) (s.0 i)) ke z.1 in
+  (subst (λ i. InOrder me (s.0 i)) ke N, worth-chain (d0 k) (d1 k) (s.0 k) r.0.some r.1 w)
+life me k d0 d I (others {d = d1} l d' q o m u) =
+  let r = life me k d0 d1 I l in
+  let z = sent-more (d1 k) (d k) r.0 q o m u in
+  (z.0, worth-chain (d0 k) (d1 k) (d k) r.0.some r.1 z.1)
+
+-- FROM THE OPENING ON. db: before the opening, s.0: after it, d: any later moment
+pub from-opening : (e : Env) (db : Db) (L : Loc) (s : PS) (d : Db) → Fresh e db → (key e.ix 4 ≡ e.ix.prog → ⊥) → (key e.ix 8 ≡ e.ix.prog → ⊥)
+  → ((c : Ix) (d d' : Db) → Called e c d d' → (acc e d 0).lamports < U → (acc e d' 0).lamports < U)
+  → exec e openAllP (db, L) ≡ ok s → Life e.ix.prog (key e.ix 0) s.0 d
+  → InOrder e.ix.prog (d (key e.ix 0)) × Worth (s.0 (key e.ix 0)) (d (key e.ix 0))
+from-opening e db L s d F n4 n8 cap h l =
+  let O = (open-orders e db L s F n4 n8 cap h).0 in
+  life e.ix.prog (key e.ix 0) s.0 d (record { ready = O.ready; magic = O.magic; some = O.some; own = O.own }) l

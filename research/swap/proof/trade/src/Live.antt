@@ -1,0 +1,160 @@
+-- The other half: a good sale GOES THROUGH. The same tree, read the other way: every access has to be shown allowed, every branch that
+-- refuses has to be shown impossible.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, leb-eq-true_iff
+from std.Bool use Bool, true, false, cond, not
+from std.List use List, [], ◌∷◌
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.Logic use ◌⊎◌, inl, inr
+from svm.Bytes use rd, wr, rd-lt
+from svm.sBPF.Isa use Insn, St, Stat, running, halted, faulted, run, cnd, One, u0, Mem, wsub, wadd, wmul, slt64
+from bytes.Code use codeL
+from bytes.Pieces use s0, rs0
+from bytes.Sym use E, S, T, leaf, test, acc, nz, Rho, den, denP, sem, evT, may, at_, rel, Io, Fit, sx, sx-ok, mc, wrs, orZ
+from bytes.Sale use xA, yA, dA, tA, gA, f1, f2, f3, least, net, up, Right, rsV, sV, ne-f, ge-f, H1, H3, Vault, Before, small-product
+from bytes.Vc use vc
+
+unfoldable pub lv : Io → Rho → (S → Type 0) → (S → Type 0) → T → Type 0
+lv io r Q K (leaf running s) = Q s
+lv io r Q K (leaf halted s) = K s
+lv io r Q K (leaf faulted s) = ⊥
+lv io r Q K (test k a b t f) = ((cnd k (den r a) (den r b) ≡ true) → lv io r Q K t) × ((cnd k (den r a) (den r b) ≡ false) → lv io r Q K f)
+lv io r Q K (acc w q b s t) = (may io r w q b ≡ true) × lv io r Q K t
+lv io r Q K (nz e s t) = (eqb (den r e) 0 ≡ false) × lv io r Q K t
+
+abbrev pub Goes : Rho → (S → Type 0) → (S → Type 0) → St → Type 0
+Goes r Q K u = ((s : S) × (u ≡ sem r s) × Q s) ⊎ ((s : S) × (u ≡ record (sem r s) { stat = halted }) × K s)
+
+pub lv-ok : (io : Io) (fc : ℕ → ℕ → Bool → ℕ) (r : Rho) (Q K : S → Type 0) (t : T) → lv io r Q K t → Goes r Q K (evT io fc r t)
+unfolding lv evT sem
+lv-ok io fc r Q K (leaf running s) h = inl (s, refl, h)
+lv-ok io fc r Q K (leaf halted s) h = inr (s, refl, h)
+lv-ok io fc r Q K (leaf faulted s) h = absurd h
+lv-ok io fc r Q K (test k a b t f) h = bytes.Sym.bcase (cnd k (den r a) (den r b)) (λ y. rw y (lv-ok io fc r Q K t (h.0 y))) (λ y. rw y (lv-ok io fc r Q K f (h.1 y)))
+lv-ok io fc r Q K (acc w q b s t) h = rw h.0 (lv-ok io fc r Q K t h.1)
+lv-ok io fc r Q K (nz e s t) h = rw h.0 (lv-ok io fc r Q K t h.1)
+
+-- what the loader allows: the count; the pool's header and its data, also to write; the vault's header and data; the instruction data; the
+-- receiver's lamports
+pub record Allowed (io : Io) (r : Rho) : Type 0 where
+  pub count : may io r 8 (at_ 0) false ≡ true
+  pub pool : (o : ℕ) (b : Bool) → 80 ≤ o → o + 8 ≤ 88 → may io r 8 (at_ o) b ≡ true
+  pub body : (o : ℕ) (b : Bool) → 96 ≤ o → o + 8 ≤ 352 → may io r 8 (at_ o) b ≡ true
+  pub vault : (o : ℕ) → 10600 ≤ o → o + 8 ≤ 10688 → may io r 8 (at_ o) false ≡ true
+  pub coins : (o : ℕ) → 10688 ≤ o → o + 8 ≤ 10853 → may io r 8 (at_ o) false ≡ true
+  pub word : may io r 8 (rel 0) false ≡ true
+  pub tag : may io r 1 (rel 8) false ≡ true
+  pub low : may io r 8 (rel 9) false ≡ true
+  pub to165 : (b : Bool) → rd 8 r.d 10680 ≡ 165 → may io r 8 (at_ 21176) b ≡ true
+  pub to170 : (b : Bool) → rd 8 r.d 10680 ≡ 170 → may io r 8 (at_ 21184) b ≡ true
+
+pub ne-t : (a b : ℕ) → not (eqb a b) ≡ true → a ≡ b → ⊥
+ne-t a b h e = let z : eqb a b ≡ true = (eqb-eq-true_iff _ _).1 e in svm.sBPF.CorrectI.ff (rw z at h)
+
+pub ge-t : (a b : ℕ) → leb b a ≡ true → a < b → ⊥
+ge-t a b h l = let z : b ≤ a = (leb-eq-true_iff _ _).0 h in omega (z, l)
+
+pub nz1 : (t : ℕ) → t < 18446744073709551615 → eqb (wadd t 1) 0 ≡ false
+unfolding wadd
+nz1 t h = (eqb-eq-false_iff _ _).1 (λ e. absurd (omega (e, h)))
+
+pub nz2 : (d : ℕ) → 0 < d → eqb d 0 ≡ false
+nz2 d h = (eqb-eq-false_iff _ _).1 (λ e. absurd (omega (e, h)))
+
+-- a tree read both ways: where it stops, the account of the endings holds, and it isn't a refusal
+pub both : (io : Io) (fc : ℕ → ℕ → Bool → ℕ) (r : Rho) (Q H K : S → Type 0) (Q' : S → Type 0) (t : T) → vc io r Q H t → lv io r Q' K t
+  → ((s : S) × (evT io fc r t ≡ sem r s) × Q s) ⊎ ((s : S) × (evT io fc r t ≡ record (sem r s) { stat = halted }) × H s × K s)
+unfolding lv vc evT sem
+both io fc r Q H K Q' (leaf running s) v h = inl (s, refl, v)
+both io fc r Q H K Q' (leaf halted s) v h = inr (s, refl, v, h)
+both io fc r Q H K Q' (leaf faulted s) v h = absurd h
+both io fc r Q H K Q' (test k a b t f) v h = bytes.Sym.bcase (cnd k (den r a) (den r b)) (λ y. rw y (both io fc r Q H K Q' t (v.0 y) (h.0 y))) (λ y. rw y (both io fc r Q H K Q' f (v.1 y) (h.1 y)))
+both io fc r Q H K Q' (acc w q b s t) v h = rw h.0 (both io fc r Q H K Q' t (v h.0) h.1)
+both io fc r Q H K Q' (nz e s t) v h = rw h.0 (both io fc r Q H K Q' t (v h.0) h.1)
+
+abbrev pub Never : S → Type 0
+Never s = ⊥
+
+abbrev pub Yes : S → Type 0
+Yes s = ◌≡◌ {A = ℕ} 0 0
+
+abbrev pub Zero : Rho → S → Type 0
+Zero r s = den r (s.rs 0) ≡ 0
+
+-- a sale in order, from the first instruction to `sold`: under 2^50 lamports in the pool (1,125,899 SOL) and under 2^50 units in its vault
+pub record Order (io : Io) (r : Rho) : Type 0 where
+  pub right : Right io r
+  pub allowed : Allowed io r
+  pub x : xA r < 1125899906842624
+  pub d : dA r < 1125899906842624
+  pub pos : 0 < dA r
+
+pub gt-t : (a b : ℕ) → ltb b a ≡ true → a ≤ b → ⊥
+gt-t a b h l = let z : b < a = (native.Bool.ltb-eq-true_iff _ _).0 h in omega (z, l)
+
+pub liveA : (io : Io) (r : Rho) → Order io r → lv io r Yes (Zero r) (sx 10300 codeL [ 2, 430, 472 ] 200 s0)
+unfolding sx lv cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem rs0 s0 codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch wadd
+liveA io r w = let al = w.allowed in let rt = w.right in (al.count, (λ c. (al.word, (λ y. absurd (ne-t _ _ y rt.nine), λ l. (al.tag, (λ y. absurd (ne-t _ _ y rt.two), λ t.
+    (al.vault 10608 omega omega, (al.body 160 false omega omega, (λ y. absurd (ne-t _ _ y rt.key0), λ k0.
+    (al.vault 10616 omega omega, (al.body 168 false omega omega, (λ y. absurd (ne-t _ _ y rt.key1), λ k1.
+    (al.vault 10624 omega omega, (al.body 176 false omega omega, (λ y. absurd (ne-t _ _ y rt.key2), λ k2.
+    (al.vault 10632 omega omega, (al.body 184 false omega omega, (λ y. absurd (ne-t _ _ y rt.key3), λ k3.
+    (al.coins 10752 omega omega, (al.coins 10752 omega omega, (al.body 112 false omega omega, (al.body 112 true omega omega, (al.body 104 false omega omega, (al.coins 10755 omega omega,
+      (λ y. refl, λ hx. (λ y. refl, λ ht. (λ y. refl, λ hp. (nz1 (tA r) (omega (ge-f _ _ ht)), (nz2 (dA r) w.pos, refl)))))))))))))))))))))))))))
+    , λ c. refl))
+
+pub liveA2 : (io : Io) (r : Rho) → r.regs 7 ≤ r.regs 5 → 0 < r.regs 5 → r.regs 5 < 1125899906842624 → lv io r Yes (Zero r) (sx 10300 codeL [ 430, 494 ] 60 (sV 472))
+unfolding sx lv cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem rsV sV codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch wadd
+liveA2 io r hp pos hd =
+  let du : r.regs 5 % 18446744073709551616 ≡ r.regs 5 = native.Nat.mod-eq_of_lt (omega hd) in
+  (λ y. absurd (gt-t _ _ y hp), λ n0. (λ y. refl, λ hx. (λ y. refl, λ hq. (λ y. absurd (ne-t _ _ y (rw (du, du) (native.Nat.div-eq_of_lt (omega hd)))), λ h62.
+    (nz1 _ (rw (du, du) (omega (native.Nat.div-le_self (r.regs 5) 1048576, hd))), (nz2 _ pos, refl))))))
+
+pub liveL1 : (io : Io) (r : Rho) → 0 < r.regs 5 → r.regs 5 < 1125899906842624 → r.regs 4 < 1125899906842624 → lv io r Yes (Zero r) (sx 10300 codeL [ 506 ] 60 (sV 494))
+unfolding sx lv cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem rsV sV codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch wadd
+liveL1 io r pos hd hx =
+  let du : r.regs 5 % 18446744073709551616 ≡ r.regs 5 = native.Nat.mod-eq_of_lt (omega hd) in
+  let xu : r.regs 4 % 18446744073709551616 ≡ r.regs 4 = native.Nat.mod-eq_of_lt (omega hx) in
+  (λ y. absurd (ne-t _ _ y (rw (du, du) (native.Nat.div-eq_of_lt hd))), λ a. (λ y. absurd (ne-t _ _ y (rw (xu, xu) (native.Nat.div-eq_of_lt hx))), λ b. (nz2 _ pos, (nz2 _ pos, refl))))
+
+pub liveD0 : (io : Io) (r : Rho) → 0 < r.regs 5 → lv io r Yes (Zero r) (sx 10300 codeL [ 517 ] 30 (sV 506))
+unfolding sx lv cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem rsV sV codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch wadd
+liveD0 io r pos = (nz2 _ pos, (nz2 _ pos, refl))
+
+pub liveD1 : (io : Io) (r : Rho) → 0 < r.regs 5 → lv io r Yes (Zero r) (sx 10300 codeL [ 528 ] 30 (sV 517))
+unfolding sx lv cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem rsV sV codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch wadd
+liveD1 io r pos = (nz2 _ pos, (nz2 _ pos, refl))
+
+pub liveD2 : (io : Io) (r : Rho) → 0 < r.regs 5 → lv io r Yes (Zero r) (sx 10300 codeL [ 430 ] 30 (sV 528))
+unfolding sx lv cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem rsV sV codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch wadd
+liveD2 io r pos = (nz2 _ pos, (nz2 _ pos, refl))
+
+-- the seller gets something, at least what he asked for; the vault has 165 or 170 bytes
+pub record Fair (r : Rho) (g : ℕ) : Type 0 where
+  pub rates : f1 r + f2 r + f3 r ≤ 10000
+  pub few : g < 1125899906842624
+  pub something : 0 < net r g
+  pub enough : least r ≤ net r g
+  pub size : (rd 8 r.d 10680 ≡ 165) ⊎ (rd 8 r.d 10680 ≡ 170)
+
+pub slt-ok : (n : ℕ) → 0 < n → n < 1125899906842624 → slt64 n 1 ≡ false
+unfolding slt64 svm.sBPF.Isa.neg64
+slt-ok n h1 h2 = grind
+
+-- the machine's two tests let the sale through when the model's number is above nothing and at least the least
+pub tests : (g a b c ls : ℕ) → a + b + c ≤ 10000 → g < 1125899906842624 → 0 < g - up a g - up b g - up c g → ls ≤ g - up a g - up b g - up c g
+  → let n = wsub (wsub (wsub g (wadd (wmul a g) 9999 / 10000)) (wadd (wmul b g) 9999 / 10000)) (wadd (wmul c g) 9999 / 10000) in (slt64 n 1 ≡ false) × (ltb n ls ≡ false)
+tests g a b c ls hr hg h0 hl =
+  let e1 = bytes.Sale.fee-small a g (omega hr) hg in let e2 = bytes.Sale.fee-small b g (omega hr) hg in let e3 = bytes.Sale.fee-small c g (omega hr) hg in
+  let w1 = bytes.Sale.wsub-is g (up a g) (omega h0) (omega hg) in
+  let w2 = bytes.Sale.wsub-is (g - up a g) (up b g) (omega h0) (omega hg) in
+  let w3 = bytes.Sale.wsub-is (g - up a g - up b g) (up c g) (omega h0) (omega hg) in
+  (rw (e1, e2, e3, w1, w2, w3) (slt-ok _ h0 (omega hg)), rw (e1, e2, e3, w1, w2, w3) ((native.Bool.ltb-eq-false_iff _ _).1 hl))
+
+pub liveB : (io : Io) (r : Rho) → Fair r (r.regs 3) → Allowed io r → lv io r Never (Zero r) (sx 10300 codeL [] 60 (sV 430))
+unfolding sx lv cnd den orZ wrs bytes.Sym.sstep bytes.Sym.onFetch bytes.Sym.onLoad bytes.Sym.onStore bytes.Sym.onJump bytes.Sym.place bytes.Sym.clear bytes.Sym.getE bytes.Sym.operE bytes.Sym.setE bytes.Sym.isDiv bytes.Sym.mem rsV sV codeL svm.sBPF.Isa.alu svm.sBPF.Isa.sext16 svm.sBPF.Isa.sext32 svm.sBPF.Isa.jtgt svm.sBPF.Isa.fetch wadd
+liveB io r f al =
+    let k = tests (r.regs 3) (f1 r) (f2 r) (f3 r) (least r) f.rates f.few f.something f.enough in
+    (al.body 256 false omega omega, (refl, (al.body 264 false omega omega, (refl, (al.body 272 false omega omega, (refl, (al.body 104 true omega omega, (λ y. absurd (svm.sBPF.CorrectI.ff (sym (k.0) ∙ y)), λ h1. (al.low, (λ y. absurd (svm.sBPF.CorrectI.ff (sym (k.1) ∙ y)), λ h2.
+      (al.body 120 false omega omega, (al.body 120 true omega omega, (al.body 128 false omega omega, (al.body 128 true omega omega, (al.pool 80 false omega omega, (al.pool 80 true omega omega, (al.vault 10680 omega omega, (λ y. (λ y2. absurd (elim f.size [ inl e ↦ ne-t _ _ y e | inr e ↦ ne-t _ _ y2 e ]), λ l. let e : rd 8 r.d 10680 ≡ 170 = ne-f _ _ l in (al.to170 false e, (al.to170 true e, refl))),
+      λ l. let e : rd 8 r.d 10680 ≡ 165 = ne-f _ _ l in (al.to165 false e, (al.to165 true e, refl))))))))))))))))))))

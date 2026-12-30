@@ -1,0 +1,408 @@
+-- THE SALE in the words of the accounts: the FILE's code, started as the runtime starts it, on the input the loader writes for ANY instruction
+-- with three accounts (the same one twice too, any sizes, any owners). It's refused, or it leaves exactly the input of the accounts after the
+-- formula's step.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length, length-append, length-replicate
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, sym, ap, fun_ext, ◌≡◌, ◌∙◌
+from std.Logic use ◌⊎◌, inl, inr
+from svm.Bytes use rd, wr, length-wr, length-le, rd-lt, le
+from svm.Account use Account, Db, Ix, key, isDup, nAccs, ixLen, fld, put, upd, upd-same, upd-other, nonDup-ne
+from svm.Serial use image, slots, slotAt, slotAddr, dataAddr, slotAt-full, fullSlot, slotTail, length-slotHdr, rd-data, wr-data, wr-lam, rd-lamports, rd-datalen, put-acc, slotAddr-cong, SameLens
+from svm.sBPF.Isa use St, running, halted, faulted, run, u0, start, setR, regs0
+from svm.sBPF.Load use inOk
+from svm.sBPF.Host use stdHost
+from bytes.File use file, roOf
+from bytes.Code use code
+from bytes.Code use codeL, code-is
+from bytes.Pieces use s0
+from bytes.Sym use Rho, sem, mc, Fit, Io, may, at_, bcase
+from bytes.Sale use xA, yA, dA, gA, f1, f2, f3, least, net, up, Right, Vault
+from bytes.Whole use Inv, Out, Sold, Refused, saleMem, sale, never, nothing
+from bytes.Start use startV, lenAt, machine
+
+abbrev pub P : Ix → ℕ
+P ix = key ix 0
+abbrev pub V : Ix → ℕ
+V ix = key ix 1
+abbrev pub R : Ix → ℕ
+R ix = key ix 2
+
+pub record Three (ix : Ix) (db : Db) : Type 0 where
+  pub three : nAccs ix ≡ 3
+  pub d1 : isDup ix 1 ≡ false
+  pub pool : length (db (P ix)).bytes ≡ 256
+  pub lp : (db (P ix)).lamports < 2 ^ 64
+  pub lr : (db (R ix)).lamports < 2 ^ 64
+  -- sizes far above what the runtime lets in
+  pub sv : length (db (V ix)).bytes < 100000000
+
+pub d0 : (ix : Ix) → isDup ix 0 ≡ false
+unfolding isDup svm.Account.mem native.List.take
+d0 ix = refl
+
+pub len-slot : (ix : Ix) (db : Db) (i : ℕ) → isDup ix i ≡ false
+  → length (slotAt ix db i) ≡ 10336 + length (db (key ix i)).bytes + ((length (db (key ix i)).bytes + 7) / 8 * 8 - length (db (key ix i)).bytes)
+unfolding fullSlot slotTail
+len-slot ix db i d = let b = (db (key ix i)).bytes in
+  rw (slotAt-full ix db i d, length-append (svm.Serial.slotHdr _ _ _ (db (key ix i))) _, length-slotHdr _ _ _ (db (key ix i)), length-append b _,
+      length-append {A = ℕ} (native.List.replicate _ 0) _, length-replicate _ _, length-le 8 _) omega
+
+pub at0 : (ix : Ix) (db : Db) → slotAddr ix db 0 ≡ 8
+unfolding slotAddr slots
+at0 ix db = refl
+
+pub at1 : (ix : Ix) (db : Db) → length (db (P ix)).bytes ≡ 256 → slotAddr ix db 1 ≡ 10600
+unfolding slotAddr slots
+at1 ix db h = rw (length-append (slotAt ix db 0) [], len-slot ix db 0 (d0 ix), h) refl
+
+pub at2 : (ix : Ix) (db : Db) → isDup ix 1 ≡ false → length (db (P ix)).bytes ≡ 256
+  → slotAddr ix db 2 ≡ 20936 + length (db (V ix)).bytes + ((length (db (V ix)).bytes + 7) / 8 * 8 - length (db (V ix)).bytes)
+unfolding slotAddr slots
+at2 ix db d h = rw (length-append (slotAt ix db 0) _, length-append (slotAt ix db 1) [], len-slot ix db 0 (d0 ix), len-slot ix db 1 d, h) omega
+
+-- what the loader hands over: sizes, amounts of SOL and addresses as Solana has them (accounts of at most 10 MB, instruction data of at most
+-- 10 KB, all SOL together below 2^64 lamports, addresses of 32 bytes)
+pub record Loader (ix : Ix) (db : Db) : Type 0 where
+  pub sizes : (k : ℕ) → length (db k).bytes < 100000000
+  pub ixs : ixLen ix < 100000
+  pub sol : (k j : ℕ) → (k ≡ j → ⊥) → (db k).lamports + (db j).lamports < 2 ^ 64
+  pub sol1 : (k : ℕ) → (db k).lamports < 2 ^ 64
+  pub keys : (i : ℕ) → key ix i < 2 ^ 256
+
+pub slot-len : (ix : Ix) (db : Db) (i : ℕ) → Loader ix db → (8 ≤ length (slotAt ix db i)) × (length (slotAt ix db i) < 100010400)
+slot-len ix db i l = bcase (isDup ix i)
+  (λ e. let z : length (slotAt ix db i) ≡ 8 = unfold slotAt in rw e (length-le 8 _) in (omega z, omega z))
+  (λ e. let z = len-slot ix db i e in (omega z, omega (z, l.sizes (key ix i))))
+
+pub len-at : (ix : Ix) (db : Db) → nAccs ix ≡ 3 → Loader ix db → (10300 ≤ lenAt ix db) × (lenAt ix db + 4096 < 4294967296)
+unfolding lenAt slots
+len-at ix db n t =
+  let e : length (slots ix db 0 3) ≡ length (slotAt ix db 0) + (length (slotAt ix db 1) + length (slotAt ix db 2)) =
+    rw (length-append (slotAt ix db 0) _, length-append (slotAt ix db 1) _, length-append (slotAt ix db 2) []) omega in
+  let z = len-slot ix db 0 (d0 ix) in let a = slot-len ix db 0 t in let b = slot-len ix db 1 t in let c = slot-len ix db 2 t in
+  rw (n, e) (omega (z, a.0, b.0, c.0), omega (a.1, b.1, c.1))
+
+-- ---- the start of the program as the evaluator's start
+abbrev pub rho : Ix → Db → Rho
+rho ix db = record { regs = setR regs0 2 (17179869184 + lenAt ix db + 8); d = image ix db; p = lenAt ix db
+  ; stk = native.List.replicate svm.sBPF.Isa.STACK_SIZE 0; hp = native.List.replicate svm.sBPF.Isa.HEAP_SIZE 0 }
+
+pub start-is : (ix : Ix) (db : Db) → startV ix db ≡ sem (rho ix db) s0
+unfolding startV start sem bytes.Pieces.s0 bytes.Pieces.rs0 bytes.Sym.den bytes.Sym.wrs
+start-is ix db = ap (λ g. record (start (image ix db)) { regs = g }) (fun_ext go)
+  where
+    v : ℕ
+    v = 17179869184 + lenAt ix db + 8
+    go : (j : ℕ) → setR regs0 2 v j ≡ bytes.Sym.den (rho ix db) (bytes.Pieces.rs0 j)
+    go zero = unfold setR regs0 in refl
+    go (suc zero) = unfold setR regs0 in refl
+    go (suc (suc zero)) = refl
+    go (suc (suc (suc j))) = refl
+
+-- ---- THE STEP OF THE MODEL on the accounts: 256-byte pool with X at 8, Y at 16, the project's fee at 24, the creator's at 32, the three
+-- rates at 160, 168, 176; the vault's amount at 64
+abbrev pub sG : Ix → Db → ℕ
+sG ix db = fld 8 db (P ix) 8 * (fld 8 db (V ix) 64 - fld 8 db (P ix) 16) / fld 8 db (V ix) 64
+
+abbrev pub sNet : Ix → Db → ℕ
+sNet ix db = let g = sG ix db in g - up (fld 8 db (P ix) 160) g - up (fld 8 db (P ix) 168) g - up (fld 8 db (P ix) 176) g
+
+abbrev pub d4 : Ix → Db → Db
+d4 ix db = let k = P ix in let g = sG ix db in
+  put 8 (put 8 (put 8 (put 8 db k 16 (fld 8 db (V ix) 64)) k 8 (fld 8 db k 8 - (g - up (fld 8 db k 160) g))) k 24 (fld 8 db k 24 + up (fld 8 db k 168) g)) k 32 (fld 8 db k 32 + up (fld 8 db k 176) g)
+
+abbrev pub lam : Db → ℕ → ℕ → Db
+lam db k v = upd db k (record (db k) { lamports = v })
+
+abbrev pub stepDb : Ix → Db → Db
+stepDb ix db = lam (lam (d4 ix db) (P ix) ((db (P ix)).lamports - sNet ix db)) (R ix) ((db (R ix)).lamports + sNet ix db)
+
+-- lengths stay
+pub put-len : (w : ℕ) (db : Db) (k o v : ℕ) → SameLens db (put w db k o v)
+put-len w db k o v j = bytes.Sym.bcase (eqb j k)
+  (λ h. let e : j ≡ k = (eqb-eq-true_iff _ _).0 h in rw (e, put-acc w db k o v) (length-wr w (db k).bytes o v))
+  (λ h. rw (svm.Account.put-other w db k o v j ((eqb-eq-false_iff _ _).0 h)) refl)
+
+pub lam-len : (db : Db) (k v : ℕ) → SameLens db (lam db k v)
+lam-len db k v j = bytes.Sym.bcase (eqb j k)
+  (λ h. let e : j ≡ k = (eqb-eq-true_iff _ _).0 h in rw (e, upd-same db k (record (db k) { lamports = v })) refl)
+  (λ h. rw (upd-other db k j _ ((eqb-eq-false_iff _ _).0 h)) refl)
+
+-- a write into the pool's data
+pub wrP : (ix : Ix) (db : Db) (o v : ℕ) → nAccs ix ≡ 3 → length (db (P ix)).bytes ≡ 256 → o + 8 ≤ 256 → (a : ℕ) → a ≡ 96 + o
+  → wr 8 (image ix db) a v ≡ image ix (put 8 db (P ix) o v)
+unfolding dataAddr
+wrP ix db o v h l b a e = let q : a ≡ dataAddr ix db 0 + o = rw (at0 ix db) (omega e) in
+  rw q (wr-data ix db 0 8 o v (rw h omega) (d0 ix) (rw l b))
+
+-- a pool of ours in order. Its vault is the account whose address stands at 64
+abbrev pub vaultOf : Db → ℕ → ℕ
+vaultOf db k = fld 32 db k 64
+
+pub record Pool (db : Db) (k : ℕ) : Type 0 where
+  pub size : length (db k).bytes ≡ 256
+  -- the vault is a token account, it holds what the books say or more
+  pub vaultLen : 72 ≤ length (db (vaultOf db k)).bytes
+  pub vault : fld 8 db k 16 ≤ fld 8 db (vaultOf db k) 64
+  -- bytes 5 to 8 of its address aren't all 0 (one address in four billion would be such a one)
+  pub real : 4294967296 ≤ fld 8 db k 64
+  pub rates : fld 8 db k 160 + fld 8 db k 168 + fld 8 db k 176 ≤ 10000
+  -- its lamports cover the reserve and both fees
+  pub covered : fld 8 db k 8 + fld 8 db k 24 + fld 8 db k 32 ≤ (db k).lamports
+
+-- an account in which nothing has been written: anybody can create such a one for any program
+abbrev pub Blank : Db → ℕ → Type 0
+Blank db k = (w o : ℕ) → fld w db k o ≡ 0
+
+-- every account that belongs to the program is a pool in order, or nothing has been written into it
+abbrev pub Ours : Ix → Db → Type 0
+Ours ix db = (k : ℕ) → (db k).owner ≡ ix.prog → Pool db k ⊎ Blank db k
+
+-- the same for the three accounts of a sale
+pub record Books (ix : Ix) (db : Db) : Type 0 where
+  pub vault : fld 8 db (P ix) 16 ≤ fld 8 db (V ix) 64
+  pub vaultLen : 72 ≤ length (db (V ix)).bytes
+  pub rates : fld 8 db (P ix) 160 + fld 8 db (P ix) 168 + fld 8 db (P ix) 176 ≤ 10000
+  pub covered : fld 8 db (P ix) 8 + fld 8 db (P ix) 24 + fld 8 db (P ix) 32 ≤ (db (P ix)).lamports
+
+-- reads of the input are reads of the accounts
+pub rdP : (ix : Ix) (db : Db) (o a : ℕ) → Three ix db → o + 8 ≤ 256 → a ≡ 96 + o → rd 8 (image ix db) a ≡ fld 8 db (P ix) o
+unfolding dataAddr
+rdP ix db o a t b e = let q : a ≡ dataAddr ix db 0 + o = rw (at0 ix db) (omega e) in
+  rw q (rd-data ix db 0 8 o (rw t.three omega) (d0 ix) (rw t.pool b))
+
+pub rdV : (ix : Ix) (db : Db) → Three ix db → 72 ≤ length (db (V ix)).bytes → rd 8 (image ix db) 10752 ≡ fld 8 db (V ix) 64
+unfolding dataAddr
+rdV ix db t b = let q : 10752 ≡ dataAddr ix db 1 + 64 = rw (at1 ix db t.pool) refl in
+  rw q (rd-data ix db 1 8 64 (rw t.three omega) t.d1 (omega b))
+
+pub rdVlen : (ix : Ix) (db : Db) → Three ix db → rd 8 (image ix db) 10680 ≡ length (db (V ix)).bytes
+rdVlen ix db t = let q : 10680 ≡ slotAddr ix db 1 + 80 = rw (at1 ix db t.pool) refl in
+  rw q (rd-datalen ix db 1 (rw t.three omega) t.d1 (omega t.sv))
+
+pub rdLP : (ix : Ix) (db : Db) → Three ix db → rd 8 (image ix db) 80 ≡ (db (P ix)).lamports
+rdLP ix db t = let q : 80 ≡ slotAddr ix db 0 + 72 = rw (at0 ix db) refl in
+  rw q (rd-lamports ix db 0 (rw t.three omega) (d0 ix) t.lp)
+
+pub rdLR : (ix : Ix) (db : Db) (to : ℕ) → Three ix db → isDup ix 2 ≡ false → to ≡ slotAddr ix db 2 + 72 → rd 8 (image ix db) to ≡ (db (R ix)).lamports
+rdLR ix db to t d e = rw e (rd-lamports ix db 2 (rw t.three omega) d t.lr)
+
+pub gA-is : (ix : Ix) (db : Db) → Three ix db → 72 ≤ length (db (V ix)).bytes → gA (rho ix db) ≡ sG ix db
+gA-is ix db t h = rw (rdP ix db 8 104 t omega refl, rdP ix db 16 112 t omega refl, rdV ix db t h) refl
+
+pub net-is : (ix : Ix) (db : Db) → Three ix db → 72 ≤ length (db (V ix)).bytes → net (rho ix db) (gA (rho ix db)) ≡ sNet ix db
+net-is ix db t h = rw (gA-is ix db t h, rdP ix db 160 256 t omega refl, rdP ix db 168 264 t omega refl, rdP ix db 176 272 t omega refl) refl
+
+pub and-l : (a b : Bool) → a std.Bool.&& b ≡ true → a ≡ true
+and-l true b h = refl
+and-l false b h = h
+
+pub and-r : (a b : Bool) → a std.Bool.&& b ≡ true → b ≡ true
+and-r true b h = h
+and-r false b h = absurd (svm.sBPF.CorrectI.ff h)
+
+-- a third account that repeats an earlier one: the input ends before the place where its lamports would be
+pub image-len : (ix : Ix) (db : Db) → nAccs ix ≡ 3 → length (image ix db) ≡ slotAddr ix db 2 + length (slotAt ix db 2) + 8 + ixLen ix + 32
+unfolding image slotAddr slots
+image-len ix db n = rw n (rw (length-append (le 8 3) _, length-append (slotAt ix db 0 ++ (slotAt ix db 1 ++ (slotAt ix db 2 ++ []))) _, length-append (slotAt ix db 0) _, length-append (slotAt ix db 1) _, length-append (slotAt ix db 2) [],
+    length-append (slotAt ix db 0) (slotAt ix db 1 ++ []), length-append (slotAt ix db 1) [], length-append (le 8 (ixLen ix)) _, length-append ix.ixd _, length-le 8 3, length-le 8 (ixLen ix), length-le 32 ix.prog) omega)
+
+pub short : (ix : Ix) (db : Db) (to : ℕ) → nAccs ix ≡ 3 → isDup ix 2 ≡ true → ixLen ix ≡ 9 → to ≡ slotAddr ix db 2 + 72 → may (inOk ix db ix.prog) (rho ix db) 8 (at_ to) true ≡ true → ⊥
+unfolding may bytes.Sym.denP
+short ix db to n d l e h =
+  let a : to + 8 ≤ length (image ix db) = (native.Bool.leb-eq-true_iff _ _).0 (and-l _ _ h) in
+  let b : length (slotAt ix db 2) ≡ 8 = unfold slotAt in rw d (length-le 8 _) in
+  omega (a, b, l, e, image-len ix db n)
+
+pub inv-is : (ix : Ix) (db : Db) → Loader ix db → Three ix db → ixLen ix ≡ 9 → Books ix db → Inv (inOk ix db ix.prog) (rho ix db)
+inv-is ix db ld t l9 b = record
+  { rates = rw (rdP ix db 160 256 t omega refl, rdP ix db 168 264 t omega refl, rdP ix db 176 272 t omega refl) b.rates
+  ; covered = rw (rdP ix db 8 104 t omega refl, rdP ix db 24 120 t omega refl, rdP ix db 32 128 t omega refl, rdLP ix db t) b.covered
+  ; all165 = λ m h. let l : length (db (V ix)).bytes ≡ 165 = sym (rdVlen ix db t) ∙ h in let e : 21176 ≡ slotAddr ix db 2 + 72 = rw (at2 ix db t.d1 t.pool, l) refl in both 21176 e m
+  ; all170 = λ m h. let l : length (db (V ix)).bytes ≡ 170 = sym (rdVlen ix db t) ∙ h in let e : 21184 ≡ slotAddr ix db 2 + 72 = rw (at2 ix db t.d1 t.pool, l) refl in both 21184 e m }
+  where
+    both : (to : ℕ) → to ≡ slotAddr ix db 2 + 72 → may (inOk ix db ix.prog) (rho ix db) 8 (at_ to) true ≡ true → rd 8 (image ix db) 80 + rd 8 (image ix db) to < 18446744073709551616
+    both to e m = bcase (isDup ix 2) (λ d. absurd (short ix db to t.three d l9 e m))
+      (λ d. rw (rdLP ix db t, rdLR ix db to t d e) (ld.sol (P ix) (R ix) (λ x. nonDup-ne ix 2 0 d omega (rw t.three omega) (sym x))))
+
+-- the memory after a sale is the input of the accounts after the model's step
+pub mem-is : (ix : Ix) (db : Db) (to : ℕ) → Three ix db → isDup ix 2 ≡ false → 72 ≤ length (db (V ix)).bytes → to ≡ slotAddr ix db 2 + 72 → saleMem (rho ix db) to ≡ image ix (stepDb ix db)
+mem-is ix db to t t2 h e =
+  let k = P ix in let g = sG ix db in
+  let v1 = fld 8 db (V ix) 64 in let v2 = fld 8 db k 8 - (g - up (fld 8 db k 160) g) in let v3 = fld 8 db k 24 + up (fld 8 db k 168) g in let v4 = fld 8 db k 32 + up (fld 8 db k 176) g in
+  let a1 = put 8 db k 16 v1 in let a2 = put 8 a1 k 8 v2 in let a3 = put 8 a2 k 24 v3 in let a4 = put 8 a3 k 32 v4 in let a5 = lam a4 k ((db k).lamports - sNet ix db) in
+  let l1 : length (a1 k).bytes ≡ 256 = put-len 8 db k 16 v1 k ∙ t.pool in
+  let l2 : length (a2 k).bytes ≡ 256 = put-len 8 a1 k 8 v2 k ∙ l1 in
+  let l3 : length (a3 k).bytes ≡ 256 = put-len 8 a2 k 24 v3 k ∙ l2 in
+  let same : SameLens db a5 = λ j. lam-len a4 k _ j ∙ put-len 8 a3 k 32 v4 j ∙ put-len 8 a2 k 24 v3 j ∙ put-len 8 a1 k 8 v2 j ∙ put-len 8 db k 16 v1 j in
+  let q80 : 80 ≡ slotAddr ix a4 0 + 72 = rw (at0 ix a4) refl in
+  let qto : to ≡ slotAddr ix a5 2 + 72 = rw (slotAddr-cong ix db a5 2 same) e in
+  let ne : R ix ≡ k → ⊥ = λ x. nonDup-ne ix 2 0 t2 omega (rw t.three omega) x in
+  rw (net-is ix db t h, gA-is ix db t h, rdV ix db t h, rdP ix db 160 256 t omega refl, rdP ix db 168 264 t omega refl, rdP ix db 176 272 t omega refl,
+      rdP ix db 8 104 t omega refl, rdP ix db 24 120 t omega refl, rdP ix db 32 128 t omega refl, rdLP ix db t, rdLR ix db to t t2 e)
+    ( ap (λ m. wr 8 (wr 8 (wr 8 (wr 8 (wr 8 m 104 v2) 120 v3) 128 v4) 80 ((db k).lamports - sNet ix db)) to ((db (R ix)).lamports + sNet ix db)) (wrP ix db 16 v1 t.three t.pool omega 112 refl)
+    ∙ ap (λ m. wr 8 (wr 8 (wr 8 (wr 8 m 120 v3) 128 v4) 80 ((db k).lamports - sNet ix db)) to ((db (R ix)).lamports + sNet ix db)) (wrP ix a1 8 v2 t.three l1 omega 104 refl)
+    ∙ ap (λ m. wr 8 (wr 8 (wr 8 m 128 v4) 80 ((db k).lamports - sNet ix db)) to ((db (R ix)).lamports + sNet ix db)) (wrP ix a2 24 v3 t.three l2 omega 120 refl)
+    ∙ ap (λ m. wr 8 (wr 8 m 80 ((db k).lamports - sNet ix db)) to ((db (R ix)).lamports + sNet ix db)) (wrP ix a3 32 v4 t.three l3 omega 128 refl)
+    ∙ ap (λ m. wr 8 m to ((db (R ix)).lamports + sNet ix db)) (ap (λ a. wr 8 (image ix a4) a ((db k).lamports - sNet ix db)) q80 ∙ wr-lam ix a4 0 _ (rw t.three omega) (d0 ix))
+    ∙ (ap (λ a. wr 8 (image ix a5) a ((db (R ix)).lamports + sNet ix db)) qto ∙ wr-lam ix a5 2 _ (rw t.three omega) t2) )
+
+-- ranges that begin behind a place don't permit it
+pub late : (ix : Ix) (db : Db) (prog o w : ℕ) (st : Bool) (n j off : ℕ) → o < off → svm.sBPF.Load.anySeg (svm.sBPF.Load.segsFrom ix db prog j n off) o w st ≡ false
+unfolding svm.sBPF.Load.anySeg svm.sBPF.Load.segsFrom svm.sBPF.Load.inSeg
+late ix db prog o w st zero j off h = rw ((native.Bool.leb-eq-false_iff _ _).1 h) refl
+late ix db prog o w st (suc n) j off h = go (isDup ix j) (late ix db prog o w st n (suc j) (off + length (slotAt ix db j)) (omega h))
+  where
+    L : (x : ℕ) → o < x → native.Bool.leb x o ≡ false
+    L x k = (native.Bool.leb-eq-false_iff _ _).1 k
+    go : (b : Bool) → svm.sBPF.Load.anySeg (svm.sBPF.Load.segsFrom ix db prog (suc j) n (off + length (slotAt ix db j))) o w st ≡ false → svm.sBPF.Load.anySeg (cond b
+      (record { lo = off; len = 8; w = true } ∷ svm.sBPF.Load.segsFrom ix db prog (suc j) n (off + length (slotAt ix db j)))
+      (record { lo = off; len = 88; w = true }
+        ∷ record { lo = off + 88; len = length (db (key ix j)).bytes; w = svm.sBPF.Load.changeable ix j (db (key ix j)) prog }
+        ∷ record { lo = off + 88 + length (db (key ix j)).bytes + svm.Serial.maxPermittedDataIncrease
+                 ; len = length (slotAt ix db j) - (88 + length (db (key ix j)).bytes + svm.Serial.maxPermittedDataIncrease); w = true }
+        ∷ svm.sBPF.Load.segsFrom ix db prog (suc j) n (off + length (slotAt ix db j)))) o w st ≡ false
+    go true ih = rw (L off h, ih) refl
+    go false ih = rw (L off h, L (off + 88) (omega h), L (off + 88 + length (db (key ix j)).bytes + svm.Serial.maxPermittedDataIncrease) (omega h), ih) refl
+
+-- a write into the first account's data was allowed: the account may be changed by the program, so the program owns it
+pub ours : (ix : Ix) (db : Db) → nAccs ix ≡ 3 → inOk ix db ix.prog 112 8 true ≡ true → (svm.sBPF.Load.changeable ix 0 (db (P ix)) ix.prog ≡ true) × (24 ≤ length (db (P ix)).bytes)
+unfolding inOk svm.sBPF.Load.segs svm.sBPF.Load.segsFrom svm.sBPF.Load.anySeg svm.sBPF.Load.inSeg
+ours ix db n h =
+  let z = len-slot ix db 0 (d0 ix) in
+  let far : native.Bool.leb (8 + 88 + length (db (P ix)).bytes + 10240) 112 ≡ false = (native.Bool.leb-eq-false_iff _ _).1 omega in
+  let L = 8 + 88 + length (db (P ix)).bytes in
+  let C = svm.sBPF.Load.changeable ix 0 (db (P ix)) ix.prog in
+  let g : (native.Bool.leb 120 L std.Bool.&& (std.Bool.not true std.Bool.|| C)) ≡ true = go _ (rw (n, d0 ix, far, late ix db ix.prog 112 8 true 2 1 (8 + length (slotAt ix db 0)) (omega z)) at h) in
+  (and-r (native.Bool.leb 120 L) C g, omega ((native.Bool.leb-eq-true_iff 120 L).0 (and-l (native.Bool.leb 120 L) C g)))
+  where
+    go : (b : Bool) → b std.Bool.|| false ≡ true → b ≡ true
+    go true e = refl
+    go false e = e
+
+pub may-io : (io : Io) (r : Rho) → may io r 8 (at_ 112) true ≡ true → io 112 8 true ≡ true
+unfolding may bytes.Sym.denP
+may-io io r h = and-r _ _ h
+
+-- the first account belongs to the program, may be written, and isn't a program itself
+pub theirs-not : (ix : Ix) (db : Db) → svm.sBPF.Load.changeable ix 0 (db (P ix)) ix.prog ≡ true → ((db (P ix)).owner ≡ ix.prog) × (svm.Account.isWritable ix 0 ≡ true)
+unfolding svm.sBPF.Load.changeable
+theirs-not ix db h = let a = and-l _ _ h in ((eqb-eq-true_iff _ _).0 (and-r _ _ a), and-l _ _ a)
+
+-- what a sale that goes through has done, and what it needed
+pub record SaleDone (ix : Ix) (db : Db) (u : St) : Type 0 where
+  -- three different accounts: a pool of ours, writable; its own vault, with 165 or 170 bytes; the receiver
+  pub d1 : isDup ix 1 ≡ false
+  pub d2 : isDup ix 2 ≡ false
+  pub owned : (db (P ix)).owner ≡ ix.prog
+  pub writable : svm.Account.isWritable ix 0 ≡ true
+  pub pool : Pool db (P ix)
+  pub vault : V ix ≡ vaultOf db (P ix)
+  pub vaultSize : (length (db (V ix)).bytes ≡ 165) ⊎ (length (db (V ix)).bytes ≡ 170)
+  -- the instruction data: nine bytes, a 2 and the least that the seller wants
+  pub nine : ixLen ix ≡ 9
+  pub tag : rd 1 ix.ixd 0 ≡ 2
+  pub something : 0 < sNet ix db
+  pub enough : rd 8 ix.ixd 1 ≤ sNet ix db
+  -- the whole input afterwards is what the loader would write for the accounts after the formula's step
+  pub memory : u.mem.input ≡ image ix (stepDb ix db)
+
+-- the vault's address, read in four parts
+pub four : (l : List ℕ) (a b : ℕ) → rd 8 l a ≡ rd 8 l b → rd 8 l (a + 8) ≡ rd 8 l (b + 8) → rd 8 l (a + 8 + 8) ≡ rd 8 l (b + 8 + 8) → rd 8 l (a + 8 + 8 + 8) ≡ rd 8 l (b + 8 + 8 + 8) → rd 32 l a ≡ rd 32 l b
+four l a b e0 e1 e2 e3 =
+  let s = λ (x : ℕ). svm.Runtime.sBPFHost.rd-split 8 24 l x ∙ ap (λ z. rd 8 l x + 256 ^ 8 * z) (svm.Runtime.sBPFHost.rd-split 8 16 l (x + 8) ∙ ap (λ z. rd 8 l (x + 8) + 256 ^ 8 * z) (svm.Runtime.sBPFHost.rd-split 8 8 l (x + 8 + 8))) in
+  s a ∙ rw (e0, e1, e2, e3) refl ∙ sym (s b)
+
+pub vault-is : (ix : Ix) (db : Db) → Loader ix db → Three ix db → Vault (rho ix db) → V ix ≡ vaultOf db (P ix)
+unfolding dataAddr
+vault-is ix db ld t v =
+  let a : rd 32 (image ix db) 10608 ≡ V ix = let q : 10608 ≡ slotAddr ix db 1 + 8 = rw (at1 ix db t.pool) refl in rw q (svm.sBPF.Layout.rd-key ix db 1 (rw t.three omega) t.d1 (ld.keys 1)) in
+  let b : rd 32 (image ix db) 160 ≡ vaultOf db (P ix) = let q : 160 ≡ dataAddr ix db 0 + 64 = rw (at0 ix db) refl in rw q (rd-data ix db 0 32 64 (rw t.three omega) (d0 ix) (rw t.pool omega)) in
+  sym a ∙ four (image ix db) 10608 160 v.0 v.1 v.2 v.3 ∙ b
+
+-- the second account repeats the first: where its address would be there are eight bytes that no vault's address begins with
+pub stub : (ix : Ix) (db : Db) → nAccs ix ≡ 3 → isDup ix 1 ≡ true → length (db (P ix)).bytes ≡ 256 → rd 8 (image ix db) 10608 < 4294967296
+stub ix db n d l =
+  let e : slotAddr ix db 2 ≡ 10608 = unfold slotAddr slots in rw (length-append (slotAt ix db 0) _, length-append (slotAt ix db 1) [], len-slot ix db 0 (d0 ix), l, (let z : length (slotAt ix db 1) ≡ 8 = unfold slotAt in rw d (length-le 8 _) in z)) refl in
+  let q : 10608 ≡ slotAddr ix db 2 + 0 = omega e in
+  let big : 0 + 8 ≤ length (slotAt ix db 2) = bcase (isDup ix 2) (λ x. let z : length (slotAt ix db 2) ≡ 8 = unfold slotAt in rw x (length-le 8 _) in omega z) (λ x. omega (len-slot ix db 2 x)) in
+  rw (q, svm.Serial.rd-slot ix db 2 8 0 (rw n omega) big) (bcase (isDup ix 2) (λ x. stubs x) (λ x. rw (slotAt-full ix db 2 x) (hdr _ _ _ _)))
+  where
+    stubs : isDup ix 2 ≡ true → rd 8 (slotAt ix db 2) 0 < 4294967296
+    stubs x = let m : svm.Account.mem (key ix 2) ix.accs ≡ true = unfold key in svm.Serial.mem-get ix.accs 2 (rw n omega) in
+      let f : svm.Serial.firstIdx (key ix 2) ix.accs < 3 = rw n at (svm.Serial.firstIdx-key ix (key ix 2) m).0 in
+      unfold slotAt in rw (x, svm.Bytes.rd-le 8 _ (omega f)) (omega f)
+    b1 : (b : Bool) → cond b 1 0 < 2
+    b1 true = omega
+    b1 false = omega
+    hdr : (s w : Bool) (k : ℕ) (a : Account) → rd 8 (fullSlot s w k a) 0 < 4294967296
+    hdr s w k a = unfold fullSlot svm.Serial.slotHdr rd svm.Bytes.byte in omega (b1 s, b1 w, b1 a.executable)
+
+pub zdiv : (d : ℕ) → 0 / d ≡ 0
+zdiv zero = refl
+zdiv (suc d) = native.Nat.div-eq_of_lt omega
+
+pub none-out : (x y d : ℕ) → x ≡ 0 → x * (d - y) / d ≡ 0
+none-out x y d h = let z : x * (d - y) ≡ 0 = rw h omega in rw z (zdiv d)
+
+pub count : (ix : Ix) (db : Db) → nAccs ix ≡ 3 → rd 8 (image ix db) 0 ≡ 3
+unfolding image
+count ix db n = rw n (svm.Bytes.rd-app-l 8 (le 8 3) _ 0 (rw (length-le 8 3) omega) ∙ svm.Bytes.rd-le 8 3 omega)
+
+-- THE FILE, STARTED BY THE RUNTIME, ON THE LOADER'S INPUT, FOR ANY THREE ACCOUNTS
+pub file-sale-on : (ho : ℕ → (ℕ → ℕ) → svm.sBPF.Isa.Mem → svm.sBPF.Isa.One → svm.sBPF.Isa.SysRes svm.sBPF.Isa.One) → ((rs : ℕ → ℕ) (m : svm.sBPF.Isa.Mem) (u : svm.sBPF.Isa.One) → ho 1546269048 rs m u ≡ svm.sBPF.Isa.sysOk 0 m u0)
+  → (ix : Ix) (db : Db) → Loader ix db → Ours ix db → nAccs ix ≡ 3
+  → (m : ℕ) × (m ≤ 470) × (let u = run (mc code (roOf file) (inOk ix db ix.prog) (λ a w s. 0) ho) m (startV ix db) in Refused u ⊎ ((u.stat ≡ halted) × (u.regs 0 ≡ 0) × SaleDone ix db u))
+file-sale-on ho hl ix db ld own n =
+  let io = inOk ix db ix.prog in let r = rho ix db in
+  let la = len-at ix db n ld in
+  let fit : Fit 10300 r = record { behind = la.0; small = la.1; r2 = unfold setR in refl } in
+  let c3 : rd 8 r.d 0 ≡ 3 = count ix db n in
+  let fc : ℕ → ℕ → Bool → ℕ = λ a w s. 0 in
+  let GG : Type 0 = (m : ℕ) × (m ≤ 470) × (let u = run (mc codeL (roOf file) io fc ho) m (sem r s0) in Refused u ⊎ ((u.stat ≡ halted) × (u.regs 0 ≡ 0) × SaleDone ix db u)) in
+  let ref : ((rd 8 r.d (r.p + 0) ≡ 9) → may io r 8 (at_ 112) true ≡ true → Vault r → ⊥) → GG = λ no'. let g = never (roOf file) io fc ho hl r c3 no' fit in (g.0, g.1, inl g.2) in
+  rw (code-is, start-is ix db) (bcase (eqb (ixLen ix) 9)
+    (λ e9. let l9 : ixLen ix ≡ 9 = (eqb-eq-true_iff _ _).0 e9 in bcase (may io r 8 (at_ 112) true)
+      (λ y. let ch = ours ix db n (may-io io r y) in let th = theirs-not ix db ch.0 in elim (own (P ix) th.0)
+        [ inr bl ↦
+            let x0 : xA r ≡ 0 = let q : 104 ≡ dataAddr ix db 0 + 8 = unfold dataAddr in rw (at0 ix db) refl in rw q (rd-data ix db 0 8 8 (rw n omega) (d0 ix) (omega ch.1) ∙ bl 8 8) in
+            let y0 : yA r ≡ 0 = let q : 112 ≡ dataAddr ix db 0 + 16 = unfold dataAddr in rw (at0 ix db) refl in rw q (rd-data ix db 0 8 16 (rw n omega) (d0 ix) (omega ch.1) ∙ bl 8 16) in
+            let g0 : gA r ≡ 0 = rw x0 (ap (λ z. z / dA r) (let z : 0 * (dA r - yA r) ≡ 0 = omega in z) ∙ native.Nat.zero-div (dA r)) in
+            let g = nothing (roOf file) io fc ho hl r c3 (omega y0) g0 fit in (g.0, g.1, inl g.2)
+        | inl po ↦ bcase (isDup ix 1)
+            (λ d. ref (λ a b v. let w : rd 8 (image ix db) 160 ≡ fld 8 db (P ix) 64 = let q : 160 ≡ dataAddr ix db 0 + 64 = unfold dataAddr in rw (at0 ix db) refl in rw q (rd-data ix db 0 8 64 (rw n omega) (d0 ix) (rw po.size omega)) in
+                omega (stub ix db n d po.size, v.0, w, po.real)))
+            (λ d. let t : Three ix db = record { three = n; d1 = d; pool = po.size; lp = ld.sol1 (P ix); lr = ld.sol1 (R ix); sv = ld.sizes (V ix) } in
+              bcase (eqb (V ix) (vaultOf db (P ix)))
+                (λ ev. let v : V ix ≡ vaultOf db (P ix) = (eqb-eq-true_iff _ _).0 ev in
+                  let bk : Books ix db = record { vault = rw v po.vault; vaultLen = rw v po.vaultLen; rates = po.rates; covered = po.covered } in
+                  let hy : yA r ≤ dA r = rw (rdP ix db 16 112 t omega refl, rdV ix db t bk.vaultLen) bk.vault in
+                  let g = sale (roOf file) io fc ho hl r c3 hy (inv-is ix db ld t l9 bk) fit in
+                  (g.0, g.1, elim g.2
+                    [ inl f ↦ inl f
+                    | inr (h, z, s) ↦ inr (h, z, elim s.memory
+                        [ inl q ↦ fin 21176 t bk th v l9 po h z s (inl (sym (rdVlen ix db t) ∙ q.0)) (rw (at2 ix db d po.size, sym (rdVlen ix db t) ∙ q.0) refl) q.1 q.2
+                        | inr q ↦ fin 21184 t bk th v l9 po h z s (inr (sym (rdVlen ix db t) ∙ q.0)) (rw (at2 ix db d po.size, sym (rdVlen ix db t) ∙ q.0) refl) q.1 q.2 ]) ]))
+                (λ ev. ref (λ a b w. (eqb-eq-false_iff _ _).0 ev (vault-is ix db ld t w)))) ])
+      (λ y. ref (λ a b v. svm.sBPF.CorrectI.ff (sym y ∙ b))))
+    (λ e9. ref (λ a b v. (eqb-eq-false_iff _ _).0 e9 (sym (svm.sBPF.Layout.rd-ixlen ix db (omega ld.ixs)) ∙ (unfold lenAt in ap (rd 8 (image ix db)) (let z : 8 + length (slots ix db 0 (nAccs ix)) ≡ 8 + length (slots ix db 0 (nAccs ix)) + 0 = omega in z) ∙ a)))))
+  where
+    fin : (to : ℕ) {u : St} → Three ix db → Books ix db → ((db (P ix)).owner ≡ ix.prog) × (svm.Account.isWritable ix 0 ≡ true) → V ix ≡ vaultOf db (P ix) → ixLen ix ≡ 9 → Pool db (P ix)
+      → u.stat ≡ halted → u.regs 0 ≡ 0 → Sold (inOk ix db ix.prog) (rho ix db) u.mem.input → (length (db (V ix)).bytes ≡ 165) ⊎ (length (db (V ix)).bytes ≡ 170) → to ≡ slotAddr ix db 2 + 72
+      → may (inOk ix db ix.prog) (rho ix db) 8 (at_ to) true ≡ true → u.mem.input ≡ saleMem (rho ix db) to → SaleDone ix db u
+    fin to {u} t bk th v l9 po h z s vs e m q =
+      let d2 : isDup ix 2 ≡ false = bcase (isDup ix 2) (λ d. absurd (short ix db to n d l9 e m)) (λ d. d) in
+      let ne = net-is ix db t bk.vaultLen in
+      let ixd : (w o : ℕ) → o + w ≤ 9 → rd w (image ix db) (lenAt ix db + 8 + o) ≡ rd w ix.ixd o = λ w o hh. unfold lenAt in svm.sBPF.Layout.rd-ixd ix db w o (rw l9 hh) in
+      record { d1 = t.d1; d2 = d2; owned = th.0; writable = th.1; pool = po; vault = v; vaultSize = vs; nine = l9
+        ; tag = sym (ixd 1 0 omega) ∙ ap (rd 1 (image ix db)) (let z : lenAt ix db + 8 + 0 ≡ lenAt ix db + 8 = omega in z) ∙ s.right.two
+        ; something = rw ne at s.something
+        ; enough = rw (ne, (let y : lenAt ix db + 9 ≡ lenAt ix db + 8 + 1 = omega in y), ixd 8 1 omega) at s.enough
+        ; memory = q ∙ mem-is ix db to t d2 bk.vaultLen e }
+
+pub file-sale : (ix : Ix) (db : Db) → Loader ix db → Ours ix db → nAccs ix ≡ 3
+  → (m : ℕ) × (m ≤ 470) × (let u = run (machine ix db) m (startV ix db) in Refused u ⊎ ((u.stat ≡ halted) × (u.regs 0 ≡ 0) × SaleDone ix db u))
+file-sale ix db ld own n = file-sale-on (stdHost ix.slot 0) (λ rs m u. unfold stdHost in refl) ix db ld own n

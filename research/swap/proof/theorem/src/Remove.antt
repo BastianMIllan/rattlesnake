@@ -1,0 +1,261 @@
+-- INSTRUCTION 4 OF THE WHOLE SWAP (program/src/Swap.antt, `liqP`): whenever a holder's `remove` goes through on a pool in order, it is exactly the step `remove` of Rules.antt: X, Y and S go down
+-- by exactly the holder's part, his shares are burned with one call, exactly the coins of the step are sent with one call, exactly the SOL of the step leaves the pool, and nothing else of the pool
+-- changes: `remove-does`.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_xor
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from svm.Bytes use rd, le
+from svm.Account use Account, Db, Ix, key, fld, isSigner, ok
+from svm.sBPF.Isa use wadd, wsub, wmul
+from svm.sBPF.Prog use Prog, Val, Env, Loc, PS, exec, seq, set, ite, skip, wfld, wlam, log5, setL, b2n, binop, loc, lit, ixd, cpiIx, pick
+from svm.sBPF.ProgSpec use evL, kL, dataL
+from svm.sBPF.Examples use seqs, req
+from swap.Config use C0, C1, C2, C3, K0, K1, K2, K3, MAGIC
+from swap.Swap use liqP, headP, headL, mathP, removeP, burnP, addP, mintP, backP, tailP, classicP, token22P, vle, vsub, vadd, wnum, E_LEAST
+from swapproof.Rules use U, Pool, Pays, partSol, partCoins, removed, remove
+from swapproof.Claims use pass-lt, pass-le, part-le
+from swapproof.Walk use into, i-in, i-same, i-keq, i-apart, i-set, i-le, i-lt, i-req, i-no, i-ite, i-log, i-wfld, i-wlam, i-skip, i-skp, keysOf, wsub-is, wsub-lt, rd8-lt, puts, look, inside, Hit, ifso, covered, fitsIn, rd-puts, puts-other, puts-lam, puts-own, puts-only, b2n-yes, Only, only-same, lamTo-same, lamTo-other
+from swapproof.Program use num, view, Ready, acc, Address, Called
+from swapproof.Sell use i-assoc, i-end
+from swapproof.Buy use i-is, i-invoke, no-more
+from swapproof.Rounds use i-yes
+from swapproof.Math use Math, math-remove
+
+-- the two calls: burn n shares of the holder's account (he signs), and send b coins from the vault to the receiver (the authority signs)
+abbrev pub burnIx : Ix → ℕ → Ix
+burnIx ix n = record { prog = key ix 8; accs = [ key ix 6, key ix 5, key ix 10 ]; signers = [ key ix 10 ]; writable = [ key ix 6, key ix 5 ]
+  ; ixd = le 1 8 ++ le 8 n; slot = ix.slot; slot_ok = ix.slot_ok }
+abbrev pub backIx : Ix → ℕ → ℕ → Ix
+backIx ix b d = record { prog = key ix 4; accs = [ key ix 1, key ix 9, key ix 2, key ix 3 ]; signers = [ key ix 3 ]; writable = [ key ix 1, key ix 2 ]
+  ; ixd = le 1 12 ++ (le 8 b ++ le 1 d); slot = ix.slot; slot_ok = ix.slot_ok }
+
+-- ---- the checks
+record Checked (e : Env) (db : Db) (M : Loc) : Type 0 where
+  vault : key e.ix 1 ≡ rd 32 (acc e db 0).bytes 64
+  share : key e.ix 5 ≡ rd 32 (acc e db 0).bytes 208
+  token : Address (key e.ix 4) K0 K1 K2 K3 ⊎ Address (key e.ix 4) C0 C1 C2 C3
+  classic8 : Address (key e.ix 8) C0 C1 C2 C3
+  another : key e.ix 7 ≡ key e.ix 0 → ⊥
+  signs : isSigner e.ix 10 ≡ true
+  holder : rd 32 (acc e db 6).bytes 32 ≡ key e.ix 10
+  some : 0 < rd 8 e.ix.ixd 1
+  less : rd 8 e.ix.ixd 1 < num 40 (acc e db 0)
+  m0 : M 0 ≡ num 8 (acc e db 0)
+  m1 : M 1 ≡ num 16 (acc e db 0)
+  m2 : M 2 ≡ num 40 (acc e db 0)
+  m5 : M 5 ≡ rd 8 e.ix.ixd 1
+  m13 : M 13 ≡ 1
+
+pub pos : (d : ℕ) → (d ≡ 0 → ⊥) → 0 < d
+pos zero z = absurd (z refl)
+pos (suc d) z = omega
+
+pub i-which : {e : Env} {v : Val} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq (ite v token22P classicP) R) (db, L) ≡ ok s
+  → (Address (key e.ix 4) K0 K1 K2 K3 ⊎ Address (key e.ix 4) C0 C1 C2 C3) × (exec e R (db, L) ≡ ok s)
+unfolding token22P classicP
+i-which {e} {v} {R} {db} {L} {s} h = go (i-ite h)
+  where
+    go : {A B : Type 0} → (A × (exec e (seq token22P R) (db, L) ≡ ok s)) ⊎ (B × (exec e (seq classicP R) (db, L) ≡ ok s)) → (Address (key e.ix 4) K0 K1 K2 K3 ⊎ Address (key e.ix 4) C0 C1 C2 C3) × (exec e R (db, L) ≡ ok s)
+    go (inl z) = let a = i-is z.1 in (inl a.0, a.1)
+    go (inr z) = let a = i-is z.1 in (inr a.0, a.1)
+
+abbrev holderL : List Prog
+holderL = [ req (svm.sBPF.Prog.signer 10) swap.Swap.E_SIGN, req (svm.sBPF.Prog.keq (svm.sBPF.Prog.kFld 6 32) (svm.sBPF.Prog.kKey 10)) swap.Swap.E_SIGN, set 5 (ixd 8 (lit 1)), req (loc 5) swap.Swap.E_SMALL, req (swap.Swap.vlt (loc 5) (loc 2)) swap.Swap.E_SHARE ]
+
+head-remove : {e : Env} {R : Prog} {db : Db} {L : Loc} {s : PS} → exec e (seq headP R) (db, L) ≡ ok s → rd 1 e.ix.ixd 0 ≡ 4
+  → (M : Loc) × Checked e db M × (exec e R (db, M) ≡ ok s)
+unfolding headP seqs into evL kL fld binop setL
+head-remove {e} {R} {db} {L} {s} h tag =
+  let w : wsub (rd 1 e.ix.ixd 0) 3 ≡ 1 = rw tag (wsub-is 4 3 omega omega) in
+  let h1 = i-no (i-set (i-in headL h)) in
+  let h2 = i-same h1.1 in let h3 = i-same h2.1 in let h4 = i-same h3.1 in
+  let h5 = i-keq h4.1 in let h6 = i-keq h5.1 in
+  let h7 = i-which h6.1 in
+  let h8 = i-is h7.1 in
+  let h9 = i-apart h8.1 in let h10 = i-apart h9.1 in
+  let h11 = i-set (i-set (i-set h10.1)) in
+  let h12 = i-in holderL (i-yes h11 (λ q. absurd (omega (q, w)))) in
+  let h13 = i-req h12 in let h14 = i-keq h13.1 in
+  let h15 = i-req (i-set h14.1) in let h16 = i-lt h15.1 in
+  (_, record { vault = h5.0; share = h6.0; token = h7.0; classic8 = h8.0; another = h10.0
+             ; signs = b2n-yes _ ((eqb-eq-false_iff _ _).0 h13.0); holder = h14.0
+             ; some = pos _ ((eqb-eq-false_iff _ _).0 h15.0); less = h16.0
+             ; m0 = refl; m1 = refl; m2 = refl; m5 = refl; m13 = w }, h16.1)
+
+-- ---- the pool is written
+abbrev removeL : List Prog
+removeL =
+  [ req (vle (ixd 8 (lit 9)) (loc 6)) E_LEAST
+  , req (vle (ixd 8 (lit 17)) (loc 7)) E_LEAST
+  , set 0 (vsub (loc 0) (loc 6)), set 1 (vsub (loc 1) (loc 7)), set 8 (vsub (loc 2) (loc 5))
+  , wnum 8 (loc 0), wnum 16 (loc 1), wnum 40 (loc 8)
+  , set 15 (loc 6), set 14 (loc 7)
+  , log5 (lit 4) (loc 5) (loc 6) (loc 7) (loc 8) ]
+
+pub record Wrote (e : Env) (db d : Db) (n a b : ℕ) : Type 0 where
+  pub x : num 8 (acc e d 0) ≡ num 8 (acc e db 0) - a
+  pub y : num 16 (acc e d 0) ≡ num 16 (acc e db 0) - b
+  pub s : num 40 (acc e d 0) ≡ num 40 (acc e db 0) - n
+  pub only : Only (acc e db 0) (acc e d 0) [ (8, 16), (40, 8) ]
+  pub owner : (acc e d 0).owner ≡ (acc e db 0).owner
+  pub lam : (acc e d 0).lamports ≡ (acc e db 0).lamports
+  pub others : (j : ℕ) → (j ≡ key e.ix 0 → ⊥) → d j ≡ db j
+
+write-remove : {e : Env} {R : Prog} {db : Db} {M : Loc} {s : PS} {n a b : ℕ} → exec e (seq removeP R) (db, M) ≡ ok s → length (acc e db 0).bytes ≡ 256
+  → M 0 ≡ num 8 (acc e db 0) → M 1 ≡ num 16 (acc e db 0) → M 2 ≡ num 40 (acc e db 0) → M 5 ≡ n → M 6 ≡ a → M 7 ≡ b
+  → a ≤ num 8 (acc e db 0) → b ≤ num 16 (acc e db 0) → n ≤ num 40 (acc e db 0)
+  → (d : Db) × (N : Loc) × Wrote e db d n a b × (rd 8 e.ix.ixd 9 ≤ a) × (rd 8 e.ix.ixd 17 ≤ b) × ((N 5 ≡ n) × (N 14 ≡ b) × (N 15 ≡ a) × (N 13 ≡ M 13)) × (exec e R (d, N) ≡ ok s)
+unfolding removeP seqs into evL fld binop setL puts look inside Hit ifso covered fitsIn
+write-remove {e} {R} {db} {M} {s} {n} {a} {b} h size m0 m1 m2 m5 m6 m7 la lb ln =
+  let p = key e.ix 0 in
+  let h1 = i-le (i-in removeL h) in let h2 = i-le h1.1 in
+  let w1 = i-wfld (i-set (i-set (i-set h2.1))) in let w2 = i-wfld w1.3 in let w3 = i-wfld w2.3 in
+  let v1 = wsub (M 0) (M 6) in let v2 = wsub (M 1) (M 7) in let v3 = wsub (M 2) (M 5) in
+  let W : List (ℕ × ℕ × ℕ) = [ (8, 8, v1), (8, 16, v2), (8, 40, v3) ] in
+  let e1 : v1 ≡ num 8 (db p) - a = rw (m0, m6) (wsub-is _ _ la (rd8-lt _ 8)) in
+  let e2 : v2 ≡ num 16 (db p) - b = rw (m1, m7) (wsub-is _ _ lb (rd8-lt _ 16)) in
+  let e3 : v3 ≡ num 40 (db p) - n = rw (m2, m5) (wsub-is _ _ ln (rd8-lt _ 40)) in
+  (puts W db p, _,
+   record { x = rd-puts 8 8 W db p size refl (wsub-lt _ _, omega) ∙ e1; y = rd-puts 8 16 W db p size refl (wsub-lt _ _, omega) ∙ e2; s = rd-puts 8 40 W db p size refl (wsub-lt _ _, omega) ∙ e3
+          ; only = puts-only W db p [ (8, 16), (40, 8) ] refl; owner = puts-own W db p p; lam = puts-lam W db p p; others = λ j q. puts-other W db p j q },
+   (rw m6 at h1.0), (rw m7 at h2.0), (m5, m7, m6, refl), i-log (i-set (i-set w3.3)))
+
+-- ---- the calls
+burn-call : {e : Env} {R : Prog} {d : Db} {N : Loc} {s : PS} {n : ℕ} → exec e (seq burnP R) (d, N) ≡ ok s → N 5 ≡ n
+  → (d2 : Db) × Called e (burnIx e.ix n) d d2 × (exec e R (d2, N) ≡ ok s)
+unfolding burnP cpiIx pick keysOf dataL evL fld
+burn-call {e} {R} {d} {N} {s} {n} h m =
+  let c = i-invoke h in
+  let q : le 8 (N 5) ++ [] ≡ le 8 n = no-more _ ∙ ap (λ z. le 8 z) m in
+  (c.0, rw q at c.1, c.2)
+
+-- the coins: none, if the part is 0, else one call
+pub data Back (e : Env) (b : ℕ) (d d' : Db) : Type 0 where
+  none : b ≡ 0 → d' ≡ d → Back e b d d'
+  sent : 0 < b → Called e (backIx e.ix b (rd 1 (acc e d 0).bytes 184)) d d' → Back e b d d'
+
+pub back-call : {e : Env} {R : Prog} {d : Db} {N : Loc} {s : PS} {b : ℕ} → exec e (seq (ite (loc 14) backP skip) R) (d, N) ≡ ok s → N 14 ≡ b
+  → (d2 : Db) × Back e b d d2 × (exec e R (d2, N) ≡ ok s)
+unfolding backP cpiIx pick keysOf dataL evL fld
+back-call {e} {R} {d} {N} {s} {b} h m = go (i-ite h)
+  where
+    go : ((N 14 ≡ 0 → ⊥) × (exec e (seq backP R) (d, N) ≡ ok s)) ⊎ ((N 14 ≡ 0) × (exec e (seq skip R) (d, N) ≡ ok s)) → (d2 : Db) × Back e b d d2 × (exec e R (d2, N) ≡ ok s)
+    go (inl z) =
+      let c = i-invoke z.1 in
+      let q : le 8 (N 14) ≡ le 8 b = ap (λ z. le 8 z) m in
+      let t : le 1 (rd 1 (acc e d 0).bytes 184) ++ [] ≡ le 1 (rd 1 (acc e d 0).bytes 184) = no-more _ in
+      (c.0, sent (pos b (λ u. z.0 (m ∙ u))) (rw (q, t) at c.1), c.2)
+    go (inr z) = (d, none (sym m ∙ z.0) refl, i-skp z.1)
+
+-- ---- the SOL, at the very end
+pub record PaidOut (e : Env) (d d' : Db) (a : ℕ) : Type 0 where
+  pub from : acc e d' 0 ≡ record (acc e d 0) { lamports = (acc e d 0).lamports - a }
+  -- (`wadd`: the sum below 2^64, which is 18 billion SOL)
+  pub to : acc e d' 7 ≡ record (acc e d 7) { lamports = wadd (acc e d 7).lamports a }
+  pub others : (j : ℕ) → (j ≡ key e.ix 0 → ⊥) → (j ≡ key e.ix 7 → ⊥) → d' j ≡ d j
+
+pub pay-out : {e : Env} {d : Db} {N : Loc} {s : PS} {a : ℕ} → exec e (seq tailP skip) (d, N) ≡ ok s → N 15 ≡ a → a ≤ (acc e d 0).lamports → (acc e d 0).lamports < U
+  → (key e.ix 7 ≡ key e.ix 0 → ⊥) → PaidOut e d s.0 a
+unfolding tailP evL binop
+pay-out {e} {d} {N} {s} {a} h m la lu ne =
+  let p = key e.ix 0 in let q = key e.ix 7 in
+  let w1 = i-wlam (i-assoc h) in let w2 = i-wlam w1.1 in
+  let x = wsub (d p).lamports (N 15) in let d1 = swapproof.Walk.lamTo d p x in
+  let y = wadd (d1 q).lamports (N 15) in
+  let en : swapproof.Walk.lamTo d1 q y ≡ s.0 = ap (λ t. t.0) (i-skip w2.1) in
+  let xe : x ≡ (d p).lamports - a = rw m (wsub-is _ _ la lu) in
+  let qe : d1 q ≡ d q = lamTo-other d p x q ne in
+  let ye : y ≡ wadd (d q).lamports a = rw (qe, m) refl in
+  rw (← en) (record
+    { from = lamTo-other d1 q y p (λ z. ne (sym z)) ∙ lamTo-same d p x ∙ ap (λ t. record (d p) { lamports = t }) xe
+    ; to = lamTo-same d1 q y ∙ ap (λ z. record z { lamports = y }) qe ∙ ap (λ t. record (d q) { lamports = t }) ye
+    ; others = λ j jp jq. lamTo-other d1 q y j jq ∙ lamTo-other d p x j jp })
+
+-- THE STATEMENT. db is before, db' after. n shares; a and b are the SOL and the coins of the step
+pub record TookOut (e : Env) (db db' : Db) : Type 0 where
+  pub n : ℕ
+  pub asked : n ≡ rd 8 e.ix.ixd 1
+  pub some : 0 < n
+  pub less : n < num 40 (acc e db 0)
+  -- the holder signs, the shares come from an account that is his, and the vault and the mint of the shares are those that stand in the pool
+  pub signs : isSigner e.ix 10 ≡ true
+  pub holder : rd 32 (acc e db 6).bytes 32 ≡ key e.ix 10
+  pub vault : key e.ix 1 ≡ rd 32 (acc e db 0).bytes 64
+  pub share : key e.ix 5 ≡ rd 32 (acc e db 0).bytes 208
+  pub token : Address (key e.ix 4) K0 K1 K2 K3 ⊎ Address (key e.ix 4) C0 C1 C2 C3
+  pub classic8 : Address (key e.ix 8) C0 C1 C2 C3
+  pub a : ℕ
+  pub b : ℕ
+  -- it is the step `remove`, with the least that the holder has asked for, whenever he has no more shares than there are (o; the token program looks after that)
+  pub step : (o : ℕ) → n ≤ o → let V = view o (acc e db 0) (acc e db 1) in
+    remove n (rd 8 e.ix.ixd 9) (rd 8 e.ix.ixd 17) V ≡ ok (removed V n, record { sol = a; coin = b })
+  -- d1: the pool is written. d2: the shares are burned. d3: the coins are sent. db': the SOL is paid
+  pub d1 : Db
+  pub wrote : Wrote e db d1 n a b
+  pub d2 : Db
+  pub burned : Called e (burnIx e.ix n) d1 d2
+  pub d3 : Db
+  pub coins : Back e b d2 d3
+  pub paid : PaidOut e d3 db' a
+  -- and what that makes of the pool: its bytes are those of d1, it still belongs to the program, and it has lost no more than a
+  pub bytes : (acc e db' 0).bytes ≡ (acc e d1 0).bytes
+  pub owner : (acc e db' 0).owner ≡ e.ix.prog
+  pub lam : (acc e db 0).lamports ≤ (acc e db' 0).lamports + a
+  pub lam_64 : (acc e db' 0).lamports < U
+  pub a_is : a ≡ num 8 (acc e db 0) * n / num 40 (acc e db 0)
+  pub b_is : b ≡ num 16 (acc e db 0) * n / num 40 (acc e db 0)
+
+pub back-keeps : {e : Env} {b : ℕ} {d d' : Db} → Back e b d d' → (acc e d 0).owner ≡ e.ix.prog → (key e.ix 4 ≡ e.ix.prog → ⊥)
+  → ((acc e d' 0).bytes ≡ (acc e d 0).bytes) × ((acc e d' 0).owner ≡ (acc e d 0).owner) × ((acc e d 0).lamports ≤ (acc e d' 0).lamports)
+back-keeps {e} {b} {d} {d'} (none z q) o ne = rw q (refl, refl, native.Nat.le_refl _)
+back-keeps {e} {b} {d} {d'} (sent z c) o ne = svm.Cpi.invoke-caller-owned e.callee e.ix.prog _ d d' (key e.ix 0) c o ne
+
+-- (`cap`: lamports are 64-bit numbers on Solana; the model writes them as any number, so that the calls leave the pool below 2^64 is a hypothesis about the called programs)
+pub remove-does : (e : Env) (db : Db) (L : Loc) (s : PS) → Ready (acc e db 0) → (acc e db 0).owner ≡ e.ix.prog → (key e.ix 4 ≡ e.ix.prog → ⊥) → (key e.ix 8 ≡ e.ix.prog → ⊥)
+  → ((c : Ix) (d d' : Db) → Called e c d d' → (acc e d 0).lamports < U → (acc e d' 0).lamports < U)
+  → rd 1 e.ix.ixd 0 ≡ 4 → exec e liqP (db, L) ≡ ok s → TookOut e db s.0
+unfolding liqP seqs evL
+remove-does e db L s R own ne4 ne8 cap tag h =
+  let p = key e.ix 0 in let n = rd 8 e.ix.ixd 1 in let S0 = num 40 (db p) in
+  let a = num 8 (db p) * n / S0 in let b = num 16 (db p) * n / S0 in
+  let c = head-remove h tag in let M = c.0 in let C = c.1 in
+  let xu : num 8 (db p) < U = rd8-lt _ 8 in let yu : num 16 (db p) < U = rd8-lt _ 16 in let su : S0 < U = rd8-lt _ 40 in
+  let m = math-remove c.2 C.m13 (omega (C.m0, xu)) (omega (C.m1, yu)) (omega (C.m2, su)) (omega (C.m5, C.less, su)) in
+  let K = m.0 in let Q = m.1 in
+  let k5 : K 5 ≡ n = Q.shares ∙ C.m5 in
+  let k6 : K 6 ≡ a = Q.sol ∙ (rw (C.m0, C.m5, C.m2) refl) in
+  let k7 : K 7 ≡ b = Q.coin ∙ (rw (C.m1, C.m5, C.m2) refl) in
+  let k13 : K 13 ≡ 1 = Q.kind ∙ C.m13 in
+  let nl : n ≤ S0 = omega (C.less) in
+  let la : a ≤ num 8 (db p) = part-le _ n S0 nl in let lb : b ≤ num 16 (db p) = part-le _ n S0 nl in
+  let h1 = i-assoc (i-yes m.2 (λ q. absurd (omega (q, k13)))) in
+  let w = write-remove h1 R.size (Q.keep 0 omega ∙ C.m0) (Q.keep 1 omega ∙ C.m1) (Q.keep 2 omega ∙ C.m2) k5 k6 k7 la lb nl in
+  let d1 = w.0 in let N = w.1 in let W = w.2 in let ns = w.5 in
+  let bu = burn-call w.6 ns.0 in let d2 = bu.0 in
+  let ba = back-call bu.2 ns.1 in let d3 = ba.0 in
+  let o1 : (d1 p).owner ≡ e.ix.prog = W.owner ∙ own in
+  let u1 = svm.Cpi.invoke-caller-owned e.callee e.ix.prog (burnIx e.ix n) d1 d2 p bu.1 o1 ne8 in
+  let o2 : (d2 p).owner ≡ e.ix.prog = u1.1 ∙ o1 in
+  let u2 = back-keeps ba.1 o2 ne4 in
+  let c1 : (d1 p).lamports < U = rw W.lam R.lam_64 in
+  let c2 : (d2 p).lamports < U = cap (burnIx e.ix n) d1 d2 bu.1 c1 in
+  let c3 : (d3 p).lamports < U = capped ba.1 c2 in
+  let more : (db p).lamports ≤ (d3 p).lamports = omega (W.lam, u1.2, u2.2) in
+  let al : a ≤ (d3 p).lamports = omega (la, more, R.holds) in
+  let P = pay-out ba.2 ns.2 al c3 C.another in
+  record
+    { n = n; asked = refl; some = C.some; less = C.less; signs = C.signs; holder = C.holder; vault = C.vault; share = C.share; token = C.token; classic8 = C.classic8
+    ; a = a; b = b
+    ; step = λ o ho. unfold remove in pass-lt 0 n 4 _ C.some ∙ pass-le n o 1 _ ho ∙ pass-le (rd 8 e.ix.ixd 9) a 2 _ w.3 ∙ pass-le (rd 8 e.ix.ixd 17) b 3 _ w.4
+    ; d1 = d1; wrote = W; d2 = d2; burned = bu.1; d3 = d3; coins = ba.1; paid = P
+    ; bytes = ap (λ t. t.bytes) P.from ∙ u2.0 ∙ u1.0
+    ; owner = ap (λ t. t.owner) P.from ∙ u2.1 ∙ o2
+    ; lam = omega (ap (λ t. t.lamports) P.from, more, al); lam_64 = omega (ap (λ t. t.lamports) P.from, c3); a_is = refl; b_is = refl }
+  where
+    capped : {b : ℕ} {d d' : Db} → Back e b d d' → (acc e d 0).lamports < U → (acc e d' 0).lamports < U
+    capped (none z q) l = rw q l
+    capped {b} {d} {d'} (sent z k) l = cap _ d d' k l

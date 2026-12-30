@@ -1,0 +1,192 @@
+-- WHO SIGNS DOESN'T MATTER: in the program text the word `signer` stands at five places: four in `open` (the pool, the creator, and the authority, who must NOT have signed) and one in `remove` (account 10, the
+-- holder). A run on an open pool with other signatures, but the same at account 10, is the same run: `signed-run`.
+from Prim.Native.Nat use ℕ, zero, suc, bit_xor
+from native.Bool use eqb, ltb, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from svm.Account use Account, Db, Ix, Res, key, isSigner, isWritable, nAccs, ixLen, ok, err, bind, bind-ok
+from svm.sBPF.Prog use Prog, Val, KRef, Seed, DField, Env, Loc, PS, exec, runP, ev, kref, accChk, metaKeys, evData, seedChk, iterL, setL, canChange, wdata, cpiIx, skip, seq, set, ite, fail, wfld, wkey, wlam, loop, clock, log5, invoke, lit, loc, nacc, ixlen, ixd, dat, dlen, lam, signer, writable, keq, bin, kw, sVal, sKey, sFld, sIxd, dv, dk, kKey, kOwner, kProg, kFld, kIxd
+from swap.Config use MAGIC
+from swap.Swap use swapP, otherP, buyP, sellP, liqP, feeP, openAllP, vxor
+from swapproof.Walk use i-ite
+from swapproof.Sell use i-end
+from swapproof.Program use num, acc
+from swapproof.Screen use Program, IsPool, signedBy
+from swapproof.Runs use used, un, runs-to
+from swapproof.Today use prog
+
+-- the word `signer` stands nowhere in this text but for account 10
+unfoldable pub quietV : Val → Bool
+quietV (signer i) = eqb i 10
+quietV (ixd w o) = quietV o
+quietV (dat i w o) = quietV o
+quietV (bin op a b) = quietV a && quietV b
+quietV (lit n) = true
+quietV (loc n) = true
+quietV nacc = true
+quietV ixlen = true
+quietV (dlen i) = true
+quietV (lam i) = true
+quietV (writable i) = true
+quietV (keq a b) = true
+quietV (kw i k) = true
+unfoldable pub quietD : List DField → Bool
+quietD [] = true
+quietD (dv w v ∷ ds) = quietV v && quietD ds
+quietD (dk r ∷ ds) = quietD ds
+unfoldable pub quietS : List Seed → Bool
+quietS [] = true
+quietS (sVal v ∷ sd) = quietV v && quietS sd
+quietS (sKey a ∷ sd) = quietS sd
+quietS (sFld a o w ∷ sd) = quietS sd
+quietS (sIxd o w ∷ sd) = quietS sd
+unfoldable pub quietP : Prog → Bool
+quietP skip = true
+quietP (seq p q) = quietP p && quietP q
+quietP (set n v) = quietV v
+quietP (ite v p q) = quietV v && (quietP p && quietP q)
+quietP (fail c) = true
+quietP (wfld i w o v) = quietV o && quietV v
+quietP (wkey i o r) = true
+quietP (wlam i v) = quietV v
+quietP (loop n k b) = quietP b
+quietP (clock a b) = true
+quietP (log5 a b c d f) = true
+quietP (invoke p ms ds sd) = quietD ds && quietS sd
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both true true h = (refl, refl)
+both true false h = absurd cc
+both false b h = absurd cc
+
+bind-same : {A B : Type 0} (r r' : Res A) (f g : A → Res B) → r ≡ r' → ((x : A) → f x ≡ g x) → bind r f ≡ bind r' g
+bind-same (ok a) r' f g q h = rw (← q) (h a)
+bind-same (err c) r' f g q h = rw (← q) refl
+
+abbrev re : List ℕ → Env → Env
+re s e = record { ix = signedBy s e.ix; ts = e.ts; callee = e.callee }
+
+chk : (s : List ℕ) (e : Env) (i : ℕ) → accChk (signedBy s e.ix) i ≡ accChk e.ix i
+unfolding accChk key
+chk s e i = refl
+
+kr-same : (s : List ℕ) (e : Env) (d : Db) (r : KRef) → kref (re s e) d r ≡ kref e d r
+unfolding kref accChk key
+kr-same s e d (kKey i) = refl
+kr-same s e d (kOwner i) = refl
+kr-same s e d kProg = refl
+kr-same s e d (kFld i o) = refl
+kr-same s e d (kIxd o) = refl
+
+ev-same : (s : List ℕ) (e : Env) (d : Db) (l : Loc) (v : Val) → isSigner (signedBy s e.ix) 10 ≡ isSigner e.ix 10 → quietV v ≡ true → ev (re s e) d l v ≡ ev e d l v
+unfolding ev quietV accChk key isWritable
+ev-same s e d l (lit n) S h = refl
+ev-same s e d l (loc n) S h = refl
+ev-same s e d l nacc S h = refl
+ev-same s e d l ixlen S h = refl
+ev-same s e d l (ixd w o) S h = bind-same _ _ _ _ (ev-same s e d l o S h) (λ x. refl)
+ev-same s e d l (dat i w o) S h = bind-same _ _ _ _ (ev-same s e d l o S h) (λ x. refl)
+ev-same s e d l (dlen i) S h = refl
+ev-same s e d l (lam i) S h = refl
+ev-same s e d l (signer i) S h = let q : i ≡ 10 = (eqb-eq-true_iff i 10).0 h in rw (q, S) refl
+ev-same s e d l (writable i) S h = refl
+ev-same s e d l (keq a b) S h = bind-same _ _ _ _ (kr-same s e d a) (λ x. bind-same _ _ _ _ (kr-same s e d b) (λ y. refl))
+ev-same s e d l (bin op a b) S h = let k = both _ _ h in bind-same _ _ _ _ (ev-same s e d l a S k.0) (λ x. bind-same _ _ _ _ (ev-same s e d l b S k.1) (λ y. refl))
+ev-same s e d l (kw i k) S h = refl
+
+meta-same : (s : List ℕ) (e : Env) (ms : List (ℕ × ℕ × ℕ)) → metaKeys (signedBy s e.ix) ms ≡ metaKeys e.ix ms
+unfolding metaKeys
+meta-same s e [] = refl
+meta-same s e ((i, w, g) ∷ ms) = bind-same _ _ _ _ (chk s e i) (λ k. bind-same _ _ _ _ (meta-same s e ms) (λ ks. refl))
+
+data-same : (s : List ℕ) (e : Env) (d : Db) (l : Loc) (ds : List DField) → isSigner (signedBy s e.ix) 10 ≡ isSigner e.ix 10 → quietD ds ≡ true → evData (re s e) d l ds ≡ evData e d l ds
+unfolding evData quietD
+data-same s e d l [] S h = refl
+data-same s e d l (dv w v ∷ ds) S h = let k = both _ _ h in bind-same _ _ _ _ (ev-same s e d l v S k.0) (λ x. bind-same _ _ _ _ (data-same s e d l ds S k.1) (λ y. refl))
+data-same s e d l (dk r ∷ ds) S h = bind-same _ _ _ _ (kr-same s e d r) (λ x. bind-same _ _ _ _ (data-same s e d l ds S h) (λ y. refl))
+
+seed-same : (s : List ℕ) (e : Env) (d : Db) (l : Loc) (sd : List Seed) → isSigner (signedBy s e.ix) 10 ≡ isSigner e.ix 10 → quietS sd ≡ true → seedChk (re s e) d l sd ≡ seedChk e d l sd
+unfolding seedChk quietS
+seed-same s e d l [] S h = refl
+seed-same s e d l (sVal v ∷ sd) S h = let k = both _ _ h in bind-same _ _ _ _ (ev-same s e d l v S k.0) (λ x. seed-same s e d l sd S k.1)
+seed-same s e d l (sKey a ∷ sd) S h = bind-same _ _ _ _ (chk s e a) (λ x. seed-same s e d l sd S h)
+seed-same s e d l (sFld a o w ∷ sd) S h = bind-same _ _ _ _ (chk s e a) (λ x. seed-same s e d l sd S h)
+seed-same s e d l (sIxd o w ∷ sd) S h = seed-same s e d l sd S h
+
+iter-same : (f g : PS → Res PS) (n k m : ℕ) (t : PS) → ((u : PS) → f u ≡ g u) → iterL f n k m t ≡ iterL g n k m t
+unfolding iterL
+iter-same f g n k zero t h = refl
+iter-same f g n k (suc m) t h = go (λ u. iter-same f g n k m u h) (ltb (t.1 k) n)
+  where
+    go : ((u : PS) → iterL f n k m u ≡ iterL g n k m u) → (b : Bool) → cond b (bind (f t) (λ u. iterL f n k m (u.0, setL u.1 k (svm.sBPF.Isa.wadd (u.1 k) 1)))) (ok t) ≡ cond b (bind (g t) (λ u. iterL g n k m (u.0, setL u.1 k (svm.sBPF.Isa.wadd (u.1 k) 1)))) (ok t)
+    go r true = bind-same _ _ _ _ (h t) (λ u. r _)
+    go r false = refl
+
+pub exec-same : (s : List ℕ) (e : Env) (p : Prog) (a : PS) → isSigner (signedBy s e.ix) 10 ≡ isSigner e.ix 10 → quietP p ≡ true → exec (re s e) p a ≡ exec e p a
+unfolding exec quietP wdata canChange accChk key isWritable cpiIx
+exec-same s e skip a S h = refl
+exec-same s e (seq p q) a S h = let k = both _ _ h in bind-same _ _ _ _ (exec-same s e p a S k.0) (λ t. exec-same s e q t S k.1)
+exec-same s e (set n v) a S h = bind-same _ _ _ _ (ev-same s e a.0 a.1 v S h) (λ x. refl)
+exec-same s e (ite v p q) a S h = let k = both _ _ h in let j = both _ _ k.1 in bind-same _ _ _ _ (ev-same s e a.0 a.1 v S k.0) (λ x. rw (exec-same s e p a S j.0, exec-same s e q a S j.1) refl)
+exec-same s e (fail c) a S h = refl
+exec-same s e (wfld i w o v) a S h = let k = both _ _ h in bind-same _ _ _ _ (ev-same s e a.0 a.1 o S k.0) (λ off. bind-same _ _ _ _ (ev-same s e a.0 a.1 v S k.1) (λ x. refl))
+exec-same s e (wkey i o r) a S h = bind-same _ _ _ _ (kr-same s e a.0 r) (λ x. refl)
+exec-same s e (wlam i v) a S h = bind-same _ _ _ _ (ev-same s e a.0 a.1 v S h) (λ x. refl)
+exec-same s e (loop n k b) a S h = iter-same _ _ n k n _ (λ u. exec-same s e b u S h)
+exec-same s e (clock x y) a S h = refl
+exec-same s e (log5 x y z u w) a S h = refl
+exec-same s e (invoke pid ms ds sd) a S h = let k = both _ _ h in bind-same _ _ _ _ (meta-same s e ms) (λ ks. bind-same _ _ _ _ (data-same s e a.0 a.1 ds S k.0) (λ bs. bind-same _ _ _ _ (chk s e pid) (λ pk.
+  bind-same _ _ _ _ (seed-same s e a.0 a.1 sd S k.1) (λ u. refl))))
+
+-- the program without `open`
+abbrev noOpen : Prog
+noOpen = ite (vxor nacc (lit 3)) (ite (vxor (ixd 1 (lit 0)) (lit 1)) (ite (ixd 1 (lit 0)) (ite (vxor nacc (lit 2)) liqP feeP) (fail 0)) buyP) sellP
+
+-- in three nested questions one answer is put in place of another
+swapped : (s : PS) (w w' : Res PS) → (w ≡ ok s → w' ≡ ok s) → (r1 r2 r3 : Res ℕ) (x y z : Res PS) → bind r1 (λ i. cond (eqb i 0) z (bind r2 (λ j. cond (eqb j 0) y (bind r3 (λ m. cond (eqb m 0) w x))))) ≡ ok s
+  → bind r1 (λ i. cond (eqb i 0) z (bind r2 (λ j. cond (eqb j 0) y (bind r3 (λ m. cond (eqb m 0) w' x))))) ≡ ok s
+swapped s w w' n r1 r2 r3 x y z h = go5 r1 h
+  where
+    go3 : (b : Bool) → cond b w x ≡ ok s → cond b w' x ≡ ok s
+    go3 true q = n q
+    go3 false q = q
+    go2 : (r : Res ℕ) → bind r (λ m. cond (eqb m 0) w x) ≡ ok s → bind r (λ m. cond (eqb m 0) w' x) ≡ ok s
+    go2 (ok m) q = go3 (eqb m 0) q
+    go2 (err c) q = q
+    go4 : (b : Bool) → cond b y (bind r3 (λ m. cond (eqb m 0) w x)) ≡ ok s → cond b y (bind r3 (λ m. cond (eqb m 0) w' x)) ≡ ok s
+    go4 true q = q
+    go4 false q = go2 r3 q
+    go1 : (r : Res ℕ) → bind r (λ j. cond (eqb j 0) y (bind r3 (λ m. cond (eqb m 0) w x))) ≡ ok s → bind r (λ j. cond (eqb j 0) y (bind r3 (λ m. cond (eqb m 0) w' x))) ≡ ok s
+    go1 (ok j) q = go4 (eqb j 0) q
+    go1 (err c) q = q
+    go0 : (b : Bool) → cond b z (bind r2 (λ j. cond (eqb j 0) y (bind r3 (λ m. cond (eqb m 0) w x)))) ≡ ok s → cond b z (bind r2 (λ j. cond (eqb j 0) y (bind r3 (λ m. cond (eqb m 0) w' x)))) ≡ ok s
+    go0 true q = q
+    go0 false q = go1 r2 q
+    go5 : (r : Res ℕ) → bind r (λ i. cond (eqb i 0) z (bind r2 (λ j. cond (eqb j 0) y (bind r3 (λ m. cond (eqb m 0) w x))))) ≡ ok s → bind r (λ i. cond (eqb i 0) z (bind r2 (λ j. cond (eqb j 0) y (bind r3 (λ m. cond (eqb m 0) w' x))))) ≡ ok s
+    go5 (ok i) q = go0 (eqb i 0) q
+    go5 (err c) q = q
+
+put-in : (e : Env) (a s : PS) (p q : Prog) → (exec e p a ≡ ok s → exec e q a ≡ ok s)
+  → exec e (ite (vxor nacc (lit 3)) (ite (vxor (ixd 1 (lit 0)) (lit 1)) (ite (ixd 1 (lit 0)) (ite (vxor nacc (lit 2)) liqP feeP) p) buyP) sellP) a ≡ ok s
+  → exec e (ite (vxor nacc (lit 3)) (ite (vxor (ixd 1 (lit 0)) (lit 1)) (ite (ixd 1 (lit 0)) (ite (vxor nacc (lit 2)) liqP feeP) q) buyP) sellP) a ≡ ok s
+unfolding exec
+put-in e a s p q n h = swapped s (exec e p a) (exec e q a) n (ev e a.0 a.1 (vxor nacc (lit 3))) (ev e a.0 a.1 (vxor (ixd 1 (lit 0)) (lit 1))) (ev e a.0 a.1 (ixd 1 (lit 0))) (exec e (ite (vxor nacc (lit 2)) liqP feeP) a) (exec e buyP a) (exec e sellP a) h
+
+quiet-text : quietP noOpen ≡ true
+unfolding quietP quietV quietD quietS liqP feeP buyP sellP swap.Swap.headP swap.Swap.mathP swap.Swap.roundP swap.Swap.addP swap.Swap.mintP swap.Swap.removeP swap.Swap.burnP swap.Swap.backP swap.Swap.tailP swap.Swap.outP swap.Swap.callP swap.Swap.call22P swap.Swap.kindP swap.Swap.classicP swap.Swap.token22P swap.Swap.isP swap.Swap.quickP svm.sBPF.Examples.seqs svm.sBPF.MulDivF.mulDivF
+quiet-text = refl
+
+pub signed-run : {me : ℕ} (callee : Ix → Db → Res Db) (ts : ℕ) (ix : Ix) (d d' : Db) (s : List ℕ) → IsPool me d (key ix 0) → isSigner (signedBy s ix) 10 ≡ isSigner ix 10
+  → prog callee ts ix d ≡ ok d' → prog callee ts (signedBy s ix) d ≡ ok d'
+unfolding prog runP swapP otherP
+signed-run callee ts ix d d' s p S h =
+  let e : Env = record { ix = ix; ts = ts; callee = callee } in
+  let r = runs-to callee ts ix d d' h in
+  let a : PS = (d, λ j. 0) in
+  let one : exec e noOpen a ≡ ok r.0 = put-in e a r.0 openAllP (fail 0) (λ q. absurd (used p.1 q)) r.1 in
+  let two : exec (re s e) noOpen a ≡ ok r.0 = exec-same s e noOpen a S quiet-text ∙ one in
+  let three : exec (re s e) swapP a ≡ ok r.0 = put-in (re s e) a r.0 (fail 0) openAllP (λ q. absurd (unfold exec in cc)) two in
+  rw (three) (ap ok r.2)
