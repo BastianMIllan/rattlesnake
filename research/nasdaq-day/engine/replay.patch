@@ -1,0 +1,449 @@
+Copyright 2026 The rattlesnake Authors
+SPDX-License-Identifier: Apache-2.0
+
+What the replay program of research/one-hour learns for this experiment, the same for stock Agave and for Fang: blocks that are packed with a dictionary,
+blocks whose receipts nobody has recorded (then the transactions are counted, and compared are the bank hash and the compute units of every block), and the
+comparison with books.txt.
+tools/sources.sh applies it on top of research/one-hour/replay/controls.patch.
+
+--- a/replay/src/books.rs
++++ b/replay/src/books.rs
+@@ -0,0 +1,54 @@
++// Copyright 2026 The rattlesnake Authors
++// SPDX-License-Identifier: Apache-2.0
++
++//! Compares the accounts after the last block with a list that was made without any engine. Equal bank hashes say that two engines agree about every
++//! account; this list comes from somebody who knows only the rules of the trade. One account in a line, numbers in decimal:
++//!
++//!   pool ADDRESS LAMPORTS SOL COINS PROJECT CREATOR     a pool of research/swap; these numbers stand at 8, 16, 24 and 32 of its data
++//!   vault ADDRESS LAMPORTS COINS                        an account of the token program, which has them at 64. The same for `purse`
++//!   wallet ADDRESS LAMPORTS
++//!
++//! Lines that begin with # are remarks.
++
++use {
++    solana_account::ReadableAccount,
++    solana_pubkey::Pubkey,
++    solana_runtime::bank::Bank,
++    std::{
++        collections::{BTreeMap, HashSet},
++        path::Path,
++    },
++};
++
++/// How many accounts of which kind are right, or the first line that is not.
++pub fn compare(file: &Path, bank: &Bank) -> Result<String, String> {
++    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
++    let (mut right, mut seen) = (BTreeMap::<&str, usize>::new(), HashSet::new());
++    for line in text.lines().filter(|l| !l.starts_with('#')) {
++        let (kind, rest) = line.split_once(' ').ok_or_else(|| format!("no line of a book: {line}"))?;
++        let places: &[usize] = match kind {
++            "pool" => &[8, 16, 24, 32],
++            "vault" | "purse" => &[64],
++            "wallet" => &[],
++            _ => return Err(format!("no line of a book: {line}")),
++        };
++        let mut words = rest.split(' ');
++        let address: Pubkey = words.next().unwrap().parse().map_err(|_| format!("no address: {line}"))?;
++        if !seen.insert(address) {
++            return Err(format!("this account is in the list twice: {line}"));
++        }
++        let want: Vec<u64> = words.map(str::parse).collect::<Result<_, _>>().map_err(|_| format!("no number: {line}"))?;
++        let account = bank.get_account(&address).ok_or_else(|| format!("this account does not exist: {line}"))?;
++        let number = |at: &usize| account.data().get(*at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
++        let have: Option<Vec<u64>> = [Some(account.lamports())].into_iter().chain(places.iter().map(number)).collect();
++        if have.as_ref() != Some(&want) {
++            return Err(format!("{line}, but it holds {have:?}"));
++        }
++        *right.entry(kind).or_default() += 1;
++    }
++    if right.is_empty() {
++        return Err("no account in it".into());
++    }
++    let list: Vec<_> = right.iter().map(|(kind, n)| format!("{n} {kind}s")).collect();
++    Ok(format!("{} accounts hold exactly what the list says: {}", right.values().sum::<usize>(), list.join(", ")))
++}
+--- a/replay/src/judge.rs
++++ b/replay/src/judge.rs
+@@ -41,10 +41,38 @@
+     }
+ }
+ 
++/// What is counted in a slot whose receipts nobody knows: transactions, failed ones, compute units, and the sum of `mark` over their places.
++#[derive(Default)]
++#[repr(align(64))]
++struct Count([AtomicU64; 4]);
++/// One place for every slot of the window. The numbers of transactions that nobody compares do not go through the queue.
++pub struct Counts {
++    start: u64,
++    slots: Vec<Count>,
++}
++impl std::fmt::Debug for Counts {
++    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
++        write!(f, "counts from slot {}", self.start)
++    }
++}
++/// A sum of these over all places of a block is right only if every place came exactly once (as good as certainly: these are 64 mixed bits).
++fn mark(slot: u64, index: usize) -> u64 {
++    let mut x = (slot << 20 | index as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
++    x = (x ^ x >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
++    x = (x ^ x >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
++    x ^ x >> 31
++}
++thread_local! {
++    /// what this thread has counted since it has told the others: slot, and the four numbers
++    static PART: std::cell::Cell<(u64, [u64; 4])> = const { std::cell::Cell::new((0, [0; 4])) };
++}
++
+ /// Where the engines put the receipts.
+ #[derive(Clone, Debug)]
+ pub struct Sink {
+     send: Sender<Receipt>,
++    /// only if nothing is compared
++    pub counts: Option<Arc<Counts>>,
+     /// logs, inner instructions and return data are recorded and compared
+     pub everything: bool,
+     /// how often an engine had to wait because the judge was behind
+@@ -68,6 +96,27 @@
+             let _ = self.send.send(receipt);
+         }
+     }
++    /// Instead of `give`, if there are `counts`. The numbers are there after `told`.
++    pub fn count(&self, slot: u64, index: usize, units: u64, failed: bool) {
++        #[cfg(feature = "refuse")]
++        if crate::refuse::ignores(slot) {
++            return;
++        }
++        if PART.get().0 != slot {
++            self.told();
++        }
++        let (_, [number, bad, sum, marks]) = PART.get();
++        PART.set((slot, [number + 1, bad + u64::from(failed), sum + units, marks.wrapping_add(mark(slot, index))]));
++    }
++    /// this thread has finished some transactions, and perhaps a block with them
++    pub fn told(&self) {
++        let (slot, part) = PART.replace((0, [0; 4]));
++        if part[0] != 0
++            && let Some(counts) = &self.counts
++        {
++            counts.slots[(slot - counts.start) as usize].0.iter().zip(part).for_each(|(all, n)| drop(all.fetch_add(n, Relaxed)));
++        }
++    }
+     pub fn waiting(&self) -> usize {
+         self.send.len()
+     }
+@@ -225,6 +274,8 @@
+     pub plant: Option<Plant>,
+     /// keep the receipts of this run instead of comparing them
+     pub record: bool,
++    /// false: nobody knows the receipts of these blocks, so the judge only counts: every transaction once, the failed ones, the compute units
++    pub compare: bool,
+ }
+ 
+ struct Shared {
+@@ -235,6 +286,8 @@
+     /// how often each transaction was compared
+     seen: Vec<AtomicU8>,
+     failed: AtomicU64,
++    /// compute units of every slot
++    units: Vec<AtomicU64>,
+     /// processor time of the judge, nanoseconds
+     busy: AtomicU64,
+     wrong: AtomicBool,
+@@ -244,6 +297,7 @@
+ }
+ 
+ pub struct Judge {
++    counts: Option<Arc<Counts>>,
+     shared: Arc<Shared>,
+     threads: Vec<JoinHandle<()>>,
+     waits: Arc<AtomicU64>,
+@@ -255,6 +309,7 @@
+ pub struct Verdict {
+     pub transactions: u64,
+     pub failed: u64,
++    pub units: Vec<u64>,
+     pub busy: u64,
+     pub first_difference: Option<String>,
+     pub waits: u64,
+@@ -267,12 +322,17 @@
+         let seen = (0..window.transactions()).map(|_| AtomicU8::new(0)).collect();
+         let records = (0..if settings.record { window.transactions() } else { 0 }).map(|_| Mutex::new([0; RECEIPT])).collect();
+         let (everything, count) = (settings.everything, settings.threads);
++        let units = window.rows.iter().map(|_| AtomicU64::new(0)).collect();
++        let counts = (!settings.compare && !settings.record).then(|| {
++            Arc::new(Counts { start: window.start.slot + 1, slots: window.rows.iter().map(|_| Count::default()).collect() })
++        });
+         let shared = Arc::new(Shared {
+             window,
+             settings,
+             records,
+             seen,
+             failed: AtomicU64::new(0),
++            units,
+             busy: AtomicU64::new(0),
+             wrong: AtomicBool::new(false),
+             first: Mutex::new(None),
+@@ -286,7 +346,7 @@
+             })
+             .collect();
+         let waits = Arc::new(AtomicU64::new(0));
+-        (Self { shared, threads, waits: waits.clone() }, Sink { send, everything, waits })
++        (Self { counts: counts.clone(), shared, threads, waits: waits.clone() }, Sink { send, counts, everything, waits })
+     }
+     /// true as soon as something differs
+     pub fn found_something(&self) -> bool {
+@@ -305,9 +365,26 @@
+             t.join().expect("a thread of the judge failed");
+         }
+         let s = &self.shared;
++        let mut counted = 0;
++        for (i, count) in self.counts.iter().flat_map(|c| c.slots.iter().enumerate()) {
++            let [number, failed, units, marks] = count.0.each_ref().map(|n| n.load(Relaxed));
++            if number == 0 {
++                continue;
++            }
++            let row = &s.window.rows[i];
++            let want = (0..row.transactions).fold(0u64, |sum, index| sum.wrapping_add(mark(row.slot, index)));
++            if (number, marks) != (row.transactions as u64, want) {
++                let text = format!("slot {}: {number} transactions of {} were counted, or not every one once", row.slot, row.transactions);
++                s.first.lock().unwrap().get_or_insert((row.first, text));
++            }
++            counted += number;
++            s.failed.fetch_add(failed, Relaxed);
++            s.units[i].fetch_add(units, Relaxed);
++        }
+         Verdict {
+-            transactions: s.seen.iter().filter(|n| n.load(Relaxed) == 1).count() as u64,
++            transactions: counted + s.seen.iter().filter(|n| n.load(Relaxed) == 1).count() as u64,
+             failed: s.failed.load(Relaxed),
++            units: s.units.iter().map(|u| u.load(Relaxed)).collect(),
+             busy: s.busy.load(Relaxed),
+             first_difference: s.first.lock().unwrap().take().map(|(_, text)| text),
+             waits: self.waits.load(Relaxed),
+@@ -318,7 +395,7 @@
+ }
+ 
+ fn work(shared: &Shared, receive: &Receiver<Receipt>) {
+-    let Settings { everything, audit, plant, record: keep, .. } = shared.settings;
++    let Settings { everything, audit, plant, record: keep, compare, .. } = shared.settings;
+     crate::pin(&shared.settings.cpus);
+     while let Some(mut have) = fetch(receive) {
+         if have.slot == 0 {
+@@ -330,7 +407,7 @@
+         }
+         let row = shared.window.row(have.slot);
+         let n = row.first + have.index as u64;
+-        let recorded = shared.window.receipt(n);
++        let recorded = if compare { shared.window.receipt(n) } else { &[0; RECEIPT] };
+         let mut difference = None;
+         if have.index >= row.transactions || shared.seen[n as usize].fetch_add(1, Relaxed) != 0 {
+             difference = Some((0, "handed over twice, or not in the block".into()));
+@@ -339,7 +416,7 @@
+                 Some(r) => *shared.records[n as usize].lock().unwrap() = r,
+                 None => difference = differ(recorded, &have, everything),
+             }
+-        } else {
++        } else if compare || have.result.is_err() {
+             difference = differ(recorded, &have, everything);
+         }
+         if let Some((field, text)) = difference {
+@@ -354,6 +431,8 @@
+             shared.wrong.store(true, Relaxed);
+             continue;
+         }
++        let units = have.result.as_ref().map_or(0, |r| r.executed_units);
++        shared.units[(have.slot - shared.window.start.slot - 1) as usize].fetch_add(units, Relaxed);
+         shared.failed.fetch_add(u64::from(have.result.as_ref().is_ok_and(|r| r.status.is_err())), Relaxed);
+         if audit {
+             audit_one(shared, recorded, &have, everything);
+--- a/replay/src/main.rs
++++ b/replay/src/main.rs
+@@ -5,11 +5,13 @@
+ //!
+ //! The clock starts when the reading of the first block starts and stops when the bank hash of the last block has been compared. Before it only
+ //! the accounts are loaded; no program is known, none is compiled. Everything else is on the clock: reading, taking apart, all checks, signatures,
+-//! loading, verifying and compiling programs, execution, commit, hashes, making blocks final, flushing, cleaning, freeing memory.
++//! loading, verifying and compiling programs, execution, commit, hashes, making blocks final, flushing, cleaning, freeing memory. Of the last three a
++//! little may be left when the clock stops: `ms_until_all_is_cleaned` has that, too.
+ //! This program is the same for every contestant. A contestant is an `Engine` (how the transactions of a block are checked and executed) and the
+ //! crates that this program is built with.
+ 
+ mod agave;
++mod books;
+ mod clock;
+ mod engine;
+ #[cfg(feature = "fang")]
+@@ -87,6 +89,8 @@
+   --audit              the judge also changes every field of every receipt once and must notice each change
+   --record=FILE        for made-up chains: compare nothing; the leaders are those that the schedule has for the slots; write bank hash and leader of
+                        every block and then every receipt (as in receipts.bin) into FILE
++  --banks-only         with --record: no receipts, but behind bank hash and leader the compute units of the block (u64)
++  --books=FILE         after the last block every account that FILE names has to hold what FILE says (books.rs)
+   --made-up-votes=N    for tests, needs the feature mistakes: N random footers for made-up vote accounts and no block
+   --seeds=N            --made-up-votes so many times, with other numbers
+   --refuse=SEED:N      for tests, needs the feature refuse: wrong versions of N blocks arrive before the right ones
+@@ -185,15 +189,20 @@
+     assert!(change.is_none(), "the account for the planted error is not there");
+ 
+     let recorded = !options.has("original");
++    let keep = options.has("record") && !options.has("banks-only");
++    let compare = !options.has("record") && window.has_receipts();
++    let receipts = options.has("audit") || plant.as_ref().is_some_and(|p| p.of_receipt().is_some());
++    assert!(compare || !receipts, "this window has no receipts in which a change could be noticed");
+     let (judge, sink) = Judge::start(
+         window.clone(),
+         judge::Settings {
+             threads: options.number("judge").unwrap_or(2),
+             cpus: options.get("judge-cpus").map_or(vec![], |l| l.split(',').map(|c| c.parse().unwrap()).collect()),
+-            everything: !options.has("numbers-only"),
++            everything: !options.has("numbers-only") && (compare || keep),
+             audit: options.has("audit"),
+             plant: plant.as_ref().and_then(Plant::of_receipt),
+-            record: options.has("record"),
++            record: keep,
++            compare,
+         },
+     );
+     let name = options.get("engine").unwrap_or("agave").to_string();
+@@ -339,6 +348,8 @@
+     let processor_time = clock::processor() - processor;
+     let by_thread = threads::since(&threads_before);
+     house.finish();
++    #[cfg(feature = "overlap")]
++    overlap::stream::swept();
+     let time_with_house = clock::now() - begin;
+     gate.close();
+     if let Some(show) = show {
+@@ -381,7 +392,7 @@
+     println!(
+         "RESULT {}",
+         json!({
+-            "refused": refused, "engine": name, "blocks": blocks, "transactions": transactions, "compute_units": window.blocks().map(|r| r.units).sum::<u64>(), "ms": ms(time), "ms_until_all_is_cleaned": ms(time_with_house),
++            "refused": refused, "engine": name, "blocks": blocks, "transactions": transactions, "compute_units": if recorded { verdict.units.iter().sum() } else { window.blocks().map(|r| r.units).sum::<u64>() }, "ms": ms(time), "ms_until_all_is_cleaned": ms(time_with_house),
+             "processor_ms": ms(processor_time), "ms_per_block": {"half": at(0.5), "of_100": at(0.99), "worst": at(1.0)},
+             "ms_of_quarters": [quarter(0), quarter(1), quarter(2), quarter(3)], "ms_of_blocks": per_block.iter().map(|ns| ms(*ns)).collect::<Vec<_>>(),
+             "steps_ms": steps.sums.iter().map(|(name, ns)| (name.to_string(), json!(ms(*ns)))).collect::<serde_json::Map<_, _>>(),
+@@ -399,6 +410,22 @@
+         println!("WRONG {difference}");
+         exit(1);
+     }
++    if let Some(file) = options.get("books") {
++        match books::compare(file.as_ref(), &parent) {
++            Ok(text) => println!("BOOKS {text}"),
++            Err(text) => {
++                println!("WRONG books: {text}");
++                exit(1);
++            }
++        }
++    }
++    if let Some(file) = options.get("record").filter(|_| !keep) {
++        let units = window.rows.iter().zip(&verdict.units).filter(|(row, _)| !row.skipped).map(|(_, units)| units.to_le_bytes());
++        let banks: Vec<u8> = recorded_banks.chunks(3).zip(units).flat_map(|(bank, units)| [&bank.concat()[..], &units].concat()).collect();
++        std::fs::write(file, banks).unwrap();
++        println!("RECORDED {blocks} bank hashes; {} transactions, {} of them failed", verdict.transactions, verdict.failed);
++        exit(0);
++    }
+     if let Some(file) = options.get("record") {
+         std::fs::write(file, [recorded_banks.concat(), verdict.records.concat()].concat()).unwrap();
+         println!("RECORDED {blocks} bank hashes and {transactions} receipts");
+@@ -409,7 +436,19 @@
+         println!("WRONG {} receipts compared, {} of them failed; it should be {expected:?}", verdict.transactions, verdict.failed);
+         exit(1);
+     }
+-    println!("RIGHT {blocks} bank hashes and {} receipts are those of the chain", verdict.transactions);
++    // The bank hash does not say how many compute units a transaction has used.
++    if recorded && let Some((row, units)) = window.rows.iter().zip(&verdict.units).find(|(row, units)| !row.skipped && row.units != **units) {
++        println!("WRONG slot {}: {units} compute units, it should be {}", row.slot, row.units);
++        exit(1);
++    }
++    if compare {
++        println!("RIGHT {blocks} bank hashes and {} receipts are those of the chain", verdict.transactions);
++    } else {
++        println!(
++            "RIGHT {blocks} bank hashes and the compute units of every block are those of the window; {} transactions, {} of them failed; it has no receipts to compare",
++            verdict.transactions, verdict.failed
++        );
++    }
+     let _ = std::fs::remove_dir_all(files.join("accounts"));
+     // nothing after this line is part of the replay; the state is not taken apart
+     exit(0);
+--- a/replay/src/reader.rs
++++ b/replay/src/reader.rs
+@@ -100,7 +100,11 @@
+     let mut bytes = vec![0; row.len];
+     file.read_exact_at(&mut bytes, row.at).map_err(|e| e.to_string())?;
+     if row.packed {
+-        bytes = zstd::bulk::decompress(&bytes, row.unpacked).map_err(|e| e.to_string())?;
++        let unpacked = match &row.dictionary {
++            None => zstd::bulk::decompress(&bytes, row.unpacked),
++            Some(d) => zstd::bulk::Decompressor::with_prepared_dictionary(d).and_then(|mut z| z.decompress(&bytes, row.unpacked)),
++        };
++        bytes = unpacked.map_err(|e| e.to_string())?;
+     }
+     if bytes.len() != row.unpacked {
+         return Err("wrong length".into());
+--- a/replay/src/window.rs
++++ b/replay/src/window.rs
+@@ -5,7 +5,8 @@
+ //!
+ //! `slots.idx`     384 bytes per slot, the parent of the first block in front
+ //! `blocks.bin`    the blocks, each as the parts that its leader sent (perhaps packed with zstd)
+-//! `receipts.bin`  72 bytes per transaction: what the chain recorded as its result
++//! `blocks.dict`   perhaps: a dictionary for zstd that the packed blocks need (`zstd -d -D blocks.dict`)
++//! `receipts.bin`  72 bytes per transaction: what the chain recorded as its result. An empty file: nobody has recorded that
+ //! `accounts.idx`, `accounts.bin`  every account that these blocks touch, as it was before the first of them
+ //! `parent/`       the bank in front of the first block, as in the snapshot
+ //! `window.json`   counts, sources and the SHA-256 of every file
+@@ -20,7 +21,9 @@
+         fs::File,
+         os::fd::AsRawFd,
+         path::{Path, PathBuf},
++        sync::Arc,
+     },
++    zstd::dict::DecoderDictionary,
+ };
+ 
+ const ROW: usize = 384;
+@@ -33,6 +36,8 @@
+     pub skipped: bool,
+     /// one zstd frame in blocks.bin; `unpacked` is then the length of the block itself
+     pub packed: bool,
++    /// blocks.dict
++    pub dictionary: Option<Arc<DecoderDictionary<'static>>>,
+     pub parts: usize,
+     pub at: u64,
+     pub len: usize,
+@@ -94,6 +99,7 @@
+         parent: u64_at(b, 8),
+         skipped: flags & 1 != 0,
+         packed,
++        dictionary: None,
+         parts: u32_at(b, 20) as usize,
+         at: u64_at(b, 24),
+         len,
+@@ -148,8 +154,13 @@
+             transactions += r.transactions as u64;
+             before = r;
+         }
++        let dictionary = dir.join("blocks.dict");
++        if dictionary.exists() {
++            let dictionary = Arc::new(DecoderDictionary::copy(&map(&dictionary)));
++            rows.iter_mut().for_each(|r| r.dictionary = Some(dictionary.clone()));
++        }
+         let receipts = map(&dir.join("receipts.bin"));
+-        assert!(receipts.len() as u64 >= transactions * RECEIPT as u64, "receipts.bin is too short");
++        assert!(receipts.is_empty() || receipts.len() as u64 >= transactions * RECEIPT as u64, "receipts.bin is too short");
+         Self { dir: dir.to_path_buf(), about, start, rows, receipts }
+     }
+     pub fn blocks(&self) -> impl DoubleEndedIterator<Item = &Row> {
+@@ -161,6 +172,9 @@
+     pub fn transactions(&self) -> usize {
+         self.blocks().map(|r| r.transactions).sum()
+     }
++    pub fn has_receipts(&self) -> bool {
++        !self.receipts.is_empty()
++    }
+     pub fn receipt(&self, n: u64) -> &[u8; RECEIPT] {
+         self.receipts[n as usize * RECEIPT..][..RECEIPT].try_into().unwrap()
+     }

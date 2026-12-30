@@ -1,0 +1,2529 @@
+Copyright 2026 The rattlesnake Authors
+SPDX-License-Identifier: Apache-2.0
+
+From the engine that replayed the hour (research/one-hour/engine) to the one that ran the day. tools/sources.sh applies it after replay.patch.
+changes.txt lists the files, README.md says what they do.
+
+--- a/rattlesnake/patch/sbpf-ceil/src/jit/g2.rs
++++ b/rattlesnake/patch/sbpf-ceil/src/jit/g2.rs
+@@ -195,6 +195,8 @@
+     kx: &'static [(u32, u32)],
+     /// only for RS_DUMP
+     hints: Option<Box<Hints>>,
++    /// see `way`
++    ways: std::sync::OnceLock<Box<[u32]>>,
+     /// what the lists above point into
+     _mem: Option<prof::Code>,
+     /// tests: the bytes that the checker has read are still the same at the end
+@@ -224,11 +226,30 @@
+     fn default() -> Self {
+         Tables {
+             second: Default::default(), marks: Default::default(), owner: 0, enter: 0, own: &NO_CODE, mem: [0; 4], sysr: 0,
+-            nodes: 0, key: 0, hotb: (0, 0), kr: &[], kx: &NO_KINDS, hints: None, _mem: None, same: None,
++            nodes: 0, key: 0, hotb: (0, 0), kr: &[], kx: &NO_KINDS, hints: None, ways: Default::default(), _mem: None, same: None,
+         }
+     }
+ }
+ impl Tables {
++    /// Where the native code goes on at instruction `pc` after a step of the interpreter: a place in the code, and 1 if this instruction is already
++    /// paid there. A row of `own.leaves`, or else of `own.enters`. Which row that is comes from a table that is made on the first call; the row
++    /// itself says whether it is the right one.
++    #[inline(always)]
++    fn way(&self, pc: u32) -> Option<(u32, u64)> {
++        const ENTER: u32 = 1 << 31;
++        let ways = self.ways.get_or_init(|| {
++            let mut ways = vec![0; self.own.text.len() / 8 + 1];
++            let mut note = |pc: u32, row: u32| if let Some(x) = ways.get_mut(pc as usize) { *x = row };
++            for (k, x) in self.own.enters.iter().enumerate() { note(x.pc, k as u32 | ENTER); }
++            for (k, x) in self.own.leaves.iter().enumerate() { note(x.pc, k as u32 + 1); }
++            ways.into()
++        });
++        match *ways.get(pc as usize)? {
++            0 => None,
++            k if k & ENTER != 0 => self.own.enters.get((k & !ENTER) as usize).filter(|x| x.pc == pc).map(|x| (x.place, 0)),
++            k => self.own.leaves.get(k as usize - 1).filter(|x| x.pc == pc).map(|x| (x.place, 1)),
++        }
++    }
+     #[cold]
+     fn mark(&self, bit: u8) {
+         let m = if self.owner == 0 { &self.marks } else { unsafe { &*(self.owner as *const std::sync::atomic::AtomicU8) } };
+@@ -1743,7 +1764,7 @@
+     let tables = Tables {
+         second: Default::default(), marks: Default::default(), owner: 0, enter: sh.base + sh.cm.entry, own,
+         mem: memf, sysr: sh.base + sh.cm.sysr, nodes: nn, key, hotb: (span(&w.out, 0).0, if nhot < nn { span(&w.out, nhot).0 } else { len as u32 }),
+-        kr: kr_, kx: if nk != 0 { kx_ } else { &NO_KINDS }, hints: hints.map(Box::new), same, _mem: Some(tables_place),
++        kr: kr_, kx: if nk != 0 { kx_ } else { &NO_KINDS }, hints: hints.map(Box::new), ways: Default::default(), same, _mem: Some(tables_place),
+     };
+     if let Some(d) = dump {
+         // a second version gets files of its own
+@@ -2294,8 +2315,7 @@
+         n += 1;
+         let pc = it.reg[11] as u32;
+         if it.vm.due_insn_count >= it.vm.previous_instruction_meter { continue; } // the interpreter reports it
+-        if let Ok(k) = t.own.leaves.binary_search_by_key(&pc, |x| x.pc) { break (t.own.leaves[k].place, 1); }
+-        if let Ok(k) = t.own.enters.binary_search_by_key(&pc, |x| x.pc) { break (t.own.enters[k].place, 0); }
++        if let Some(way) = t.way(pc) { break way; }
+     };
+     prof::sh(H_SLOWSTEPS, n);
+     crate::later::count_steps(n);
+--- a/rattlesnake/patch/solana-accounts-db/src/accounts_cache.rs
++++ b/rattlesnake/patch/solana-accounts-db/src/accounts_cache.rs
+@@ -36,6 +36,21 @@
+     }
+ }
+ 
++/// What one thread has stored into the cache of a bank: every thread that stores would write into the same few cache lines otherwise. The cache has to
++/// know it (`AccountsCache::flat_told`) before the bank is frozen, so nobody who asks for its size sees a difference.
++#[derive(Default)]
++pub struct CacheTally {
++    /// the cache of the bank, once it was looked up
++    cache: Option<Arc<SlotCache>>,
++    /// number and bytes of the accounts that the bank had not written before, and of the others
++    new: (u64, u64),
++    again: (u64, u64),
++    /// what the cache has grown by, wrapping
++    footprint: u64,
++    /// for the reports of accounts-db: accounts that came, that were stored, that were skipped, their bytes
++    pub came: (u64, u64, u64, u64),
++}
++
+ #[derive(Debug)]
+ pub struct SlotCache {
+     slot: Slot,
+@@ -139,8 +154,8 @@
+         (item, is_new_key)
+     }
+ 
+-    /// prototype "flat": `insert` that reuses the memory of the old version if nobody reads it
+-    fn flat_insert(&self, pubkey: &Pubkey, account: AccountSharedData) -> bool {
++    /// prototype "flat": `insert` that reuses the memory of the old version if nobody reads it. What it counts goes into `t`, for `told`.
++    fn flat_insert(&self, pubkey: &Pubkey, account: AccountSharedData, t: &mut CacheTally) -> bool {
+         let new_elem_size = elem_size(&account) as u64;
+         let data_len = account.data().len() as u64;
+         let (is_new_key, old_elem_size) = match self.cache.entry(*pubkey) {
+@@ -159,18 +174,22 @@
+             }
+         };
+         if is_new_key {
+-            self.unique_account_writes_size
+-                .fetch_add(data_len, Ordering::Relaxed);
+-            self.accounts_count.fetch_add(1, Ordering::Release);
+-            self.total_accounts_count.fetch_add(1, Ordering::Relaxed);
++            t.new = (t.new.0 + 1, t.new.1 + data_len);
+         } else {
+-            self.same_account_writes.fetch_add(1, Ordering::Relaxed);
+-            self.same_account_writes_size
+-                .fetch_add(data_len, Ordering::Relaxed);
++            t.again = (t.again.0 + 1, t.again.1 + data_len);
+         }
+-        self.update_footprint(old_elem_size, new_elem_size);
++        t.footprint = t.footprint.wrapping_add(new_elem_size.wrapping_sub(old_elem_size));
+         is_new_key
+     }
++    /// all that `insert` would have counted one by one
++    fn told(&self, t: &CacheTally) {
++        self.unique_account_writes_size.fetch_add(t.new.1, Ordering::Relaxed);
++        self.accounts_count.fetch_add(t.new.0, Ordering::Release);
++        self.total_accounts_count.fetch_add(t.new.0, Ordering::Relaxed);
++        self.same_account_writes.fetch_add(t.again.0, Ordering::Relaxed);
++        self.same_account_writes_size.fetch_add(t.again.1, Ordering::Relaxed);
++        self.update_footprint(0, t.footprint);
++    }
+ 
+     fn update_footprint(&self, old: u64, new: u64) {
+         if new != old {
+@@ -390,11 +409,25 @@
+             .unwrap_or_else(|| self.cache.entry(bank_id).or_insert_with(|| self.new_inner(slot)).clone())
+     }
+     /// prototype "flat": `store` into the cache of a bank that the caller has looked up
+-    pub fn flat_store(&self, slot_cache: &SlotCache, bank_id: BankId, pubkey: &Pubkey, account: AccountSharedData) {
+-        if slot_cache.flat_insert(pubkey, account) {
++    pub fn flat_store(&self, slot_cache: &SlotCache, bank_id: BankId, pubkey: &Pubkey, account: AccountSharedData, t: &mut CacheTally) {
++        if slot_cache.flat_insert(pubkey, account, t) {
+             self.index.insert(pubkey, bank_id);
+         }
+     }
++    /// The cache of the bank for which `t` counts. The caller gives it back with `flat_keep`.
++    pub fn flat_take(&self, slot: Slot, bank_id: BankId, t: &mut CacheTally) -> Arc<SlotCache> {
++        t.cache.take().unwrap_or_else(|| self.flat_bank(slot, bank_id))
++    }
++    pub fn flat_keep(&self, cache: Arc<SlotCache>, t: &mut CacheTally) {
++        t.cache = Some(cache);
++    }
++    /// `t` is over
++    pub fn flat_told(&self, t: &mut CacheTally) {
++        let t = std::mem::take(t);
++        if let Some(cache) = &t.cache {
++            cache.told(&t);
++        }
++    }
+ 
+     pub fn load(&self, bank_id: BankId, pubkey: &Pubkey) -> Option<(Arc<CachedAccount>, Slot)> {
+         let slot_cache = self.bank_cache(bank_id)?;
+--- a/rattlesnake/patch/solana-accounts-db/src/accounts_db.rs
++++ b/rattlesnake/patch/solana-accounts-db/src/accounts_db.rs
+@@ -28,6 +28,7 @@
+ };
+ #[cfg(feature = "dev-context-only-utils")]
+ use qualifier_attr::qualifiers;
++pub use crate::accounts_cache::CacheTally;
+ use {
+     crate::{
+         account_info::{AccountInfo, Offset, StorageLocation},
+@@ -4035,7 +4036,9 @@
+         accounts: impl Iterator<Item = (&'a Pubkey, &'a AccountSharedData, bool)>,
+     ) {
+         let _flat = rsflat::StoreGuard::new(bank_id.into());
+-        self.flat_store_in(slot, bank_id, accounts);
++        let mut t = CacheTally::default();
++        self.flat_store_in(slot, bank_id, accounts, &mut t);
++        self.flat_told(&mut t);
+     }
+     /// `flat_store` by the owner of the shared table, who does not have to be told that accounts change
+     pub fn flat_store_in<'a>(
+@@ -4043,22 +4046,31 @@
+         slot: Slot,
+         bank_id: BankId,
+         accounts: impl Iterator<Item = (&'a Pubkey, &'a AccountSharedData, bool)>,
++        t: &mut CacheTally,
+     ) {
+-        let bank_cache = self.accounts_cache.flat_bank(slot, bank_id);
+-        let (mut initial, mut stored, mut skipped, mut bytes) = (0, 0, 0, 0);
++        let cache = self.accounts_cache.flat_take(slot, bank_id, t);
+         for (pubkey, account, visible) in accounts {
+-            initial += 1;
++            t.came.0 += 1;
+             let account = if account.lamports() != 0 {
+                 account.clone()
+             } else if visible {
+                 AccountSharedData::default()
+             } else {
+-                skipped += 1;
++                t.came.2 += 1;
+                 continue;
+             };
+-            stored += 1;
+-            bytes += account.data().len() as u64;
+-            self.accounts_cache.flat_store(&bank_cache, bank_id, pubkey, account);
++            t.came.1 += 1;
++            t.came.3 += account.data().len() as u64;
++            self.accounts_cache.flat_store(&cache, bank_id, pubkey, account, t);
++        }
++        self.accounts_cache.flat_keep(cache, t);
++    }
++    /// What `flat_store_in` has counted in `t` goes where it belongs. To be called before the bank is frozen.
++    pub fn flat_told(&self, t: &mut CacheTally) {
++        let (initial, stored, skipped, bytes) = t.came;
++        self.accounts_cache.flat_told(t);
++        if initial == 0 {
++            return;
+         }
+         let stats = &self.store_accounts_unfrozen_stats;
+         let before = stats.num_initial_accounts_to_store.fetch_add(initial, Ordering::Relaxed);
+--- a/rattlesnake/patch/solana-program-runtime/src/cross.rs
++++ b/rattlesnake/patch/solana-program-runtime/src/cross.rs
+@@ -67,17 +67,25 @@
+ }
+ struct Known {
+     index: IndexOfAccount,
+-    entry: Arc<ProgramCacheEntry>,
++    /// address of the entry; it is kept by `_own` or, if that is None, by the list of the batch until the next transaction begins
++    entry: usize,
++    _own: Option<Arc<ProgramCacheEntry>>,
+ }
+ /// the builtin of this loader is the one that `cross::LOADER` names
+ #[cold]
+ #[inline(never)]
+ fn loader_known(ic: &InvokeContext, id: &Pubkey) -> bool {
+     const ENTRYPOINT_KEY: u32 = 0x71E3CF81;
+-    let Some(entry) = ic.program_cache_for_tx_batch.find(id) else { return false };
+-    let ProgramCacheEntryType::Builtin(program) = &entry.program else { return false };
+-    let f = program.get_function_registry().lookup_by_key(ENTRYPOINT_KEY).map(|(_, (f, _))| f as *const () as usize);
+-    f.is_some_and(|f| f != 0 && f == unsafe { cross::LOADER })
++    let is_known = |entry: &ProgramCacheEntry| {
++        let ProgramCacheEntryType::Builtin(program) = &entry.program else { return false };
++        let f = program.get_function_registry().lookup_by_key(ENTRYPOINT_KEY).map(|(_, (f, _))| f as *const () as usize);
++        f.is_some_and(|f| f != 0 && f == unsafe { cross::LOADER })
++    };
++    let cache = &ic.program_cache_for_tx_batch;
++    match cache.flat_lent(id) {
++        Some(entry) => is_known(entry),
++        None => cache.find(id).is_some_and(|entry| is_known(&entry)),
++    }
+ }
+ #[inline(always)]
+ fn program(ic: &mut InvokeContext, index: IndexOfAccount, key: &Pubkey, loader: usize) -> Option<*const ProgramCacheEntry> {
+@@ -97,17 +105,23 @@
+     let m = &ic.cross;
+     if let Some(k) = m.list[m.valid_from..].iter().find(|k| k.index == index) {
+         count(2);
+-        return Some(Arc::as_ptr(&k.entry));
++        return Some(k.entry as *const ProgramCacheEntry);
+     }
+     count(3);
+-    let entry = ic.program_cache_for_tx_batch.find(key)?;
+-    let ProgramCacheEntryType::Loaded(exe) = &entry.program else { return None };
++    // threads that run the same program do not count its users all the time: the list of the batch keeps it anyway
++    let (p, own) = match ic.program_cache_for_tx_batch.flat_lent(key) {
++        Some(entry) => (Arc::as_ptr(entry), None),
++        None => {
++            let entry = ic.program_cache_for_tx_batch.find(key)?;
++            (Arc::as_ptr(&entry), Some(entry))
++        }
++    };
++    let ProgramCacheEntryType::Loaded(exe) = (unsafe { &(*p).program }) else { return None };
+     let config = exe.get_config();
+     if exe.get_sbpf_version() >= SBPFVersion::V4 || config.aligned_memory_mapping || config.stack_size() != stack_bytes() {
+         return None;
+     }
+-    let p = Arc::as_ptr(&entry);
+-    ic.cross.list.push(Known { index, entry });
++    ic.cross.list.push(Known { index, entry: p as usize, _own: own });
+     Some(p)
+ }
+ 
+@@ -658,7 +672,7 @@
+     ic.timings.execute_us += own / 1000;
+     match mode {
+         ExecutionMode::Interpreted => entry.stats.interpreter_executed(own / 1000),
+-        ExecutionMode::Jit => entry.stats.jit_executed(own / 1000),
++        ExecutionMode::Jit => crate::program_metrics::jit_executed_often(&entry.stats, own / 1000),
+         ExecutionMode::PreferJit => {}
+     }
+     stable_log::program_consumed(logger, key, units, before);
+--- a/rattlesnake/patch/solana-program-runtime/src/loaded_programs.rs
++++ b/rattlesnake/patch/solana-program-runtime/src/loaded_programs.rs
+@@ -287,6 +287,8 @@
+     /// from the end; empty on the stock path
+     flat: Vec<(Pubkey, Arc<ProgramCacheEntry>)>,
+     flat_base: usize,
++    /// the programs of the last transaction
++    flat_old: Vec<(Pubkey, Arc<ProgramCacheEntry>)>,
+     slot: Slot,
+     pub hit_max_limit: bool,
+     pub loaded_missing: bool,
+@@ -312,6 +314,7 @@
+             modified_entries: HashMap::new(),
+             flat: Vec::new(),
+             flat_base: 0,
++            flat_old: Vec::new(),
+             slot,
+             hit_max_limit: false,
+             loaded_missing: false,
+@@ -329,7 +332,8 @@
+     /// prototype "flat": forget the last transaction, keep the builtins
+     #[inline]
+     pub fn flat_reset(&mut self) {
+-        self.flat.truncate(self.flat_base);
++        self.flat_old.clear();
++        self.flat_old.extend(self.flat.drain(self.flat_base..));
+         if !self.entries.is_empty() {
+             self.entries.clear();
+         }
+@@ -362,6 +366,25 @@
+     pub fn flat_push(&mut self, key: &Pubkey, entry: Arc<ProgramCacheEntry>) {
+         self.flat.push((*key, entry));
+     }
++    /// `flat_push` with the handle of the last transaction, if that had the same program: nobody has to count it anew
++    #[inline]
++    pub fn flat_push_again(&mut self, key: &Pubkey, entry: &Arc<ProgramCacheEntry>) {
++        match self.flat_old.iter().position(|(_, e)| Arc::ptr_eq(e, entry)) {
++            Some(at) => {
++                let (_, entry) = self.flat_old.swap_remove(at);
++                self.flat.push((*key, entry));
++            }
++            None => self.flat.push((*key, entry.clone())),
++        }
++    }
++    /// What `find` returns, if this cache keeps it until the next transaction begins. None: ask `find`.
++    #[inline]
++    pub fn flat_lent(&self, key: &Pubkey) -> Option<&Arc<ProgramCacheEntry>> {
++        if !self.modified_entries.is_empty() {
++            return None;
++        }
++        self.flat_find(key).filter(|entry| !entry.is_implicit_delay_visibility_tombstone(self.slot))
++    }
+     /// prototype "flat": the entry that `extract` or `replenish` left for `key`
+     pub fn flat_take(&mut self, key: &Pubkey) -> Option<Arc<ProgramCacheEntry>> {
+         self.entries.remove(key)
+@@ -495,6 +518,12 @@
+         }
+         self.stats.hits.fetch_add(hits, Ordering::Relaxed);
+     }
++    /// the same for one entry that was found n times
++    pub fn flat_found_often(&self, batch_slot: Slot, entry: &ProgramCacheEntry, n: u64) {
++        entry.update_access_slot(batch_slot.min(self.latest_root_slot));
++        entry.stats.uses.fetch_add(n, Ordering::Relaxed);
++        self.stats.hits.fetch_add(n, Ordering::Relaxed);
++    }
+     pub fn new(root_slot: Slot) -> Self {
+         Self {
+             index: IndexImplementation::V1 {
+--- a/rattlesnake/patch/solana-program-runtime/src/program_metrics.rs
++++ b/rattlesnake/patch/solana-program-runtime/src/program_metrics.rs
+@@ -6,10 +6,62 @@
+     solana_pubkey::Pubkey,
+     std::{
+         collections::HashMap,
+-        sync::atomic::{AtomicU64, Ordering},
++        cell::UnsafeCell,
++        sync::{Arc, atomic::{AtomicU64, Ordering}},
+     },
+ };
+ 
++/// runs of a program that its statistics do not know yet
++struct Few {
++    stats: Arc<ProgramStatistics>,
++    n: u64,
++    us: u64,
++}
++impl Few {
++    fn tell(&mut self) {
++        let (n, us) = (std::mem::take(&mut self.n), std::mem::take(&mut self.us));
++        if n != 0 {
++            self.stats.jit_invocations.fetch_add(n, Ordering::Relaxed);
++            self.stats.total_jit_execution_time_us.fetch_add(us, Ordering::Relaxed);
++            ProgramStatistics::observe_ema_often::<EXECUTION_EMA_WINDOW_SIZE>(&self.stats.jit_execution_time_ema, us / n, n);
++        }
++    }
++}
++impl Drop for Few {
++    fn drop(&mut self) {
++        self.tell();
++    }
++}
++thread_local! {
++    static FEW: UnsafeCell<[Option<Few>; 16]> = const { UnsafeCell::new([const { None }; 16]) };
++}
++/// `ProgramStatistics::jit_executed`, but told in groups: threads that run the same program all the time would take the cache line of its counters from
++/// each other at every run.
++pub fn jit_executed_often(stats: &Arc<ProgramStatistics>, duration_us: u64) {
++    let told = FEW.try_with(|few| {
++        // SAFETY: only this thread has the list, and nothing below comes back here
++        let list = unsafe { &mut *few.get() };
++        let first = (Arc::as_ptr(stats) as usize >> 7) % 16;
++        // its own place, or one of the next three if another program has that one
++        let own = |k: &usize| list[*k].as_ref().is_some_and(|few| Arc::ptr_eq(&few.stats, stats));
++        let places = || (first..first + 4).map(|k| k % 16);
++        let place = places().find(own).or_else(|| places().find(|k| list[*k].is_none())).unwrap_or(first);
++        match &mut list[place] {
++            Some(few) if Arc::ptr_eq(&few.stats, stats) => {
++                few.n += 1;
++                few.us += duration_us;
++                if few.n == 64 {
++                    few.tell();
++                }
++            }
++            place => *place = Some(Few { stats: stats.clone(), n: 1, us: duration_us }),
++        }
++    });
++    if told.is_err() {
++        stats.jit_executed(duration_us);
++    }
++}
++
+ #[derive(Debug, Default)]
+ pub struct ProgramStatistics {
+     pub uses: AtomicU64,
+@@ -41,8 +93,12 @@
+ 
+ impl ProgramStatistics {
+     fn observe_ema<const WINDOW_SIZE: u64>(counter: &AtomicU64, duration_us: u64) {
++        Self::observe_ema_often::<WINDOW_SIZE>(counter, duration_us, 1);
++    }
++    /// n times the same duration
++    fn observe_ema_often<const WINDOW_SIZE: u64>(counter: &AtomicU64, duration_us: u64, n: u64) {
+         let duration_ema = duration_us.saturating_mul(EMA_SCALE);
+-        counter.update(Ordering::Relaxed, Ordering::Relaxed, |ema| {
++        counter.update(Ordering::Relaxed, Ordering::Relaxed, |ema| (0..n).fold(ema, |ema, _| {
+             // Exponential moving average iteratively is computed as $ema' = alpha *
+             // observation + (1 - alpha) * ema$. This works great for floating point, but we
+             // want integers. For purposes of convenience we also want to really think in terms
+@@ -68,7 +124,7 @@
+                     .checked_div(denom)
+                     .expect("unreachable: denom is >= 1")
+             }
+-        });
++        }));
+     }
+ 
+     /// Record information about JIT compilation.
+--- a/rattlesnake/patch/solana-runtime/src/bank/check_transactions.rs
++++ b/rattlesnake/patch/solana-runtime/src/bank/check_transactions.rs
+@@ -173,6 +173,7 @@
+         max_age: usize,
+         hash_queue: &BlockhashQueue,
+         later: bool,
++        unseen: bool,
+     ) -> TransactionCheckResult {
+         let error_counters = &mut TransactionErrorMetrics::default();
+         let limits = self.check_compute_budget_and_limits(tx, error_counters)?;
+@@ -185,12 +186,24 @@
+         } else {
+             return Err(TransactionError::BlockhashNotFound);
+         };
++        // the caller has asked the status cache before (see `stream_unseen`)
++        if unseen {
++            return Ok(checked);
++        }
+         match self.get_processed_slot(tx, &self.status_cache.read().unwrap()) {
+             Some(_) => Err(TransactionError::AlreadyProcessed),
+             None => Ok(checked),
+         }
+     }
+ 
++    /// No block before the one of this bank has processed this message. What the block itself has processed can be missing.
++    pub fn stream_unseen<'a, T: StaticMessageWithMeta + 'a>(&self, list: impl Iterator<Item = &'a T>, mut say: impl FnMut(bool)) {
++        let status_cache = self.status_cache.read().unwrap();
++        for tx in list {
++            say(self.get_processed_slot(tx, &status_cache).is_none());
++        }
++    }
++
+     fn check_compute_budget_and_limits(
+         &self,
+         tx: &impl StaticMessageWithMeta,
+--- a/rattlesnake/patch/solana-runtime/src/bank/flat/wave.rs
++++ b/rattlesnake/patch/solana-runtime/src/bank/flat/wave.rs
+@@ -7,7 +7,7 @@
+ use {
+     super::*,
+     crate::sysvar_account::create_account,
+-    solana_accounts_db::{accounts::Accounts, blockhash_queue::BlockhashQueue},
++    solana_accounts_db::{accounts::Accounts, accounts_db::CacheTally, blockhash_queue::BlockhashQueue},
+     solana_entry::block_component::BlockFooterV1,
+     solana_program_runtime::sysvar_cache::SysvarCache,
+     solana_svm::flat::wave::Wave,
+@@ -88,6 +88,8 @@
+     growth: i64,
+     stats: BankHashStats,
+     fees: CollectorFeeDetails,
++    /// for the write cache of accounts-db
++    cache: CacheTally,
+     /// stream: what the last commit has to tell the status cache
+     pub status: Option<Status>,
+ }
+@@ -185,7 +187,7 @@
+         timings: &mut ExecuteTimings,
+     ) -> std::result::Result<Ran, (Box<Tx>, bool)> {
+         let copy = f.copy.as_ref().map(|copy| (&copy.0, &copy.1));
+-        self.run_on(&f.w, &f.env, copy, false, x, tx, locks, seen, early, go, recording_config, log_messages_bytes_limit, timings)
++        self.run_on(&f.w, &f.env, copy, (false, false), x, tx, locks, seen, early, go, recording_config, log_messages_bytes_limit, timings)
+     }
+     /// `wave_run` for a transaction of this block or of a later one: `look` is that of its block
+     #[allow(clippy::too_many_arguments)]
+@@ -193,6 +195,7 @@
+         &self,
+         w: &Wave,
+         look: &Look,
++        unseen: bool,
+         x: Box<Tx>,
+         tx: &impl TransactionWithMeta,
+         locks: &[u32],
+@@ -204,7 +207,7 @@
+         timings: &mut ExecuteTimings,
+     ) -> std::result::Result<Ran, (Box<Tx>, bool)> {
+         let copy = Some((&look.queue, &look.sysvars));
+-        self.run_on(w, &look.env, copy, true, x, tx, locks, seen, early, go, recording_config, log_messages_bytes_limit, timings)
++        self.run_on(w, &look.env, copy, (true, unseen), x, tx, locks, seen, early, go, recording_config, log_messages_bytes_limit, timings)
+     }
+     #[allow(clippy::too_many_arguments)]
+     fn run_on(
+@@ -212,7 +215,7 @@
+         w: &Wave,
+         env: &Env,
+         copy: Option<(&BlockhashQueue, &SysvarCache)>,
+-        later: bool,
++        (later, unseen): (bool, bool),
+         mut x: Box<Tx>,
+         tx: &impl TransactionWithMeta,
+         locks: &[u32],
+@@ -232,7 +235,7 @@
+             return Err((x, true));
+         }
+         let checked = if let Some((queue, _)) = copy {
+-            self.check_one(tx, self.max_processing_age(), queue, later).ok()
++            self.check_one(tx, self.max_processing_age(), queue, later, unseen).ok()
+         } else {
+             let mut checked = self.check_transactions_before_execution(
+                 batch.sanitized_transactions(),
+@@ -475,12 +478,12 @@
+             t.stats.update(account);
+         }
+         t.fees.accumulate(&fee_details);
++        let accounts =
++            x.store.iter().map(|(i, account)| (x.parts.accounts.key(*i as usize), account, x.was_present(*i)));
++        self.rc.accounts.accounts_db.flat_store_in(self.slot(), self.bank_id(), accounts, &mut t.cache);
+         if tally.is_none() {
+             self.wave_tally(&mut own);
+         }
+-        let accounts =
+-            x.store.iter().map(|(i, account)| (x.parts.accounts.key(*i as usize), account, x.was_present(*i)));
+-        self.rc.accounts.accounts_db.flat_store_in(self.slot(), self.bank_id(), accounts);
+ 
+         if success {
+             x.find_stakes();
+@@ -537,11 +540,16 @@
+ 
+     /// What `wave_commit` has left in `Tally::status`. The bank has to know it before anybody asks whether a copy of one of these messages was
+     /// already processed. The order does not matter: no two of them have the same message.
+-    pub fn wave_statuses(&self, list: impl IntoIterator<Item = Status>) {
+-        let mut status_cache = self.status_cache.write().unwrap();
+-        for Status(blockhash, message, signature, result) in list {
+-            let keys = [message.as_ref().map(|m| m.as_ref()), signature.as_ref().map(|s| s.as_ref())];
+-            status_cache.flat_insert(&blockhash, keys, self.slot(), result);
++    pub fn wave_statuses(&self, list: &[Status]) {
++        let mut rest = list;
++        while let Some(first) = rest.first() {
++            // whoever wants to read does not have to wait long
++            let n = rest.iter().take(64).take_while(|x| x.0 == first.0).count();
++            let (now, later) = rest.split_at(n);
++            let keys = |x: &'_ Status| -> [Option<&'_ [u8]>; 2] { unsafe { std::mem::transmute([x.1.as_ref().map(|m| m.as_ref()), x.2.as_ref().map(|s| s.as_ref())]) } };
++            let all = now.iter().map(|x| (keys(x), x.3.clone()));
++            self.status_cache.write().unwrap().flat_insert_same(&first.0, self.slot(), all);
++            rest = later;
+         }
+     }
+     /// add what one thread has hashed; before the bank is frozen
+@@ -553,11 +561,12 @@
+     }
+     /// add what `wave_commit` has counted; before the bank is frozen
+     pub fn wave_tally(&self, t: &mut Tally) {
+-        let t = std::mem::take(t);
++        let mut t = std::mem::take(t);
+         if t.transactions == 0 {
+             return;
+         }
+         assert!(!self.freeze_started(), "counters of a bank that is already frozen");
++        self.rc.accounts.accounts_db.flat_told(&mut t.cache);
+         self.increment_transaction_count(t.transactions);
+         if t.others != 0 {
+             self.increment_non_vote_transaction_count_since_restart(t.others);
+--- a/rattlesnake/patch/solana-runtime/src/status_cache.rs
++++ b/rattlesnake/patch/solana-runtime/src/status_cache.rs
+@@ -306,6 +306,44 @@
+         }
+     }
+ 
++    /// `flat_insert` for transactions of one slot that name the same blockhash. If the first ones of a blockhash are many, they make room for as many as
++    /// another one has. (A transaction with a durable nonce comes alone, its "blockhash" belongs to nobody else.)
++    pub fn flat_insert_same<'a, const N: usize>(
++        &mut self,
++        transaction_blockhash: &Hash,
++        slot: Slot,
++        list: impl Iterator<Item = ([Option<&'a [u8]>; N], T)>,
++    ) {
++        let alone = list.size_hint().0 < 16;
++        let mut list = list.filter(|(keys, _)| keys.iter().any(Option::is_some)).peekable();
++        if list.peek().is_none() {
++            return;
++        }
++        let most = if alone || self.cache.contains_key(transaction_blockhash) {
++            0
++        } else {
++            self.cache.values().map(|x| x.2.len()).max().unwrap_or(0).min(1 << 17)
++        };
++        let (max_slot, key_index, hash_map) =
++            self.cache.entry(*transaction_blockhash).or_insert_with(|| (slot, 0, KeyMap::default()));
++        *max_slot = std::cmp::max(slot, *max_slot);
++        hash_map.reserve(most);
++        let index_for = |key: &[u8]| (*key_index).min(key.len().saturating_sub(CACHED_KEY_SIZE + 1));
++        let mut fork_entry = self.slot_deltas.entry(slot).or_default().lock().unwrap();
++        for (keys, res) in list {
++            let Some(first) = keys.iter().flatten().next() else { continue };
++            let (_key_index, deltas) =
++                fork_entry.entry(*transaction_blockhash).or_insert_with(|| (index_for(first), Vec::with_capacity(most)));
++            for key in keys.iter().flatten() {
++                let key_index = index_for(key);
++                let mut key_slice = [0u8; CACHED_KEY_SIZE];
++                key_slice.copy_from_slice(&key[key_index..key_index + CACHED_KEY_SIZE]);
++                hash_map.entry(key_slice).or_default().push((slot, res.clone()));
++                deltas.push((key_slice, res.clone()));
++            }
++        }
++    }
++
+     pub fn purge_roots(&mut self) {
+         let max_root_entries = self.max_root_entries();
+         if self.roots.len() > max_root_entries {
+--- a/rattlesnake/patch/solana-svm/src/flat/wave.rs
++++ b/rattlesnake/patch/solana-svm/src/flat/wave.rs
+@@ -25,7 +25,44 @@
+ #[repr(align(128))]
+ pub struct Pad<T>(pub T);
+ 
++/// What a thread keeps of an account that it only reads: with a copy of its own, threads that read the same account do not write into the same cache
++/// lines to lock it and to count its users. It is right as long as version and program links are the same.
++struct Mine {
++    wave: u64,
++    r: u32,
++    stamp: u32,
++    own: Option<Own>,
++}
++struct Own {
++    pgen: u32,
++    pdata: u32,
++    class: u8,
++    pstate: u8,
++    executable: bool,
++    lamports: u64,
++    rent_epoch: u64,
++    owner: Pubkey,
++    data: Arc<Vec<u8>>,
++    prog: Option<Arc<ProgramCacheEntry>>,
++    /// Uses that the statistics of the program do not know yet, and the slot of the last report. The statistics only help to decide which programs are
++    /// kept in memory, so they may be a little off: uses are lost when this copy is replaced, and some are counted twice when another program of the same
++    /// transaction had no copy.
++    uses: u64,
++    slot: u64,
++}
++/// places for these copies; a record has one place
++const MINE: usize = 1024;
++/// larger accounts are not copied
++const MINE_MOST: u32 = 1 << 12;
++/// uses that are reported together
++const USES: u64 = 64;
++thread_local! {
++    static COPIES: UnsafeCell<Vec<Mine>> = const { UnsafeCell::new(Vec::new()) };
++}
++
+ pub struct Wave {
++    /// no other table of this process has it
++    id: u64,
+     t: UnsafeCell<Box<Table>>,
+     recs: *mut Rec,
+     index: *const AtomicU64,
+@@ -93,7 +130,9 @@
+         while self.index.len() < 2 * room {
+             self.grow();
+         }
++        static IDS: AtomicU64 = AtomicU64::new(1);
+         Wave {
++            id: IDS.fetch_add(1, Relaxed),
+             recs: self.recs.as_mut_ptr(),
+             index: self.index.as_mut_ptr().cast::<AtomicU64>(),
+             mask: self.mask,
+@@ -128,7 +167,10 @@
+         rec.flags |= F_PRESENT;
+         rec.class = class_of(acc.owner());
+     }
+-    rec.flags &= !F_NEW;
++    // `size_now` looks without the lock: whoever sees that this record is not new any more sees its length, too
++    let flags = rec.flags & !F_NEW;
++    std::sync::atomic::fence(Release);
++    unsafe { (&raw mut rec.flags).write_volatile(flags) };
+     u64::from(rec.len)
+ }
+ 
+@@ -340,6 +382,24 @@
+         yes
+     }
+ 
++    /// version of an account, whether it exists, and its length, without the lock. None: somebody is changing it, or has an early result for it.
++    #[inline(always)]
++    fn size_now(&self, r: u32) -> Option<(u32, bool, u64)> {
++        let (gate, version) = (self.gate(r), self.version(r));
++        if gate.load(Acquire) != 0 {
++            return None;
++        }
++        let stamp = version.load(Acquire);
++        let (flags, len) = unsafe {
++            let rec = self.rec(r);
++            let flags = (&raw const (*rec).flags).read_volatile();
++            std::sync::atomic::fence(Acquire);
++            (flags, (&raw const (*rec).len).read_volatile())
++        };
++        std::sync::atomic::fence(Acquire);
++        let same = gate.load(Relaxed) == 0 && version.load(Relaxed) == stamp;
++        (same && flags & F_NEW == 0).then_some((stamp, flags & F_PRESENT != 0, len.into()))
++    }
+     /// version that the caller would read now
+     #[inline(always)]
+     fn peek(&self, r: u32, early: &mut impl FnMut(u32) -> Option<(u32, AccountSharedData)>) -> u32 {
+@@ -710,9 +770,55 @@
+         let ahead = solana_program_runtime::solana_sbpf::prof::pre(1);
+         let mut nonce = None;
+         let mut sum = 0u128;
++        // some program does not come from a copy
++        let mut found = false;
++        // SAFETY: nothing that is called below comes back here, and no other thread has this list
++        let copies = unsafe { &mut *COPIES.with(|c| c.get()) };
++        if copies.is_empty() {
++            copies.resize_with(MINE, || Mine { wave: 0, r: 0, stamp: 0, own: None });
++        }
+         for (i, key) in keys.iter().enumerate() {
+             let (r, writable) = (locks[i] >> 1, locks[i] & 1 != 0);
+             x.idx.push(r);
++            let mine = &mut copies[r as usize % MINE];
++            let may_copy = !writable && i != 0 && nonce_at != Some(i);
++            // Without an early result the committed contents are what counts, and they are those of the copy as long as the version is the same: whoever
++            // changes them takes the lock first and changes the version before it is free again.
++            if may_copy
++                && (mine.r, mine.wave) == (r, w.id)
++                && let Some(own) = &mut mine.own
++                && own.pgen == pgen
++                && w.gate(r).load(Acquire) == 0
++                && w.version(r).load(Acquire) == mine.stamp
++            {
++                seen[i].store(mine.stamp, Relaxed);
++                a.push(key, &own.owner, own.lamports, own.rent_epoch, own.executable, Arc::clone(&own.data));
++                if let Some(prog) = &own.prog {
++                    if own.pstate == P_LOADED {
++                        x.cache.flat_push_again(key, prog);
++                    }
++                    own.uses += 1;
++                    let slot = x.cache.slot();
++                    if own.uses == USES || own.slot != slot {
++                        if own.pstate == P_LOADED {
++                            self.global_program_cache.read().unwrap().flat_found_often(slot, prog, own.uses);
++                        } else {
++                            prog.stats.uses.fetch_add(own.uses, Relaxed);
++                        }
++                        (own.uses, own.slot) = (0, slot);
++                    }
++                }
++                if own.class == C_V3 && own.pdata != NONE {
++                    x.links.push((i as u32, own.pdata));
++                }
++                size += BASE + own.data.len() as u64;
++                if own.class >= C_VOTE {
++                    x.voting.push(i as u32);
++                }
++                x.classes.push(own.class);
++                sum += u128::from(own.lamports);
++                continue;
++            }
+             let c = w.lock(r);
+             let rec = unsafe { &mut *w.rec(r) };
+             if rec.flags & F_NEW != 0 {
+@@ -766,12 +872,36 @@
+                 P_BUILTIN => {
+                     rec.prog.as_ref().unwrap().stats.uses.fetch_add(1, Relaxed);
+                 }
+-                P_LOADED => x.cache.flat_push(key, rec.prog.as_ref().unwrap().clone()),
++                P_LOADED => {
++                    found = true;
++                    x.cache.flat_push(key, rec.prog.as_ref().unwrap().clone());
++                }
+                 _ => x.slow.push((r, *key)),
+             }
+             if class == C_V3 && !ix_sysvar && rec.pdata != NONE {
+                 x.links.push((i as u32, rec.pdata));
+             }
++            // a copy is worth it when the same contents are read for the second time
++            if may_copy && c == 0 && present && !ix_sysvar && rec.len <= MINE_MOST {
++                if (mine.r, mine.stamp, mine.wave) != (r, rec.stamp, w.id) {
++                    *mine = Mine { wave: w.id, r, stamp: rec.stamp, own: None };
++                } else if rec.pstate != P_UNKNOWN && (class != C_V3 || rec.pdata != UNKNOWN) {
++                    mine.own = Some(Own {
++                        pgen,
++                        pdata: rec.pdata,
++                        class,
++                        pstate: rec.pstate,
++                        executable: rec.executable,
++                        lamports: rec.lamports,
++                        rent_epoch: rec.rent_epoch,
++                        owner: rec.owner,
++                        data: Arc::new(rec.data.to_vec()),
++                        prog: rec.prog.clone(),
++                        uses: 0,
++                        slot: x.cache.slot(),
++                    });
++                }
++            }
+             w.unlock(r, c);
+ 
+             if let Some(mut account) = whole {
+@@ -890,6 +1020,13 @@
+                 continue;
+             }
+             x.charged.push(p);
++            if floor && let Some((version, present, len)) = w.size_now(p) {
++                if let Some(at) = locks[n..].iter().position(|l| l >> 1 == p) {
++                    seen[n + at].store(version, Relaxed);
++                }
++                size += BASE + if present { len } else { 0 }.max(UpgradeableLoaderState::size_of_programdata_metadata() as u64);
++                continue;
++            }
+             let c = w.lock(p);
+             let rec = unsafe { &mut *w.rec(p) };
+             if rec.flags & F_NEW != 0 {
+@@ -931,7 +1068,7 @@
+             x.invoked[p >> 6] |= 1 << (p & 63);
+         }
+         if !x.cache.flat_added().is_empty() {
+-            {
++            if found {
+                 let global = self.global_program_cache.read().unwrap();
+                 global.flat_found(x.cache.slot(), x.cache.flat_added().iter().map(|e| &e.1));
+             }
+--- a/rattlesnake/patch/solana-svm/src/flat.rs
++++ b/rattlesnake/patch/solana-svm/src/flat.rs
+@@ -414,9 +414,10 @@
+         self.epoch = 1;
+         self.bytes = 0;
+     }
+-    /// For a table that is in step with its bank: if it keeps more alive than this it begins again with nothing, and still is in step.
++    /// For a table that is in step with its bank: if it keeps more alive than this, or has given out nearly all numbers of versions, it begins again with
++    /// nothing, and still is in step.
+     pub fn trim(&mut self, bytes: u64) {
+-        if self.bytes > bytes || self.recs.len() > MAX_INHERITED {
++        if self.bytes > bytes || self.recs.len() > MAX_INHERITED || self.stamp > u32::MAX - (1 << 28) {
+             self.clear();
+         }
+     }
+--- a/replay/Cargo.lock
++++ b/replay/Cargo.lock
+@@ -3058,6 +3058,7 @@
+  "serde_json",
+  "sha2 0.10.9",
+  "sig8",
++ "sigcard",
+  "solana-account",
+  "solana-accounts-db",
+  "solana-builtins",
+@@ -3479,6 +3480,10 @@
+ ]
+ 
+ [[package]]
++name = "sigcard"
++version = "0.1.0"
++
++[[package]]
+ name = "signature"
+ version = "2.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+--- a/replay/Cargo.toml
++++ b/replay/Cargo.toml
+@@ -22,6 +22,8 @@
+ overlap = ["fang"]
+ later = ["fang"]
+ footer = ["fang"]
++# the graphics card checks the signatures
++card = ["overlap", "dep:sigcard"]
+ 
+ [dependencies]
+ agave-feature-set = { version = "=4.5.1", features = ["agave-unstable-api"] }
+@@ -55,6 +57,7 @@
+ memmap2 = "=0.9.12"
+ rayon = "=1.12.0"
+ serde_json = "=1.0.157"
++sigcard = { path = "../../card", optional = true }
+ sha2 = "=0.10.9"
+ solana-sha256-hasher = { version = "=3.1.0", optional = true }
+ tikv-jemallocator = { version = "=0.6.1", features = ["unprefixed_malloc_on_supported_platforms"], optional = true }
+--- a/replay/src/card.rs
++++ b/replay/src/card.rs
+@@ -0,0 +1,219 @@
++// Copyright 2026 The rattlesnake Authors
++// SPDX-License-Identifier: Apache-2.0
++
++//! The signatures of whole blocks on the graphics card (feature "card", RSX_CARD=1). A thread of its own puts blocks into batches as soon as they are read,
++//! long before their turn, and tells the scheduler what the card has answered. A signature that the card refuses is checked again on the processor, and a
++//! block that the card cannot take goes back to the workers, and so does everything if the card stops working, or does not answer for two seconds. (If a
++//! call of the driver itself does not come back, the scheduler notices after three.) So the card can make the replay faster or slower, but a block is
++//! refused only if the processor says so, too.
++
++use {
++    super::stream::{NOT_CHECKED, RIGHT, Signatures, WRONG, are_signed},
++    crossbeam_channel::{Receiver, Sender, TryRecvError, bounded},
++    serde_json::{Value, json},
++    sigcard::Card,
++    std::{
++        collections::VecDeque,
++        ops::Range,
++        thread::{Builder, sleep},
++        time::{Duration, Instant},
++    },
++};
++
++/// signatures and bytes of a batch, at most, and batches that are on their way at the same time
++const MOST: (usize, usize, usize) = (70_000, 28 << 20, 4);
++/// blocks that wait for the card, at most; the reader is never so far ahead
++const QUEUE: usize = 256;
++/// a call of the driver that takes longer than this does not come back
++const HANGS: Duration = Duration::from_secs(5);
++/// refusals of a block that this thread checks itself
++const AGAIN: usize = 64;
++
++pub enum Work {
++    Block(Signatures),
++    /// the clock starts soon: wake the card up
++    Warm(Sender<()>),
++    /// there will be no more blocks
++    Over(Sender<Value>),
++}
++
++pub struct Checker(pub Sender<Work>);
++impl Checker {
++    /// None: there is no card that works.
++    pub fn start() -> Option<Self> {
++        let (send, receive) = bounded(QUEUE);
++        let (tell, ready) = bounded(1);
++        let run = move || match Card::open(MOST.0, MOST.1, MOST.2) {
++            Ok(card) => {
++                let _ = tell.send(None);
++                work(card, &receive);
++            }
++            Err(e) => drop(tell.send(Some(e))),
++        };
++        Builder::new().name("card".into()).spawn(run).unwrap();
++        // the first time the driver has to translate the programs for this card, which takes some seconds
++        match ready.recv_timeout(Duration::from_secs(60)) {
++            Ok(None) => Some(Self(send)),
++            why => {
++                eprintln!("the processor checks the signatures, because no graphics card can be used: {why:?}");
++                None
++            }
++        }
++    }
++    pub fn warm(&self) {
++        let (tell, warm) = bounded(1);
++        let _ = self.0.send_timeout(Work::Warm(tell), HANGS);
++        let _ = warm.recv_timeout(HANGS);
++    }
++    pub fn report(&self) -> Value {
++        let (tell, report) = bounded(1);
++        let _ = self.0.send_timeout(Work::Over(tell), HANGS);
++        report.recv_timeout(HANGS).unwrap_or_else(|_| json!({"broken": "a call of the driver does not come back"}))
++    }
++}
++
++/// a block in a batch, and the rows of its signatures
++struct Piece {
++    block: Signatures,
++    rows: Range<usize>,
++}
++
++#[derive(Default)]
++struct Counts {
++    /// what the card has given an answer to, and the workers did not get back
++    blocks: u64,
++    signatures: u64,
++    batches: u64,
++    /// transactions that the card has refused and the processor has checked again; blocks whose signatures the workers got back
++    again: u64,
++    back: u64,
++    packing: Duration,
++}
++
++fn work(mut card: Card, receive: &Receiver<Work>) {
++    let (mut counts, mut running, mut over) = (Counts::default(), VecDeque::<Vec<Piece>>::new(), None);
++    // did not fit into the last batch
++    let mut waiting = None;
++    loop {
++        let mut worked = false;
++        if let Some(answers) = card.poll().map(|done| done.answers.to_vec()) {
++            let broken = card.broken().is_some();
++            for piece in running.pop_front().expect("a batch that nobody has started") {
++                finish(&piece, &answers, broken, &mut counts);
++            }
++            worked = true;
++        }
++        let next = waiting.take().or_else(|| match receive.try_recv() {
++            Ok(work) => Some(work),
++            Err(TryRecvError::Empty) => None,
++            Err(TryRecvError::Disconnected) => {
++                over.get_or_insert_with(|| bounded(1).0);
++                None
++            }
++        });
++        match next {
++            None => {}
++            Some(Work::Warm(tell)) => {
++                if running.is_empty() {
++                    let _ = card.warm(Duration::from_millis(400));
++                }
++                let _ = tell.send(());
++                worked = true;
++            }
++            Some(Work::Over(tell)) => over = Some(tell),
++            Some(first) => match card.free() {
++                None => waiting = Some(first),
++                Some(batch) => {
++                    let from = Instant::now();
++                    let (bytes, rows) = card.fill(batch);
++                    let (mut at, mut pieces, mut next) = ((0, 0), vec![], Some(first));
++                    while let Some(work) = next.take() {
++                        let Work::Block(block) = work else {
++                            waiting = Some(work);
++                            break;
++                        };
++                        match pack(&block, bytes, rows, at) {
++                            Some(to) => {
++                                pieces.push(Piece { block, rows: at.1..to.1 });
++                                at = to;
++                                next = receive.try_recv().ok();
++                            }
++                            // too large for the card
++                            None if pieces.is_empty() => {
++                                block.say(NOT_CHECKED);
++                                counts.back += 1;
++                            }
++                            None => waiting = Some(Work::Block(block)),
++                        }
++                    }
++                    if !pieces.is_empty() {
++                        card.start(batch, at.0, at.1);
++                        counts.batches += 1;
++                        running.push_back(pieces);
++                    }
++                    counts.packing += from.elapsed();
++                    worked = true;
++                }
++            },
++        }
++        if running.is_empty() && waiting.is_none() && let Some(tell) = &over {
++            let _ = tell.send(json!({"blocks": counts.blocks, "signatures": counts.signatures, "batches": counts.batches, "checked_again": counts.again,
++                "blocks_given_back": counts.back, "packing_ms": counts.packing.as_millis() as u64, "broken": card.broken()}));
++            return;
++        }
++        if !worked {
++            sleep(Duration::from_micros(50));
++        }
++    }
++}
++
++/// Puts the signatures of a block behind what is already in the batch (`at`: bytes, rows). None: there is no room for all of them.
++fn pack(block: &Signatures, bytes: &mut [u8], rows: &mut [[u32; 4]], at: (usize, usize)) -> Option<(usize, usize)> {
++    let (mut o, mut r) = at;
++    for view in block.views.iter() {
++        let (message, signatures, keys) = (view.message_data(), view.signatures(), view.static_account_keys());
++        let n = signatures.len().min(keys.len());
++        let m = o + 64 * n;
++        let end = m + message.len();
++        if end > bytes.len() || r + n > rows.len() {
++            return None;
++        }
++        // the keys are a part of the message
++        let first = (keys.as_ptr() as usize).checked_sub(message.as_ptr() as usize).filter(|first| first + 32 * n <= message.len())?;
++        for (i, signature) in signatures[..n].iter().enumerate() {
++            bytes[o + 64 * i..][..64].copy_from_slice(signature.as_ref());
++            rows[r + i] = [o + 64 * i, m + first + 32 * i, m, message.len()].map(|x| x as u32);
++        }
++        bytes[m..end].copy_from_slice(message);
++        (o, r) = (end, r + n);
++    }
++    Some((o, r))
++}
++
++/// what the card says about a block
++fn finish(piece: &Piece, answers: &[u8], broken: bool, counts: &mut Counts) {
++    let Piece { block, rows } = piece;
++    let answered = |counts: &mut Counts| {
++        counts.blocks += 1;
++        counts.signatures += rows.len() as u64;
++    };
++    if !broken && answers[rows.clone()].iter().all(|answer| *answer == 1) {
++        return if block.say(RIGHT) { answered(counts) } else { counts.back += 1 };
++    }
++    let (mut r, mut refused) = (rows.start, vec![]);
++    for (i, view) in block.views.iter().enumerate() {
++        let n = view.signatures().len().min(view.static_account_keys().len());
++        if answers[r..r + n].iter().any(|answer| *answer != 1) {
++            refused.push(i);
++        }
++        r += n;
++    }
++    if broken || refused.len() > AGAIN {
++        counts.back += 1;
++        block.say(NOT_CHECKED);
++        return;
++    }
++    counts.again += refused.len() as u64;
++    let what = if refused.iter().all(|i| are_signed(&block.views[*i..=*i])) { RIGHT } else { WRONG };
++    if block.say(what) { answered(counts) } else { counts.back += 1 }
++}
+--- a/replay/src/overlap.rs
++++ b/replay/src/overlap.rs
+@@ -10,6 +10,9 @@
+ pub mod stream;
+ #[path = "sample.rs"]
+ mod sample;
++#[cfg(feature = "card")]
++#[path = "card.rs"]
++mod card;
+ 
+ use {
+     crate::{
+@@ -43,7 +46,13 @@
+ struct Judged(Sink);
+ impl Results for Judged {
+     fn give(&self, slot: u64, index: usize, tx: &ReplayTransaction, result: TransactionCommitResult, _: Writes) {
+-        self.0.give(Receipt::new(slot, index, result, tx));
++        match &result {
++            Ok(done) if self.0.counts.is_some() => self.0.count(slot, index, done.executed_units, done.status.is_err()),
++            _ => self.0.give(Receipt::new(slot, index, result, tx)),
++        }
++    }
++    fn told(&self) {
++        self.0.told();
+     }
+ }
+ 
+@@ -55,6 +64,8 @@
+     state: Arc<[AtomicU64; 3]>,
+     #[cfg(feature = "later")]
+     programs: crate::later::Programs,
++    #[cfg(feature = "card")]
++    card: Option<card::Checker>,
+ }
+ 
+ impl Overlap {
+@@ -77,6 +88,8 @@
+             state: Arc::default(),
+             #[cfg(feature = "later")]
+             programs,
++            #[cfg(feature = "card")]
++            card: std::env::var("RSX_CARD").is_ok_and(|x| x != "0").then(card::Checker::start).flatten(),
+         }
+     }
+ }
+@@ -113,21 +126,37 @@
+         let send = self.send.clone();
+         #[cfg(feature = "later")]
+         let programs = crate::later::look();
++        #[cfg(feature = "card")]
++        let card = self.card.as_ref().map(|card| card.0.clone());
+         Some(Box::new(move |block| {
+             #[cfg(feature = "later")]
+             if let Some(look) = &programs {
+                 look(block);
+             }
+-            let _ = send.send(next(block));
++            #[allow(unused_mut)]
++            let mut next = next(block);
++            #[cfg(feature = "card")]
++            if let Some(card) = &card {
++                // if the driver hangs, nobody empties this queue: what does not fit goes back to the workers
++                let _ = card.try_send(card::Work::Block(next.signatures()));
++            }
++            let _ = send.send(next);
+             None
+         }))
+     }
+-    #[cfg(feature = "later")]
++    #[cfg(any(feature = "later", feature = "card"))]
+     fn first_bank(&mut self, bank: BankWithScheduler) -> BankWithScheduler {
++        #[cfg(feature = "later")]
+         self.programs.follow(&bank);
++        #[cfg(feature = "card")]
++        if let Some(card) = &self.card {
++            card.warm();
++        }
+         bank
+     }
+-    fn run(&mut self, bank: &BankWithScheduler, _: Vec<EntryView<Bytes>>, _: Option<Box<dyn Any + Send>>) -> Result<(), String> {
++    fn run(&mut self, bank: &BankWithScheduler, old: Vec<EntryView<Bytes>>, _: Option<Box<dyn Any + Send>>) -> Result<(), String> {
++        // the engine has got the transactions from the reader
++        stream::sweep(old);
+         let bank = bank.clone_without_scheduler();
+         #[cfg(feature = "later")]
+         self.programs.follow(&bank);
+@@ -155,6 +184,14 @@
+             _ => Value::Null,
+         };
+         sample::write();
++        #[cfg(feature = "card")]
++        let report = match (report, &self.card) {
++            (Value::Object(mut all), Some(card)) => {
++                all.insert("card".into(), card.report());
++                Value::Object(all)
++            }
++            (report, _) => report,
++        };
+         #[cfg(feature = "later")]
+         let report = match report {
+             Value::Object(mut all) => {
+--- a/replay/src/stream.rs
++++ b/replay/src/stream.rs
+@@ -83,16 +83,42 @@
+         hint::spin_loop,
+         ptr::null_mut,
+         sync::{
+-            Arc, Condvar, Mutex,
++            Arc, Condvar, Mutex, OnceLock,
+             atomic::{
+                 AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
+                 Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+             },
++            mpsc::{Sender, SyncSender, channel, sync_channel},
+         },
+         thread::JoinHandle,
++        time::{Duration, Instant},
+     },
+ };
+ 
++/// Somebody else takes apart what nobody needs any more: a block is a hundred thousand small pieces of memory. The first call is made by the main
++/// thread before it is bound to a processor. Whoever comes when a lot is waiting has to wait, too.
++pub fn sweep(old: impl Send + 'static) {
++    static BROOM: OnceLock<SyncSender<Box<dyn Send>>> = OnceLock::new();
++    let broom = BROOM.get_or_init(|| {
++        let (send, receive) = sync_channel::<Box<dyn Send>>(64);
++        std::thread::Builder::new().name("broom".into()).spawn(move || receive.into_iter().for_each(drop)).unwrap();
++        send
++    });
++    let _ = broom.send(Box::new(old));
++}
++/// Waits until all that was given to `sweep` is gone.
++pub fn swept() {
++    let (last, gone) = channel::<()>();
++    sweep(last);
++    // nothing is ever sent: the other end is dropped when its turn comes
++    let _ = gone.recv();
++}
++/// how much a block of this bank may spend on one account
++fn account_limit(bank: &Bank) -> u64 {
++    // sums are kept with 32 bits: one that has reached the largest number is looked at once more
++    bank.read_cost_tracker().unwrap().get_limits().account_cost.min(u64::from(u32::MAX) - 1)
++}
++
+ pub type View = UnsanitizedTransactionView<Bytes>;
+ /// (index of the account key, new contents)
+ pub type Writes = Vec<(u32, AccountSharedData)>;
+@@ -120,6 +146,8 @@
+ /// Gets the result of every transaction when it is committed, on the thread that has committed it: not in the order of the block.
+ pub trait Results: Send + Sync {
+     fn give(&self, slot: u64, index: usize, tx: &Tx, result: TransactionCommitResult, writes: Writes);
++    /// This thread has given some results: they have to be counted now, because the block may be over. All are of one block.
++    fn told(&self) {}
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -164,6 +192,14 @@
+     bytes: u64,
+     seed: u64,
+     trace: bool,
++    /// so many of the workers, the last ones of the list, never run a transaction: they take apart, check and hash. 0: everybody does everything
++    helpers: usize,
++    /// a block is handed over as soon as there is room for it, not only when all transactions of the earlier ones are linked
++    soon: bool,
++    /// so many candidates are looked at when a worker chooses what to run early
++    look: usize,
++    /// and so many when it chooses one whose turn has come
++    top: i32,
+     set: Settings,
+ }
+ impl Options {
+@@ -183,6 +219,14 @@
+ const LOG_LIMIT: Option<usize> = Some(10_000);
+ /// signatures that are checked together
+ const GROUP: u32 = 8;
++/// transactions that a helper takes apart together
++const PARSED: u32 = 16;
++/// So many accounts are hashed in one go: every thread that hashes wants the same counters.
++const HASHED: u32 = 16;
++/// commits that a thread reports together
++const TOLD: u32 = 16;
++/// transactions that are told together that their block is open
++const FREED: u32 = 128;
+ /// bytes of large accounts that results which are not committed may keep alive
+ const MAY_HOLD: usize = 256 << 20;
+ /// free records for accounts that a bank stores itself, beside those for the transactions of a block
+@@ -274,6 +318,8 @@
+     loader: AtomicBool,
+     /// it never runs early: a loader, a copy, or behind a loader
+     tied: AtomicBool,
++    /// No block before this number knows the message (the block of the bank that has taken the transaction apart); 0: not known.
++    checked: AtomicU32,
+     /// some run is over
+     ran: AtomicBool,
+     /// earlier transactions that are not committed, 1 while it is not linked, 1 while the block is not open
+@@ -339,10 +385,12 @@
+     own: AtomicU32,
+     /// the line that the lists belong to
+     line: AtomicU32,
++    /// `serial` of a block << 32 | cost of its committed transactions that may write this account
++    spent: AtomicU64,
+     lists: Cell<Lists>,
+ }
+ fn accounts(n: usize) -> Arc<Vec<Acct>> {
+-    let new = || Acct { runs: 0.into(), wrote: 0.into(), first: NIL.into(), own: 0.into(), line: 0.into(), lists: Cell::new(Lists::default()) };
++    let new = || Acct { runs: 0.into(), wrote: 0.into(), first: NIL.into(), own: 0.into(), line: 0.into(), spent: 0.into(), lists: Cell::new(Lists::default()) };
+     Arc::new((0..n).map(|_| new()).collect())
+ }
+ fn equal(a: &AccountSharedData, b: &AccountSharedData) -> bool {
+@@ -369,7 +417,9 @@
+ struct Block {
+     slot: u64,
+     entries: Vec<EntryVerificationData>,
+-    views: Vec<View>,
++    views: Arc<Vec<View>>,
++    /// somebody else checks the signatures and says here what has come out: `WAITING`, `RIGHT`, `WRONG` or `NOT_CHECKED`
++    card: Option<Arc<AtomicU8>>,
+     tail: Option<Tail>,
+     /// upper limit for the accounts that the transactions name
+     keys: usize,
+@@ -413,6 +463,9 @@
+     signatures: Pad<AtomicU32>,
+     left: Pad<AtomicU32>,
+     linked: Pad<AtomicU32>,
++    /// So many transactions were linked before the block was opened and wait for that, and the last one that somebody has told.
++    to_free: Pad<AtomicU32>,
++    free_at: Pad<AtomicU32>,
+     /// everything before this place is committed
+     first: Pad<AtomicU32>,
+     /// chain of the entries: 0 not checked, 1 being checked, 2 right
+@@ -422,6 +475,8 @@
+     /// transactions whose cost is counted; the flag is the lock
+     counted: Pad<AtomicU32>,
+     counting: AtomicBool,
++    /// the block has spent more on an account than it may
++    over: AtomicBool,
+ 
+     /// Accounts to hash. `dirty`: written by the block, in the order of the first writes; `last`: record + 1 of those that nobody is going to
+     /// write any more. `settled` counts contents, two for every account: before the first write and after the last one.
+@@ -445,19 +500,49 @@
+     why: Mutex<Option<Invalid>>,
+ }
+ 
++const WAITING: u8 = 0;
++/// all signatures of the block are right
++pub const RIGHT: u8 = 1;
++/// at least one is not
++pub const WRONG: u8 = 2;
++/// the workers have to check them
++pub const NOT_CHECKED: u8 = 3;
++/// The signatures of a block for somebody who checks all of them at once. If it is dropped before anything was said the workers check them.
++pub struct Signatures {
++    pub views: Arc<Vec<View>>,
++    said: Arc<AtomicU8>,
++}
++impl Signatures {
++    /// False: the scheduler does not wait for it any more, and this changes nothing.
++    pub fn say(&self, what: u8) -> bool {
++        self.said.compare_exchange(WAITING, what, AcqRel, Relaxed).is_ok()
++    }
++}
++impl Drop for Signatures {
++    fn drop(&mut self) {
++        let _ = self.said.compare_exchange(WAITING, NOT_CHECKED, AcqRel, Relaxed);
++    }
++}
++
+ /// A block on its way to the workers. Making it is most of the work, so do that on another thread.
+ pub struct Next(Box<Block>);
+ impl Next {
+     /// `entries`: all but the last tick. Without `tail` the next block cannot begin before the end of this one.
+     pub fn new<'a>(slot: u64, entries: impl Iterator<Item = &'a EntryView<Bytes>>, tail: Option<Tail>) -> Self {
+         let (entries, views): (Vec<EntryVerificationData>, Vec<_>) = entries.map(|e| (e.into(), e.transactions.iter().cloned())).unzip();
+-        Self::with(slot, entries, views.into_iter().flatten().collect(), tail)
++        Self::with(slot, entries, Arc::new(views.into_iter().flatten().collect()), tail)
+     }
+     /// for tests: transactions without entries, so without a chain of hashes
+     pub fn of_views(slot: u64, views: Vec<View>, tail: Option<Tail>) -> Self {
+-        Self::with(slot, vec![], views, tail)
++        Self::with(slot, vec![], Arc::new(views), tail)
++    }
++    /// The workers do not check the signatures, but wait for what the caller says about them.
++    pub fn signatures(&mut self) -> Signatures {
++        let said = Arc::new(AtomicU8::new(WAITING));
++        self.0.card = Some(said.clone());
++        Signatures { views: self.0.views.clone(), said }
+     }
+-    fn with(slot: u64, entries: Vec<EntryVerificationData>, views: Vec<View>, tail: Option<Tail>) -> Self {
++    fn with(slot: u64, entries: Vec<EntryVerificationData>, views: Arc<Vec<View>>, tail: Option<Tail>) -> Self {
+         let n = views.len();
+         let keys = views
+             .iter()
+@@ -473,6 +558,7 @@
+             lone: false.into(),
+             loader: false.into(),
+             tied: false.into(),
++            checked: 0.into(),
+             ran: false.into(),
+             pending: 2.into(),
+             succ: NIL.into(),
+@@ -489,6 +575,7 @@
+             slot,
+             entries,
+             views,
++            card: None,
+             tail,
+             keys,
+             number: 0,
+@@ -519,11 +606,14 @@
+             signatures: Pad((n as u32).into()),
+             left: Pad((n as u32).into()),
+             linked: Pad::default(),
++            to_free: Pad::default(),
++            free_at: Pad::default(),
+             first: Pad(1.into()),
+             chain: Pad::default(),
+             told: Pad::default(),
+             counted: Pad::default(),
+             counting: false.into(),
++            over: false.into(),
+             dirty: (0..keys).map(|_| Dirty { record: 0.into(), before: Cell::new(None) }).collect(),
+             dirty_len: Pad::default(),
+             dirty_at: Pad::default(),
+@@ -626,6 +716,8 @@
+     /// bytes in results that are not committed; early runs that were given up and are not over yet
+     held: Pad<AtomicUsize>,
+     lost: Pad<AtomicU32>,
++    /// Nothing has moved for some seconds, and the graphics card has not said anything: its driver hangs. The workers check the signatures themselves.
++    card_hangs: AtomicBool,
+     /// large accounts of a block (its number), and how many of them have pieces that nobody has taken
+     large: Mutex<Vec<(u32, Arc<Large>)>>,
+     large_open: Pad<AtomicU32>,
+@@ -751,11 +843,12 @@
+     /// a hint: is there a transaction to link, or room for one more block?
+     fn is_waiting(&self) -> (bool, bool) {
+         let (at, known) = (self.link_at.load(Acquire), self.known.load(Acquire));
++        let room = known - self.open.load(Acquire).min(known) < self.o.ahead && known + 1 < LAST;
+         if number(at) <= known {
+             let (b, p) = (self.block(number(at)), place(at));
+-            return (p > b.n() || b.parsed[p].load(Acquire) == READY, false);
++            return (p > b.n() || b.parsed[p].load(Acquire) == READY, room && self.o.soon);
+         }
+-        (false, known - self.open.load(Acquire).min(known) < self.o.ahead && known + 1 < LAST)
++        (false, room)
+     }
+     /// i has a result that nobody doubts, or is committed: those that waited for it are candidates again. Waiting is only a hint: whoever is
+     /// forgotten here runs when its turn comes.
+@@ -891,7 +984,7 @@
+     fn top(&self, b: &Block, bits: &Bits, like: u64) -> Option<usize> {
+         let from = b.first.load(Relaxed) as usize / 64;
+         loop {
+-            let (mut best, mut same, mut left) = (None, None, 64);
++            let (mut best, mut same, mut left) = (None, None, self.o.top);
+             for (w, x) in bits.0.iter().enumerate().skip(from) {
+                 let mut v = x.load(Relaxed);
+                 left -= v.count_ones() as i32;
+@@ -975,9 +1068,19 @@
+     }
+     b.kinds[p].store(kind(&tx), Relaxed);
+     unsafe { *b.tx[p].get() = Some(tx) };
+-    b.parsed[p].store(READY, Release);
+     known
+ }
++/// The rest for some transactions of a block: does an earlier block have their messages? `at` is the number of the bank. After this they can be linked.
++fn unseen(b: &Block, list: impl Iterator<Item = usize> + Clone, (bank, at): (&Bank, u32)) {
++    let mut next = list.clone();
++    bank.stream_unseen(list.clone().map(|p| b.tx(p)), |yes| {
++        let p = next.next().unwrap();
++        if yes {
++            b.nodes[p].checked.store(at, Relaxed);
++        }
++    });
++    list.for_each(|p| b.parsed[p].store(READY, Release));
++}
+ /// transactions of one kind should cost about the same
+ fn kind(tx: &Tx) -> u64 {
+     let mut h = 0x517C_C1B7_2722_0A95u64;
+@@ -1116,6 +1219,8 @@
+     /// While a worker has this the bank cannot be quiesced: runs and commits need it. It is given back as soon as somebody asks for quiet or
+     /// there is nothing to do. It borrows from `bank`, so it goes first.
+     gate: Option<TxExecutionGuard<'static>>,
++    /// what a block may spend on one account
++    limit: u64,
+     /// The newest bank that this worker knows, that of block `at`. Early runs of later blocks read accounts through it: whatever a later bank
+     /// stores is in the table before.
+     bank: Arc<Bank>,
+@@ -1136,6 +1241,24 @@
+     first: Vec<(Pubkey, Option<AccountSharedData>)>,
+     list: Vec<u64>,
+     why: u32,
++    role: Role,
++    steps: u32,
++    /// this helper links before it does anything else
++    links: bool,
++    commits: u32,
++    done: u32,
++    /// contents that this thread has hashed (or found that there is nothing to hash) and has not told the block yet
++    settled: u32,
++}
++/// what a thread does when the work is split between the two halves of a processor
++#[derive(Clone, Copy, PartialEq)]
++enum Role {
++    /// everything
++    All,
++    /// links and runs transactions, and helps to finish a block
++    Runs,
++    /// takes apart, checks and hashes
++    Helps,
+ }
+ 
+ impl<'a> Me<'a> {
+@@ -1146,6 +1269,7 @@
+             w,
+             main,
+             gate: None,
++            limit: account_limit(&bank),
+             bank,
+             at,
+             timings: ExecuteTimings::default(),
+@@ -1162,6 +1286,16 @@
+             first: vec![],
+             list: Vec::with_capacity(512),
+             why: 0,
++            role: match l.o.helpers {
++                0 => Role::All,
++                n if !main && w + n + 1 >= l.sums.len() && (w > 0 || !l.o.has(IDLE_MAIN)) => Role::Helps,
++                _ => Role::Runs,
++            },
++            steps: 0,
++            links: l.o.helpers != 0 && !main && w + l.o.helpers + 1 == l.sums.len(),
++            commits: w as u32,
++            done: 0,
++            settled: 0,
+         }
+     }
+     /// an object for a transaction that begins
+@@ -1249,6 +1383,7 @@
+     fn follow(&mut self) {
+         let (bank, at) = self.l.bank.lock().unwrap().clone();
+         self.gate = None;
++        self.limit = account_limit(&bank);
+         self.bank = bank;
+         self.at = at;
+     }
+@@ -1293,9 +1428,31 @@
+             self.spins = 0;
+         } else {
+             self.spins += 1;
+-            (0..self.spins.min(16)).for_each(|_| spin_loop());
++            // a helper looks at what the others write, on the other half of the processor: not too often
++            let n = if self.role == Role::Helps { 16 << self.spins.min(5) } else { self.spins.min(16) };
++            (0..n).for_each(|_| spin_loop());
+         }
+     }
++    /// The block is open: tell some of the transactions that were linked before.
++    fn free(&mut self, b: &Block) -> bool {
++        let (l, to) = (self.l, b.to_free.load(Acquire));
++        if b.free_at.load(Relaxed) >= to {
++            return false;
++        }
++        let from = b.free_at.fetch_add(FREED, AcqRel);
++        if from >= to {
++            return false;
++        }
++        let a = tsc();
++        for p in from as usize + 1..=(from + FREED).min(to) as usize {
++            fetch_mine(&b.nodes[(p + 8).min(b.n())]);
++            if b.nodes[p].pending.fetch_sub(1, AcqRel) == 1 && l.release(b, p) {
++                l.offer(b, p);
++            }
++        }
++        self.note(LINK, b, 0, a);
++        true
++    }
+     /// one piece of work; false: there is none
+     fn step(&mut self) -> bool {
+         let l = self.l;
+@@ -1303,6 +1460,14 @@
+         if b.dead.load(Relaxed) {
+             return false;
+         }
++        if self.free(b) {
++            return true;
++        }
++        match self.role {
++            Role::All => {}
++            Role::Runs => return self.step_runs(b),
++            Role::Helps => return self.step_helps(b),
++        }
+         if self.parse(b) {
+             return true;
+         }
+@@ -1362,6 +1527,97 @@
+         }
+         false
+     }
++    fn step_runs(&mut self, b: &'a Block) -> bool {
++        let l = self.l;
++        // a block that was not handed over before its turn
++        if b.next_v.load(Relaxed) & OPEN != 0 && self.parse(b) {
++            return true;
++        }
++        let a = tsc();
++        if let Some(p) = l.top(b, &b.fast, 0).or_else(|| l.top(b, &b.ready, self.like)) {
++            self.chosen(a);
++            self.turn(b, p);
++            return true;
++        }
++        if self.link() {
++            return true;
++        }
++        let short = self.main && (b.left.load(Relaxed) as usize) < 2 * l.sums.len();
++        if b.left.load(Acquire) == 0 {
++            if self.hash(b, true) || self.sign(b) || self.check(b) || self.flush(b) {
++                return true;
++            }
++        } else if short {
++            return false;
++        }
++        let a = tsc();
++        if let Some((b, p)) = self.pick(self.at, false) {
++            self.chosen(a);
++            self.early(b, p);
++            return true;
++        }
++        if self.main && b.left.load(Relaxed) == 0 {
++            return false;
++        }
++        let known = l.known.load(Acquire);
++        for doubt in [false, true] {
++            let a = tsc();
++            if doubt && l.o.has(NO_DOUBT) {
++                break;
++            }
++            if let Some((b, p)) = self.pick(known, doubt) {
++                self.chosen(a);
++                self.early(b, p);
++                return true;
++            }
++        }
++        // nothing to run: some of what the helpers would do next
++        if self.hash(b, false) {
++            return true;
++        }
++        for k in self.at + 1..=known {
++            if self.parse(l.block(k)) {
++                return true;
++            }
++        }
++        for k in self.at..=known {
++            let b = l.block(k);
++            if self.sign(b) || self.check(b) {
++                return true;
++            }
++        }
++        false
++    }
++    fn step_helps(&mut self, b: &'a Block) -> bool {
++        let l = self.l;
++        self.steps = self.steps.wrapping_add(1);
++        if self.links && self.link() {
++            return true;
++        }
++        if self.steps & 31 == 0 {
++            self.tell_some();
++        }
++        if self.parse(b) {
++            return true;
++        }
++        let over = b.left.load(Acquire) == 0;
++        if self.hash(b, over) || self.check(b) || over && (self.sign(b) || self.flush(b)) {
++            return true;
++        }
++        let known = l.known.load(Acquire);
++        for k in self.at + 1..=known {
++            if self.parse(l.block(k)) {
++                return true;
++            }
++        }
++        for k in self.at..=known {
++            let b = l.block(k);
++            if self.sign(b) || self.check(b) {
++                return true;
++            }
++        }
++        false
++    }
+     /// the time that it took to find something to run
+     fn chosen(&mut self, from: u64) {
+         self.counts.chosen.0 += tsc() - from;
+@@ -1381,13 +1637,18 @@
+         }
+         let Ok(mut front) = l.front.try_lock() else { return false };
+         let (a, mut n, mut gone) = (tsc(), 0, vec![]);
+-        while n < 32 && !l.wanted.load(Relaxed) && front.graph.link(l) {
++        let gave = room && l.o.soon && front.hand_over(l, &self.bank, &mut gone);
++        // the lists of the graph stay in the cache of the thread that links most of the time
++        let most = if self.links { 256 } else { 32 };
++        while n < most && !l.wanted.load(Relaxed) && front.graph.link(l) {
+             n += 1;
+         }
+-        let worked = n > 0 || room && front.hand_over(l, &self.bank, &mut gone);
++        let worked = gave || n > 0 || room && !l.o.soon && front.hand_over(l, &self.bank, &mut gone);
+         drop(front);
+         // blocks that nobody uses any more
+-        drop(gone);
++        if !gone.is_empty() {
++            sweep(gone);
++        }
+         if worked {
+             let b = l.block(self.at);
+             self.note(LINK, b, 0, a);
+@@ -1400,11 +1661,26 @@
+         if b.next_v.load(Relaxed) & !OPEN >= b.n() as u32 {
+             return false;
+         }
+-        let x = b.next_v.fetch_add(1, AcqRel);
+-        let p = (x & !OPEN) as usize + 1;
+-        if p > b.n() {
+-            return false;
++        let some = match self.role {
++            Role::Helps => PARSED,
++            Role::Runs if b.number > self.at => PARSED / 2,
++            Role::Runs => PARSED / 4,
++            Role::All => 1,
++        };
++        let x = b.next_v.fetch_add(some, AcqRel);
++        let from = (x & !OPEN) as usize;
++        let all = from + 1..=(from + some as usize).min(b.n());
++        let mut done = 0u32;
++        for p in all.clone() {
++            // the block can be opened while this goes on, but `open` waits for all of the group: what `x` says stays right
++            done |= u32::from(self.parse_one(b, x, p)) << (p - from);
++        }
++        if done != 0 {
++            unseen(b, all.filter(|p| done >> (p - from) & 1 != 0), (&self.bank, self.at));
+         }
++        from < b.n()
++    }
++    fn parse_one(&mut self, b: &Block, x: u32, p: usize) -> bool {
+         let (l, a, view) = (self.l, tsc(), b.views[p - 1].clone());
+         self.jitter();
+         let tx = if x & OPEN != 0 {
+@@ -1415,7 +1691,7 @@
+                 Ok(tx) => tx,
+                 Err(e) => {
+                     b.fail(e);
+-                    return true;
++                    return false;
+                 }
+             }
+         } else {
+@@ -1431,7 +1707,7 @@
+                 Some(tx) => tx,
+                 None => {
+                     b.parsed[p].store(LATER, Release);
+-                    return true;
++                    return false;
+                 }
+             }
+         };
+@@ -1449,6 +1725,28 @@
+         if b.next_s.load(Relaxed) >= n || !self.l.o.set.signatures {
+             return false;
+         }
++        if let Some(said) = &b.card {
++            match said.load(Acquire) {
++                WAITING => {
++                    if self.l.card_hangs.load(Relaxed) {
++                        let _ = said.compare_exchange(WAITING, NOT_CHECKED, AcqRel, Relaxed);
++                    }
++                    return false;
++                }
++                NOT_CHECKED => {}
++                said => {
++                    // one worker passes it on
++                    let mine = b.next_s.swap(n, AcqRel) < n;
++                    if mine {
++                        if said != RIGHT {
++                            b.fail(TransactionError::SignatureFailure);
++                        }
++                        b.signatures.store(0, Release);
++                    }
++                    return mine;
++                }
++            }
++        }
+         let from = b.next_s.fetch_add(GROUP, Relaxed);
+         if from >= n {
+             return false;
+@@ -1467,9 +1765,26 @@
+         let _one = (!self.l.o.has(TELL_AT_ONCE)).then(|| self.l.telling.lock().unwrap());
+         for list in &self.l.status {
+             let list = std::mem::take(&mut *list.lock().unwrap());
+-            if !list.is_empty() {
+-                self.bank.wave_statuses(list);
+-            }
++            self.bank.wave_statuses(&list);
++        }
++    }
++    /// The same during the block, so that not much is left at its end.
++    fn tell_some(&self) {
++        let l = self.l;
++        let Ok(_one) = l.telling.try_lock() else { return };
++        // While this lock is held the end of the block is not told, so the next block is not open, and all in the lists is of this block.
++        if l.block(self.at).told.load(Acquire) != 0 {
++            return;
++        }
++        for list in &l.status {
++            let some = {
++                let mut list = list.lock().unwrap();
++                if list.len() < 64 {
++                    continue;
++                }
++                std::mem::replace(&mut *list, Vec::with_capacity(512))
++            };
++            self.bank.wave_statuses(&some);
+         }
+     }
+     /// the chain of hashes over the entries, the results for the status cache, and the limits for the costs of a block
+@@ -1493,7 +1808,8 @@
+             b.told.store(2, Release);
+             return true;
+         }
+-        // Costs only grow, so a sum is above a limit at the end if and only if it was in the order of the block.
++        // Costs only grow, so a sum is above a limit at the end if and only if it was in the order of the block. The sums of the accounts are made
++        // by those who commit; here the block as a whole.
+         let from = b.counted.load(Relaxed) as usize;
+         let to = if b.left.load(Acquire) == 0 { b.n() } else { (b.first.load(Acquire) as usize - 1) & !31 };
+         if b.number != self.at || from >= to || b.counting.swap(true, Acquire) {
+@@ -1503,13 +1819,23 @@
+         let mut at = b.counted.load(Relaxed) as usize;
+         if at < to {
+             let mut tracker = self.bank.write_cost_tracker().unwrap();
+-            while at < to {
++            let mut refused = false;
++            while at < to && !refused {
+                 at += 1;
+-                if let Some(cost) = unsafe { b.costs[at].get() }.take()
+-                    && let Err(e) = check_block_cost_limits(&mut tracker, b.tx(at), cost)
+-                {
+-                    b.fail(e);
++                refused = unsafe { b.costs[at].see() }.is_some_and(|cost| tracker.try_add_cost(cost, std::iter::empty()).is_err());
++            }
++            if refused || to == b.n() && b.over.load(Acquire) {
++                // Something is above its limit. What Agave says about the block is what it finds first in the order of the transactions.
++                let mut again = tracker.new_from_parent_limits();
++                for p in 1..=to {
++                    if let Some(cost) = unsafe { b.costs[p].see() }
++                        && let Err(e) = check_block_cost_limits(&mut again, b.tx(p), *cost)
++                    {
++                        b.fail(e);
++                        break;
++                    }
+                 }
++                assert!(b.dead.load(Relaxed) || !refused, "slot {}: a block above its limit in which no transaction is", b.slot);
+             }
+         }
+         self.note(CHECK, b, at, a);
+@@ -1577,7 +1903,14 @@
+         } else {
+             sums.gone(&key, &account);
+         }
+-        b.settled.fetch_add(1, AcqRel);
++        self.settled += 1;
++    }
++    /// the block learns what this thread has hashed since the last time
++    fn tell_settled(&mut self, b: &Block) {
++        let n = std::mem::take(&mut self.settled);
++        if n != 0 {
++            b.settled.fetch_add(n, AcqRel);
++        }
+     }
+     /// The contents that an account has now take the place of the old ones, unless that has happened. No transaction writes it any more, and if the
+     /// bank does that, it takes them first.
+@@ -1588,20 +1921,26 @@
+     fn replace(&mut self, b: &Block, key: Pubkey, account: Option<AccountSharedData>) {
+         match account {
+             Some(account) => self.add(b, key, account, true),
+-            None => {
+-                b.settled.fetch_add(1, AcqRel);
+-            }
++            None => self.settled += 1,
+         }
+     }
+-    /// Hash one version of an account that the block has written. `over`: everything is committed.
++    /// Hash some versions of accounts that the block has written. `over`: everything is committed.
+     fn hash(&mut self, b: &Block, over: bool) -> bool {
++        let done = self.hash_some(b, over);
++        self.tell_settled(b);
++        done
++    }
++    fn hash_some(&mut self, b: &Block, over: bool) -> bool {
+         let l = self.l;
+         if self.piece() {
+             return true;
+         }
++        // whole groups only, until nothing is added any more
++        let least = if over { 1 } else { HASHED };
+         let take = |at: &AtomicU32, len: &AtomicU32| {
+             let i = at.load(Relaxed);
+-            (i < len.load(Acquire)).then(|| at.compare_exchange(i, i + 1, AcqRel, Relaxed).ok())
++            let n = len.load(Acquire).saturating_sub(i).min(HASHED);
++            (n >= least).then(|| at.compare_exchange(i, i + n, AcqRel, Relaxed).ok().map(|_| i..i + n))
+         };
+         let a = tsc();
+         if b.late_len.load(Acquire) != 0 {
+@@ -1609,50 +1948,55 @@
+             let Some((key, account)) = late else { return false };
+             b.late_len.fetch_sub(1, AcqRel);
+             self.replace(b, key, account);
+-        } else if let Some(i) = take(&b.dirty_at, &b.dirty_len) {
+-            let Some(i) = i else { return true };
+-            let d = &b.dirty[i as usize];
+-            while d.record.load(Acquire) == 0 {
+-                spin_loop();
+-            }
+-            match unsafe { d.before.get() }.take() {
+-                Some((key, account)) => self.add(b, key, account, false),
+-                None => {
+-                    b.settled.fetch_add(1, AcqRel);
+-                }
++        } else if let Some(group) = take(&b.dirty_at, &b.dirty_len) {
++            let Some(group) = group else { return true };
++            for i in group {
++                let d = &b.dirty[i as usize];
++                while d.record.load(Acquire) == 0 {
++                    spin_loop();
++                }
++                match unsafe { d.before.get() }.take() {
++                    Some((key, account)) => self.add(b, key, account, false),
++                    None => self.settled += 1,
++                }
++            }
++        } else if let Some(group) = take(&b.last_at, &b.last_len) {
++            let Some(group) = group else { return true };
++            for i in group {
++                let r = loop {
++                    match b.last[i as usize].load(Acquire) {
++                        0 => spin_loop(),
++                        r => break r - 1,
++                    }
++                };
++                self.hash_now(b, r);
+             }
+-        } else if let Some(i) = take(&b.last_at, &b.last_len) {
+-            let Some(i) = i else { return true };
+-            let r = loop {
+-                match b.last[i as usize].load(Acquire) {
+-                    0 => spin_loop(),
+-                    r => break r - 1,
+-                }
+-            };
+-            self.hash_now(b, r);
+         } else if over {
+-            let Some(i) = take(&b.sweep_at, &b.dirty_len) else { return false };
+-            let Some(i) = i else { return true };
+-            self.hash_now(b, b.dirty[i as usize].record.load(Acquire) - 1);
++            let Some(group) = take(&b.sweep_at, &b.dirty_len) else { return false };
++            let Some(group) = group else { return true };
++            for i in group {
++                self.hash_now(b, b.dirty[i as usize].record.load(Acquire) - 1);
++            }
+         } else {
+             // written while the list of writers was not complete: the last writer has announced nothing
+             if b.linked.load(Acquire) as usize != b.n() {
+                 return false;
+             }
+-            let Some(i) = take(&b.scan_at, &b.dirty_len) else { return false };
+-            let Some(i) = i else { return true };
+-            let r = b.dirty[i as usize].record.load(Acquire);
+-            if r == 0 || l.acct[r as usize - 1].own.load(Relaxed) != b.serial {
+-                return true;
+-            }
+-            let end = (b.number + 1) << SHIFT;
+-            let is_last = l.with(r - 1, |a| {
+-                a.writers[..a.writers.partition_point(|x| x.tx < end)].last().is_none_or(|x| l.is_closed(x.tx))
+-            });
+-            if !is_last {
+-                return true;
++            let Some(group) = take(&b.scan_at, &b.dirty_len) else { return false };
++            let Some(group) = group else { return true };
++            for i in group {
++                let r = b.dirty[i as usize].record.load(Acquire);
++                if r == 0 || l.acct[r as usize - 1].own.load(Relaxed) != b.serial {
++                    continue;
++                }
++                let end = (b.number + 1) << SHIFT;
++                let is_last = l.with(r - 1, |a| {
++                    a.writers[..a.writers.partition_point(|x| x.tx < end)].last().is_none_or(|x| l.is_closed(x.tx))
++                });
++                if is_last {
++                    self.hash_now(b, r - 1);
++                }
+             }
+-            self.hash_now(b, r - 1);
+         }
+         self.note(HASH, b, 0, a);
+         true
+@@ -1661,7 +2005,11 @@
+     // ---- transactions
+ 
+     /// The transaction belongs to this worker and it is its turn.
+-    fn turn(&mut self, b: &Block, mut p: usize) {
++    fn turn(&mut self, b: &Block, p: usize) {
++        self.turns(b, p);
++        self.tell_done(b);
++    }
++    fn turns(&mut self, b: &Block, mut p: usize) {
+         let l = self.l;
+         if self.at < b.number {
+             self.follow();
+@@ -1702,7 +2050,7 @@
+                     let took = tsc() - from;
+                     self.why = why;
+                     self.note(RUN, b, p, from);
+-                    let versions = self.publish(b, p, &writes);
++                    let versions = self.publish(b, p, &writes, true);
+                     Kept { how, writes, versions, took, held: 0 }
+                 }
+             };
+@@ -1746,7 +2094,7 @@
+         let x = self.object();
+         let (locks, seen) = unsafe { (n.locks.see(), n.seen.see()) };
+         let set = &l.o.set;
+-        match self.bank.stream_run(&l.w, b.look(), x, tx, locks, seen, |_| None, || true, set.recording, LOG_LIMIT, &mut self.timings) {
++        match self.bank.stream_run(&l.w, b.look(), !n.tied.load(Relaxed), x, tx, locks, seen, |_| None, || true, set.recording, LOG_LIMIT, &mut self.timings) {
+             Ok(mut ran) => {
+                 let writes = std::mem::take(&mut ran.x.store);
+                 return (How::Flat(ran), writes);
+@@ -1757,19 +2105,26 @@
+         let writes = writes(tx, &out.processing_results[0]);
+         (How::Stock(out), writes)
+     }
+-    /// A run is over: versions for what it writes. Later transactions can read it from now on.
+-    fn publish(&mut self, b: &Block, p: usize, writes: &Writes) -> Vec<u32> {
++    /// A run is over: versions for what it writes. Later transactions can read it from now on. `turn`: it is going to be committed at once.
++    fn publish(&mut self, b: &Block, p: usize, writes: &Writes, turn: bool) -> Vec<u32> {
+         let (l, n, i) = (self.l, &b.nodes[p], b.id(p));
+         let locks = unsafe { n.locks.see() };
+         let new = self.version(writes.len());
+-        if !n.ran.swap(true, AcqRel) {
++        if !n.ran.load(Relaxed) {
++            n.ran.store(true, Relaxed);
++            // only a guess is made with these: it does not matter if one of them gets lost
++            let more = |n: &AtomicU32| n.store(n.load(Relaxed).wrapping_add(1), Relaxed);
+             for x in locks.iter().filter(|x| **x & 1 != 0) {
+-                l.acct[(x >> 1) as usize].runs.fetch_add(1, Relaxed);
++                more(&l.acct[(x >> 1) as usize].runs);
+             }
+             for (x, _) in writes {
+-                l.acct[(locks[*x as usize] >> 1) as usize].wrote.fetch_add(1, Relaxed);
++                more(&l.acct[(locks[*x as usize] >> 1) as usize].wrote);
+             }
+         }
++        // nobody has seen another result of it, and the commit tells everybody about this one
++        if turn && unsafe { n.put.see() }.is_empty() {
++            return (new..new + writes.len() as u32).collect();
++        }
+         // old contents are freed when no lock is held any more
+         let mut dead = vec![];
+         let versions = writes
+@@ -1824,7 +2179,11 @@
+         let Kept { how, writes, versions, took, .. } = k;
+         let a = tsc();
+         let locks = unsafe { n.locks.see() };
+-        l.learn(b.kinds[p].load(Relaxed), took);
++        let kind = b.kinds[p].load(Relaxed);
++        self.commits = self.commits.wrapping_add(1);
++        if self.commits & 15 == 0 || l.prices[(kind >> 52) as usize].load(Relaxed) >> 32 != kind & 0xffff_ffff {
++            l.learn(kind, took);
++        }
+         if rsflat::on(rsflat::SHADOW) {
+             for x in locks {
+                 l.w.check(&*self.bank, x >> 1);
+@@ -1843,6 +2202,7 @@
+                 for (x, _) in &writes {
+                     self.hash_now(b, locks[*x as usize] >> 1);
+                 }
++                self.tell_settled(b);
+                 let mut results =
+                     self.bank.commit_transactions(std::slice::from_ref(tx), out.processing_results, &out.processed_counts, &mut self.timings);
+                 (results.pop().unwrap(), writes)
+@@ -1881,8 +2241,20 @@
+         match &result {
+             Ok(done) => {
+                 let size = done.loaded_account_stats.loaded_accounts_data_size;
+-                let cost = CostModel::calculate_cost_for_executed_transaction(tx, done.executed_units, size, &self.bank.feature_set);
+-                unsafe { *b.costs[p].get() = Some(cost.tracked_cost()) };
++                let cost = CostModel::calculate_cost_for_executed_transaction(tx, done.executed_units, size, &self.bank.feature_set).tracked_cost();
++                // What the block has spent on every account that this transaction may write. Nobody else looks at these numbers now: the next
++                // transaction with such an account waits for the end of this commit.
++                for x in locks.iter().filter(|x| **x & 1 != 0) {
++                    let spent = &l.acct[(x >> 1) as usize].spent;
++                    let old = spent.load(Relaxed);
++                    let before = if (old >> 32) as u32 == b.serial { old & u64::from(u32::MAX) } else { 0 };
++                    let now = before.saturating_add(cost.cost).min(u64::from(u32::MAX));
++                    if now > self.limit {
++                        b.over.store(true, Release);
++                    }
++                    spent.store(u64::from(b.serial) << 32 | now, Relaxed);
++                }
++                unsafe { *b.costs[p].get() = Some(cost) };
+             }
+             Err(e) if l.o.set.strict => b.fail(e.clone()),
+             Err(_) => {}
+@@ -1908,7 +2280,7 @@
+             while first <= b.n() && b.committed.get(first) {
+                 first += 1;
+             }
+-            b.first.fetch_max(first as u32, Relaxed);
++            b.first.fetch_max(first as u32, AcqRel);
+         }
+         drop(dead);
+         let t5 = tsc();
+@@ -1917,7 +2289,19 @@
+             self.counts.steps[k].iter_mut().zip(steps).for_each(|(x, y)| *x += y);
+         }
+         self.note(COMMIT, b, p, a);
+-        if b.left.fetch_sub(1, SeqCst) == 1 {
++        self.done += 1;
++        if self.done == TOLD {
++            self.tell_done(b);
++        }
++    }
++    /// so many transactions of the open block were committed by this thread since the last time
++    fn tell_done(&mut self, b: &Block) {
++        let (l, n) = (self.l, std::mem::take(&mut self.done));
++        if n == 0 {
++            return;
++        }
++        l.results.told();
++        if b.left.fetch_sub(n, SeqCst) == n {
+             // everybody waits for the main thread now
+             let i = l.main_early.load(SeqCst);
+             if i != 0 {
+@@ -1993,7 +2377,7 @@
+             }
+             begun
+         };
+-        let ran = self.bank.stream_run(&l.w, b.look(), x, tx, locks, seen, newest, go, l.o.set.recording, LOG_LIMIT, &mut self.timings);
++        let ran = self.bank.stream_run(&l.w, b.look(), true, x, tx, locks, seen, newest, go, l.o.set.recording, LOG_LIMIT, &mut self.timings);
+         let cut = halt::off();
+         if self.main {
+             l.main_early.store(0, SeqCst);
+@@ -2042,7 +2426,7 @@
+             }
+         } else {
+             let writes = std::mem::take(&mut ran.x.store);
+-            let versions = self.publish(b, p, &writes);
++            let versions = self.publish(b, p, &writes, false);
+             let held = weight(&writes);
+             l.held.fetch_add(held, Relaxed);
+             unsafe { *n.res.get() = Some(Box::new(Kept { how: How::Flat(ran), writes, versions, took, held })) };
+@@ -2087,9 +2471,13 @@
+                 v
+             };
+             // Mostly the first choice is free: the longest way, or nearly the longest and of the kind that this thread has run last.
+-            let (mut best, mut same) = ((0, 0), (0, 0));
++            let (mut best, mut same, mut looked) = ((0, 0), (0, 0), 0);
+             for w in from / 64..=to / 64 {
+                 let mut v = word(w);
++                if looked >= l.o.look {
++                    break;
++                }
++                looked += v.count_ones() as usize;
+                 while v != 0 {
+                     let p = w * 64 + v.trailing_zeros() as usize;
+                     v &= v - 1;
+@@ -2110,6 +2498,9 @@
+             list.clear();
+             for w in from / 64..=to / 64 {
+                 let mut v = word(w);
++                if list.len() >= l.o.look {
++                    break;
++                }
+                 while v != 0 {
+                     let p = w * 64 + v.trailing_zeros() as usize;
+                     v &= v - 1;
+@@ -2137,7 +2528,7 @@
+ }
+ 
+ /// All signatures of these transactions. What has no proper form is reported by whoever takes it apart.
+-fn are_signed(views: &[View]) -> bool {
++pub fn are_signed(views: &[View]) -> bool {
+     if sig8::mode() & 3 == 0 || !sig8::available() {
+         return views.iter().filter_map(|v| v.clone().sanitize().ok()).all(|v| solana_perf::sigverify::verify_transaction_view_signatures(&v));
+     }
+@@ -2161,8 +2552,7 @@
+     last: Vec<Last>,
+     /// by place: the transaction that has asked last whether it has to wait for this one
+     marks: Vec<u32>,
+-    /// block of every message that may still be in a block that is not finished
+-    messages: ahash::AHashMap<Hash, u32>,
++    messages: Messages,
+     /// vote accounts that transactions have named lately
+     votes: Vec<u32>,
+     line: u32,
+@@ -2170,6 +2560,77 @@
+     at: (u32, usize),
+     edge: usize,
+ }
++/// The last blocks that have the messages. The status cache knows the blocks that were finished when a transaction was taken apart, this the later
++/// ones. It compares only 8 bytes of a hash: it may say yes when the answer is no (then the transaction waits for its turn and the bank decides).
++#[derive(Default)]
++struct Messages {
++    /// first bytes of the hash, and number of the block; linear probing
++    list: Vec<(u64, u32)>,
++    /// messages of the blocks that are not finished, and more
++    used: usize,
++    /// Drawn for every table. Without it anybody could make messages that all belong to the same place.
++    lot: [u64; 2],
++}
++impl Messages {
++    fn clear(&mut self) {
++        self.list.clear();
++        self.used = 0;
++    }
++    fn first_bytes(message: &Hash) -> u64 {
++        u64::from_le_bytes(message.as_ref()[..8].try_into().unwrap())
++    }
++    fn place(&self, x: u64) -> usize {
++        let product = u128::from(x ^ self.lot[0]) * u128::from(self.lot[1]);
++        (product as u64 ^ (product >> 64) as u64) as usize & (self.list.len() - 1)
++    }
++    /// The first of n transactions of block k comes next; nobody asks about blocks before `from` any more.
++    fn begin(&mut self, n: usize, from: u32) {
++        if (self.used + n) * 2 < self.list.len() {
++            self.used += n;
++            return;
++        }
++        let keep: Vec<_> = self.list.iter().copied().filter(|x| x.1 >= from && x.1 != 0).collect();
++        self.list = vec![(0, 0); ((keep.len() + n) * 4).next_power_of_two().max(1 << 16)];
++        self.used = keep.len() + n;
++        let random = std::hash::RandomState::new();
++        self.lot = std::array::from_fn(|i| std::hash::BuildHasher::hash_one(&random, i) | 1);
++        for x in keep {
++            let mut at = self.place(x.0);
++            while self.list[at].1 != 0 {
++                at = (at + 1) & (self.list.len() - 1);
++            }
++            self.list[at] = x;
++        }
++    }
++    fn fetch(&self, message: &Hash) {
++        fetch(&self.list[self.place(Self::first_bytes(message))]);
++    }
++    /// the last block with this message
++    fn insert(&mut self, message: &Hash, k: u32) -> Option<u32> {
++        let x = Self::first_bytes(message);
++        let mut at = self.place(x);
++        loop {
++            let e = &mut self.list[at];
++            if e.1 == 0 {
++                *e = (x, k);
++                return None;
++            }
++            if e.0 == x {
++                return Some(std::mem::replace(&mut e.1, k));
++            }
++            at = (at + 1) & (self.list.len() - 1);
++        }
++    }
++}
++/// the same for somebody who is going to write there
++#[inline(always)]
++fn fetch_mine<T>(at: &T) {
++    unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_ET0 }>(std::ptr::from_ref(at).cast()) };
++}
++#[inline(always)]
++fn fetch<T>(at: &T) {
++    unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(std::ptr::from_ref(at).cast()) };
++}
+ /// last users of an account. `writer` and `readers`: places in `block`; `loader`: the last transaction with a write lock that names a loader
+ #[derive(Default, Clone)]
+ struct Last {
+@@ -2177,6 +2638,8 @@
+     block: u32,
+     writer: u32,
+     loader: u32,
++    /// `Lists` may have something about this account
++    listed: bool,
+     readers: Vec<u32>,
+ }
+ impl Graph {
+@@ -2186,7 +2649,7 @@
+         if a.line == self.line {
+             return;
+         }
+-        (a.line, a.block, a.loader) = (self.line, 0, 0);
++        (a.line, a.block, a.loader, a.listed) = (self.line, 0, 0, false);
+         let s = &l.acct[r as usize];
+         s.runs.store(0, Relaxed);
+         s.wrote.store(0, Relaxed);
+@@ -2222,7 +2685,39 @@
+         // It may change programs: neither it nor what depends on it directly runs early.
+         let loader = tx.account_keys().iter().any(|k| solana_svm::account_loader::PROGRAM_OWNERS.contains(k));
+         // The status cache is not among the versions.
+-        let copy = self.messages.insert(*tx.message_hash(), k).is_some_and(|k| k >= open) && !l.o.has(COPIES);
++        let checked = n.checked.load(Relaxed);
++        // A block is taken apart with a bank that is not older than the one that was open when it was handed over.
++        let sure = checked >= b.since && checked != 0;
++        if p == 1 {
++            self.messages.begin(b.n(), b.since);
++        }
++        for q in p + 1..=(p + 6).min(b.n()) {
++            if q != p + 6 && q != p + 3 || b.parsed[q].load(Acquire) != READY {
++                continue;
++            }
++            let n = &b.nodes[q];
++            if q == p + 6 {
++                fetch(n);
++                self.messages.fetch(b.tx(q).message_hash());
++                for x in unsafe { n.locks.see() } {
++                    let r = (x >> 1) as usize;
++                    fetch(&self.last[r]);
++                    fetch(&l.acct[r]);
++                }
++            } else {
++                for x in unsafe { n.locks.see() } {
++                    let r = (x >> 1) as usize;
++                    // the ends of the lists, that is where something is added
++                    let s = unsafe { l.acct[r].lists.see() };
++                    fetch(unsafe { &*s.lockers.as_ptr().wrapping_add(s.lockers.len()) });
++                    if x & 1 != 0 {
++                        fetch(unsafe { &*s.writers.as_ptr().wrapping_add(s.writers.len()) });
++                    }
++                }
++            }
++        }
++        let before = self.messages.insert(tx.message_hash(), k);
++        let copy = (!sure || before.is_some_and(|k| k >= checked)) && !l.o.has(COPIES);
+         let mut free = !copy && !loader;
+         n.loader.store(loader, Relaxed);
+         let lone = l.o.has(NONCES) && tx.get_durable_nonce(false).is_some();
+@@ -2242,21 +2737,31 @@
+                     self.votes.push(r);
+                 }
+             }
+-            l.with(r, |s| {
+-                if fresh {
+-                    // those of finished blocks
+-                    let end = open << SHIFT;
+-                    s.lockers.drain(..s.lockers.partition_point(|x| x.tx < end));
+-                    s.writers.drain(..s.writers.partition_point(|x| x.tx < end));
+-                }
+-                s.lockers.push(Locker { tx: me, pos: pos as u16 });
+-                if writes {
+-                    s.writers.push(Locker { tx: me, pos: pos as u16 });
+-                }
+-                if fresh || s.writers.len() == 1 {
+-                    l.acct[r as usize].first.store(s.writers.first().map_or(NIL, |x| x.tx), Release);
+-                }
+-            });
++            // The lists say whom a change of the contents concerns. As long as nobody before this transaction can make one it does not have to be there,
++            // so accounts that are only read (programs, mints) are never locked.
++            if writes || a.listed || l.w.gate(r).load(Acquire) != 0 {
++                a.listed = l.with(r, |s| {
++                    if fresh {
++                        // those of finished blocks
++                        let end = open << SHIFT;
++                        s.lockers.drain(..s.lockers.partition_point(|x| x.tx < end));
++                        s.writers.drain(..s.writers.partition_point(|x| x.tx < end));
++                    }
++                    if !writes && s.writers.is_empty() && s.spec.is_empty() {
++                        s.lockers.clear();
++                        l.acct[r as usize].first.store(NIL, Release);
++                        return false;
++                    }
++                    s.lockers.push(Locker { tx: me, pos: pos as u16 });
++                    if writes {
++                        s.writers.push(Locker { tx: me, pos: pos as u16 });
++                    }
++                    if fresh || s.writers.len() == 1 {
++                        l.acct[r as usize].first.store(s.writers.first().map_or(NIL, |x| x.tx), Release);
++                    }
++                    true
++                });
++            }
+             if a.loader != 0 {
+                 if l.is_closed(a.loader) {
+                     a.loader = 0;
+@@ -2425,9 +2930,6 @@
+     fn retire(&mut self, l: &Line, k: u32) {
+         let now = l.clock.fetch_add(1, AcqRel) + 1;
+         self.old.push_back((now, k));
+-        if self.graph.messages.len() > 1 << 16 {
+-            self.graph.messages.retain(|_, block| *block > k);
+-        }
+     }
+     fn free(&mut self, l: &Line, gone: &mut Vec<Box<Block>>) {
+         while let Some((time, k)) = self.old.front() {
+@@ -2563,6 +3065,10 @@
+             bytes: env("RSX_STREAM_MB", MOST_MB) << 20,
+             seed: env("RSX_STREAM_SEED", 1).wrapping_mul(0x2545_F491_4F6C_DD1D),
+             trace: std::env::var_os("RSX_STREAM_TRACE").is_some(),
++            helpers: env("RSX_STREAM_HELPERS", 0) as usize,
++            soon: env("RSX_STREAM_SOON", 0) != 0,
++            look: env("RSX_STREAM_LOOK", 1 << 20) as usize,
++            top: (env("RSX_STREAM_TOP", 64) as i32).max(1),
+             set,
+         };
+         if o.has(AUDIT) {
+@@ -2692,13 +3198,14 @@
+     fn help(&mut self, l: &Line, mut over: impl FnMut() -> bool) -> bool {
+         let b = l.block(l.open.load(Relaxed));
+         let mut me = Me::new(l, l.sums.len() - 1, true, std::mem::take(&mut self.kit));
+-        let (mut still, mut seen) = (0u32, [0; 8]);
++        let (mut still, mut seen, mut since) = (0u32, [0; 8], Instant::now());
+         let valid = loop {
+             if b.dead.load(Acquire) {
+                 break false;
+             }
+             if over() {
+-                break true;
++                // Every check says that a block is refused before it says that it has ended: the refusal may have come since the question above.
++                break !b.dead.load(Acquire);
+             }
+             me.begin();
+             let worked = if l.o.has(IDLE_MAIN) { me.link() } else { me.step() };
+@@ -2707,7 +3214,9 @@
+             if still > 0 && still.is_multiple_of(1 << 20) {
+                 let now = b.state();
+                 if now != seen {
+-                    (seen, still) = (now, 0);
++                    (seen, still, since) = (now, 0, Instant::now());
++                } else if since.elapsed() > Duration::from_secs(3) && b.card.as_ref().is_some_and(|said| said.load(Relaxed) == WAITING) {
++                    l.card_hangs.store(true, Relaxed);
+                 }
+                 // counted in turns of this loop, not in time: somebody may have stopped the whole process
+                 assert!(still < 1 << 29, "slot {}: nothing moves any more, {now:?} of {} transactions", b.slot, b.n());
+@@ -2789,6 +3298,7 @@
+             results: self.results.clone(),
+             held: Pad::default(),
+             lost: Pad::default(),
++            card_hangs: false.into(),
+             large: Mutex::default(),
+             large_open: Pad::default(),
+             stop: false.into(),
+@@ -2897,7 +3407,10 @@
+         for p in 1..=taken {
+             if b.parsed[p].load(Relaxed) == LATER {
+                 match bank.verify_transaction_lean(b.views[p - 1].clone(), HashOnly) {
+-                    Ok(tx) => _ = prepare(l, b, p, bank, tx, &mut hashes),
++                    Ok(tx) => {
++                        prepare(l, b, p, bank, tx, &mut hashes);
++                        unseen(b, std::iter::once(p), (bank, k));
++                    }
+                     Err(e) => b.fail(e),
+                 }
+             } else if !tables.is_empty()
+@@ -2923,11 +3436,8 @@
+         for p in unsafe { b.nonces.get() }.drain(..) {
+             b.cand.set(p as usize);
+         }
+-        for p in 1..=b.linked.load(Relaxed) as usize {
+-            if b.nodes[p].pending.fetch_sub(1, AcqRel) == 1 && l.release(b, p) {
+-                l.offer(b, p);
+-            }
+-        }
++        // whoever has nothing to do tells some of them, see `Me::free`
++        b.to_free.store(b.linked.load(Relaxed), Release);
+         front.retire(l, k - 1);
+         Ok(())
+     }
+@@ -2966,7 +3476,9 @@
+         }
+         back.sort_by_key(|b| Reverse(b.number));
+         for b in back {
+-            front.queue.push_front(Next::with(b.slot, b.entries, b.views, b.tail));
++            let mut next = Next::with(b.slot, b.entries, b.views, b.tail);
++            next.0.card = b.card;
++            front.queue.push_front(next);
+         }
+         bank.stream_end(l.w, self.o.bytes);
+     }
+@@ -2983,7 +3495,7 @@
+             last = entry.hash;
+         }
+         let mut timings = ExecuteTimings::default();
+-        for (index, view) in b.views.into_iter().enumerate() {
++        for (index, view) in b.views.iter().cloned().enumerate() {
+             let tx = bank.verify_transaction(view, if self.o.set.signatures { FullVerification } else { HashOnly })?;
+             let batch = bank.prepare_unlocked_batch_from_single_tx(&tx);
+             let mut stored = vec![];
+@@ -3010,6 +3522,7 @@
+             }
+             self.results.give(b.slot, index, &tx, result, stored);
+         }
++        self.results.told();
+         Ok(())
+     }
+     /// For somebody who watches a long run: how often a line has ended so far, records and megabytes of account data in the table.
