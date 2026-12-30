@@ -24,7 +24,7 @@ node share.mjs
 ## How it's counted
 
 - **Own code.** The log of a transaction says how many units each program consumed. We take off what the programs that it called have used. So when Token-2022 moves the coins of a trade, that doesn't count for PumpSwap.
-- **The total is everything**, transactions that failed and Solana's built-in programs too.
+- **The total is everything**, transactions that failed and Solana's built-in programs too. There are no votes of validators in it, because these blocks have none as transactions.
 - **It's a sample.** The day had almost 400,000 slots, and these are 144 of them. In a single block it was anything between 4.9% and 47.9%. When we draw 144 blocks out of these at random, many times, 95 of 100 draws lie between 18.8% and 21.8%. Other days can be different.
 - **A small part isn't visible.** The public node keeps only the first 10,000 bytes of a transaction's log. What comes after that is 1.3% of the units, and it counts for nobody here. So PumpSwap's real share can only be a little higher.
 - **It's a share of what was used**, not of what fits into a block. Most of these blocks had a lot of room left.

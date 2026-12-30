@@ -4,7 +4,7 @@
 # It ends with exit code 0 only when everything that was asked for has been checked and is right.
 set -u
 cd "$(dirname "$0")"
-SHA=7576570955b22f12ad40cf13b63a3c646320ae1f3f687eee35057596c972f0a9
+SHA=ae203509e05bca125ea34904c8e52d480537966fc429720efa0a4e7891e473d3
 missing=0; for tool in cargo node cc sha256sum; do command -v $tool > /dev/null || { echo "$tool isn't installed"; missing=1; }; done
 [ $missing = 0 ] || exit 1
 right=(); wrong=()

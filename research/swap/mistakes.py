@@ -47,7 +47,7 @@ REST = [  # the rest: program/src/Swap.antt, against proof/theorem, which is abo
 def text(name): return open(HERE + '/' + name, encoding='utf8').read()
 def write(name, t): os.makedirs(os.path.dirname(name), exist_ok=True); open(name, 'w', encoding='utf8').write(t)
 def check(folder, part, old, new):  # AnTT's answer for the program with this one change
-    for d in ('program', 'proof/theorem', 'proof/trade'):
+    for d in ('program', 'proof/theorem', 'proof/compiled', 'proof/trade'):
         for name in os.listdir(f'{HERE}/{d}/src'): write(f'{folder}/{d}/src/{name}', text(f'{d}/src/{name}'))
         write(f'{folder}/{d}/antt-project.json', re.sub(r'"(\.\./)+deps/', f'"{DEPS}/', text(f'{d}/antt-project.json')))
     source = text('program/trade.py' if part == 'trade' else 'program/src/Swap.antt'); assert old == new or source.count(old) == 1, old

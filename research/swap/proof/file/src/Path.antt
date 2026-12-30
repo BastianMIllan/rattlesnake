@@ -1,0 +1,283 @@
+-- THE TWO CALLS OF A `remove`, AS THE RUNTIME SEES THEM. `Lets` says in facts about the transaction what the runtime and the two token programs have to do; `at-calls`: then the runtime refuses
+-- neither call (`OkT` of Strict.antt), all the way through `otherP`, and nobody has other lamports after them than before.
+-- (`lets` is after WorksBuy.antt of The Den's proof)
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use some
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌, subst
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff, leb
+from native.List use length, take, drop
+from svm.Bytes use rd, le
+from svm.Account use Db, Ix, Res, ok, err, key, nAccs, mem, isWritable, isSigner
+from svm.sBPF.Prog use Prog, PS, Env, Loc, Val, DField, Seed, exec, ev, skip, seq, ite, invoke, dv, lit, loc, sFld, dat
+from svm.sBPF.Sim use Ctx, Same, envOf
+from svm.sBPF.CorrectI use noInv
+from svm.sBPF.CorrectS use AccS
+from svm.sBPF.CpiDec use expMetas, ok-inj
+from svm.sBPF.CpiEnc use datB
+from svm.Runtime.Pda use Sha, create
+from svm.Runtime.Budget use INVOKE_UNITS
+from svm.Runtime.Ixn use lsum
+from svm.Runtime.Invoke use Meta, keysOf, wKeys, sKeys, cpiChecks, push, known, privAll, privOne, signPdas
+from svm.Runtime.CpiStep use accCost, uniq, cixOf, liftC
+from swap.Swap use otherP, liqP, feeP, openAllP, headP, mathP, removeP, burnP, backP, tailP, addP, mintP, vxor
+from swapproof.Today use TokenProg, is-token
+from swapproof.Remove use burnIx, backIx
+from swapproof.Leave use Right, Asks
+from filerest.Spec use Obeys, ctx
+from filerest.Byte use sayD, outD, dec, Known
+from filerest.Whole use backM, backS
+from filerest.Facts use movesP, paysP, endP
+from filerest.Calls use AgW, agw-keep, token-call
+from filejoin.Way use Way, End
+from filejoin.Strict use OkT, Good
+
+-- the host's table and the accounts, and nobody has other lamports in the table than at the start
+abbrev pub Old : Ctx → Db → Db → Type 0
+Old X A d = AgW X.ix A d × ((k : ℕ) → (A k).lamports ≡ (X.db0 k).lamports)
+pub old-keep : (X : Ctx) (p : Prog) → noInv p ≡ true → (A db : Db) (L : Loc) (r : PS) → exec (envOf X) p (db, L) ≡ ok r → Same X.db0 db → Same X.db0 r.0 → Old X A db → Old X A r.0
+old-keep X p ni A db L r ex s1 s2 w = (agw-keep X p ni A db L r ex s1 s2 w.0, w.1)
+
+abbrev pub three : Ix → List ℕ
+three ix = [ key ix 6, key ix 5, key ix 10 ]
+abbrev pub four : Ix → List ℕ
+four ix = [ key ix 1, key ix 9, key ix 2, key ix 3 ]
+-- one unit for each 250 bytes of data that the accounts of the call have
+abbrev pub sizes : Db → List ℕ → ℕ
+sizes d ks = accCost d (λ k. length (d k).bytes) (uniq [] ks)
+
+-- WHAT THE RUNTIME AND THE TWO TOKEN PROGRAMS HAVE TO DO AT THE TWO CALLS. d are the accounts when the instruction begins, tx the accounts of the transaction, stack the programs that are running
+pub record Lets (S : Sha) (auth : ℕ) (e : Env) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (d : Db) : Type 0 where
+  -- the accounts of the instruction are accounts of the transaction
+  pub known : (k : ℕ) → mem k e.ix.accs ≡ true → mem k tx ≡ true
+  -- no token program is waiting further down, and there is room for one more program
+  pub room8 : push stack (key e.ix 8) true ≡ ok 0
+  pub room4 : push stack (key e.ix 4) true ≡ ok 0
+  -- the address that our program signs for comes out of the ten bytes that stand in the pool (`create_program_address`)
+  pub signer : create S [ take 10 (drop 192 (d (key e.ix 0)).bytes) ] e.ix.prog ≡ some auth
+  -- each call with what the token program uses costs 10,000 units at most
+  pub units8 : (n : ℕ) (x : Db) → Same d x → INVOKE_UNITS + sizes d (three e.ix) + cuse (burnIx e.ix n) x ≤ 10000
+  pub units4 : (n c : ℕ) (x : Db) → Same d x → INVOKE_UNITS + 1 + sizes d (four e.ix) + cuse (backIx e.ix n c) x ≤ 10000
+  -- the payment of coins moves no lamports (it does for wrapped SOL)
+  pub noSol : (n c : ℕ) (x x' : Db) → svm.Cpi.invoke e.callee e.ix.prog (backIx e.ix n c) x ≡ ok x' → (k : ℕ) → (x' k).lamports ≡ (x k).lamports
+
+-- ==== THE RUNTIME'S CHECKS ====
+unfoldable Every : (ℕ → Type 0) → List ℕ → Type 0
+Every P [] = svm.sBPF.Isa.One
+Every P (x ∷ xs) = P x × Every P xs
+
+every : {P : ℕ → Type 0} (xs : List ℕ) → Every P xs → (k : ℕ) → mem k xs ≡ true → P k
+unfolding mem Every
+every [] h k m = svm.sBPF.CorrectI.ff m
+every {P} (x ∷ xs) h k m = svm.sBPF.Tail.by-cases (eqb k x) (λ q. subst P (sym ((eqb-eq-true_iff k x).0 q)) h.0) (λ q. every {P = P} xs h.1 k (rw q at m))
+
+no-esc : (a b : Bool) → (a ≡ true → b ≡ true) → (a && not b) ≡ false
+no-esc false b h = refl
+no-esc true b h = rw (h refl) refl
+
+known-all : (tx : List ℕ) (r : List Meta) → ((k : ℕ) → mem k (keysOf r) ≡ true → mem k tx ≡ true) → known tx r ≡ ok 0
+unfolding known keysOf mem
+known-all tx [] h = refl
+known-all tx (m ∷ r) h = rw (h m.key (rw (svm.Account.eqb-refl m.key) refl)) (known-all tx r (λ k q. h k (rw (q, std.Bool.or-true (eqb k m.key)) refl)))
+
+priv-all : (ix : Ix) (pdas : List ℕ) (ms r : List Meta) → ((k : ℕ) → mem k (keysOf r) ≡ true → mem k ix.accs ≡ true) → ((k : ℕ) → mem k (wKeys ms) ≡ true → mem k ix.writable ≡ true)
+  → ((k : ℕ) → mem k (sKeys ms) ≡ true → (mem k ix.signers || mem k pdas) ≡ true) → privAll ix pdas ms r ≡ ok 0
+unfolding privAll privOne keysOf mem
+priv-all ix pdas ms [] h w s = refl
+priv-all ix pdas ms (m ∷ r) h w s =
+  rw (h m.key (rw (svm.Account.eqb-refl m.key) refl), no-esc _ _ (w m.key), no-esc _ _ (s m.key)) (priv-all ix pdas ms r (λ k q. h k (rw (q, std.Bool.or-true (eqb k m.key)) refl)) w s)
+
+there : (ix : Ix) (i : ℕ) → i < nAccs ix → mem (key ix i) ix.accs ≡ true
+unfolding key
+there ix i h = svm.Serial.mem-get ix.accs i h
+
+abbrev burnM : List (ℕ × ℕ × ℕ)
+burnM = [ (6, 1, 0), (5, 1, 0), (10, 0, 1) ]
+abbrev burnD : List DField
+burnD = [ dv 1 (lit 8), dv 8 (loc 5) ]
+
+burn-checks : (S : Sha) (tx : List ℕ) (ix : Ix) → nAccs ix ≡ 11 → ((k : ℕ) → mem k ix.accs ≡ true → mem k tx ≡ true) → isWritable ix 5 ≡ true → isWritable ix 6 ≡ true → isSigner ix 10 ≡ true
+  → cpiChecks S tx ix (key ix 8) (expMetas ix burnM) [] ≡ ok []
+unfolding cpiChecks signPdas expMetas keysOf wKeys sKeys isWritable isSigner Every
+burn-checks S tx ix n11 kn w5 w6 s10 =
+  let at : (i : ℕ) → i < 11 → mem (key ix i) ix.accs ≡ true = λ i h. there ix i (rw n11 h) in
+  let ks : (k : ℕ) → mem k (keysOf (expMetas ix burnM)) ≡ true → mem k ix.accs ≡ true = every {P = λ k. mem k ix.accs ≡ true} (three ix) (at 6 omega, (at 5 omega, (at 10 omega, svm.sBPF.Isa.u0))) in
+  rw (known-all tx (expMetas ix burnM) (λ k q. kn k (ks k q)),
+      priv-all ix [] (expMetas ix burnM) (expMetas ix burnM) ks (every {P = λ k. mem k ix.writable ≡ true} [ key ix 6, key ix 5 ] (w6, (w5, svm.sBPF.Isa.u0)))
+        (every {P = λ k. (mem k ix.signers || mem k []) ≡ true} [ key ix 10 ] (rw s10 refl, svm.sBPF.Isa.u0)), at 8 omega) refl
+
+back-checks : (S : Sha) (tx : List ℕ) (ix : Ix) (auth : ℕ) (b : List ℕ) → nAccs ix ≡ 11 → ((k : ℕ) → mem k ix.accs ≡ true → mem k tx ≡ true) → isWritable ix 1 ≡ true → isWritable ix 2 ≡ true
+  → key ix 3 ≡ auth → create S [ b ] ix.prog ≡ some auth → cpiChecks S tx ix (key ix 4) (expMetas ix backM) [ [ b ] ] ≡ ok [ auth ]
+unfolding cpiChecks signPdas expMetas keysOf wKeys sKeys isWritable isSigner Every mem
+back-checks S tx ix auth b n11 kn w1 w2 k3 cr =
+  let at : (i : ℕ) → i < 11 → mem (key ix i) ix.accs ≡ true = λ i h. there ix i (rw n11 h) in
+  let ks : (k : ℕ) → mem k (keysOf (expMetas ix backM)) ≡ true → mem k ix.accs ≡ true = every {P = λ k. mem k ix.accs ≡ true} (four ix) (at 1 omega, (at 9 omega, (at 2 omega, (at 3 omega, svm.sBPF.Isa.u0)))) in
+  rw (cr, known-all tx (expMetas ix backM) (λ k q. kn k (ks k q)),
+      priv-all ix [ auth ] (expMetas ix backM) (expMetas ix backM) ks (every {P = λ k. mem k ix.writable ≡ true} [ key ix 1, key ix 2 ] (w1, (w2, svm.sBPF.Isa.u0)))
+        (every {P = λ k. (mem k ix.signers || mem k [ auth ]) ≡ true} [ key ix 3 ] (rw (k3, svm.Account.eqb-refl auth) (std.Bool.or-true _), svm.sBPF.Isa.u0)), at 4 omega) refl
+
+-- ==== UNITS ====
+charge-goes : (m c : ℕ) → c ≤ m → svm.Runtime.Budget.charge m c ≡ ok (m - c)
+charge-goes m c h = svm.sBPF.CorrectS.charge-ok m c h
+
+trans-goes : (live : Db) (n0 : ℕ → ℕ) (infos : List ℕ) (ks : List ℕ) → ((k : ℕ) → mem k ks ≡ true → mem k infos ≡ true)
+  → ((k : ℕ) → length (live k).bytes ≤ n0 k + 10240) → svm.Runtime.CpiStep.translate live n0 infos (λ k. length (live k).bytes) (λ k. false) ks ≡ ok 0
+unfolding svm.Runtime.CpiStep.translate mem
+trans-goes live n0 infos [] h l = refl
+trans-goes live n0 infos (k ∷ ks) h l =
+  let i = trans-goes live n0 infos ks (λ j m. h j (rw m (std.Bool.or-true (eqb j k)))) l in
+  let le1 : leb (length (live k).bytes) (n0 k + svm.Runtime.Ixn.MAX_INCREASE) ≡ true = (native.Bool.leb-eq-true_iff _ _).1 (l k) in
+  svm.sBPF.Tail.by-cases (live k).executable (λ q. rw q i) (λ q. rw (q, h k (rw (svm.Account.eqb-refl k) refl), le1) i)
+
+-- a call whose checks go through and that costs 10,000 units at most is let through. A and B: what the runtime charges for the data, and for the number and the sizes of the accounts
+lets : (S : Sha) (X : Ctx) (tx stack : List ℕ) (pid : ℕ) (ms : List (ℕ × ℕ × ℕ)) (ds : List DField) (sd : List Seed) (d : Db) (L : Loc) (signs : List ℕ) (more : ℕ)
+  → cpiChecks S tx X.ix (key X.ix pid) (expMetas X.ix ms) (svm.sBPF.CpiSeeds.sgB X d L sd) ≡ ok signs → push stack (key X.ix pid) true ≡ ok 0
+  → length (datB X d L ds) / 250 + 34 * length (expMetas X.ix ms) / 250 ≡ 0 → 80 * length (keysOf (expMetas X.ix ms)) / 250 ≡ more
+  → (Same X.db0 d → INVOKE_UNITS + more + sizes X.db0 (keysOf (expMetas X.ix ms)) + X.cuse (cixOf X.ix (key X.ix pid) (expMetas X.ix ms) (datB X d L ds)) d ≤ 10000)
+  → AccS X S tx stack pid ms ds sd d L
+lets S X tx stack pid ms ds sd d L signs more ck room a0 b1 en0 sm cu kc =
+  let mt = expMetas X.ix ms in let ks = uniq [] (keysOf mt) in
+  let A = length (datB X d L ds) / 250 + 34 * length mt / 250 in
+  let B = 80 * length (keysOf mt) / 250 + accCost d (λ k. length (d k).bytes) ks in
+  let en = en0 sm in
+  let b0 : B ≡ more + sizes X.db0 (keysOf mt) = rw (b1, svm.sBPF.CorrectS.accCost-same X.db0 d ks sm) refl in
+  let c1 = cu - INVOKE_UNITS in let c2 = c1 - A in let c3 = c2 - B in
+  (c3, ( c1, charge-goes cu INVOKE_UNITS (omega (en, kc)), c2, charge-goes c1 A (omega (en, kc, a0)), signs, ck, charge-goes c2 B (omega (en, kc, a0, b0))
+       , 0, trans-goes d (λ k. length (X.db0 k).bytes) (keysOf mt) ks (λ k m. sym (svm.Runtime.CpiImage.mem-uniq0 (keysOf mt) k) ∙ m) (λ k. let z = (sm k).0 in omega z)
+       , 0, rw (svm.Account.eqb-refl (lsum d [] ks)) room )
+     , omega (en, kc, a0, b0))
+
+no-more : (xs : List ℕ) → xs ++ [] ≡ xs
+no-more [] = refl
+no-more (x ∷ xs) = ap (λ r. x ∷ r) (no-more xs)
+
+is-burn : (X : Ctx) (d : Db) (L : Loc) → cixOf X.ix (key X.ix 8) (expMetas X.ix burnM) (datB X d L burnD) ≡ burnIx X.ix (L 5)
+unfolding datB expMetas keysOf wKeys sKeys svm.sBPF.CpiEnc.svv
+is-burn X d L = rw (no-more (le 8 (L 5))) refl
+
+is-back : (X : Ctx) (d : Db) (L : Loc) → cixOf X.ix (key X.ix 4) (expMetas X.ix backM) (datB X d L (outD X d L)) ≡ backIx X.ix (L 14) (dec X d L)
+unfolding datB expMetas keysOf wKeys sKeys svm.sBPF.CpiEnc.svv
+is-back X d L = rw (no-more (le 1 (dec X d L))) refl
+
+burn-len : (X : Ctx) (d : Db) (L : Loc) → length (datB X d L burnD) / 250 + 34 * length (expMetas X.ix burnM) / 250 ≡ 0
+unfolding svm.sBPF.Compile.dataLen expMetas
+burn-len X d L = rw (svm.sBPF.CorrectS.datB-len X d L burnD) refl
+back-len : (X : Ctx) (d : Db) (L : Loc) → length (datB X d L (outD X d L)) / 250 + 34 * length (expMetas X.ix backM) / 250 ≡ 0
+unfolding svm.sBPF.Compile.dataLen expMetas
+back-len X d L = rw (svm.sBPF.CorrectS.datB-len X d L (outD X d L)) refl
+burn-acc : (S : Sha) (auth : ℕ) (e : Env) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (d0 d : Db) (L : Loc) → Lets S auth e cuse tx stack d0
+  → cpiChecks S tx e.ix (key e.ix 8) (expMetas e.ix burnM) [] ≡ ok [] → AccS (ctx e cuse d0) S tx stack 8 burnM burnD [] d L
+unfolding expMetas keysOf
+burn-acc S auth e cuse tx stack d0 d L G ck = let X = ctx e cuse d0 in
+  lets S X tx stack 8 burnM burnD [] d L [] 0 ck G.room8 (burn-len X d L) refl (λ sm. let z = G.units8 (L 5) d sm in let q = ap (λ c. cuse c d) (is-burn X d L) in omega (z, q))
+back-acc : (S : Sha) (auth : ℕ) (e : Env) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (d0 d : Db) (L : Loc) → Lets S auth e cuse tx stack d0
+  → cpiChecks S tx e.ix (key e.ix 4) (expMetas e.ix backM) [ [ take 10 (drop 192 (d (key e.ix 0)).bytes) ] ] ≡ ok [ auth ] → AccS (ctx e cuse d0) S tx stack 4 backM (outD (ctx e cuse d0) d L) backS d L
+unfolding expMetas keysOf svm.sBPF.CpiSeeds.seedB
+back-acc S auth e cuse tx stack d0 d L G ck = let X = ctx e cuse d0 in
+  lets S X tx stack 4 backM (outD X d L) backS d L [ auth ] 1 ck G.room4 (back-len X d L) refl (λ sm. let z = G.units4 (L 14) (dec X d L) d sm in let q = ap (λ c. cuse c d) (is-back X d L) in omega (z, q))
+
+-- ==== AT EACH CALL ON THE WAY ====
+self : (ix : Ix) (d : Db) → AgW ix d d
+self ix d = λ k. (refl, refl, refl, λ m. refl)
+
+burn-good : (S : Sha) (auth : ℕ) (e : Env) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (d0 d d2 : Db) (L : Loc) → Lets S auth e cuse tx stack d0 → Obeys e.ix.prog e.callee → nAccs e.ix ≡ 11
+  → TokenProg (key e.ix 8) → isWritable e.ix 5 ≡ true → isWritable e.ix 6 ≡ true → isSigner e.ix 10 ≡ true → exec e burnP (d, L) ≡ ok (d2, L) → ((k : ℕ) → (d2 k).lamports ≡ (d0 k).lamports)
+  → OkT Old (ctx e cuse d0) S tx stack burnP d L
+unfolding burnP OkT svm.Bytes.wr native.List.replicate datB svm.sBPF.CpiEnc.svv le rd svm.Bytes.byte mem svm.sBPF.CpiEnc.wfDs svm.sBPF.CpiEnc.wfMs svm.sBPF.CpiEnc.wfSd svm.sBPF.CpiEnc.wfSdX svm.sBPF.CpiEnc.simpleV svm.sBPF.Correct.isW svm.sBPF.Compile.dataLen svm.sBPF.Correct.wfV svm.sBPF.CpiSeeds.SdIn
+  expMetas keysOf
+burn-good S auth e cuse tx stack d0 d d2 L G ob n11 t8 w5 w6 s10 ex lm =
+  let X = ctx e cuse d0 in
+  ( burnD, inl refl, (omega, refl, omega, refl, omega, refl, omega), svm.sBPF.Isa.u0, refl
+  , token-call S e cuse d0 ob tx stack 8 t8 burnM burnD d L refl
+  , burn-acc S auth e cuse tx stack d0 d L G (burn-checks S tx e.ix n11 G.known w5 w6 s10)
+  , λ d' x. let q : d2 ≡ d' = ap (λ t. t.0) (ok-inj _ _ (sym ex ∙ x)) in (self e.ix d', λ k. ap (λ y. (y k).lamports) (sym q) ∙ lm k) )
+
+back-wf : (X : Ctx) (db : Db) (L : Loc) → svm.sBPF.CpiEnc.WfInv 4 backM (outD X db L) backS
+unfolding svm.sBPF.CpiEnc.wfDs svm.sBPF.CpiEnc.wfMs svm.sBPF.CpiEnc.wfSd svm.sBPF.CpiEnc.simpleV svm.sBPF.Correct.isW svm.sBPF.Compile.dataLen svm.sBPF.Correct.wfV
+back-wf X db L = (omega, refl, omega, rw ((native.Bool.ltb-eq-true_iff (dec X db L) svm.sBPF.Isa.U64).1 (omega (filerest.Whole.dec-lt X db L))) refl, omega, refl, omega)
+
+knows : (X : Ctx) (d : Db) (L : Loc) → nAccs X.ix ≡ 11 → length (d (key X.ix 0)).bytes ≡ 256 → Known X d L
+unfolding ev svm.sBPF.Prog.fits svm.sBPF.Prog.accChk svm.sBPF.CpiEnc.okv
+knows X d L n z = rw (n, z) refl
+
+pay-good : (S : Sha) (auth : ℕ) (e : Env) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (d0 d d3 : Db) (L : Loc) → Lets S auth e cuse tx stack d0 → Obeys e.ix.prog e.callee → nAccs e.ix ≡ 11
+  → TokenProg (key e.ix 4) → isWritable e.ix 1 ≡ true → isWritable e.ix 2 ≡ true → key e.ix 3 ≡ auth → length (d0 (key e.ix 0)).bytes ≡ 256 → length (d (key e.ix 0)).bytes ≡ 256
+  → take 10 (drop 192 (d (key e.ix 0)).bytes) ≡ take 10 (drop 192 (d0 (key e.ix 0)).bytes) → ((d' : Db) → exec e backP (d, L) ≡ ok (d', L) → (k : ℕ) → (d' k).lamports ≡ (d0 k).lamports)
+  → OkT Old (ctx e cuse d0) S tx stack backP d L
+unfolding backP OkT svm.Bytes.wr native.List.replicate datB svm.sBPF.CpiEnc.svv le rd svm.Bytes.byte mem svm.sBPF.CpiEnc.wfSdX svm.sBPF.CpiSeeds.SdIn svm.sBPF.CpiSeeds.seedB svm.sBPF.Compile.dataLen expMetas keysOf
+pay-good S auth e cuse tx stack d0 d d3 L G ob n11 t4 w1 w2 k3 z0 z1 sb lm =
+  let X = ctx e cuse d0 in
+  ( outD X d L, inr (refl, refl, refl, knows X d L n11 z1), back-wf X d L, (rw n11 omega, rw z0 omega, omega, omega, svm.sBPF.Isa.u0), refl
+  , token-call S e cuse d0 ob tx stack 4 t4 backM (outD X d L) d L refl
+  , back-acc S auth e cuse tx stack d0 d L G (rw sb (back-checks S tx e.ix auth _ n11 G.known w1 w2 k3 G.signer))
+  , λ d' x. (self e.ix d', lm d' x) )
+
+quiet : (J : Ctx → Db → Db → Type 0) (X : Ctx) (S : Sha) (tx stack : List ℕ) (p : Prog) → noInv p ≡ true → (d : Db) (L : Loc) → OkT J X S tx stack p d L
+unfolding noInv OkT
+quiet J X S tx stack (seq a b) h d L = (quiet J X S tx stack a (svm.sBPF.Correct.and-l h) d L, λ r x. quiet J X S tx stack b (svm.sBPF.Correct.and-r {a = noInv a} h) r.0 r.1)
+quiet J X S tx stack (ite v a b) h d L = λ x q. svm.sBPF.Tail.by-cases (eqb x 0)
+  (λ z. rw z (quiet J X S tx stack b (svm.sBPF.Correct.and-r {a = noInv a} h) d L)) (λ z. rw z (quiet J X S tx stack a (svm.sBPF.Correct.and-l h) d L))
+quiet J X S tx stack (invoke pid ms ds sd) h d L = svm.sBPF.CorrectI.ff h
+quiet J X S tx stack p h d L = svm.sBPF.Isa.u0
+
+mod _ (X : Ctx) (S : Sha) (tx stack : List ℕ) where
+  Go : Prog → Db → Loc → Type 0
+  Go p d L = OkT Old X S tx stack p d L
+  -- one part after the other: the state after the first one is known
+  then : (a b : Prog) (d : Db) (L : Loc) (r : PS) → exec (envOf X) a (d, L) ≡ ok r → Go a d L → Go b r.0 r.1 → Go (seq a b) d L
+  unfolding Go OkT
+  then a b d L r h g k = (g, λ r2 x. subst (λ z. OkT Old X S tx stack b z.0 z.1) (ok-inj _ _ (sym h ∙ x)) k)
+  yes : (v : Val) (a b : Prog) (d : Db) (L : Loc) (x : ℕ) → ev (envOf X) d L v ≡ ok x → eqb x 0 ≡ false → Go a d L → Go (ite v a b) d L
+  unfolding Go OkT
+  yes v a b d L x h e g = λ y q. let z : eqb y 0 ≡ false = ap (λ i. eqb i 0) (ok-inj _ _ (sym q ∙ h)) ∙ e in rw z g
+  no : (v : Val) (a b : Prog) (d : Db) (L : Loc) → ev (envOf X) d L v ≡ ok 0 → Go b d L → Go (ite v a b) d L
+  unfolding Go OkT
+  no v a b d L h g = λ y q. let z : eqb y 0 ≡ true = ap (λ i. eqb i 0) (ok-inj _ _ (sym q ∙ h)) in rw z g
+  still : (p : Prog) → noInv p ≡ true → (d : Db) (L : Loc) → Go p d L
+  unfolding Go
+  still p h d L = quiet Old X S tx stack p h d L
+  out : (p : Prog) (d : Db) (L : Loc) → Go p d L → OkT Old X S tx stack p d L
+  unfolding Go
+  out p d L g = g
+  inn : (p : Prog) (d : Db) (L : Loc) → OkT Old X S tx stack p d L → Go p d L
+  unfolding Go
+  inn p d L g = g
+
+  liq-go : (d d1 d2 d3 : Db) (L1 L2 N : Loc) → exec (envOf X) headP (d, λ j. 0) ≡ ok (d, L1) → exec (envOf X) mathP (d, L1) ≡ ok (d, L2) → ev (envOf X) d L2 (loc 13) ≡ ok 1
+    → exec (envOf X) removeP (d, L2) ≡ ok (d1, N) → exec (envOf X) burnP (d1, N) ≡ ok (d2, N) → exec (envOf X) paysP (d2, N) ≡ ok (d3, N)
+    → Go burnP d1 N → Go paysP d2 N → Go liqP d (λ j. 0)
+  liq-go d d1 d2 d3 L1 L2 N h m i b u p gb gp = subst (λ q. Go q d (λ j. 0)) (sym filerest.Facts.liq-is)
+    (then headP (seq mathP (seq movesP (seq paysP endP))) d (λ j. 0) (d, L1) h (still headP filerest.Facts.ni-head d (λ j. 0))
+      (then mathP (seq movesP (seq paysP endP)) d L1 (d, L2) m (still mathP filerest.Facts.ni-math d L1)
+        (then movesP (seq paysP endP) d L2 (d2, N) moves (yes (loc 13) (seq removeP burnP) (seq addP mintP) d L2 1 i refl (then removeP burnP d L2 (d1, N) b (still removeP filerest.Facts.ni-remove d L2) gb))
+          (then paysP endP d2 N (d3, N) p gp (still endP filerest.Facts.ni-end d3 N)))))
+    where
+      moves : exec (envOf X) movesP (d, L2) ≡ ok (d2, N)
+      moves = unfold exec in rw (i, b, u) refl
+
+  other-go : (d : Db) (L : Loc) → nAccs X.ix ≡ 11 → svm.Account.ixLen X.ix ≡ 25 → rd 1 X.ix.ixd 0 ≡ 4 → Go liqP d L → Go otherP d L
+  unfolding otherP vxor
+  other-go d L n D f g = yes _ _ _ d L 4 (unfold ev svm.sBPF.Prog.fits in rw (D, f) refl) refl (yes _ _ _ d L 9 (unfold ev svm.sBPF.Prog.binop in rw n refl) refl g)
+
+-- THE RUNTIME LETS THE WHOLE `remove` THROUGH
+pub at-calls : {me auth : ℕ} (S : Sha) (e : Env) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (d : Db) (n : ℕ) → Obeys e.ix.prog e.callee → swapproof.Today.Own me → Right me auth e d n → Asks auth e d n
+  → (w : Way me auth e d n) → Lets S auth e cuse tx stack d → OkT Old (ctx e cuse d) S tx stack otherP d (λ j. 0)
+at-calls {me} {auth} S e cuse tx stack d n ob own r q w G =
+  let X = ctx e cuse d in
+  let z0 : length (d (key e.ix 0)).bytes ≡ 256 = r.W.order.ready.size in
+  let t4 : TokenProg (key e.ix 4) = subst TokenProg (ap (λ k. (d k).owner) (sym r.vault) ∙ sym r.token) (is-token _ r.W.vault.token) in
+  let back : (d' : Db) → exec e backP (w.d2, w.N) ≡ ok (d', w.N) → (eqb (w.N 14) 0 ≡ false) → (k : ℕ) → (d' k).lamports ≡ (d k).lamports = λ d' x ne k.
+        let same : w.end.d3 ≡ d' = ap (λ t. t.0) (ok-inj _ _ (sym w.end.pay ∙ pays-is e w.d2 w.N ne ∙ x)) in
+        ap (λ y. (y k).lamports) (sym same) ∙ elim w.end.how [ inl h ↦ ap (λ y. (y k).lamports) h | inr h ↦ G.noSol w.b h.0 w.d2 w.end.d3 h.1 k ] ∙ w.lams2 k in
+  let gp : Go X S tx stack paysP w.d2 w.N = svm.sBPF.Tail.by-cases (eqb (w.N 14) 0)
+        (λ z. no X S tx stack (loc 14) backP skip w.d2 w.N (unfold ev in ap ok ((eqb-eq-true_iff _ _).0 z)) (still X S tx stack skip (unfold noInv in refl) w.d2 w.N))
+        (λ z. yes X S tx stack (loc 14) backP skip w.d2 w.N (w.N 14) (unfold ev in refl) z (inn X S tx stack backP w.d2 w.N
+          (pay-good S auth e cuse tx stack d w.d2 w.end.d3 w.N G ob r.N t4 q.writes.1 q.writes.2 q.k3 z0 w.size w.seed (λ d' x. back d' x z)))) in
+  out X S tx stack otherP d (λ j. 0) (other-go X S tx stack d (λ j. 0) r.N r.D r.what.0
+    (liq-go X S tx stack d w.d1 w.d2 w.end.d3 w.L1 w.L2 w.N w.head w.math w.is-remove w.books w.burn w.end.pay
+      (inn X S tx stack burnP w.d1 w.N (burn-good S auth e cuse tx stack d w.d1 w.d2 w.N G ob r.N (is-token _ (inl r.token8)) q.writes.3 q.writes.4 r.signs w.burn w.lams2)) gp))
+  where
+    pays-is : (e : Env) (d : Db) (L : Loc) → eqb (L 14) 0 ≡ false → exec e (ite (loc 14) backP skip) (d, L) ≡ exec e backP (d, L)
+    pays-is e d L h = unfold exec in unfold ev in rw h refl

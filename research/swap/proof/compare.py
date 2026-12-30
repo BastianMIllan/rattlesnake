@@ -16,7 +16,9 @@ def instructions(t):  # in svm-antt's words
         elif op == 0x05: o.append(f'ja {off}')
         elif op == 0x85: o.append(f'call {imm}' if s == 1 else f'syscall {imm}')
         elif op == 0x95: o.append('exit')
-        else: o.append({7: lambda: f'alu64 {ALU[op >> 4]} {d} {x}', 5: lambda: f'jmp {JMP[op >> 4]} {d} {x} {off}', 1: lambda: f'ldx {SIZE[op & 0x18]} {d} {s} {off}', 3: lambda: f'stx {SIZE[op & 0x18]} {d} {s} {off}'}[kind]())
+        else:
+            try: o.append({7: lambda: f'alu64 {ALU[op >> 4]} {d} {x}', 5: lambda: f'jmp {JMP[op >> 4]} {d} {x} {off}', 1: lambda: f'ldx {SIZE[op & 0x18]} {d} {s} {off}', 3: lambda: f'stx {SIZE[op & 0x18]} {d} {s} {off}'}[kind]())
+            except KeyError: o.append('unknown')   # nothing that the proof knows
     return o
 def said(file, word):
     found = re.findall(rf'^{word} = \[(.*?)\]', open(file, encoding='utf8').read(), re.M | re.S); assert len(found) == 1, file

@@ -1,0 +1,77 @@
+-- THE FILE AS A PROGRAM. `file W` is what the bytes of swap.so do on Solana's machine (svm-antt's: registers, memory, one instruction after the other, system calls, compute
+-- units), as a `Program` in the sense of ../../theorem/src/Screen.antt: it gets an instruction and all accounts and gives back the accounts, or refuses.
+-- THE THEOREM FOR IT is in Bytes.antt. What `runFile`, `Loaded`, `Clock`, `Input` and `Obeys` are is in ../../compiled/src/Spec.antt.
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, true, false, cond
+from std.List use List
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Account use Db, Ix, Res, ok, err
+from svm.Runtime.Pda use Sha
+from svm.Runtime.Machine use Code
+from svm.sBPF.Prog use Env
+from swapproof.Screen use Program
+from swapproof.Today use prog
+from filerest.Spec use Loaded, Clock, Input, Obeys, FileRun, runFile
+
+-- one run: the instruction with the clock's time and the other programs
+abbrev pub env : (Ix → Db → Res Db) → ℕ → Ix → Env
+env callee ts ix = record { ix = ix; ts = ts; callee = callee }
+
+-- THE PLACE WHERE THE FILE LIES. What is around a run is free and may be another one for every run: the epoch and the other words of the clock, the accounts of the transaction, the programs that are
+-- running, the compute units that are left and those that a called program uses. Only the time `ts` and the called programs `callee` are the same ones for all runs.
+pub record Place (me ts : ℕ) (callee : Ix → Db → Res Db) : Type 0 where
+  pub hash : Sha
+  pub code : Code
+  pub loaded : Loaded code
+  pub clock : Ix → Db → List ℕ
+  pub tx : Ix → Db → List ℕ
+  pub stack : Ix → Db → List ℕ
+  pub units : Ix → Db → ℕ
+  pub fuel : Ix → Db → ℕ
+  pub cuse : Ix → Db → Ix → Db → ℕ
+  -- which inputs Solana makes. Any answer is allowed, as long as `Input` is true where it says yes (at most 255 accounts, addresses of 32 bytes, lamports of 8 bytes and so on)
+  pub real : Ix → Db → Bool
+  pub mine : (ix : Ix) (d : Db) → real ix d ≡ true → ix.prog ≡ me
+  pub now : (ix : Ix) (d : Db) → real ix d ≡ true → Clock (env callee ts ix) (clock ix d)
+  pub input : (ix : Ix) (d : Db) → real ix d ≡ true → Input (env callee ts ix) d
+  pub obeys : Obeys me callee
+
+unfoldable pub ends : Res (Db × ℕ × List ℕ × ℕ) → Res Db
+ends (ok z) = ok z.0
+ends (err n) = err n
+
+-- where Solana makes no such input the answer means nothing, and it is taken from the program as it is written
+unfoldable pub file : {me ts : ℕ} {callee : Ix → Db → Res Db} → Place me ts callee → Program
+file {me} {ts} {callee} W ix d = cond (W.real ix d)
+  (ends (runFile W.hash (W.clock ix d) W.code (W.fuel ix d) (W.cuse ix d) (W.tx ix d) (W.stack ix d) (W.units ix d) (env callee ts ix) d))
+  (prog callee ts ix d)
+
+ends-ok : (r : Res (Db × ℕ × List ℕ × ℕ)) (d : Db) → ends r ≡ ok d → (z : Db × ℕ × List ℕ × ℕ) × (r ≡ ok z) × (z.0 ≡ d)
+unfolding ends
+ends-ok (ok z) d h = (z, refl, svm.sBPF.CpiDec.ok-inj _ _ h)
+ends-ok (err n) d h = absurd (svm.sBPF.CpiDec.err-ok n d h)
+
+-- so a run of the file that goes through is a run of the machine that ends well, for a real input
+pub is-run : {me ts : ℕ} {callee : Ix → Db → Res Db} (W : Place me ts callee) (ix : Ix) (d d' : Db) → W.real ix d ≡ true → file W ix d ≡ ok d' → FileRun W.hash (env callee ts ix) d d'
+unfolding file
+is-run {me} {ts} {callee} W ix d d' t h =
+  let z = ends-ok _ d' (rw t at h) in
+  record { prog = W.code; loaded = W.loaded; clock = W.clock ix d; now = W.now ix d t; input = W.input ix d t; obeys = std.Path.subst (λ q. Obeys q callee) (sym (W.mine ix d t)) W.obeys
+         ; fuel = W.fuel ix d; tx = W.tx ix d; stack = W.stack ix d; units = W.units ix d; cuse = W.cuse ix d; by = z.0.1; ret = z.0.2; left = z.0.3
+         ; ends = z.1 ∙ ap (λ x. ok (x, z.0.1, z.0.2, z.0.3)) z.2 }
+
+-- and what runs there is the code that the loader has made
+pub run-code : {me ts : ℕ} {callee : Ix → Db → Res Db} (W : Place me ts callee) (ix : Ix) (d d' : Db) (t : W.real ix d ≡ true) (h : file W ix d ≡ ok d') → (is-run W ix d d' t h).prog ≡ W.code
+unfolding is-run
+run-code W ix d d' t h = refl
+
+-- and one with an input that Solana doesn't make is one of the text
+pub not-run : {me ts : ℕ} {callee : Ix → Db → Res Db} (W : Place me ts callee) (ix : Ix) (d d' : Db) → W.real ix d ≡ false → file W ix d ≡ ok d' → prog callee ts ix d ≡ ok d'
+unfolding file
+not-run W ix d d' f h = rw f at h
+
+-- and a run of the machine that ends well is one of the file
+pub by-run : {me ts : ℕ} {callee : Ix → Db → Res Db} (W : Place me ts callee) (ix : Ix) (d d' : Db) (by : ℕ) (ret : List ℕ) (left : ℕ) → W.real ix d ≡ true
+  → runFile W.hash (W.clock ix d) W.code (W.fuel ix d) (W.cuse ix d) (W.tx ix d) (W.stack ix d) (W.units ix d) (env callee ts ix) d ≡ ok (d', by, ret, left) → file W ix d ≡ ok d'
+unfolding file ends
+by-run W ix d d' by ret left r h = rw (r, h) refl

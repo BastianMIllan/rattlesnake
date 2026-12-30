@@ -1,0 +1,209 @@
+-- FROM THE BYTES TO THE WORDS OF THE THEOREM (../../theorem/src/Join.antt): a sale and a purchase of the file, started in a state in order (`Sound`), are a `Step` of an open pool. Not over `Sold`/`Bought`:
+-- the rules refuse a trade of 2^50 lamports or more, and the part for trades doesn't state such a limit; the formula holds without it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length, get_or
+from native.Nat use mul-le-mul_left, mul-le-mul_right, le-div_iff_mul-le, div-mul-le_self, le_trans
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from svm.Account use Account, Db, Ix, Res, ok, key, isDup, nAccs, fld, put, upd-same, upd-other, put-lamports, put-owner, put-other, nonDup-ne
+from svm.Bytes use rd, le, byte
+from svm.sBPF.Isa use St
+from svm.sBPF.Prog use Env
+from svm.Runtime.Pda use Sha
+from svm.Cpi use invoke
+from swap.Config use MAGIC
+from swapproof.Rules use paidCoins, paidSol
+from swapproof.Program use num, view, Ready
+from swapproof.Every use Worth
+from swapproof.Screen use adr, IsPool, coins, supply, pool, Held, Tokens, none, Less, May, sale, purchase
+from swapproof.Join use InOrder, at, Whole, Sound, Rest, Step
+from swapproof.Today use Call, Works, Own, TokenProg, aside, then, rest-own, rest-then, rest-call, not-me
+from filerest.Spec use FileRun, Input
+from bytes.File use file, roOf
+from bytes.Sym use bcase
+from bytes.Accounts use Loader, P, V, R, Blank, Ours, vaultOf, sG, sNet, stepDb, d4, lam, SaleDone
+from bytes.BuyAcc use PoolB, buyDb, bOut, bNet, bQ
+from bytes.Call use tokenId, token22Id, authorityId
+from bytes.Host use Splice
+from bytes.RealSale use sale-real
+from bytes.RealBuy use paid, is-token, buy-real, Named, agb-buy
+from bytes.RealBuy22 use paid22, is-token22, buy22-real, Named22
+from bytes.RealCall use Quiet
+
+-- ---- reads
+get-out : (l : List ℕ) (i : ℕ) → length l ≤ i → get_or l i 0 ≡ 0
+get-out [] i h = refl
+get-out (x ∷ l) zero h = absurd (let z : suc (length l) ≤ 0 = h in omega z)
+get-out (x ∷ l) (suc i) h = get-out l i (let z : suc (length l) ≤ suc i = h in omega z)
+
+pub rd-out : (n : ℕ) (l : List ℕ) (o : ℕ) → length l ≤ o → rd n l o ≡ 0
+unfolding rd byte
+rd-out zero l o h = refl
+rd-out (suc n) l o h = rw (get-out l o h, rd-out n l (suc o) (omega h)) refl
+
+low1 : (l : List ℕ) (o : ℕ) → rd 8 l o ≡ 0 → rd 1 l o ≡ 0
+low1 l o h = let s = svm.Runtime.sBPFHost.rd-split 1 7 l o in omega (s, h)
+
+rd-none : (n : ℕ) (l : List ℕ) → ((o : ℕ) → rd 8 l o ≡ 0) → ((o : ℕ) → rd 1 l o ≡ 0) → (o : ℕ) → rd n l o ≡ 0
+unfolding rd
+rd-none zero l h g o = refl
+rd-none (suc n) l h g o = rw (rd-none n l h g (suc o)) (omega (g o))
+
+zero-at : (m a : ℕ) → at m 0 a ≤ 0
+zero-at m a = bcase (eqb a m) (λ y. rw y omega) (λ y. rw y omega)
+
+-- ---- WHAT THE PREMISES OF THE PART FOR TRADES ARE MADE FROM: from `Sound` alone. (That bytes 5 to 8 of the vault's address aren't all 0 is checked by `open` and stays true: `Whole.real`.)
+pub in-order : {me auth : ℕ} {d : Db} → Sound me auth d → (k : ℕ) → IsPool me d k → PoolB d k
+unfolding fld
+in-order {me} {auth} {d} S k p = let W = S.whole k p in let R = W.order.ready in record
+  { pool = record { size = R.size; vaultLen = long; vault = W.full; real = W.real; rates = omega (R.lp, R.pr, R.cr); covered = omega R.holds }
+  ; deposit = R.holds }
+  where
+    long : 72 ≤ length (d (vaultOf d k)).bytes
+    long = bcase (native.Bool.leb 72 (length (d (vaultOf d k)).bytes)) (λ y. (native.Bool.leb-eq-true_iff _ _).0 y)
+      (λ y. absurd (let z = rd-out 4 (d (vaultOf d k)).bytes 129 (omega ((native.Bool.leb-eq-false_iff _ _).0 y)) in let f = (S.whole k p).vault.free.2 in omega (z, f)))
+
+pub blank : {me auth : ℕ} {d : Db} → Sound me auth d → (k : ℕ) → (d k).owner ≡ me → (num 0 (d k) ≡ MAGIC → ⊥) → Blank d k
+unfolding fld
+blank {me} {auth} {d} S k o m = λ w i. rd-none w (d k).bytes (S.empty k o m) (λ i. low1 _ i (S.empty k o m i)) i
+
+pub books : {me auth : ℕ} {d : Db} → Sound me auth d → (k : ℕ) → (d k).owner ≡ me → PoolB d k ⊎ Blank d k
+books {me} {auth} {d} S k o = bcase (eqb (num 0 (d k)) MAGIC) (λ y. inl (in-order S k (o, (eqb-eq-true_iff _ _).0 y))) (λ y. inr (blank S k o ((eqb-eq-false_iff _ _).0 y)))
+
+-- an account of ours with a vault in it is a pool
+pub is-pool : {me auth : ℕ} {d : Db} → Sound me auth d → (k : ℕ) → (d k).owner ≡ me → 4294967296 ≤ fld 8 d k 64 → IsPool me d k
+unfolding fld
+is-pool {me} {auth} {d} S k o r = bcase (eqb (num 0 (d k)) MAGIC) (λ y. (o, (eqb-eq-true_iff _ _).0 y))
+  (λ y. absurd (let z = S.empty k o ((eqb-eq-false_iff _ _).0 y) 64 in omega (z, r)))
+
+-- ---- numbers
+pos2 : (a b x y : ℕ) → 0 < a → 0 < b → a * b ≤ x * y → (0 < x) × (0 < y)
+pos2 a b zero y p q h = absurd (let z : a * b ≤ 0 = omega h in let w : 1 * 1 ≤ a * b = le_trans (mul-le-mul_left 1 (let u : 1 ≤ b = omega q in u)) (mul-le-mul_right b (let u : 1 ≤ a = omega p in u)) in omega (z, w))
+pos2 a b (suc x) zero p q h = absurd (let z : a * b ≤ suc x * 0 = h in let w : 1 * 1 ≤ a * b = le_trans (mul-le-mul_left 1 (let u : 1 ≤ b = omega q in u)) (mul-le-mul_right b (let u : 1 ≤ a = omega p in u)) in omega (z, w))
+pos2 a b (suc x) (suc y) p q h = (omega, omega)
+
+flat : (a b : Account) → num 40 b ≡ num 40 a → num 8 a * num 16 a ≤ num 8 b * num 16 b → Worth a b
+unfolding Worth
+flat a b q h = rw q (mul-le-mul_right (num 40 a * num 40 a) h)
+
+-- ==== A SALE IS A STEP ====
+pub sale-step : {me auth : ℕ} (ix : Ix) (d : Db) (u : St) → Own me → ix.prog ≡ me → Sound me auth d → nAccs ix ≡ 3 → SaleDone ix d u → IsPool me d (key ix 0) × Step me auth ix d (stepDb ix d) (key ix 0)
+unfolding fld
+sale-step {me} {auth} ix d u own pe S n h =
+  let k = key ix 0 in let d' = stepDb ix d in
+  let ip : IsPool me d k = is-pool S k (h.owned ∙ pe) h.pool.real in let W = S.whole k ip in let A = W.order.ready in
+  let K = bytes.Worth.keeps ix d n h.d1 h.d2 h.vault h.pool (omega (S.sol k)) h.something in
+  let xy = pos2 _ _ _ _ A.x_pos A.y_pos K.worth in
+  let ow : (j : ℕ) → (d' j).owner ≡ (d j).owner = λ j. lam-own _ (R ix) _ j ∙ lam-own _ k _ j ∙ put-owner 8 _ k 32 _ j ∙ put-owner 8 _ k 24 _ j ∙ put-owner 8 _ k 8 _ j ∙ put-owner 8 d k 16 _ j in
+  let rest : (j : ℕ) → (j ≡ k → ⊥) → ((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner) × ((d j).lamports ≤ (d' j).lamports) = λ j q.
+    (K.bytes j q, ow j, bcase (eqb j (R ix)) (λ y. rw ((eqb-eq-true_iff _ _).0 y) (omega K.to)) (λ y. omega (K.lamports j q ((eqb-eq-false_iff _ _).0 y)))) in
+  let side : (j : ℕ) → ((d j).owner ≡ me) ⊎ (((d' j).bytes ≡ (d j).bytes) × ((d' j).owner ≡ (d j).owner)) = λ j. bcase (eqb j k)
+    (λ y. inl (rw ((eqb-eq-true_iff _ _).0 y) W.order.own)) (λ y. let z = rest j ((eqb-eq-false_iff _ _).0 y) in inr (z.0, z.1)) in
+  (ip, record
+    { sol = sNet ix d; coin = 0; new = 0; burnt = 0
+    ; may = sale (most h.vault W.full) refl
+    ; order = record { ready = record { size = K.pool.size; x_pos = xy.0; y_pos = xy.1; holds = K.deposit A.holds; lam_64 = omega (K.from, S.sol k)
+                                      ; lp = rw (K.rest 8 160 (inr omega)) A.lp; pr = rw (K.rest 8 168 (inr omega)) A.pr; cr = rw (K.rest 8 176 (inr omega)) A.cr }
+                     ; magic = K.rest 8 0 (inl omega) ∙ W.order.magic; some = rw (K.rest 8 40 (inr omega)) W.order.some; own = ow k ∙ W.order.own }
+    ; worth = flat (d k) (d' k) (K.rest 8 40 (inr omega)) K.worth
+    ; fixed = λ o l. K.rest 8 o (inr (omega l))
+    ; vault = K.rest 32 64 (inr omega); mint = K.rest 32 208 (inr omega)
+    ; gone = omega K.from
+    ; books = omega (subst (λ b. num 16 (d' k) ≤ rd 8 b 64) (K.bytes (vaultOf d k) (other h.vault)) (subst (λ a. num 16 (d' k) ≤ num 64 (d' a)) (K.rest 32 64 (inr omega)) K.pool.vault))
+    ; shares = omega (K.rest 8 40 (inr omega))
+    ; tokens = then _ _ _ (aside {me = me} {auth = auth} own side) (aside {me = me} {auth = auth} {d = d'} {d' = d'} own (λ j. inr (refl, refl))) (λ a. omega) (λ a. omega) (λ a. omega (zero-at (adr 208 (d k)) a))
+    ; rest = rest-own W.order.own rest })
+  where
+    lam-own : (a : Db) (q v j : ℕ) → (lam a q v j).owner ≡ (a j).owner
+    lam-own a q v j = bcase (eqb j q) (λ y. let e : j ≡ q = (eqb-eq-true_iff _ _).0 y in rw e (ap (λ (x : Account). x.owner) (upd-same a q _))) (λ y. ap (λ (x : Account). x.owner) (upd-other a q j _ ((eqb-eq-false_iff _ _).0 y)))
+    other : V ix ≡ vaultOf d (P ix) → vaultOf d (P ix) ≡ P ix → ⊥
+    other v e = nonDup-ne ix 1 0 h.d1 omega (rw n omega) (v ∙ e)
+    most : V ix ≡ vaultOf d (P ix) → fld 8 d (P ix) 16 ≤ fld 8 d (vaultOf d (P ix)) 64 → sNet ix d ≤ fld 8 d (P ix) 8 * (fld 8 d (vaultOf d (P ix)) 64 - fld 8 d (P ix) 16) / (fld 8 d (P ix) 16 + (fld 8 d (vaultOf d (P ix)) 64 - fld 8 d (P ix) 16))
+    most v f = rw (← v) (let f2 : fld 8 d (P ix) 16 ≤ fld 8 d (V ix) 64 = rw v f in let t : fld 8 d (P ix) 16 + (fld 8 d (V ix) 64 - fld 8 d (P ix) 16) ≡ fld 8 d (V ix) 64 = omega f2 in rw t (let g : sNet ix d ≤ sG ix d = omega in g))
+
+-- THE SALE, FROM THE BYTES TO THE THEOREM'S STEP
+pub sale-hand : Splice → {me auth : ℕ} (S : Sha) (e : Env) (d d' : Db) → (f : FileRun S e d d') → f.prog.ro ≡ roOf file → Loader e.ix d → Own me → e.ix.prog ≡ me → Sound me auth d → nAccs e.ix ≡ 3
+  → IsPool me d (key e.ix 0) × Step me auth e.ix d d' (key e.ix 0)
+sale-hand sp {me} {auth} S e d d' f ro ld own pe So n =
+  let r = sale-real sp S e d d' f ro ld (λ k o. elim (books So k (o ∙ pe)) [ inl p ↦ inl p.pool | inr b ↦ inr b ]) n in
+  subst (λ z. IsPool me d (key e.ix 0) × Step me auth e.ix d z (key e.ix 0)) (sym r.2) (sale-step e.ix d r.0 own pe So n r.1)
+
+-- ==== A PURCHASE IS A STEP ====
+part-le : (y x n p : ℕ) → n ≤ p → 0 < x → y * n / (x + n) ≤ y * p / (x + p)
+part-le y x n p h x0 =
+  let q = y * n / (x + n) in
+  let a : q * (x + n) ≤ y * n = div-mul-le_self (y * n) (x + n) in
+  let b : q ≤ y = native.Nat.div-le_of_le-mul (x + n) (let u : y * n ≤ y * (x + n) = mul-le-mul_left y (let v : n ≤ x + n = omega in v) in omega u) in
+  let c : q * (p - n) ≤ y * (p - n) = mul-le-mul_right (p - n) b in
+  let s1 : q * (x + p) ≡ q * (x + n) + q * (p - n) = ap (λ z. q * z) (let u : x + p ≡ (x + n) + (p - n) = omega h in u) ∙ native.Nat.mul-add q (x + n) (p - n) in
+  let s2 : y * p ≡ y * n + y * (p - n) = ap (λ z. y * z) (let u : p ≡ n + (p - n) = omega h in u) ∙ native.Nat.mul-add y n (p - n) in
+  (le-div_iff_mul-le (let u : 0 < x + p = omega x0 in u)).1 (omega (a, c, s1, s2))
+
+-- what the call does, in the theorem's words: n coins out of the pool's vault at most, and nothing else of any vault or mint
+abbrev pub Sent : ℕ → ℕ → (Ix → Db → Res Db) → Ix → ℕ → ℕ → Db → Db → Type 0
+Sent me auth callee c a n d d' = Call me callee c d d' × TokenProg c.prog × Tokens auth (at a n) none none d d'
+
+pub buy-step : {me auth : ℕ} (e : Env) (d d' : Db) (c : Ix) → Own me → Works me auth e.callee → e.ix.prog ≡ me → Sound me auth d → (d (P e.ix)).owner ≡ me → Less d' → PoolB d (P e.ix) → bytes.BuyWorth.Kept e.ix d
+  → 0 < bOut e.ix d → Sent me auth e.callee c (vaultOf d (P e.ix)) (bOut e.ix d) (buyDb e.ix d) d' → IsPool me d (key e.ix 0) × Step me auth e.ix d d' (key e.ix 0)
+unfolding fld
+buy-step {me} {auth} e d d' c own C pe S po ls pb K some sent =
+  let ix = e.ix in let k = key ix 0 in let h = buyDb ix d in
+  let ip : IsPool me d k = is-pool S k po pb.pool.real in let W = S.whole k ip in let A = W.order.ready in
+  let ow : (j : ℕ) → (h j).owner ≡ (d j).owner = λ j. put-owner 8 _ k 16 _ j ∙ put-owner 8 _ k 8 _ j ∙ put-owner 8 _ k 32 _ j ∙ put-owner 8 d k 24 _ j in
+  let un = svm.Cpi.invoke-caller-owned e.callee me c h d' k sent.0 (ow k ∙ po) (not-me own sent.1) in
+  let nm : (o : ℕ) → num o (d' k) ≡ num o (h k) = λ o. ap (λ t. rd 8 t o) un.0 in
+  let xy = kept-pos (num 8 (d k)) (num 16 (d k)) (num 8 (h k)) (num 16 (h k)) A.x_pos A.y_pos K.worth in
+  let r1 : Rest me k d h = rest-own W.order.own (λ j q. (K.bytes j q, ow j, omega (K.lamports j))) in
+  let side : (j : ℕ) → ((d j).owner ≡ me) ⊎ (((h j).bytes ≡ (d j).bytes) × ((h j).owner ≡ (d j).owner)) = λ j. bcase (eqb j k)
+    (λ y. inl (rw ((eqb-eq-true_iff _ _).0 y) W.order.own)) (λ y. inr (K.bytes j ((eqb-eq-false_iff _ _).0 y), ow j)) in
+  (ip, record
+    { sol = 0; coin = bOut ix d; new = 0; burnt = 0
+    ; may = purchase refl (part-le (num 16 (d k)) (num 8 (d k)) (bNet ix d) (bQ ix d) (bytes.Buy5.net-le (bQ ix d) _ _ _) A.x_pos)
+    ; order = record { ready = record { size = ap length un.0 ∙ bytes.BuyAcc.buy-len ix d k ∙ A.size; x_pos = rw (nm 8) xy.0; y_pos = rw (nm 16) xy.1
+                                      ; holds = rw (nm 48, nm 8, nm 24, nm 32) (le_trans K.deposit un.2); lam_64 = omega (ls k)
+                                      ; lp = rw (nm 160, K.rest 8 160 (inr omega)) A.lp; pr = rw (nm 168, K.rest 8 168 (inr omega)) A.pr; cr = rw (nm 176, K.rest 8 176 (inr omega)) A.cr }
+                     ; magic = nm 0 ∙ K.rest 8 0 (inl omega) ∙ W.order.magic; some = rw (nm 40, K.rest 8 40 (inr omega)) W.order.some; own = un.1 ∙ ow k ∙ po }
+    ; worth = flat (d k) (d' k) (nm 40 ∙ K.rest 8 40 (inr omega)) (rw (nm 8, nm 16) K.worth)
+    ; fixed = λ o l. nm o ∙ K.rest 8 o (inr (omega l))
+    ; vault = ap (λ t. rd 32 t 64) un.0 ∙ K.rest 32 64 (inr omega); mint = ap (λ t. rd 32 t 208) un.0 ∙ K.rest 32 208 (inr omega)
+    ; gone = omega (un.2, K.lamports k)
+    ; books = omega (nm 16, K.coins, W.full)
+    ; shares = omega (nm 40, K.rest 8 40 (inr omega))
+    ; tokens = then _ _ _ (aside {me = me} {auth = auth} own side) sent.2 (λ a. omega) (λ a. omega) (λ a. omega (zero-at (adr 208 (d k)) a))
+    ; rest = rest-then r1 (rest-call C own sent.1 sent.0) (λ j n q. n (sym (ow j) ∙ q)) })
+  where
+    kept-pos : (a b x y : ℕ) → 0 < a → 0 < b → a * b ≤ x * y → (0 < x) × (0 < y)
+    kept-pos a b x y p q h = pos2 a b x y p q h
+
+-- before the call only the pool has changed, and not its owner
+pub buy-others : (ix : Ix) (d : Db) (j : ℕ) → (j ≡ key ix 0 → ⊥) → buyDb ix d j ≡ d j
+buy-others ix d j h = put-other 8 _ (key ix 0) 16 _ j h ∙ put-other 8 _ (key ix 0) 8 _ j h ∙ put-other 8 _ (key ix 0) 32 _ j h ∙ put-other 8 d (key ix 0) 24 _ j h
+pub buy-owner : (ix : Ix) (d : Db) (j : ℕ) → (buyDb ix d j).owner ≡ (d j).owner
+buy-owner ix d j = put-owner 8 _ (key ix 0) 16 _ j ∙ put-owner 8 _ (key ix 0) 8 _ j ∙ put-owner 8 _ (key ix 0) 32 _ j ∙ put-owner 8 d (key ix 0) 24 _ j
+
+three : (n : ℕ) → 3 ∷ le 8 n ≡ le 1 3 ++ le 8 n
+unfolding le svm.Bytes.wr native.List.replicate
+three n = refl
+twelve : (n x : ℕ) → 12 ∷ (le 8 n ++ le 1 x) ≡ le 1 12 ++ (le 8 n ++ le 1 x)
+unfolding le svm.Bytes.wr native.List.replicate
+twelve n x = refl
+
+-- THE PURCHASE, FROM THE BYTES TO THE THEOREM'S STEP: the SPL Token program, and Token-2022
+pub buy-hand : Splice → {me auth : ℕ} (S : Sha) (e : Env) (d d' : Db) → (f : FileRun S e d d') → f.prog.ro ≡ roOf file → Loader e.ix d → Own me → Works me auth e.callee → e.ix.prog ≡ me → Sound me auth d → Less d' → nAccs e.ix ≡ 5
+  → Quiet e.callee 3 → Named e.ix d → IsPool me d (key e.ix 0) × Step me auth e.ix d d' (key e.ix 0)
+unfolding fld key
+buy-hand sp {me} {auth} S e d d' f ro ld own C pe So ls n qu nm =
+  let r = buy-real sp S e d d' f ro ld (λ o. books So (P e.ix) (o ∙ pe)) n qu nm in let c = paid e.ix d (bOut e.ix d) in
+  let y : Call me e.callee c (buyDb e.ix d) d' = subst (λ m. invoke e.callee m c (buyDb e.ix d) ≡ ok d') pe r.3 in
+  buy-step e d d' c own C pe So (r.1.owned ∙ pe) ls r.1.pool r.2 r.1.something (y, is-token, C.sends c (bOut e.ix d) 0 (buyDb e.ix d) d' is-token (swapproof.Today.sums-one (key e.ix 0) own (r.1.owned ∙ pe) (buy-owner e.ix d (key e.ix 0)) (buy-others e.ix d) So.sums) (inl (three (bOut e.ix d))) y)
+
+pub buy22-hand : Splice → {me auth : ℕ} (S : Sha) (e : Env) (d d' : Db) → (f : FileRun S e d d') → f.prog.ro ≡ roOf file → Loader e.ix d → Own me → Works me auth e.callee → e.ix.prog ≡ me → Sound me auth d → Less d' → nAccs e.ix ≡ 6
+  → Named22 e.ix d → IsPool me d (key e.ix 0) × Step me auth e.ix d d' (key e.ix 0)
+unfolding fld key
+buy22-hand sp {me} {auth} S e d d' f ro ld own C pe So ls n nm =
+  let r = buy22-real sp S e d d' f ro ld (λ o. books So (P e.ix) (o ∙ pe)) n nm in let c = paid22 e.ix d (bOut e.ix d) in
+  let y : Call me e.callee c (buyDb e.ix d) d' = subst (λ m. invoke e.callee m c (buyDb e.ix d) ≡ ok d') pe r.3 in
+  buy-step e d d' c own C pe So (r.1.owned ∙ pe) ls r.1.pool r.2 r.1.something (y, is-token22, C.sends c (bOut e.ix d) (fld 1 d (P e.ix) 184) (buyDb e.ix d) d' is-token22 (swapproof.Today.sums-one (key e.ix 0) own (r.1.owned ∙ pe) (buy-owner e.ix d (key e.ix 0)) (buy-others e.ix d) So.sums) (inr (twelve (bOut e.ix d) _)) y)

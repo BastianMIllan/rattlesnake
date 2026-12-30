@@ -10,7 +10,11 @@ antt=${ANTT:-$deps/rattle-src/antt/target/release/antt}; core=${CORE:-$(dirname 
 [ -x "$antt" ] && [ -x "$core" ] || { echo "antt and antt-core aren't built: README.md says how"; exit 1; }
 tmp=$(mktemp -d); trap 'rm -r "$tmp"' EXIT
 cp -r ../program "$tmp/program"; mkdir "$tmp/proof"; cp -r */ "$tmp/proof/"
-for f in "$tmp/program" "$tmp"/proof/*/; do sed -i "s#\"\(\.\./\)*deps/#\"$deps/#g" "$f/antt-project.json"; done
+# svm-antt has one definition that can't be opened from outside (`putL` in Runtime/Splice.antt, one line). file/src/Trades.antt has to see it, so a copy of svm-antt is read here with one word more: `unfoldable`. Nothing else in it is changed
+mkdir "$tmp/deps" "$tmp/deps/svm-antt"; ln -s "$deps/rattle-src" "$tmp/deps/rattle-src"; cp -r "$deps/svm-antt/src" "$deps"/svm-antt/*.json "$tmp/deps/svm-antt/"
+sed -i 's/^pub putL :/unfoldable pub putL :/' "$tmp/deps/svm-antt/src/Runtime/Splice.antt"
+[ "$(diff -r "$deps/svm-antt/src" "$tmp/deps/svm-antt/src" | grep -c '^[<>]')" = 2 ] || { echo "svm-antt isn't the version that README.md names"; exit 1; }
+for f in "$tmp/program" "$tmp"/proof/*/; do sed -i "s#\"\(\.\./\)*deps/#\"$tmp/deps/#g" "$f/antt-project.json"; done
 
 for part in ${1:-$(cut -d' ' -f1 theorems.txt | uniq)}; do
   export ANTT_CACHE_DIR=$tmp/cache-$part; mkdir "$ANTT_CACHE_DIR"

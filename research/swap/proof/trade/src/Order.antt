@@ -1,0 +1,307 @@
+-- THE ORDER OF THE SIX ACCOUNTS OF A PURCHASE WITH TOKEN-2022. The file reads accounts 3 and 5 where they stand when account 3 has no data and account 4 has at most 40 bytes, and it doesn't look at who they are.
+-- The runtime does: every account that the instruction names has to be the caller's, its info has to point to its own place in the input, and it has to show its own length. So a purchase that ends well had the
+-- authority as account 3 and the pool's coin as account 5, just where the file reads them (`Named22` of RealBuy22.antt).
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, subst, fun_ext, ◌≡◌, ◌∙◌
+from svm.Account use Account, Db, Ix, Res, ok, err, key, isDup, nAccs, mem, put, fld, upd, upd-same, upd-other, bind, bind-ok
+from svm.Bytes use rd, le, wr, length-wr
+from svm.Serial use image, SameLens, Fits, put-acc, slotAddr
+from svm.sBPF.Isa use Insn, Cfg, CfgH, St, StH, One, u0, Mem, SysRes, sysOk, sysErr, running, halted, faulted, fetch, syscall, exit, step, run, setR, startH, regs0
+from svm.sBPF.Load use inOk
+from svm.sBPF.Lift use isRunning
+from svm.sBPF.Prog use Env
+from svm.sBPF.RtLift use AgB
+from svm.Runtime.Pda use Sha
+from svm.Runtime.sBPFHost use RtH, isaMem, rtHostC, CpiR, cok, cerr
+from svm.Runtime.CpiDecode use CReq, Info, decodeC, ptrOk
+from svm.Runtime.CpiGlue use infoKeys, slotOf, infoOf, rtCpi, badOf, ilenOf
+from svm.Runtime.CpiStep use View, liftC, cpiStep, uniq
+from svm.Runtime.Invoke use keysOf, wKeys, Meta
+from svm.Runtime.Machine use endM, rtCfgM
+from svm.Cpi use invoke
+from swapproof.Today use TokenProg
+from filerest.Spec use CODE, FileRun, Input, begin, host, hook, runFile, Obeys
+from bytes.Code use codeL, code, code-is
+from bytes.File use file, roOf
+from bytes.Start use startV, lenAt
+from bytes.Sym use mc, bcase
+from bytes.Accounts use Loader, P, V, R, Blank, vaultOf, at1, slot-len
+from bytes.BuyWorth use Kept
+from bytes.BuyAcc use countN, PoolB, buyDb, bOut, bNet, b0, buy-len, caller
+from bytes.Call use E, hostC, token22Id, authorityId, desc, seed
+from bytes.Whole use Refused
+from bytes.Shift use sh
+from bytes.Sim use AtCall, Ok, isInv, INV
+from bytes.Host use Splice, Before, Known, Hook
+from bytes.Way use M1, S0, HostT, W, fst4, reg, in-buy22
+from bytes.Real use T, yes, C1, C2, ends-as, at-call, pcs, call-exit, one-end, stays, snoc, hr, fr, f-r, h-r, sim, end-ok
+from bytes.RealSale use begins, first8, before0, is-start, ends-with
+from bytes.RealCall use no-err
+
+from bytes.RealBuy use at-the-call, refused-not, agb-buy, fits-buy, call-289, no-288
+from bytes.RealBuy22 use Named22, one-of4
+from svm.Serial use slotAt, slots, fullSlot
+from svm.Bytes use length-le
+from bytes.Accounts use len-slot, d0
+from svm.Serial use slotAt-full
+from native.List use length-append
+
+-- ---- what the runtime's steps ask for, one lemma each
+no-mem : {A : Type 0} (k : ℕ) → mem k [] ≡ true → A
+unfolding mem
+no-mem k h = absurd (svm.sBPF.CorrectI.ff h)
+tail : (j k : ℕ) (ks : List ℕ) → mem k (j ∷ ks) ≡ true → eqb j k ≡ false → mem k ks ≡ true
+tail j k ks m e = svm.Runtime.CpiImage.mem-tail k j ks (unfold mem in m) (λ z. (eqb-eq-false_iff j k).0 e (sym z))
+
+-- 1. a pointer that isn't the account's own is refused
+translate-good : (live : Db) (n0 : ℕ → ℕ) (infos : List ℕ) (ilen : ℕ → ℕ) (bad : ℕ → Bool) (ks : List ℕ) (y : ℕ) → svm.Runtime.CpiStep.translate live n0 infos ilen bad ks ≡ ok y
+  → (k : ℕ) → mem k ks ≡ true → (live k).executable ≡ false → (mem k infos ≡ true) × (bad k ≡ false)
+unfolding svm.Runtime.CpiStep.translate
+translate-good live n0 infos ilen bad [] y h k m x0 = no-mem k m
+translate-good live n0 infos ilen bad (j ∷ ks) y h k m x0 = bcase (live j).executable
+  (λ x. bcase (eqb j k) (λ e. absurd (let z : true ≡ false = sym x ∙ (ap (λ i. (live i).executable) ((eqb-eq-true_iff j k).0 e) ∙ x0) in cc))
+    (λ e. translate-good live n0 infos ilen bad ks y (rw x at h) k (tail j k ks m e) x0))
+  (λ x. bcase (mem j infos)
+    (λ i. bcase (bad j) (λ b. absurd (let z = rw (x, i, b) at h in cc))
+      (λ b. bcase (native.Bool.leb (ilen j) (n0 j + svm.Runtime.Ixn.MAX_INCREASE))
+        (λ l. bcase (eqb j k) (λ e. rw (← (eqb-eq-true_iff j k).0 e) (i, b))
+          (λ e. translate-good live n0 infos ilen bad ks y (rw (x, i, b, l) at h) k (tail j k ks m e) x0))
+        (λ l. absurd (let z = rw (x, i, b, l) at h in cc))))
+    (λ i. absurd (let z = rw (x, i) at h in cc)))
+
+-- 2. an account that the instruction names has to be one of the caller's
+priv-mem : (c : Ix) (pdas : List ℕ) (ms r : List Meta) (y : ℕ) → svm.Runtime.Invoke.privAll c pdas ms r ≡ ok y → (k : ℕ) → mem k (keysOf r) ≡ true → mem k c.accs ≡ true
+unfolding svm.Runtime.Invoke.privAll svm.Runtime.Invoke.privOne keysOf
+priv-mem c pdas ms [] y h k m = no-mem k m
+priv-mem c pdas ms (j ∷ r) y h k m =
+  let b = bind-ok (svm.Runtime.Invoke.privOne c pdas ms j) _ y h in
+  bcase (eqb j.key k)
+    (λ e. bcase (mem j.key c.accs) (λ i. rw (← (eqb-eq-true_iff _ _).0 e) i) (λ i. absurd (let z = rw i at b.1 in cc)))
+    (λ e. priv-mem c pdas ms r y b.2 k (tail j.key k (keysOf r) m e))
+checks-mem : (S : Sha) (tx : List ℕ) (c : Ix) (cid : ℕ) (ms : List Meta) (seeds : List (List (List ℕ))) (y : List ℕ) → svm.Runtime.Invoke.cpiChecks S tx c cid ms seeds ≡ ok y
+  → (k : ℕ) → mem k (keysOf ms) ≡ true → mem k c.accs ≡ true
+unfolding svm.Runtime.Invoke.cpiChecks
+checks-mem S tx c cid ms seeds y h k m = bcase (native.Bool.leb (length seeds) 16)
+  (λ l. let b1 = bind-ok (svm.Runtime.Invoke.signPdas S c.prog seeds) _ y (rw l at h) in let b2 = bind-ok (svm.Runtime.Invoke.known tx ms) _ y b1.2 in
+    let b3 = bind-ok (svm.Runtime.Invoke.privAll c b1.0 ms ms) _ y b2.2 in priv-mem c b1.0 ms ms b3.0 b3.1 k m)
+  (λ l. absurd (let z = rw l at h in cc))
+
+-- 3. a length that isn't the account's own is refused, if the account isn't the caller's
+lam-keeps : (p : ℕ) (w : Bool) (a x : Account) (v : ℕ) → svm.Runtime.Ixn.setLam p w a v ≡ ok x → (x.bytes ≡ a.bytes) × (x.owner ≡ a.owner)
+unfolding svm.Runtime.Ixn.setLam
+lam-keeps p w a x v h = bcase (eqb a.lamports v) (λ e. let z = svm.sBPF.CpiDec.ok-inj _ _ (rw e at h) in (ap (λ (y : Account). y.bytes) (sym z), ap (λ (y : Account). y.owner) (sym z)))
+  (λ e. bcase (not (eqb a.owner p) && native.Bool.ltb v a.lamports) (λ c. absurd (let z = rw (e, c) at h in cc))
+    (λ c. go w refl (rw (e, c) at h)))
+  where
+    go : (b : Bool) → w ≡ b → cond w (ok (record a { lamports = v })) (err svm.Runtime.Err.READONLY_LAMPORT_CHANGE) ≡ ok x → (x.bytes ≡ a.bytes) × (x.owner ≡ a.owner)
+    go true q h = let z = svm.sBPF.CpiDec.ok-inj _ _ (rw q at h) in (ap (λ (y : Account). y.bytes) (sym z), ap (λ (y : Account). y.owner) (sym z))
+    go false q h = absurd (let z = rw q at h in cc)
+len-own : (p : ℕ) (w : Bool) (a x : Account) (n : ℕ) → svm.Runtime.Ixn.setLenU p w a n ≡ ok x → a.owner ≡ p
+unfolding svm.Runtime.Ixn.setLenU svm.Runtime.Ixn.canChange
+len-own p w a x n h = bcase (native.Bool.ltb svm.Runtime.Ixn.MAX_LEN n) (λ l. absurd (let z = rw l at h in cc))
+  (λ l. let b = bind-ok (svm.Runtime.Ixn.canChange p w a) _ x (rw l at h) in go w refl b.1)
+  where
+    go : {y : Account} (b : Bool) → w ≡ b → svm.Runtime.Ixn.canChange p w a ≡ ok y → a.owner ≡ p
+    go true q h = bcase (eqb a.owner p) (λ e. (eqb-eq-true_iff _ _).0 e) (λ e. absurd (let z = rw (q, e) at h in cc))
+    go false q h = absurd (let z = rw q at h in cc)
+sync-len : (p : ℕ) (ws : List ℕ) (h : ℕ → svm.Runtime.Ixn.Out) (ks : List ℕ) (db y : Db) → svm.Runtime.Exec.syncIn p ws h ks db ≡ ok y → (k : ℕ) → mem k ks ≡ true → ((db k).owner ≡ p → ⊥)
+  → (h k).len ≡ length (db k).bytes
+unfolding svm.Runtime.Exec.syncIn
+sync-len p ws h [] db y e k m o = no-mem k m
+sync-len p ws h (j ∷ ks) db y e k m o =
+  let b1 = bind-ok (svm.Runtime.Ixn.setLam p (mem j ws) (db j) (h j).lam) _ y e in let a1 = b1.0 in let K = lam-keeps p (mem j ws) (db j) a1 (h j).lam b1.1 in
+  let b2 = bind-ok (cond (eqb (length a1.bytes) (h j).len) (ok a1) (svm.Runtime.Ixn.setLenU p (mem j ws) a1 (h j).len)) _ y b1.2 in
+  let b3 = bind-ok (cond (eqb b2.0.owner (h j).own) (ok b2.0) (svm.Runtime.Ixn.setOwnU p (mem j ws) b2.0 (h j).own)) _ y b2.2 in
+  bcase (eqb j k)
+    (λ q. let jk : j ≡ k = (eqb-eq-true_iff _ _).0 q in bcase (eqb (length a1.bytes) (h j).len)
+      (λ l. subst (λ i. (h i).len ≡ length (db i).bytes) jk (sym ((eqb-eq-true_iff _ _).0 l) ∙ ap length K.0))
+      (λ l. absurd (o (subst (λ i. (db i).owner ≡ p) jk (sym K.1 ∙ len-own p (mem j ws) a1 b2.0 (h j).len (rw l at b2.1))))))
+    (λ q. let u : upd db j b3.0 k ≡ db k = upd-other db j k b3.0 (λ z. (eqb-eq-false_iff j k).0 q (sym z)) in
+      sync-len p ws h ks (upd db j b3.0) y b3.2 k (tail j k ks m q) (λ z. o (sym (ap (λ (a : Account). a.owner) u) ∙ z)) ∙ ap (λ (a : Account). length a.bytes) u)
+
+-- ---- all three together: what is true of an account k (no program, not our own) that the instruction of an accepted call names
+pub asks-of : (S : Sha) (e : Env) (cuse : Ix → Db → ℕ) (tx stack ro : List ℕ) (db bd : Db) (h : RtH) → Before e.ix db (hook S e cuse tx stack ro db) h → AgB e.ix db bd → SameLens db bd
+  → ((k : ℕ) → mem k e.ix.accs ≡ true → Fits (bd k)) → (rs : ℕ → ℕ) (m : Mem) → m.input ≡ image e.ix bd → (q : CReq)
+  → E (decodeC (isaMem ro (inOk e.ix db e.ix.prog)) m (rs 1) (rs 2) (rs 3) (rs 4) (rs 5)) q → (r : ℕ) (m2 : Mem) (h2 : RtH) → rtHostC S ro INV rs m h ≡ sysOk r m2 h2
+  → (k : ℕ) → mem k (keysOf q.metas) ≡ true → (bd k).executable ≡ false
+  → (mem k e.ix.accs ≡ true) × (mem k (infoKeys q.infos) ≡ true) × (ptrOk (infoOf q.infos k) (17179869184 + slotOf e.ix db k) ≡ true) × (((bd k).owner ≡ e.ix.prog → ⊥) → (infoOf q.infos k).dataLen ≡ length (bd k).bytes)
+unfolding rtHostC rtCpi svm.Runtime.CpiGlue.rtView badOf ilenOf cpiStep
+asks-of S e cuse tx stack ro db bd h b ag sl fi rs m mi q asks r m2 h2 hh k mk xk =
+  let ie : h.inOk ≡ inOk e.ix db e.ix.prog = fun_ext (λ x. fun_ext (λ y. fun_ext (λ w. b.0 x y w))) in
+  let call = liftC cuse e.callee in let H = hook S e cuse tx stack ro db in
+  let eqv : h.cpi rs m h.hs h.acc h.inOk ≡ rtCpi S call tx stack ro e.ix db rs m h.hs bd (inOk e.ix db e.ix.prog) =
+    ap (λ (f : Hook). f rs m h.hs h.acc h.inOk) b.1 ∙ (ap (λ (a : Db). H rs m h.hs a h.inOk) b.2 ∙ (ap (λ (i : ℕ → ℕ → Bool → Bool). H rs m h.hs db i) ie ∙ svm.sBPF.RtLift.rtCpi-acc S call tx stack ro e.ix db db bd rs m h.hs (inOk e.ix db e.ix.prog) ag)) in
+  let hv : Said (rtCpi S call tx stack ro e.ix db rs m h.hs bd (inOk e.ix db e.ix.prog)) = subst Said eqv hh in
+  elim asks
+  [ inl x ↦ no-err (rw (svm.sBPF.CpiRun.rtCpi-dec-err S call tx stack ro e.ix db bd rs m h.hs (inOk e.ix db e.ix.prog) x.0 x.1) at hv)
+  | inr ed ↦ go ed step refl hv ]
+  where
+    Goal : Type 0
+    Goal = (mem k e.ix.accs ≡ true) × (mem k (infoKeys q.infos) ≡ true) × (ptrOk (infoOf q.infos k) (17179869184 + slotOf e.ix db k) ≡ true) × (((bd k).owner ≡ e.ix.prog → ⊥) → (infoOf q.infos k).dataLen ≡ length (bd k).bytes)
+    Said : CpiR → Type 0
+    Said x = elim x [ cok r m2 hs2 a2 t ↦ sysOk r m2 (record h { hs = hs2; acc = a2; inOk = t }) | cerr c ↦ sysErr c ] ≡ sysOk r m2 h2
+    V0 : View
+    V0 = svm.Runtime.CpiGlue.rtView e.ix db bd m.input q.infos h.hs
+    n0 : ℕ → ℕ
+    n0 = λ j. length (db j).bytes
+    step : Res View
+    step = cpiStep S (liftC cuse e.callee) tx stack e.ix n0 (infoKeys q.infos) (badOf e.ix db q.infos) V0 q.prog q.metas q.dat q.seeds
+    live : V0.live k ≡ bd k
+    live = bcase (mem k e.ix.accs) (λ y. rw y (ap (λ b. record (bd k) { bytes = b }) (rw mi (svm.Runtime.CpiImage.imgOk-image e.ix db bd sl fi k y).3))) (λ y. rw y refl)
+    not-bad : mem k (infoKeys q.infos) ≡ true → badOf e.ix db q.infos k ≡ false → ptrOk (infoOf q.infos k) (17179869184 + slotOf e.ix db k) ≡ true
+    not-bad y z = bcase (ptrOk (infoOf q.infos k) (17179869184 + slotOf e.ix db k)) (λ w. w) (λ w. absurd (let c = rw (y, w) at z in cc))
+    len-is : mem k (infoKeys q.infos) ≡ true → V0.ilen k ≡ (infoOf q.infos k).dataLen
+    len-is y = rw y refl
+    inside : (w : View) → step ≡ ok w → Goal
+    inside w s =
+      let ks = uniq [] (keysOf q.metas) in let mu : mem k ks ≡ true = svm.Runtime.CpiImage.mem-uniq0 (keysOf q.metas) k ∙ mk in
+      let b1 = bind-ok (svm.Runtime.Budget.charge V0.cu svm.Runtime.Budget.INVOKE_UNITS) _ w s in
+      let b2 = bind-ok (svm.Runtime.Budget.charge b1.0 (length q.dat / 250 + 34 * length q.metas / 250)) _ w b1.2 in
+      let b3 = bind-ok (svm.Runtime.Invoke.cpiChecks S tx e.ix q.prog q.metas q.seeds) _ w b2.2 in
+      let b4 = bind-ok (svm.Runtime.Budget.charge b2.0 (80 * length (infoKeys q.infos) / 250 + svm.Runtime.CpiStep.accCost V0.live V0.ilen ks)) _ w b3.2 in
+      let b5 = bind-ok (svm.Runtime.CpiStep.translate V0.live n0 (infoKeys q.infos) V0.ilen (badOf e.ix db q.infos) ks) _ w b4.2 in
+      let b6 = bind-ok (svm.Runtime.Exec.syncIn e.ix.prog e.ix.writable (λ j. record (V0.hdr j) { len = V0.ilen j }) ks V0.live) _ w b5.2 in
+      let T = translate-good V0.live n0 (infoKeys q.infos) V0.ilen (badOf e.ix db q.infos) ks b5.0 b5.1 k mu (ap (λ (a : Account). a.executable) live ∙ xk) in
+      (checks-mem S tx e.ix q.prog q.metas q.seeds b3.0 b3.1 k mk, T.0, not-bad T.0 T.1,
+       λ o. sym (len-is T.0) ∙ (sync-len e.ix.prog e.ix.writable (λ j. record (V0.hdr j) { len = V0.ilen j }) ks V0.live b6.0 b6.1 k mu (λ z. o (sym (ap (λ (a : Account). a.owner) live) ∙ z))
+         ∙ ap (λ (a : Account). length a.bytes) live))
+    go : decodeC (isaMem ro (inOk e.ix db e.ix.prog)) m (rs 1) (rs 2) (rs 3) (rs 4) (rs 5) ≡ ok q → (y : Res View) → step ≡ y → Said (rtCpi S (liftC cuse e.callee) tx stack ro e.ix db rs m h.hs bd (inOk e.ix db e.ix.prog)) → Goal
+    go ed (err c) ey hv = no-err (rw (ed, ey) at hv)
+    go ed (ok v) ey hv = inside v ey
+
+-- ---- places
+slot-next3 : (ix : Ix) (db : Db) → slotAddr ix db 4 ≡ slotAddr ix db 3 + length (svm.Serial.slotAt ix db 3)
+unfolding slotAddr svm.Serial.slots
+slot-next3 ix db = rw (native.List.length-append (svm.Serial.slotAt ix db 0) _, native.List.length-append (svm.Serial.slotAt ix db 1) _, native.List.length-append (svm.Serial.slotAt ix db 2) _, native.List.length-append (svm.Serial.slotAt ix db 3) [],
+  native.List.length-append (svm.Serial.slotAt ix db 0) _, native.List.length-append (svm.Serial.slotAt ix db 1) _, native.List.length-append (svm.Serial.slotAt ix db 2) []) omega
+slot-next4 : (ix : Ix) (db : Db) → slotAddr ix db 5 ≡ slotAddr ix db 4 + length (svm.Serial.slotAt ix db 4)
+unfolding slotAddr svm.Serial.slots
+slot-next4 ix db = rw (native.List.length-append (svm.Serial.slotAt ix db 0) _, native.List.length-append (svm.Serial.slotAt ix db 1) _, native.List.length-append (svm.Serial.slotAt ix db 2) _, native.List.length-append (svm.Serial.slotAt ix db 3) _, native.List.length-append (svm.Serial.slotAt ix db 4) [],
+  native.List.length-append (svm.Serial.slotAt ix db 0) _, native.List.length-append (svm.Serial.slotAt ix db 1) _, native.List.length-append (svm.Serial.slotAt ix db 2) _, native.List.length-append (svm.Serial.slotAt ix db 3) []) omega
+
+one-of6 : {A : Type 0} (i : ℕ) → i < 6 → (i ≡ 0 → A) → (i ≡ 1 → A) → (i ≡ 2 → A) → (i ≡ 3 → A) → (i ≡ 4 → A) → (i ≡ 5 → A) → A
+one-of6 {A} i l a0 a1 a2 a3 a4 a5 = is 0 a0 (λ n0. is 1 a1 (λ n1. is 2 a2 (λ n2. is 3 a3 (λ n3. is 4 a4 (λ n4. a5 (omega (l, n0, n1, n2, n3, n4)))))))
+  where
+    is : (k : ℕ) → (i ≡ k → A) → ((i ≡ k → ⊥) → A) → A
+    is k y n = bcase (eqb i k) (λ e. y ((eqb-eq-true_iff _ _).0 e)) (λ e. n ((eqb-eq-false_iff _ _).0 e))
+
+first-eq : (a b : Bool) → a && b ≡ true → a ≡ true
+first-eq true b h = refl
+first-eq false b h = h
+
+ptr-at : (I : List ℕ) (a size at s : ℕ) → ptrOk (desc I a size at) (17179869184 + s) ≡ true → s ≡ a
+unfolding desc
+ptr-at I a size at s h = let e : 17179869184 + (a + 8) ≡ 17179869184 + s + 8 = (eqb-eq-true_iff _ _).0 (first-eq _ _ (first-eq _ _ (first-eq _ _ (first-eq _ _ h)))) in omega e
+
+-- the four infos of the call: which one the runtime finds for a key
+second : (i1 i2 : Info) (r : List Info) (k : ℕ) → (k ≡ i1.key → ⊥) → k ≡ i2.key → infoOf (i1 ∷ i2 ∷ r) k ≡ i2
+unfolding infoOf
+second i1 i2 r k a b = rw ((eqb-eq-false_iff i1.key k).1 (λ z. a (sym z)), (eqb-eq-true_iff i2.key k).1 (sym b)) refl
+fourth : (i1 i2 i3 i4 : Info) (r : List Info) (k : ℕ) → (k ≡ i1.key → ⊥) → (k ≡ i2.key → ⊥) → (k ≡ i3.key → ⊥) → k ≡ i4.key → infoOf (i1 ∷ i2 ∷ i3 ∷ i4 ∷ r) k ≡ i4
+unfolding infoOf
+fourth i1 i2 i3 i4 r k a b c d = rw ((eqb-eq-false_iff i1.key k).1 (λ z. a (sym z)), (eqb-eq-false_iff i2.key k).1 (λ z. b (sym z)), (eqb-eq-false_iff i3.key k).1 (λ z. c (sym z)), (eqb-eq-true_iff i4.key k).1 (sym d)) refl
+
+-- what the runtime's answer needs of the pool's coin and of its vault: they belong to a token program, so they are no programs and not ours; and a mint has never 0 or 170 bytes
+pub record Coin (me : ℕ) (db : Db) (m v : ℕ) : Type 0 where
+  pub still : (db v).executable ≡ false
+  pub some : length (db m).bytes ≡ 0 → ⊥
+  pub size : length (db m).bytes ≡ 170 → ⊥
+  pub plain : (db m).executable ≡ false
+  pub other : (db m).owner ≡ me → ⊥
+
+-- ---- the places of the authority and of the coin among the accounts, from the two pointers
+settle : (ix : Ix) (d : Db) (m : ℕ) → Loader ix d → nAccs ix ≡ 6 → isDup ix 1 ≡ false → isDup ix 2 ≡ false → length (d (P ix)).bytes ≡ 256 → length (d (V ix)).bytes ≡ 170 → length (d (R ix)).bytes ≡ 170
+  → length (d authorityId).bytes ≡ 0 → mem authorityId ix.accs ≡ true → mem m ix.accs ≡ true → slotOf ix d authorityId ≡ 31624 → slotOf ix d m ≡ 52336
+  → (key ix 3 ≡ authorityId) × (isDup ix 3 ≡ false) × (key ix 5 ≡ m) × (isDup ix 5 ≡ false) × (slotAddr ix d 5 ≡ 52336)
+settle ix d m ld n d1 d2 lp lv lr ba am mm sa sm =
+  let a0 = bytes.Accounts.at0 ix d in let a1 = at1 ix d lp in let a2 = bytes.BuyAcc.NewAcc.place2 ix d d1 lp lv in let a3 = bytes.BuyAcc.NewAcc.place3 ix d d1 d2 lp lv lr in
+  let n3 = slot-next3 ix d in let n4 = slot-next4 ix d in let l3 = (slot-len ix d 3 ld).0 in let l4 = (slot-len ix d 4 ld).0 in
+  let F = svm.Serial.firstIdx-key ix authorityId am in let G = svm.Serial.firstIdx-key ix m mm in
+  let at : (i j v : ℕ) → i ≡ j → slotAddr ix d i ≡ v → slotAddr ix d j ≡ v = λ i j v e h. subst (λ z. slotAddr ix d z ≡ v) e h in
+  let f3 : svm.Serial.firstIdx authorityId ix.accs ≡ 3 = one-of6 _ (rw n at F.0) (λ e. absurd (let z = at _ _ _ e sa in omega (z, a0))) (λ e. absurd (let z = at _ _ _ e sa in omega (z, a1))) (λ e. absurd (let z = at _ _ _ e sa in omega (z, a2)))
+    (λ e. e) (λ e. absurd (let z = at _ _ _ e sa in omega (z, a3, n3, l3))) (λ e. absurd (let z = at _ _ _ e sa in omega (z, a3, n3, l3, n4, l4))) in
+  let k3 : key ix 3 ≡ authorityId = ap (key ix) (sym f3) ∙ F.1 in let u3 : isDup ix 3 ≡ false = ap (isDup ix) (sym f3) ∙ F.2 in
+  let a4 : slotAddr ix d 4 ≡ 41960 = let z = bytes.Accounts.len-slot ix d 3 u3 in let y : length (d (key ix 3)).bytes ≡ 0 = rw k3 ba in omega (n3, a3, z, y) in
+  let g5 : svm.Serial.firstIdx m ix.accs ≡ 5 = one-of6 _ (rw n at G.0) (λ e. absurd (let z = at _ _ _ e sm in omega (z, a0))) (λ e. absurd (let z = at _ _ _ e sm in omega (z, a1))) (λ e. absurd (let z = at _ _ _ e sm in omega (z, a2)))
+    (λ e. absurd (let z = at _ _ _ e sm in omega (z, a3))) (λ e. absurd (let z = at _ _ _ e sm in omega (z, a4))) (λ e. e) in
+  (k3, u3, ap (key ix) (sym g5) ∙ G.1, ap (isDup ix) (sym g5) ∙ G.2, at _ _ _ g5 sm)
+
+-- ==== THE RUNTIME LETS THE CALL THROUGH ONLY IF the accounts stand as the file reads them ====
+pub who22 : Splice → (S : Sha) (e : Env) (d d' : Db) → (f : FileRun S e d d') → f.prog.ro ≡ roOf file → Loader e.ix d → ((d (P e.ix)).owner ≡ e.ix.prog → PoolB d (P e.ix) ⊎ Blank d (P e.ix)) → nAccs e.ix ≡ 6
+  → length (d authorityId).bytes ≡ 0 → (d authorityId).executable ≡ false
+  → ((d (P e.ix)).owner ≡ e.ix.prog → 0 < fld 8 d (P e.ix) 16 → Coin e.ix.prog d (fld 32 d (P e.ix) 96) (vaultOf d (P e.ix))) → Named22 e.ix d
+unfolding bytes.BuyAcc.NewAcc.want keysOf infoKeys mem key desc
+who22 sp S e d d' f ro ld own n ba co coin =
+  let ix = e.ix in let c = filerest.Loader.the-code f.prog f.loaded in
+  let cp : Hook = hook S e f.cuse f.tx f.stack (roOf file) d in
+  let h0 : RtH = host e f.clock f.units cp d in
+  let b0 : Before ix d cp h0 = before0 e d f.clock f.units cp f.input in
+  let io = inOk ix d ix.prog in let ho : HostT = hostC (roOf file) io yes in
+  let la = bytes.BuyAcc.NewAcc.lens ix d ld n in
+  let long : 8 ≤ length (image ix d) = rw (svm.sBPF.Layout.length-image ix d) (unfold lenAt in omega la.0) in
+  let q0 : St = startV ix d in
+  let ws : (k : ℕ) → W reg (run (M1 io ho) k q0) = λ k.
+    subst (λ s. W reg (run (M1 io ho) k s)) (is-start io ho ix d) (in-buy22 io ho q0.mem q0.regs (first8 ix d) (unfold startV svm.sBPF.Isa.start in long) (unfold startV setR regs0 in refl)
+      (unfold startV svm.sBPF.Isa.start in rw n at (countN ix d (rw n omega))) k) in
+  let z : Db × ℕ × List ℕ × ℕ = (d', f.by, f.ret, f.left) in
+  let en : endM ix d (run (rtCfgM S CODE (roOf file)) f.fuel (sh 7094 (svm.sBPF.Lift.up q0 h0))) ≡ ok z = rw (← begins e d h0) (rw (c.0, c.1, ro) at f.ends) in
+  let r = ends-as sp S ix d h0 cp b0 ws f.fuel z en in
+  let g = bytes.BuyWorth.buy22 ix d yes ld n own in
+  let g2 : let u = run (M1 io ho) g.0 q0 in Refused u ⊎ (bytes.BuyAcc.NewAcc.BuyDone ix d yes u × bytes.BuyWorth.Kept ix d) = rw code-is at g.2 in
+  let t2 = run (C2 sp S ix d h0 cp b0) f.fuel (svm.sBPF.Lift.up q0 h0) in
+  let fin = end-ok ix d t2 z r.0 in
+  elim g2
+  [ inl x ↦ absurd (refused-not sp S ix d h0 cp b0 ws f.fuel g.0 r.1 x)
+  | inr y ↦
+      let b = y.0 in let u = run (M1 io ho) g.0 q0 in
+      let here : run (M1 io ho) b.k q0 ≡ b.t = rw code-is at b.here in
+      let pc : (run (M1 io ho) b.k q0).pc ≡ 289 = rw here b.pc in
+      let A = at-the-call sp S ix d h0 cp b0 ws f.fuel fin.0 b.k (rw here b.on) (rw pc call-289) (λ p i s. no-288 p i (s ∙ pc)) in
+      let h1 = A.0 in let h2 = A.4 in let po = b.pool.pool.size in let bd = buyDb ix d in let I : List ℕ = image ix bd in
+      let lb : length (bd (P ix)).bytes ≡ 256 = buy-len ix d (P ix) ∙ po in
+      let vb : length (bd (V ix)).bytes ≡ 170 = buy-len ix d (V ix) ∙ b.vaultSize in
+      let mint : ℕ = fld 32 d (P ix) 96 in
+      let C : Coin ix.prog d mint (vaultOf d (P ix)) = coin b.owned (some-y (fld 8 d (P ix) 16) _ _ b.something) in
+      let ag = agb-buy ix d (rw n omega) in
+      let ex : (k : ℕ) → (d k).executable ≡ false → (bd k).executable ≡ false = λ k x. sym (ap (λ (a : Account). a.executable) (ag k).0) ∙ x in
+      let ask = asks-of S e f.cuse f.tx f.stack (roOf file) d bd h1 A.1 ag (buy-len ix d) (λ k m. fits-buy e d (rw n omega) ld f.input k)
+        (run (M1 io ho) b.k q0).regs (run (M1 io ho) b.k q0).mem (rw (here, b.mem) b.books)
+        (bytes.BuyAcc.NewAcc.want (vaultOf d (P ix)) mint (R ix) (bOut ix d) (fld 1 d (P ix) 184) b.infos) (rw (here, b.mem, b.regs) b.asks) A.2 A.3 h2 A.5 in
+      let fa = rw b.infs at (ask authorityId (last4 (vaultOf d (P ix)) mint (R ix) authorityId) (ex _ co)) in
+      let fm = rw b.infs at (ask mint (second4 (vaultOf d (P ix)) mint (R ix) authorityId) (ex _ C.plain)) in
+      let k1 : rd 32 I 10608 ≡ V ix = let q : 10608 ≡ slotAddr ix bd 1 + 8 = rw (at1 ix bd lb) refl in rw q (svm.sBPF.Layout.rd-key ix bd 1 (rw n omega) b.d1 (ld.keys 1)) in
+      let k2 : rd 32 I 21120 ≡ R ix = let q : 21120 ≡ slotAddr ix bd 2 + 8 = rw (bytes.BuyAcc.NewAcc.place2 ix bd b.d1 lb vb) refl in rw q (svm.sBPF.Layout.rd-key ix bd 2 (rw n omega) b.d2 (ld.keys 2)) in
+      let aV : authorityId ≡ rd 32 I 10608 → ⊥ = λ q. lens-no authorityId (V ix) (q ∙ k1) (omega (ba, b.vaultSize)) in
+      let aR : authorityId ≡ rd 32 I 21120 → ⊥ = λ q. lens-no authorityId (R ix) (q ∙ k2) (omega (ba, b.receiverSize)) in
+      let mV : mint ≡ rd 32 I 10608 → ⊥ = λ q. lens-no mint (V ix) (q ∙ k1) (λ g. C.size (g ∙ b.vaultSize)) in
+      let mR : mint ≡ rd 32 I 21120 → ⊥ = λ q. lens-no mint (R ix) (q ∙ k2) (λ g. C.size (g ∙ b.receiverSize)) in
+      let ma : mint ≡ authorityId → ⊥ = λ q. lens-no mint authorityId q (λ g. C.some (g ∙ ba)) in
+      let i1 = desc I 10600 170 8589938744 in let i2 = desc I 52336 (rd 8 I 52416) 8589938800 in let i3 = desc I 21112 170 8589938856 in let i4 = desc I 31624 0 8589938912 in
+      let m2 : mint ≡ rd 32 I 52344 = one-of4 mint _ _ _ _ fm.1 (λ q. absurd (mV q)) (λ q. q) (λ q. absurd (mR q))
+        (λ q. bcase (eqb mint (rd 32 I 52344)) (λ w. (eqb-eq-true_iff _ _).0 w)
+          (λ w. absurd (let v = fourth i1 i2 i3 i4 [] mint mV ((eqb-eq-false_iff _ _).0 w) mR q in
+            let o : (bd mint).owner ≡ ix.prog → ⊥ = λ j. C.other (ap (λ (a : Account). a.owner) (ag mint).0 ∙ j) in
+            let l : 0 ≡ length (bd mint).bytes = sym (ap (λ (i : Info). i.dataLen) v) ∙ fm.3 o in C.some (sym (l ∙ buy-len ix d mint))))) in
+      let a4 : authorityId ≡ rd 32 I 31632 = one-of4 authorityId _ _ _ _ fa.1 (λ q. absurd (aV q)) (λ q. absurd (ma (m2 ∙ sym q))) (λ q. absurd (aR q)) (λ q. q) in
+      let sm : slotOf ix d mint ≡ 52336 = ptr-at I 52336 (rd 8 I 52416) 8589938800 _ (subst (λ i. ptrOk i (17179869184 + slotOf ix d mint) ≡ true) (second i1 i2 (i3 ∷ i4 ∷ []) mint mV m2) fm.2) in
+      let sa : slotOf ix d authorityId ≡ 31624 = ptr-at I 31624 0 8589938912 _ (subst (λ i. ptrOk i (17179869184 + slotOf ix d authorityId) ≡ true) (fourth i1 i2 i3 i4 [] authorityId aV (λ q. ma (m2 ∙ sym q)) aR a4) fa.2) in
+      let T = settle ix d mint ld n b.d1 b.d2 po b.vaultSize b.receiverSize ba fa.0 fm.0 sa sm in
+      let fv = (rw b.infs at (ask (vaultOf d (P ix)) (rw ((eqb-eq-true_iff (vaultOf d (P ix)) _).1 refl) refl) (ex _ C.still))).1 in
+      let va : mem (vaultOf d (P ix)) [ V ix, key ix 5, R ix, key ix 3 ] ≡ true = rw (T.2, T.0) (rw (k1, ← m2, k2, ← a4) at fv) in
+      record { vault = va; mint = T.2; auth = T.0; one3 = T.1; one5 = T.3; place = T.4; bare = rw T.0 ba } ]
+  where
+    lens-no : (a b : ℕ) → a ≡ b → (length (d a).bytes ≡ length (d b).bytes → ⊥) → ⊥
+    lens-no a b q h = h (ap (λ i. length (d i).bytes) q)
+    last4 : (a b c k : ℕ) → mem k [ a, b, c, k ] ≡ true
+    last4 a b c k = bcase (eqb k a) (λ y. rw y refl) (λ y. bcase (eqb k b) (λ z. rw (y, z) refl) (λ z. bcase (eqb k c) (λ w. rw (y, z, w) refl) (λ w. rw (y, z, w, (eqb-eq-true_iff k k).1 refl) refl)))
+    second4 : (a k b c : ℕ) → mem k [ a, k, b, c ] ≡ true
+    second4 a k b c = bcase (eqb k a) (λ y. rw y refl) (λ y. rw (y, (eqb-eq-true_iff k k).1 refl) refl)
+    some-y : (y n x : ℕ) → 0 < y * n / x → 0 < y
+    some-y zero n x h = absurd (let z : 0 * n / x ≡ 0 = rw (native.Nat.zero-mul n) (native.Nat.zero-div x) in omega (z, h))
+    some-y (suc y) n x h = omega

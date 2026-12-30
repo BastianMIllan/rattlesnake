@@ -1,0 +1,108 @@
+-- FROM THE SMALL MACHINE TO THE RUNTIME'S. C1 is the machine of the proofs (its host has no state, nothing is counted), C2 any machine with the same code whose host has a state: svm-antt's runtime, with its
+-- meter, its accounts and its real calls of other programs. As long as no other program is called, a run of C2 is the run of C1, state for state, or C2 has stopped it with a fault (for example: no units left).
+-- (The other direction of svm-antt's sBPF/Lift.antt: here a fault of C1 is one of C2 as well.)
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌/◌, ◌%◌
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.sBPF.Isa use Insn, Cfg, St, CfgH, StH, One, u0, Mem, SysRes, sysOk, sysErr, Stat, running, halted, faulted, step, run, fetch, exec, alu64, alu32, lddw, lddw2, ldx, stx, st, ja, jmp, jmp32, call, syscall, callx, exit
+from svm.sBPF.Lift use up, IQ, load-u, store-u, setOpt-u, goto-u, branch-u, ret-u, callTo-u
+
+abbrev pub INV : ℕ
+INV = 2720767109
+
+unfoldable pub isInv : Option Insn → Bool
+isInv (some (syscall n)) = eqb n INV
+isInv o = false
+
+mod _ {H : Type 0} where
+  -- the two hosts at a system call that isn't sol_invoke, at a place p with registers rs of which G is known: C2 refuses, or both answer alike, and I still holds of the host's state
+  abbrev pub Alike : Cfg → CfgH H → (H → Type 0) → (ℕ → (ℕ → ℕ) → Type 0) → List Insn → Type 0
+  Alike C1 C2 I G code = (h : H) → I h → (p n : ℕ) → fetch code p ≡ some (syscall n) → eqb n INV ≡ false → (rs : ℕ → ℕ) (m : Mem) → G p rs
+    → ((e : ℕ) × (C2.host n rs m h ≡ sysErr e)) ⊎ ((r : ℕ) × (m' : Mem) × (h' : H) × (C2.host n rs m h ≡ sysOk r m' h') × (C1.host n rs m u0 ≡ sysOk r m' u0) × I h')
+
+  abbrev pub Ticks : CfgH H → (H → Type 0) → Type 0
+  Ticks C2 I = (h : H) → I h → (C2.tick h ≡ none) ⊎ ((h' : H) × (C2.tick h ≡ some h') × I h')
+
+  abbrev pub Ok : Cfg → CfgH H → (H → Type 0) → StH H → St → Type 0
+  Ok C1 C2 I b s = (b.stat ≡ faulted) ⊎ ((h' : H) × (b ≡ up s h') × I h')
+
+  same : (C1 : Cfg) (C2 : CfgH H) (I : H → Type 0) (h : H) (b : StH H) (s : St) → I h → b ≡ up s h → Ok C1 C2 I b s
+  same C1 C2 I h b s i e = inr (h, e, i)
+
+  setE : (C1 : Cfg) (C2 : CfgH H) (I : H → Type 0) (h : H) (s : St) (d e1 e2 : ℕ) (x : Option ℕ) → I h → Ok C1 C2 I (svm.sBPF.Isa.setOptE (up s h) d e2 x) (svm.sBPF.Isa.setOptE s d e1 x)
+  unfolding svm.sBPF.Isa.setOptE
+  setE C1 C2 I h s d e1 e2 (some v) i = inr (h, refl, i)
+  setE C1 C2 I h s d e1 e2 none i = inl refl
+
+  memE : (C1 : Cfg) (C2 : CfgH H) (I : H → Type 0) (h : H) (s : St) (e1 e2 : ℕ) (x : Option Mem) → I h → Ok C1 C2 I (svm.sBPF.Isa.memOptE (up s h) e2 x) (svm.sBPF.Isa.memOptE s e1 x)
+  unfolding svm.sBPF.Isa.memOptE
+  memE C1 C2 I h s e1 e2 (some v) i = inr (h, refl, i)
+  memE C1 C2 I h s e1 e2 none i = inl refl
+
+  pub exec-sim : (C1 : Cfg) (C2 : CfgH H) (I : H → Type 0) (G : ℕ → (ℕ → ℕ) → Type 0) → C2.code ≡ C1.code → C2.ro ≡ C1.ro → IQ C1 C2 I → Alike C1 C2 I G C1.code
+    → (s : St) (h : H) → I h → G s.pc s.regs → (i : Insn) → fetch C1.code s.pc ≡ some i → isInv (some i) ≡ false → Ok C1 C2 I (exec C2 (up s h) i) (exec C1 s i)
+  unfolding exec svm.sBPF.Isa.fault svm.sBPF.Isa.sysRet isInv
+  exec-sim C1 C2 I G ec er iq al s h ih gs (alu64 op d src) f v = same C1 C2 I h _ _ ih (setOpt-u s h d (svm.sBPF.Isa.alu op (s.regs d) (svm.sBPF.Isa.operand s.regs src)))
+  exec-sim C1 C2 I G ec er iq al s h ih gs (alu32 op d src) f v = same C1 C2 I h _ _ ih (setOpt-u s h d _)
+  exec-sim C1 C2 I G ec er iq al s h ih gs (lddw d x) f v = same C1 C2 I h _ _ ih refl
+  exec-sim C1 C2 I G ec er iq al s h ih gs (lddw2 x) f v = inl refl
+  exec-sim C1 C2 I G ec er iq al s h ih gs (ldx w d b off) f v =
+    rw (load-u C1 C2 h er (iq h ih) s.mem w (svm.sBPF.Isa.wadd (s.regs b) (svm.sBPF.Isa.sext16 off))) (setE C1 C2 I h s d _ _ _ ih)
+  exec-sim C1 C2 I G ec er iq al s h ih gs (stx w b r off) f v =
+    rw (store-u C1 C2 h (iq h ih) s.mem w (svm.sBPF.Isa.wadd (s.regs b) (svm.sBPF.Isa.sext16 off)) (s.regs r)) (memE C1 C2 I h s _ _ _ ih)
+  exec-sim C1 C2 I G ec er iq al s h ih gs (st w b off i) f v =
+    rw (store-u C1 C2 h (iq h ih) s.mem w (svm.sBPF.Isa.wadd (s.regs b) (svm.sBPF.Isa.sext16 off)) (svm.sBPF.Isa.sext32 i)) (memE C1 C2 I h s _ _ _ ih)
+  exec-sim C1 C2 I G ec er iq al s h ih gs (ja off) f v = same C1 C2 I h _ _ ih (goto-u s h _)
+  exec-sim C1 C2 I G ec er iq al s h ih gs (jmp k d src off) f v = same C1 C2 I h _ _ ih (branch-u s h _ off)
+  exec-sim C1 C2 I G ec er iq al s h ih gs (jmp32 k d src off) f v = same C1 C2 I h _ _ ih (branch-u s h _ off)
+  exec-sim C1 C2 I G ec er iq al s h ih gs (call i) f v = rw ec (same C1 C2 I h _ _ ih (callTo-u s h _))
+  exec-sim C1 C2 I G ec er iq al s h ih gs (syscall n) f v = go (al h ih s.pc n f v s.regs s.mem gs)
+    where
+      go : ((e : ℕ) × (C2.host n s.regs s.mem h ≡ sysErr e)) ⊎ ((r : ℕ) × (m' : Mem) × (h' : H) × (C2.host n s.regs s.mem h ≡ sysOk r m' h') × (C1.host n s.regs s.mem u0 ≡ sysOk r m' u0) × I h')
+        → Ok C1 C2 I (svm.sBPF.Isa.sysRet (up s h) (C2.host n s.regs s.mem h)) (svm.sBPF.Isa.sysRet s (C1.host n s.regs s.mem u0))
+      go (inl e) = inl (rw e.1 refl)
+      go (inr (r, m', h', e2, e1, i')) = inr (h', rw (e2, e1) refl, i')
+  exec-sim C1 C2 I G ec er iq al s h ih gs (callx d) f v = rw ec (same C1 C2 I h _ _ ih (callTo-u s h _))
+  exec-sim C1 C2 I G ec er iq al s h ih gs exit f v = same C1 C2 I h _ _ ih (ret-u s h _)
+
+  pub step-sim : (C1 : Cfg) (C2 : CfgH H) (I : H → Type 0) (G : ℕ → (ℕ → ℕ) → Type 0) → C2.code ≡ C1.code → C2.ro ≡ C1.ro → svm.sBPF.Hoare.NT C1 → IQ C1 C2 I → Alike C1 C2 I G C1.code → Ticks C2 I
+    → (s : St) (h : H) → I h → (s.stat ≡ running → G s.pc s.regs) → (s.stat ≡ running → isInv (fetch C1.code s.pc) ≡ false) → Ok C1 C2 I (step C2 (up s h)) (step C1 s)
+  unfolding step
+  step-sim C1 C2 I G ec er n1 iq al tk s h ih gs v = go s.stat refl (fetch C1.code s.pc) refl (ap (λ c. fetch c s.pc) ec)
+    where
+      go : (z : Stat) → s.stat ≡ z → (o : Option Insn) → fetch C1.code s.pc ≡ o → fetch C2.code s.pc ≡ fetch C1.code s.pc → Ok C1 C2 I (step C2 (up s h)) (step C1 s)
+      go halted es o eo e2 = rw es (inr (h, refl, ih))
+      go faulted es o eo e2 = rw es (inl refl)
+      go running es none eo e2 = rw (e2, es, eo) (inl refl)
+      go running es (some i) eo e2 = tick (tk h ih)
+        where
+          tick : (C2.tick h ≡ none) ⊎ ((h' : H) × (C2.tick h ≡ some h') × I h') → Ok C1 C2 I (step C2 (up s h)) (step C1 s)
+          tick (inl t) = rw (e2, es, eo, t) (inl refl)
+          tick (inr (h', t, i')) = rw (e2, es, eo, t, n1 s.hs) (exec-sim C1 C2 I G ec er iq al (record s { stat = running }) h' i' (gs es) i eo (rw eo at (v es)))
+
+  -- THE RUN: stopped, or the same, or another program is called after k instructions, up to where it was the same
+  abbrev pub AtCall : Cfg → CfgH H → (H → Type 0) → ℕ → St → H → Type 0
+  AtCall C1 C2 I n s h = (k : ℕ) × (k < n) × (h' : H) × (run C2 k (up s h) ≡ up (run C1 k s) h') × I h' × ((run C1 k s).stat ≡ running) × (isInv (fetch C1.code (run C1 k s).pc) ≡ true)
+
+  pub run-sim : (C1 : Cfg) (C2 : CfgH H) (I : H → Type 0) (G : ℕ → (ℕ → ℕ) → Type 0) → C2.code ≡ C1.code → C2.ro ≡ C1.ro → svm.sBPF.Hoare.NT C1 → IQ C1 C2 I → Alike C1 C2 I G C1.code → Ticks C2 I
+    → (n : ℕ) (s : St) (h : H) → I h → ((k : ℕ) → k < n → (run C1 k s).stat ≡ running → G (run C1 k s).pc (run C1 k s).regs) → Ok C1 C2 I (run C2 n (up s h)) (run C1 n s) ⊎ AtCall C1 C2 I n s h
+  unfolding run
+  run-sim C1 C2 I G ec er n1 iq al tk zero s h ih ks = inl (inr (h, refl, ih))
+  run-sim C1 C2 I G ec er n1 iq al tk (suc n) s h ih ks = go (λ h1 i1. run-sim C1 C2 I G ec er n1 iq al tk n (step C1 s) h1 i1 (λ k l. ks (suc k) (omega l))) s.stat refl (isInv (fetch C1.code s.pc)) refl
+    where
+      Rec : Type 0
+      Rec = (h1 : H) → I h1 → Ok C1 C2 I (run C2 n (up (step C1 s) h1)) (run C1 n (step C1 s)) ⊎ AtCall C1 C2 I n (step C1 s) h1
+      next : Rec → Ok C1 C2 I (step C2 (up s h)) (step C1 s) → Ok C1 C2 I (run C2 n (step C2 (up s h))) (run C1 n (step C1 s)) ⊎ AtCall C1 C2 I (suc n) s h
+      next rec (inl f) = inl (inl (svm.sBPF.Lift.run-fst C2 n (step C2 (up s h)) f))
+      next rec (inr (h1, e, i1)) = rw e (elim (rec h1 i1)
+        [ inl a ↦ inl a
+        | inr c ↦ inr (suc c.0, omega c.1, c.2, ap (run C2 c.0) e ∙ c.3, c.4, c.5, c.6) ])
+      go : Rec → (z : Stat) → s.stat ≡ z → (b : Bool) → isInv (fetch C1.code s.pc) ≡ b → Ok C1 C2 I (run C2 n (step C2 (up s h))) (run C1 n (step C1 s)) ⊎ AtCall C1 C2 I (suc n) s h
+      go rec running es true e = inr (0, omega, h, refl, ih, es, e)
+      go rec running es false e = next rec (step-sim C1 C2 I G ec er n1 iq al tk s h ih (ks 0 omega) (λ x. e))
+      go rec halted es b e = next rec (step-sim C1 C2 I G ec er n1 iq al tk s h ih (ks 0 omega) (λ x. absurd (let z : halted ≡ running = sym es ∙ x in cc)))
+      go rec faulted es b e = next rec (step-sim C1 C2 I G ec er n1 iq al tk s h ih (ks 0 omega) (λ x. absurd (let z : faulted ≡ running = sym es ∙ x in cc)))

@@ -1,0 +1,260 @@
+-- THE PURCHASE, FOR THE BYTES OF swap.so ON SOLANA'S MACHINE, with the call that the runtime itself makes: a run of the file with five accounts that ends well (`FileRun`) has written the books of the
+-- formula's step (`buyDb`), and then one call, exactly the SPL Token program's Transfer of exactly the coins of the step from the pool's vault to the receiver, has left the accounts as they are at the end.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, subst, fun_ext, ◌≡◌, ◌∙◌
+from svm.Account use Db, Ix, Res, ok, err, key, isDup, nAccs, mem, put, fld
+from svm.Bytes use rd, le, wr, length-wr
+from svm.Serial use image, SameLens, Fits, put-acc, slotAddr
+from svm.sBPF.Isa use Insn, Cfg, CfgH, St, StH, One, u0, Mem, SysRes, sysOk, sysErr, running, halted, faulted, fetch, syscall, exit, step, run, setR, startH, regs0
+from svm.sBPF.Load use inOk
+from svm.sBPF.Lift use isRunning
+from svm.sBPF.Prog use Env
+from svm.sBPF.RtLift use AgB
+from svm.Runtime.Pda use Sha
+from svm.Runtime.sBPFHost use RtH, isaMem
+from svm.Runtime.CpiDecode use CReq, Info, decodeC, ptrOk
+from svm.Runtime.CpiGlue use infoKeys, slotOf
+from svm.Runtime.CpiStep use cixOf
+from svm.Runtime.Invoke use keysOf, wKeys, Meta
+from svm.Runtime.Machine use endM, rtCfgM
+from svm.Cpi use invoke
+from swapproof.Today use TokenProg
+from filerest.Spec use CODE, FileRun, Input, begin, host, hook, runFile, Obeys
+from bytes.Code use codeL, code, code-is
+from bytes.File use file, roOf
+from bytes.Start use startV, lenAt
+from bytes.Sym use mc, bcase
+from bytes.Accounts use Loader, P, V, R, Blank, vaultOf, at1
+from bytes.BuyWorth use Kept
+from bytes.BuyAcc use countN, PoolB, buyDb, bOut, bNet, b0, buy-len, caller
+from bytes.Call use E, hostC, tokenId, authorityId, desc, seed
+from bytes.Whole use Refused
+from bytes.Shift use sh
+from bytes.Sim use AtCall, Ok, isInv, INV
+from bytes.Host use Splice, Before, Known, Hook
+from bytes.Way use M1, S0, HostT, W, fst4, reg, in-buy
+from bytes.Real use T, yes, C1, C2, ends-as, at-call, pcs, call-exit, one-end, stays, snoc, hr, fr, f-r, h-r, sim, end-ok
+from bytes.RealSale use begins, first8, before0, is-start, ends-with, named
+from bytes.RealCall use InfoOk, All, Quiet, answered
+
+-- ---- writes into the data keep everything else of every account
+pub agb-put : (ix : Ix) (A D : Db) (w k o v : ℕ) → mem k ix.accs ≡ true → AgB ix A D → AgB ix A (put w D k o v)
+agb-put ix A D w k o v hk h j = bcase (eqb j k)
+  (λ q. let e : j ≡ k = (eqb-eq-true_iff _ _).0 q in rw (e, put-acc w D k o v)
+    (ap (λ (x : svm.Account.Account). record x { bytes = wr w (D k).bytes o v }) (h k).0, (h k).1 ∙ sym (length-wr w (D k).bytes o v), λ m. absurd (svm.sBPF.CorrectI.ff (sym m ∙ hk))))
+  (λ q. rw (svm.Account.put-other w D k o v j ((eqb-eq-false_iff _ _).0 q)) (h j))
+
+pub agb-buy : (ix : Ix) (db : Db) → 0 < nAccs ix → AgB ix db (buyDb ix db)
+unfolding key
+agb-buy ix db n = let m : mem (P ix) ix.accs ≡ true = svm.Serial.mem-get ix.accs 0 n in
+  agb-put ix db _ 8 (P ix) 16 _ m (agb-put ix db _ 8 (P ix) 8 _ m (agb-put ix db _ 8 (P ix) 32 _ m (agb-put ix db db 8 (P ix) 24 _ m (svm.sBPF.RtLift.agb-refl ix db))))
+
+-- ---- in the small machine a call is a yes, and then the end
+pub yes-exit : (io : bytes.Sym.Io) (s : St) → s.stat ≡ running → s.frames ≡ [] → fetch codeL s.pc ≡ some (syscall INV) → fetch codeL (suc s.pc) ≡ some exit
+  → let C = M1 io (hostC (roOf file) io yes) in ((step C s).pc ≡ suc s.pc) × ((run C 2 s).stat ≡ halted) × ((run C 2 s).regs 0 ≡ 0)
+unfolding run step svm.sBPF.Isa.exec svm.sBPF.Isa.sysRet svm.sBPF.Isa.ret hostC setR
+yes-exit io s e f1 f2 f3 = (rw (e, f2) refl, rw (e, f2, f3, f1) refl, rw (e, f2, f3, f1) refl)
+
+mod _ (sp : Splice) (S : Sha) (ix : Ix) (db : Db) (h0 : RtH) (cp : Hook) (b0 : Before ix db cp h0) where
+  abbrev pub c1 : Cfg
+  c1 = C1 sp S ix db h0 cp b0
+  abbrev pub c2 : CfgH RtH
+  c2 = C2 sp S ix db h0 cp b0
+  abbrev pub q0 : St
+  q0 = startV ix db
+
+  -- a tick only takes a unit
+  tick-in : (h h1 : RtH) → c2.tick h ≡ some h1 → (h1.inOk ≡ h.inOk) × (h1.cpi ≡ h.cpi) × (h1.acc ≡ h.acc)
+  tick-in h h1 = go (eqb h.hs.cu 0) refl
+    where
+      go : (t : Bool) → eqb h.hs.cu 0 ≡ t → c2.tick h ≡ some h1 → (h1.inOk ≡ h.inOk) × (h1.cpi ≡ h.cpi) × (h1.acc ≡ h.acc)
+      go true t e = absurd (let z : ◌≡◌ {A = Option RtH} none (some h1) = rw t at e in cc)
+      go false t e = let y : some (record h { hs = record h.hs { cu = h.hs.cu - 1 } }) ≡ some h1 = rw t at e in
+        let i : record h { hs = record h.hs { cu = h.hs.cu - 1 } } ≡ h1 = ap (λ (o : Option RtH). elim o [ some x ↦ x | none ↦ h ]) y in
+        (ap (λ (x : RtH). x.inOk) (sym i), ap (λ (x : RtH). x.cpi) (sym i), ap (λ (x : RtH). x.acc) (sym i))
+
+  -- WHERE THE CALL IS MADE. If the small machine (which answers yes) reaches the call at step k, and the runtime's machine ends well, then the runtime's machine has reached it there in the same state,
+  -- its answer was a yes, and the end is what this answer has left
+  pub at-the-call : ((k : ℕ) → W reg (run c1 k q0)) → (n : ℕ) → (run c2 n (svm.sBPF.Lift.up q0 h0)).stat ≡ halted → (k : ℕ) → (run c1 k q0).stat ≡ running → isInv (fetch codeL (run c1 k q0).pc) ≡ true
+    → ((p : ℕ) → isInv (fetch codeL p) ≡ true → suc p ≡ (run c1 k q0).pc → ⊥)
+    → (h1 : RtH) × Before ix db cp h1 × (r : ℕ) × (m : Mem) × (h2 : RtH) × (c2.host INV (run c1 k q0).regs (run c1 k q0).mem h1 ≡ sysOk r m h2)
+      × (let t = run c2 n (svm.sBPF.Lift.up q0 h0) in (t.mem ≡ m) × (t.hs.acc ≡ h2.acc))
+  at-the-call w n hn k on iv nx = elim (sim sp S ix db h0 cp b0 (λ j e. ((w j).1 e).1) k)
+    [ inl o ↦ elim o
+      [ inl f ↦ dead k f
+      | inr q ↦
+        let t = run c1 k q0 in let U = svm.sBPF.Lift.up t q.0 in let p = pcs t.pc iv in
+        let ce = call-exit c2 U on (w k).0 p.0 p.1 in
+        elim ce
+        [ inl f ↦ dead (suc k) (ap (λ (x : T). x.stat) (snoc c2 k (svm.sBPF.Lift.up q0 h0) ∙ ap (step c2) q.1) ∙ f)
+        | inr c ↦
+          let two : run c2 (k + 2) (svm.sBPF.Lift.up q0 h0) ≡ run c2 2 U = svm.sBPF.Hoare.run-add c2 k 2 (svm.sBPF.Lift.up q0 h0) ∙ ap (run c2 2) q.1 in
+          elim c.7
+          [ inl f ↦ dead (k + 2) (ap (λ (x : T). x.stat) two ∙ f)
+          | inr d ↦
+            let sh2 : (run c2 (k + 2) (svm.sBPF.Lift.up q0 h0)).stat ≡ halted = ap (λ (x : T). x.stat) (two ∙ d.2) in
+            let same = one-end c2 (svm.sBPF.Lift.up q0 h0) n (k + 2) (hr hn) (hr sh2) ∙ (two ∙ d.2) in
+            let t1 = tick-in q.0 c.0 c.1 in let t2 = tick-in c.4 d.0 d.1 in
+            (c.0, (λ o w s. ap (λ (f : ℕ → ℕ → Bool → Bool). f o w s) t1.0 ∙ q.2.0 o w s, t1.1 ∙ q.2.1, t1.2 ∙ q.2.2), c.2, c.3, c.4, c.5
+              , (ap (λ (x : T). x.mem) same, ap (λ (x : T). x.hs.acc) same ∙ t2.2)) ] ] ]
+    | inr a ↦
+      let j = a.0 in let s = run c1 j q0 in let p = pcs s.pc a.6 in
+      let y = yes-exit (inOk ix db ix.prog) s a.5 (w j).0 p.0 p.1 in
+      bcase (eqb k (suc j))
+        (λ z. let z1 : k ≡ suc j = (eqb-eq-true_iff _ _).0 z in absurd (nx s.pc a.6 (sym y.0 ∙ (ap (λ (x : St). x.pc) (sym (snoc c1 j q0)) ∙ ap (λ i. (run c1 i q0).pc) (sym z1)))))
+        (λ z. let l : j + 2 ≤ k = omega (a.1, (eqb-eq-false_iff _ _).0 z) in
+          let e2 : run c1 (j + 2) q0 ≡ run c1 2 s = svm.sBPF.Hoare.run-add c1 j 2 q0 in
+          h-r (ap (λ (x : St). x.stat) (stays c1 q0 (j + 2) k l (hr (ap (λ (x : St). x.stat) e2 ∙ y.1)) ∙ e2) ∙ y.1) on) ]
+    where
+      dead : {A : Type 0} (i : ℕ) → (run c2 i (svm.sBPF.Lift.up q0 h0)).stat ≡ faulted → A
+      dead i f = absurd (let q : halted ≡ faulted = sym hn ∙ (ap (λ (x : T). x.stat) (one-end c2 (svm.sBPF.Lift.up q0 h0) n i (hr hn) (fr f)) ∙ f) in cc)
+
+-- ---- the accounts of a purchase, as the program and the runtime want them. (The file compares 8 bytes of the vault's address and passes the authority on as it is: see the open points.)
+pub record Named (ix : Ix) (db : Db) : Type 0 where
+  -- the pool's vault is one of the accounts handed over (as account 1, or as the receiver of the coins)
+  pub vault : mem (vaultOf db (P ix)) [ V ix, R ix, key ix 3 ] ≡ true
+  pub auth : key ix 3 ≡ authorityId
+  pub other : isDup ix 3 ≡ false
+  -- the authority is an address without an account
+  pub bare : length (db (key ix 3)).bytes ≡ 0
+
+-- the instruction of the one call: Transfer (3) of n units from the pool's vault to the receiver, signed by the authority
+abbrev pub paid : Ix → Db → ℕ → Ix
+paid ix db n = record { prog = tokenId; accs = [ vaultOf db (P ix), R ix, authorityId ]; signers = [ authorityId ]; writable = [ vaultOf db (P ix), R ix ]; ixd = 3 ∷ le 8 n; slot = ix.slot; slot_ok = ix.slot_ok }
+
+pub is-token : TokenProg tokenId
+is-token = inr (refl, refl, refl, refl)
+
+pub tag-of : (n : ℕ) → rd 1 (3 ∷ le 8 n) 0 ≡ 3
+unfolding rd svm.Bytes.byte
+tag-of n = refl
+
+slot-of : (ix : Ix) (db : Db) (i : ℕ) → isDup ix i ≡ false → i < nAccs ix → slotOf ix db (key ix i) ≡ slotAddr ix db i
+slot-of ix db i d l = ap (slotAddr ix db) (svm.Serial.firstIdx-nodup ix i d l)
+
+-- an info that the file writes, for the account in place i
+pub desc-ok : (ix : Ix) (db : Db) (i a size at : ℕ) → Loader ix db → isDup ix i ≡ false → i < nAccs ix → slotAddr ix db i ≡ a → slotAddr ix (buyDb ix db) i ≡ a → length (db (key ix i)).bytes ≡ size → at < 17179869184
+  → ((desc (image ix (buyDb ix db)) a size at).key ≡ key ix i) × InfoOk ix db (buyDb ix db) (desc (image ix (buyDb ix db)) a size at)
+unfolding desc
+desc-ok ix db i a size at ld d l s sb z t =
+  let k : rd 32 (image ix (buyDb ix db)) (a + 8) ≡ key ix i = rw (← sb) (svm.sBPF.Layout.rd-key ix (buyDb ix db) i l d (ld.keys i)) in
+  (k, (rw k (sym (buy-len ix db (key ix i) ∙ z)), rw (k, slot-of ix db i d l, s)
+    (rw (same 8, same 72, same 88, same 40, (native.Bool.ltb-eq-true_iff _ _).1 t) refl)))
+  where
+    same : (o : ℕ) → eqb (17179869184 + (a + o)) (17179869184 + a + o) ≡ true
+    same o = (eqb-eq-true_iff _ _).1 omega
+
+-- what the called program has left is what the runtime reads at the end
+pub left-by : (e : Env) (d d2 : Db) (c : Ix) (tag : ℕ) → Obeys e.ix.prog e.callee → Quiet e.callee tag → TokenProg c.prog → rd 1 c.ixd 0 ≡ tag → 0 < nAccs e.ix → Loader e.ix d → Input e d → e.callee c (buyDb e.ix d) ≡ ok d2
+  → SameLens d d2 × ((k : ℕ) → Fits (d2 k))
+left-by e d d2 c tag o qu T tg n ld i h =
+  let ag = agb-buy e.ix d n in let q = qu c (buyDb e.ix d) d2 T tg h in
+  let sl : SameLens d d2 = λ k. (q k).0 ∙ buy-len e.ix d k in
+  let lm : (k : ℕ) → (d k).lamports ≡ (buyDb e.ix d k).lamports = λ k. ap (λ (x : svm.Account.Account). x.lamports) (ag k).0 in
+  let ow : (k : ℕ) → (d k).owner ≡ (buyDb e.ix d k).owner = λ k. ap (λ (x : svm.Account.Account). x.owner) (ag k).0 in
+  (sl, λ k. (o.fits c (buyDb e.ix d) d2 T h k (rw (← lm k) (ld.sol1 k)), rw ((q k).1, ← ow k) (i.owners k), rw (sl k) (omega (ld.sizes k))))
+
+pub fits-buy : (e : Env) (d : Db) → 0 < nAccs e.ix → Loader e.ix d → Input e d → (k : ℕ) → Fits (buyDb e.ix d k)
+fits-buy e d n ld i k =
+  let ag = agb-buy e.ix d n in
+  (rw (← ap (λ (x : svm.Account.Account). x.lamports) (ag k).0) (ld.sol1 k), rw (← ap (λ (x : svm.Account.Account). x.owner) (ag k).0) (i.owners k), rw (buy-len e.ix d k) (omega (ld.sizes k)))
+
+pub call-92 : isInv (fetch codeL 92) ≡ true
+unfolding isInv
+call-92 = rw bytes.Real.at92.0 refl
+pub call-289 : isInv (fetch codeL 289) ≡ true
+unfolding isInv
+call-289 = rw bytes.Real.at92.2 refl
+
+pub no-91 : (p : ℕ) → isInv (fetch codeL p) ≡ true → suc p ≡ 92 → ⊥
+no-91 p i s = elim (at-call p i) [ inl q ↦ omega (q, s) | inr q ↦ omega (q, s) ]
+pub no-288 : (p : ℕ) → isInv (fetch codeL p) ≡ true → suc p ≡ 289 → ⊥
+no-288 p i s = elim (at-call p i) [ inl q ↦ omega (q, s) | inr q ↦ omega (q, s) ]
+
+one-of3 : {A : Type 0} (k a b c : ℕ) → mem k [ a, b, c ] ≡ true → (k ≡ a → A) → (k ≡ b → A) → (k ≡ c → A) → A
+unfolding mem
+one-of3 k a b c h f g i = bcase (eqb k a) (λ y. f ((eqb-eq-true_iff _ _).0 y)) (λ y. bcase (eqb k b) (λ z. g ((eqb-eq-true_iff _ _).0 z)) (λ z. bcase (eqb k c) (λ w. i ((eqb-eq-true_iff _ _).0 w))
+  (λ w. absurd (svm.sBPF.CorrectI.ff (rw (y, z, w) at h)))))
+cover3 : (v w r a : ℕ) → mem v [ w, r, a ] ≡ true → (k : ℕ) → mem k [ v, r, a ] ≡ true → mem k [ w, r, a ] ≡ true
+unfolding mem
+cover3 v w r a h k m = bcase (eqb k v) (λ y. rw ((eqb-eq-true_iff _ _).0 y) h) (λ y. bcase (eqb k w) (λ z. rw z refl) (λ z. rw z (rw y at m)))
+
+in-accs : (ix : Ix) (db : Db) → nAccs ix ≡ 5 → Named ix db → (k : ℕ) → mem k [ vaultOf db (P ix), R ix ] ≡ true → mem k ix.accs ≡ true
+unfolding mem key
+in-accs ix db n nm k h = bcase (eqb k (vaultOf db (P ix)))
+  (λ q. rw ((eqb-eq-true_iff _ _).0 q) (one-of3 (vaultOf db (P ix)) _ _ _ nm.vault (λ w. rw w (svm.Serial.mem-get ix.accs 1 (rw n omega))) (λ w. rw w (svm.Serial.mem-get ix.accs 2 (rw n omega))) (λ w. rw w (svm.Serial.mem-get ix.accs 3 (rw n omega)))))
+  (λ q. bcase (eqb k (R ix)) (λ w. rw ((eqb-eq-true_iff _ _).0 w) (svm.Serial.mem-get ix.accs 2 (rw n omega))) (λ w. absurd (svm.sBPF.CorrectI.ff (rw (q, w) at h))))
+
+mod _ (sp : Splice) (S : Sha) (ix : Ix) (db : Db) (h0 : RtH) (cp : Hook) (b0 : Before ix db cp h0) where
+  -- a run that the small machine refuses doesn't end well on the runtime's machine
+  pub refused-not : ((k : ℕ) → W reg (run (C1 sp S ix db h0 cp b0) k (startV ix db))) → (n m : ℕ) → (let u = run (C1 sp S ix db h0 cp b0) n (startV ix db) in
+      ((u.stat ≡ halted) × (u.regs 0 ≡ 0) × ((h' : RtH) × (run (C2 sp S ix db h0 cp b0) n (svm.sBPF.Lift.up (startV ix db) h0) ≡ svm.sBPF.Lift.up u h') × Before ix db cp h')) ⊎ AtCall (C1 sp S ix db h0 cp b0) (C2 sp S ix db h0 cp b0) (Before ix db cp) n (startV ix db) h0)
+    → Refused (run (C1 sp S ix db h0 cp b0) m (startV ix db)) → ⊥
+  refused-not w n m a r = elim a
+    [ inl x ↦ no n x.0 x.1
+    | inr x ↦ let s = run (C1 sp S ix db h0 cp b0) x.0 (startV ix db) in let p = pcs s.pc x.6 in
+        let y = yes-exit (inOk ix db ix.prog) s x.5 (w x.0).0 p.0 p.1 in let e2 = svm.sBPF.Hoare.run-add (C1 sp S ix db h0 cp b0) x.0 2 (startV ix db) in
+        no (x.0 + 2) (ap (λ (x : St). x.stat) e2 ∙ y.1) (ap (λ (x : St). x.regs 0) e2 ∙ y.2) ]
+    where
+      no : (i : ℕ) → (run (C1 sp S ix db h0 cp b0) i (startV ix db)).stat ≡ halted → (run (C1 sp S ix db h0 cp b0) i (startV ix db)).regs 0 ≡ 0 → ⊥
+      no i e z = elim r
+        [ inl y ↦ (let q : halted ≡ faulted = sym e ∙ (ap (λ (s : St). s.stat) (one-end (C1 sp S ix db h0 cp b0) (startV ix db) i m (hr e) (fr y)) ∙ y) in absurd cc)
+        | inr y ↦ y.1 (ap (λ (s : St). s.regs 0) (sym (one-end (C1 sp S ix db h0 cp b0) (startV ix db) i m (hr e) (hr y.0))) ∙ z) ]
+
+-- ==== THE PURCHASE, the SPL Token program ====
+pub buy-real : Splice → (S : Sha) (e : Env) (d d' : Db) → (f : FileRun S e d d') → f.prog.ro ≡ roOf file → Loader e.ix d → ((d (P e.ix)).owner ≡ e.ix.prog → PoolB d (P e.ix) ⊎ Blank d (P e.ix)) → nAccs e.ix ≡ 5
+  → Quiet e.callee 3 → Named e.ix d
+  → (u : St) × bytes.BuyAcc.ClassicAcc.BuyDone e.ix d yes u × bytes.BuyWorth.Kept e.ix d × (invoke e.callee e.ix.prog (paid e.ix d (bOut e.ix d)) (buyDb e.ix d) ≡ ok d') × (e.callee (paid e.ix d (bOut e.ix d)) (buyDb e.ix d) ≡ ok d')
+unfolding bytes.BuyAcc.ClassicAcc.want keysOf wKeys svm.Runtime.Invoke.sKeys infoKeys All mem key
+buy-real sp S e d d' f ro ld own n qu nm =
+  let ix = e.ix in let c = filerest.Loader.the-code f.prog f.loaded in
+  let cp : Hook = hook S e f.cuse f.tx f.stack (roOf file) d in
+  let h0 : RtH = host e f.clock f.units cp d in
+  let b0 : Before ix d cp h0 = before0 e d f.clock f.units cp f.input in
+  let io = inOk ix d ix.prog in let ho : HostT = hostC (roOf file) io yes in
+  let la = bytes.BuyAcc.ClassicAcc.lens ix d ld n in
+  let long : 8 ≤ length (image ix d) = rw (svm.sBPF.Layout.length-image ix d) (unfold lenAt in omega la.0) in
+  let q0 : St = startV ix d in
+  let ws : (k : ℕ) → W reg (run (M1 io ho) k q0) = λ k.
+    subst (λ s. W reg (run (M1 io ho) k s)) (is-start io ho ix d) (in-buy io ho q0.mem q0.regs (first8 ix d) (unfold startV svm.sBPF.Isa.start in long) (unfold startV setR regs0 in refl)
+      (unfold startV svm.sBPF.Isa.start in rw n at (countN ix d (rw n omega))) k) in
+  let z : Db × ℕ × List ℕ × ℕ = (d', f.by, f.ret, f.left) in
+  let en : endM ix d (run (rtCfgM S CODE (roOf file)) f.fuel (sh 7094 (svm.sBPF.Lift.up q0 h0))) ≡ ok z = rw (← begins e d h0) (rw (c.0, c.1, ro) at f.ends) in
+  let r = ends-as sp S ix d h0 cp b0 ws f.fuel z en in
+  let g = bytes.BuyWorth.buy ix d yes ld n own in
+  let g2 : let u = run (M1 io ho) g.0 q0 in Refused u ⊎ (bytes.BuyAcc.ClassicAcc.BuyDone ix d yes u × bytes.BuyWorth.Kept ix d) = rw code-is at g.2 in
+  let t2 = run (C2 sp S ix d h0 cp b0) f.fuel (svm.sBPF.Lift.up q0 h0) in
+  let fin = end-ok ix d t2 z r.0 in
+  elim g2
+  [ inl x ↦ absurd (refused-not sp S ix d h0 cp b0 ws f.fuel g.0 r.1 x)
+  | inr y ↦
+      let b = y.0 in let u = run (M1 io ho) g.0 q0 in
+      let here : run (M1 io ho) b.k q0 ≡ b.t = rw code-is at b.here in
+      let pc : (run (M1 io ho) b.k q0).pc ≡ 92 = rw here b.pc in
+      let A = at-the-call sp S ix d h0 cp b0 ws f.fuel fin.0 b.k (rw here b.on) (rw pc call-92) (λ p i s. no-91 p i (s ∙ pc)) in
+      let h1 = A.0 in let h2 = A.4 in
+      let N = ld in let po = b.pool.pool.size in
+      let lb : length (buyDb ix d (P ix)).bytes ≡ 256 = buy-len ix d (P ix) ∙ po in
+      let vb : length (buyDb ix d (V ix)).bytes ≡ 165 = buy-len ix d (V ix) ∙ b.vaultSize in
+      let wb : length (buyDb ix d (R ix)).bytes ≡ 165 = buy-len ix d (R ix) ∙ b.receiverSize in
+      let i1 = desc-ok ix d 1 10600 165 8589938744 ld b.d1 (rw n omega) (at1 ix d po) (at1 ix (buyDb ix d) lb) b.vaultSize omega in
+      let i2 = desc-ok ix d 2 21104 165 8589938800 ld b.d2 (rw n omega) (bytes.BuyAcc.ClassicAcc.place2 ix d b.d1 po b.vaultSize) (bytes.BuyAcc.ClassicAcc.place2 ix (buyDb ix d) b.d1 lb vb) b.receiverSize omega in
+      let i3 = desc-ok ix d 3 31608 0 8589938856 ld nm.other (rw n omega) (bytes.BuyAcc.ClassicAcc.place3 ix d b.d1 b.d2 po b.vaultSize b.receiverSize) (bytes.BuyAcc.ClassicAcc.place3 ix (buyDb ix d) b.d1 b.d2 lb vb wb) nm.bare omega in
+      let q : CReq = bytes.BuyAcc.ClassicAcc.want (vaultOf d (P ix)) (R ix) (bOut ix d) b.infos in
+      let ia : All (InfoOk ix d (buyDb ix d)) q.infos = rw b.infs (i1.1, (i2.1, (i3.1, refl))) in
+      let ik : infoKeys q.infos ≡ [ V ix, R ix, authorityId ] = rw (b.infs, i1.0, i2.0, i3.0, nm.auth) refl in
+      let hk : bytes.RealCall.Covers q.infos q.metas = (rw ik refl, λ k m. rw ik (cover3 (vaultOf d (P ix)) (V ix) (R ix) authorityId (rw nm.auth at nm.vault) k m)) in
+      let ag = agb-buy ix d (rw n omega) in
+      let D = answered S e f.cuse f.tx f.stack (roOf file) d (buyDb ix d) f.obeys 3 qu q is-token (tag-of (bOut ix d))
+        h1 A.1 ag (buy-len ix d) (λ k m. fits-buy e d (rw n omega) ld f.input k)
+        (run (M1 io ho) b.k q0).regs (run (M1 io ho) b.k q0).mem (rw (here, b.mem) b.books) (rw (here, b.mem, b.regs) b.asks) ia hk (in-accs ix d n nm) A.2 A.3 h2 A.5 in
+      let L = left-by e d h2.acc (paid ix d (bOut ix d)) 3 f.obeys qu is-token (tag-of (bOut ix d)) (rw n omega) ld f.input D.3 in
+      let ac : t2.hs.acc ≡ h2.acc = A.6.1 in
+      let E1 : d' ≡ h2.acc = ends-with ix d h2.acc t2 z r.0 (ap (λ (x : Mem). x.input) A.6.0 ∙ D.1) L.0 (λ k m. L.1 k) (λ k. rw ac (refl, refl)) (λ k m. ap (λ (x : Db). x k) ac) in
+      (u, b, y.1, D.2 ∙ ap (λ x. ok x) (sym E1), D.3 ∙ ap (λ x. ok x) (sym E1)) ]

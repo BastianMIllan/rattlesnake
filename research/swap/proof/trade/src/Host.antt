@@ -1,0 +1,145 @@
+-- THE RUNTIME'S HOST AND THE PROOFS' HOST answer alike: svm-antt's sol_log_64_ and sol_memcpy_, with their costs in compute units, with the accounts and the regions of the running instruction.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, leb-eq-true_iff, leb-eq-false_iff, ltb-eq-false_iff
+from native.List use length, take, drop, length-take, length-drop
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from svm.Account use Db, Ix, Res, ok, err
+from svm.sBPF.Isa use Insn, St, One, u0, Mem, SysRes, sysOk, sysErr, fetch, syscall
+from svm.sBPF.Load use inOk
+from svm.Runtime.Pda use Sha
+from svm.Runtime.sBPFHost use RtH, rtHostC, rtHost, rdV, wrV, putL, CpiR
+from bytes.Code use codeL
+from bytes.File use file, roOf
+from bytes.Sym use Io, bcase
+from bytes.Call use hostC, wrS, memS, hs0, unSR
+from bytes.Shift use each, each-at
+from bytes.Sim use Alike, INV
+
+-- WHAT CAN'T BE SEEN FROM OUTSIDE svm-antt: its copy of more than 64 bytes goes through `Splice.putL`, whose body is one line and isn't marked `unfoldable`. This is that line.
+abbrev pub Splice : Type 0
+Splice = (d : List ℕ) (o : ℕ) (bs : List ℕ) → svm.Runtime.Splice.putL d o bs ≡ take o d ++ (bs ++ drop (o + length bs) d)
+
+-- the state of the runtime's host before the call: the regions and the accounts of the instruction, and the hook for calls
+abbrev pub Hook : Type 0
+Hook = (ℕ → ℕ) → Mem → svm.Runtime.Sys.HS → Db → (ℕ → ℕ → Bool → Bool) → CpiR
+abbrev pub Before : Ix → Db → Hook → RtH → Type 0
+Before ix db cp h = ((o w : ℕ) (st : Bool) → h.inOk o w st ≡ inOk ix db ix.prog o w st) × (h.cpi ≡ cp) × (h.acc ≡ db)
+
+-- where a copy happens, and how long it is
+abbrev pub Known : ℕ → (ℕ → ℕ) → Type 0
+Known p rs = (p ≡ 86 → rs 3 ≡ 209) × (p ≡ 282 → rs 3 ≡ 265)
+
+len-got : (n o : ℕ) (l : List ℕ) → leb (o + n) (length l) ≡ true → length (take n (drop o l)) ≡ n
+len-got n o l h = length-take n (drop o l) ∙ native.Nat.min-eq_left (rw (length-drop o l) (let z = (leb-eq-true_iff _ _).0 h in omega z))
+
+pub rd2 : (ro : List ℕ) (io jo : Io) (fc fd : ℕ → ℕ → Bool → ℕ) (m : Mem) (a n : ℕ) → ((o w : ℕ) (st : Bool) → jo o w st ≡ io o w st)
+  → ((e : ℕ) × (rdV ro jo fc m a n ≡ err e)) ⊎ ((bs : List ℕ) × (rdV ro jo fc m a n ≡ ok bs) × (rdV ro io fd m a n ≡ ok bs) × (length bs ≡ n))
+unfolding rdV
+rd2 ro io jo fc fd m a n q = go (a / 4294967296) refl
+  where
+    one : (l : List ℕ) (o : ℕ) (e1 e2 : ℕ) (b : Bool) → leb (o + n) (length l) ≡ b
+      → ((e : ℕ) × (cond b (ok (take n (drop o l))) (err e1) ≡ err e)) ⊎ ((bs : List ℕ) × (cond b (ok (take n (drop o l))) (err e1) ≡ ok bs) × (cond b (ok (take n (drop o l))) (err e2) ≡ ok bs) × (length bs ≡ n))
+    one l o e1 e2 true h = inr (_, refl, refl, len-got n o l h)
+    one l o e1 e2 false h = inl (e1, refl)
+    two : (l : List ℕ) (o : ℕ) (e1 e2 : ℕ) (b c : Bool) → leb (o + n) (length l) ≡ b
+      → ((e : ℕ) × (cond (b && c) (ok (take n (drop o l))) (err e1) ≡ err e)) ⊎ ((bs : List ℕ) × (cond (b && c) (ok (take n (drop o l))) (err e1) ≡ ok bs) × (cond (b && c) (ok (take n (drop o l))) (err e2) ≡ ok bs) × (length bs ≡ n))
+    two l o e1 e2 true true h = inr (_, refl, refl, len-got n o l h)
+    two l o e1 e2 true false h = inl (e1, refl)
+    two l o e1 e2 false c h = inl (e1, refl)
+    go : (r : ℕ) → a / 4294967296 ≡ r → ((e : ℕ) × (rdV ro jo fc m a n ≡ err e)) ⊎ ((bs : List ℕ) × (rdV ro jo fc m a n ≡ ok bs) × (rdV ro io fd m a n ≡ ok bs) × (length bs ≡ n))
+    go zero e = rw e (one ro (a % 4294967296) _ _ _ refl)
+    go (suc zero) e = rw e (inl (_, refl))
+    go (suc (suc zero)) e = rw e (one m.stack (a % 4294967296) _ _ _ refl)
+    go (suc (suc (suc zero))) e = rw e (one m.heap (a % 4294967296) _ _ _ refl)
+    go (suc (suc (suc (suc zero)))) e = rw (e, q (a % 4294967296) n false) (two m.input (a % 4294967296) _ _ _ _ refl)
+    go (suc (suc (suc (suc (suc k))))) e = rw e (inl (_, refl))
+
+pub wr2 : Splice → (io jo : Io) (fc : ℕ → ℕ → Bool → ℕ) (m : Mem) (a : ℕ) (bs : List ℕ) → 64 < length bs → ((o w : ℕ) (st : Bool) → jo o w st ≡ io o w st)
+  → ((e : ℕ) × (wrV jo fc m a bs ≡ err e)) ⊎ ((m' : Mem) × (wrV jo fc m a bs ≡ ok m') × (wrS io m a bs ≡ ok m'))
+unfolding wrV wrS
+wr2 sp io jo fc m a bs l q = go (a / 4294967296) refl
+  where
+    big : leb (length bs) 64 ≡ false
+    big = (leb-eq-false_iff _ _).1 l
+    st : (o e1 e2 : ℕ) (b : Bool)
+      → ((e : ℕ) × (cond b (ok (record m { stack = putL m.stack o bs })) (err e1) ≡ err e)) ⊎ ((m' : Mem) × (cond b (ok (record m { stack = putL m.stack o bs })) (err e1) ≡ ok m') × (cond b (ok (record m { stack = putL m.stack o bs })) (err e2) ≡ ok m'))
+    st o e1 e2 true = inr (_, refl, refl)
+    st o e1 e2 false = inl (_, refl)
+    any : (x : Mem) (e1 e2 : ℕ) (b : Bool) → ((e : ℕ) × (cond b (ok x) (err e1) ≡ err e)) ⊎ ((m' : Mem) × (cond b (ok x) (err e1) ≡ ok m') × (cond b (ok x) (err e2) ≡ ok m'))
+    any x e1 e2 true = inr (_, refl, refl)
+    any x e1 e2 false = inl (_, refl)
+    go : (r : ℕ) → a / 4294967296 ≡ r → ((e : ℕ) × (wrV jo fc m a bs ≡ err e)) ⊎ ((m' : Mem) × (wrV jo fc m a bs ≡ ok m') × (wrS io m a bs ≡ ok m'))
+    go zero e = rw e (inl (_, refl))
+    go (suc zero) e = rw e (inl (_, refl))
+    go (suc (suc zero)) e = rw (e, big, sp m.stack (a % 4294967296) bs) (st (a % 4294967296) _ _ _)
+    go (suc (suc (suc zero))) e = rw e (any _ _ _ _)
+    go (suc (suc (suc (suc zero)))) e = rw (e, q (a % 4294967296) (length bs) true) (any _ _ _ _)
+    go (suc (suc (suc (suc (suc k))))) e = rw e (inl (_, refl))
+
+abbrev pub Same2 : Ix → Db → Hook → Sha → ((ℕ → ℕ) → Mem → SysRes One) → RtH → ℕ → (ℕ → ℕ) → Mem → Type 0
+Same2 ix db cp S inv h n rs m = ((e : ℕ) × (rtHostC S (roOf file) n rs m h ≡ sysErr e))
+  ⊎ ((r : ℕ) × (m' : Mem) × (h' : RtH) × (rtHostC S (roOf file) n rs m h ≡ sysOk r m' h') × (hostC (roOf file) (inOk ix db ix.prog) inv n rs m u0 ≡ sysOk r m' u0) × Before ix db cp h')
+
+pub log2 : (ix : Ix) (db : Db) (cp : Hook) (S : Sha) (inv : (ℕ → ℕ) → Mem → SysRes One) (h : RtH) → Before ix db cp h → (rs : ℕ → ℕ) (m : Mem) → Same2 ix db cp S inv h 1546269048 rs m
+unfolding rtHostC hostC
+log2 ix db cp S inv h b rs m = svm.sBPF.Tail.by-cases (ltb h.hs.cu 100)
+  (λ lt. inl (_, svm.sBPF.RtLift.log-low S (roOf file) rs m h lt))
+  (λ lt. inr (0, m, _, svm.Runtime.sBPFHost.rtHost-log64 S (roOf file) rs m h ((ltb-eq-false_iff _ _).0 lt), refl, b))
+
+pub copy2 : Splice → (ix : Ix) (db : Db) (cp : Hook) (S : Sha) (inv : (ℕ → ℕ) → Mem → SysRes One) (h : RtH) → Before ix db cp h → (rs : ℕ → ℕ) (m : Mem) → 64 < rs 3 → rs 3 < 1000 → Same2 ix db cp S inv h 1904002211 rs m
+unfolding rtHostC rtHost hostC svm.Runtime.Sys.memcpy svm.Runtime.Budget.charge svm.Runtime.sBPFHost.toRes hs0 unSR
+copy2 sp ix db cp S inv h b rs m l1 l2 = units _ refl
+  where
+    n : ℕ
+    n = rs 3
+    cheap : ltb 1000000 (svm.Runtime.Budget.memOpCost (rs 3)) ≡ false
+    cheap = (ltb-eq-false_iff _ _).1 (mo _ (let z : rs 3 / 250 < 1000 = omega l2 in z))
+      where
+        mo : (x : ℕ) → x < 1000 → svm.Runtime.Budget.max2 svm.Runtime.Budget.MEM_OP_BASE_COST x ≤ 1000000
+        mo x h = go _
+          where
+            go : (b : Bool) → cond b x 10 ≤ 1000000
+            go true = omega h
+            go false = omega
+    units : (t : Bool) → ltb h.hs.cu (svm.Runtime.Budget.memOpCost (rs 3)) ≡ t → Same2 ix db cp S inv h 1904002211 rs m
+    units true e = rw e (inl (_, refl))
+    units false e = over _ refl
+      where
+        over : (t : Bool) → svm.Runtime.Sys.overlap (rs 1) (rs 2) (rs 3) ≡ t → Same2 ix db cp S inv h 1904002211 rs m
+        over true o = rw (e, o) (inl (_, refl))
+        over false o = elim (rd2 (roOf file) (inOk ix db ix.prog) h.inOk (h.fault h.acc) (λ a n s. 0) m (rs 2) (rs 3) b.0)
+          [ inl z ↦ inl (z.0, rw (e, o, z.1) refl)
+          | inr (bs, r1, r2, lb) ↦ elim (wr2 sp (inOk ix db ix.prog) h.inOk (h.fault h.acc) m (rs 1) bs (rw lb l1) b.0)
+              [ inl z ↦ inl (z.0, rw (e, o, r1, z.1) refl)
+              | inr (m', w1, w2) ↦ inr (0, m', record h { hs = record h.hs { cu = h.hs.cu - svm.Runtime.Budget.memOpCost (rs 3) } }, rw (e, o, r1, w1) refl, rw (cheap, o, r2, w2) refl, b) ] ]
+
+-- every system call of the part for trades but the call itself is one of these two, and a copy stands at 86 or 282
+unfoldable pub which : ℕ → Insn → Bool
+which p (syscall n) = eqb n INV std.Bool.|| (eqb n 1546269048 std.Bool.|| (eqb n 1904002211 && (eqb p 86 std.Bool.|| eqb p 282)))
+which p i = true
+
+pub which-all : each which 0 codeL ≡ true
+unfolding each which codeL
+which-all = refl
+
+or-e : (a b : Bool) → (a std.Bool.|| b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+or-e true b h = inl refl
+or-e false b h = inr h
+
+pub alike : Splice → (ix : Ix) (db : Db) (cp : Hook) (S : Sha) (inv : (ℕ → ℕ) → Mem → SysRes One)
+  → Alike (bytes.Sym.mc codeL (roOf file) (inOk ix db ix.prog) (λ a w s. 0) (hostC (roOf file) (inOk ix db ix.prog) inv)) (svm.Runtime.Machine.rtCfgM S codeL (roOf file)) (Before ix db cp) Known codeL
+unfolding which
+alike sp ix db cp S inv h b p n f ni rs m g =
+  let z : p + 0 ≡ p = omega in
+  let w : (eqb n INV std.Bool.|| (eqb n 1546269048 std.Bool.|| (eqb n 1904002211 && (eqb p 86 std.Bool.|| eqb p 282)))) ≡ true = rw z at (each-at which 0 codeL p (syscall n) which-all f) in
+  elim (or-e _ _ w)
+  [ inl y ↦ absurd (svm.sBPF.CorrectI.ff (sym ni ∙ y))
+  | inr y ↦ elim (or-e _ _ y)
+      [ inl y ↦ std.Path.subst (λ k. Same2 ix db cp S inv h k rs m) (sym ((eqb-eq-true_iff n 1546269048).0 y)) (log2 ix db cp S inv h b rs m)
+      | inr y ↦ let c : 64 < rs 3 × rs 3 < 1000 = elim (or-e _ _ (svm.sBPF.Correct.and-r {a = eqb n 1904002211} y))
+                  [ inl q ↦ rw (g.0 ((eqb-eq-true_iff _ _).0 q)) (omega, omega) | inr q ↦ rw (g.1 ((eqb-eq-true_iff _ _).0 q)) (omega, omega) ] in
+          std.Path.subst (λ k. Same2 ix db cp S inv h k rs m) (sym ((eqb-eq-true_iff n 1904002211).0 (svm.sBPF.Correct.and-l y))) (copy2 sp ix db cp S inv h b rs m c.0 c.1) ] ]
