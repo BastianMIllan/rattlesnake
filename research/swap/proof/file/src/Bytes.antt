@@ -6,7 +6,7 @@ from std.Bool use Bool, true, false
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Logic use ◌⊎◌, inl, inr
 from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
-from native.List use length
+from native.List use length, get_or, take, drop
 from svm.Bytes use le, rd
 from svm.Account use Db, Ix, Res, key, isSigner, isWritable, nAccs, ok, mem
 from svm.sBPF.Prog use Env, PS, exec
@@ -21,7 +21,14 @@ from swapproof.Proved use AUTH, Solana, parts
 from filerest.Spec use FileRun, Obeys
 from filerest.Rest use rest-same
 from filejoin.World use Place, env, file, is-run, run-code, not-run, by-run
-from filejoin.Path use Lets
+from filejoin.Path use Lets, sizes, three, four
+from svm.Runtime.Budget use INVOKE_UNITS
+from svm.Runtime.Invoke use push
+from svm.Runtime.Pda use Sha, create
+from svm.sBPF.Sim use Same
+from swapproof.Remove use burnIx, backIx
+from std.Option use some
+from filejoin.Seed use ten
 from filejoin.Life use Does, always-sound, each-run, quiet, less1, stays, some-sol
 from filejoin.Way use Way, the-leave
 from filejoin.Exit use removes, last
@@ -54,13 +61,28 @@ does {me} {ts} {callee} W K T = let P = parts ts K in record
     trades ix d d' S r t true q = T ix d d' S q (is-run W ix d d' q r.1) (run-code W ix d d' q r.1) r t
     trades ix d d' S r t false q = (parts ts K).hand ix d d' S (r.0, not-run W ix d d' q r.1, r.2, r.3, r.4) t
 
--- ==== WHAT A `remove` NEEDS FROM THE TRANSACTION ==== an input that Solana makes, accounts of 10 MiB at most, 67,000 compute units (36,881 instructions at most), and what Lets says about the two calls
+-- ==== WHAT A `remove` NEEDS FROM THE TRANSACTION ==== an input that Solana makes, accounts of 10 MiB at most, 67,000 compute units (36,881 instructions at most), and the runtime has to let the two calls through:
+-- all but one of the lines of `Lets` (Path.antt). That one, about the address that our program signs for, isn't asked for: it follows from what stands in every pool.
+pub record Calls (e : Env) (cuse : Ix → Db → ℕ) (tx stack : List ℕ) (d : Db) : Type 0 where
+  -- the accounts of the instruction are accounts of the transaction
+  pub known : (k : ℕ) → mem k e.ix.accs ≡ true → mem k tx ≡ true
+  -- no token program is waiting further down, and there is room for one more program
+  pub room8 : push stack (key e.ix 8) true ≡ ok 0
+  pub room4 : push stack (key e.ix 4) true ≡ ok 0
+  -- each call with what the token program uses costs 10,000 units at most
+  pub units8 : (n : ℕ) (x : Db) → Same d x → INVOKE_UNITS + sizes d (three e.ix) + cuse (burnIx e.ix n) x ≤ 10000
+  pub units4 : (n c : ℕ) (x : Db) → Same d x → INVOKE_UNITS + 1 + sizes d (four e.ix) + cuse (backIx e.ix n c) x ≤ 10000
+  -- the payment of coins moves no lamports (it does for wrapped SOL)
+  pub noSol : (n c : ℕ) (x x' : Db) → svm.Cpi.invoke e.callee e.ix.prog (backIx e.ix n c) x ≡ ok x' → (k : ℕ) → (x' k).lamports ≡ (x k).lamports
+
 pub record Enough {me ts : ℕ} {callee : Ix → Db → Res Db} (W : Place me ts callee) (ix : Ix) (d : Db) : Type 0 where
   pub real : W.real ix d ≡ true
   pub sizes : (k : ℕ) → mem k ix.accs ≡ true → length (d k).bytes ≤ 10485760
   pub units : 67000 ≤ W.units ix d
   pub fuel : 36881 ≤ W.fuel ix d
-  pub calls : Lets W.hash AUTH (env callee ts ix) (W.cuse ix d) (W.tx ix d) (W.stack ix d) d
+  -- what an account holds are bytes
+  pub bytes : (k o : ℕ) → get_or (d k).bytes o 0 < 256
+  pub calls : Calls (env callee ts ix) (W.cuse ix d) (W.tx ix d) (W.stack ix d) d
 
 -- a remove has eleven accounts and the first byte 4, so it is no trade
 no-trade : {k v c b t m a w z q h n : ℕ} (ix : Ix) → ix.accs ≡ [ k, v, c, b, t, m, a, w, z, q, h ] → ix.ixd ≡ le 1 4 ++ (le 8 n ++ (le 8 0 ++ le 8 0)) → trade ix ≡ false
@@ -69,11 +91,16 @@ no-trade ix a b = rw (a, b) refl
 
 leaves : {me ts : ℕ} {callee : Ix → Db → Res Db} (W : Place me ts callee) → Solana me callee → (d : Db) → Sound me AUTH d → (k : ℕ) → IsPool me d k → (ix : Ix) (n h a w c : ℕ) → Leaves me AUTH ix d k n h a w c
   → Enough W ix d → (d' : Db) × (file W ix d ≡ ok d') × ((d' w).lamports ≡ (d w).lamports + (pool d k).X * n / (pool d k).S) × (coins d' c ≡ coins d c + (pool d k).Y * n / (pool d k).S) × (coins d a ≤ coins d' a + n)
+unfolding key
 leaves {me} {ts} {callee} W K d S k p ix n h a w c L E =
   let e = env callee ts ix in
   let v = the-leave ts K.own K.works K.goes ix d k n h a w c S p L in
   let ob : Obeys ix.prog callee = subst (λ q. Obeys q callee) (sym (W.mine ix d E.real)) W.obeys in
-  let r = removes W.hash W.code W.loaded e d n (W.clock ix d) (W.now ix d E.real) (W.input ix d E.real) ob E.sizes K.own L.prog v.0 v.1 L.writes.5 v.2 (W.tx ix d) (W.stack ix d) (W.units ix d) (W.cuse ix d) E.units E.calls in
+  let P = S.whole k p in let k0 : key ix 0 ≡ k = ap (λ a. get_or a 0 0) L.accs in
+  let sg : create W.hash [ take 10 (drop 192 (d (key ix 0)).bytes) ] ix.prog ≡ some AUTH = rw (k0, ten (d k).bytes P.order.ready.size (E.bytes k) P.kind.2 P.kind.3 P.kind.4, L.prog) W.signs in
+  let C = E.calls in
+  let G : Lets W.hash AUTH e (W.cuse ix d) (W.tx ix d) (W.stack ix d) d = record { known = C.known; room8 = C.room8; room4 = C.room4; signer = sg; units8 = C.units8; units4 = C.units4; noSol = C.noSol } in
+  let r = removes W.hash W.code W.loaded e d n (W.clock ix d) (W.now ix d E.real) (W.input ix d E.real) ob E.sizes K.own L.prog v.0 v.1 L.writes.5 v.2 (W.tx ix d) (W.stack ix d) (W.units ix d) (W.cuse ix d) E.units G in
   let f : file W ix d ≡ ok (last v.2) = by-run W ix d (last v.2) r.0 r.1 r.2 E.real (r.3 (W.fuel ix d) E.fuel) in
   let t = (parts ts K).leave ix d k n h a w c S p L in
   let q : t.0 ≡ last v.2 = svm.sBPF.CpiDec.ok-inj _ _ (sym t.1 ∙ same W ix d (last v.2) (no-trade ix L.accs L.says) f) in
