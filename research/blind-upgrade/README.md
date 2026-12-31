@@ -195,6 +195,7 @@ Three AIs built one small upgrade once. That doesn't say how they would do with 
 | [`engine/activate.patch`](engine/activate.patch) | `--activate` in the replay program: an upgrade is on from the first block |
 | [`lean-svm-jit/ai/`](lean-svm-jit/ai) | the second AI's task, report and patch, with its 11 tests (`./lean-svm-jit/check.sh tests` runs them) |
 | [`lean-svm-jit/corrected.patch`](lean-svm-jit/corrected.patch) | the rule that the text leaves out, one line |
+| [`lean-svm-jit/on-pr-62.patch`](lean-svm-jit/on-pr-62.patch) | the corrected upgrade, fitted by us to a newer version of the engine: [pull request 62](https://github.com/aeyakovenko/lean-svm-jit/pull/62) at `61a23ce`. The engine's 274 tests pass with it, and 12 for the upgrade. The 39,740 test transactions end exactly as with the corrected version for `4f82827` |
 | [`lean-svm-jit/tools/`](lean-svm-jit/tools) | the program that feeds the engine, and the comparison |
 | [`gate/Gate/Solana.lean`](gate/Gate/Solana.lean), [`gate/gate.sh`](gate/gate.sh) | the form, and the gate |
 | [`gate/Rule.lean`](gate/Rule.lean), [`gate/ai/`](gate/ai) | what the third AI wrote, its task and its report |
