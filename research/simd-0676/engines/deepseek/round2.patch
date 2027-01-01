@@ -1,0 +1,430 @@
+diff --git a/rattlesnake/patch/solana-runtime/src/bank/on_chain_epoch_stakes.rs b/rattlesnake/patch/solana-runtime/src/bank/on_chain_epoch_stakes.rs
+index 8413e99ac95e8fd76e6bd72af07c0c0abf0ecd7a..f94f7dea5dd1dc5c0ec226703c7c354957f0372b 100644
+--- a/rattlesnake/patch/solana-runtime/src/bank/on_chain_epoch_stakes.rs
++++ b/rattlesnake/patch/solana-runtime/src/bank/on_chain_epoch_stakes.rs
+@@ -152,6 +152,27 @@ impl Bank {
+         self.close_expired_epoch_stakes_accounts(epoch, activation_epoch);
+     }
+ 
++    /// Whether the chain this bank came from had at least one block in `epoch`, from the restored slot history.
++    ///
++    /// `None` when the slot history does not reach the whole epoch (it remembers a million slots), so that the question cannot be
++    /// answered from the snapshot. An epoch with no blocks has no snapshot, so this is how a missing account is told from a skipped
++    /// epoch.
++    fn epoch_had_blocks(&self, epoch: Epoch, slot_history: &SlotHistory) -> Option<bool> {
++        let schedule = self.epoch_schedule();
++        let first = schedule.get_first_slot_in_epoch(epoch);
++        let last = schedule.get_last_slot_in_epoch(epoch);
++        let (oldest, newest) = (slot_history.oldest(), slot_history.newest());
++        if last < oldest || first > newest {
++            return None;
++        }
++        for slot in first.max(oldest)..=last.min(newest) {
++            if slot_history.check(slot) == Check::Found {
++                return Some(true);
++            }
++        }
++        (first >= oldest && last <= newest).then_some(false)
++    }
++
+     /// The epoch stakes account of `epoch`, if it is a published snapshot: present, with lamports, owned by the epoch stakes owner.
+     fn published_epoch_stakes_account(&self, epoch: Epoch) -> Option<AccountSharedData> {
+         let account = self.get_account_do_not_populate_read_cache(&account::address(epoch))?;
+@@ -166,8 +187,10 @@ impl Bank {
+     ///    padding, strictly increasing vote keys, checked sum of the delegated stake, and the canonical BLS signer indices including the
+     ///    entries outside the signer set);
+     ///  * the manifest entry the snapshot carries for the consensus epoch `S + 1` is checked against it and rebuilt from it;
+-    ///  * an epoch whose boundary published an account (which the manifest tells, since it holds an entry for `S + 1`) must have one; an
+-    ///    epoch the snapshot has no input for at all, such as a skipped epoch or one outside what the snapshot carries, is left aside.
++    ///  * an epoch that published must have one: publication was required when the chain had a block in the epoch (the restored slot
++    ///    history says so) or when the snapshot's own epoch stakes were taken at the boundary into it (the `EpochStakes` inside them
++    ///    names that epoch). Any other absent account, such as one of an epoch without blocks, is left aside: a missing snapshot is not
++    ///    an empty validator set, and a funded placeholder is not a published snapshot.
+     ///
+     /// Returns the first thing that is wrong, which the caller turns into a refused snapshot. Nothing is done while the feature is not active.
+     pub(crate) fn restore_epoch_stakes_from_accounts(&mut self) -> std::result::Result<(), String> {
+@@ -180,11 +203,19 @@ impl Bank {
+         let activation_epoch = self
+             .on_chain_epoch_stakes_activation_epoch()
+             .unwrap_or(epoch);
++        let slot_history = self.get_slot_history();
+         for snapshot_epoch in Self::on_chain_epoch_stakes_retained(activation_epoch, epoch) {
+             let consensus_epoch = snapshot_epoch + 1;
+-            let manifest = self.epoch_stakes.get(&consensus_epoch).cloned();
+-            match (self.published_epoch_stakes_account(snapshot_epoch), manifest) {
+-                (Some(account), manifest) => {
++            // The snapshot's own epoch stakes for the consensus epoch `S + 1`, when they were taken at the boundary into `S`: the
++            // `EpochStakes` of a boundary entry name the epoch of that boundary. An entry that names another epoch, as the one a
++            // warp leaves for the epoch it enters, says nothing about `S`.
++            let manifest = self
++                .epoch_stakes
++                .get(&consensus_epoch)
++                .filter(|stakes| stakes.stakes().epoch() == snapshot_epoch)
++                .cloned();
++            match self.published_epoch_stakes_account(snapshot_epoch) {
++                Some(account) => {
+                     let snapshot = account::parse(snapshot_epoch, account.data()).map_err(|e| {
+                         format!("epoch stakes account of epoch {snapshot_epoch} is malformed: {e}")
+                     })?;
+@@ -197,15 +228,23 @@ impl Bank {
+                         self.epoch_stakes.insert(consensus_epoch, rebuilt);
+                     }
+                 }
+-                (None, Some(_)) => {
+-                    return Err(format!(
+-                        "epoch {snapshot_epoch} published its snapshot, the snapshot's own epoch stakes for epoch \
+-                         {consensus_epoch} are there, but there is no epoch stakes account"
+-                    ));
++                None => {
++                    // Publication was required when the chain had a block in the epoch, and the snapshot's own epoch stakes say
++                    // the same when they were taken at the boundary into it. Anything else is an epoch without blocks, whose
++                    // account stays absent, or one the snapshot carries no input for at all. An absence is not an empty validator
++                    // set, and a funded placeholder is not a published snapshot.
++                    let published = manifest.is_some()
++                        || slot_history
++                            .as_ref()
++                            .and_then(|slot_history| self.epoch_had_blocks(snapshot_epoch, slot_history))
++                            == Some(true);
++                    if published {
++                        return Err(format!(
++                            "epoch {snapshot_epoch} published its snapshot but the restored state has no epoch stakes account \
++                             for it (only one owned by the epoch stakes owner counts)"
++                        ));
++                    }
+                 }
+-                // No account and nothing the snapshot needs from that epoch: an epoch without blocks, or one the snapshot does not carry
+-                // any input for. An absence is not an empty validator set.
+-                (None, None) => {}
+             }
+         }
+         Ok(())
+diff --git a/rattlesnake/patch/solana-runtime/src/epoch_stakes.rs b/rattlesnake/patch/solana-runtime/src/epoch_stakes.rs
+index 6e919959516c53e260ed3715d031703a6687f7cd..cab41505d7e59fda1699b6eb75e5b1ea5e26c652 100644
+--- a/rattlesnake/patch/solana-runtime/src/epoch_stakes.rs
++++ b/rattlesnake/patch/solana-runtime/src/epoch_stakes.rs
+@@ -287,8 +287,8 @@ impl VersionedEpochStakes {
+         let Self::Current {
+             stakes,
+             total_stake,
+-            node_id_to_vote_accounts: _,
+-            epoch_authorized_voters: _,
++            node_id_to_vote_accounts: manifest_node_id_to_vote_accounts,
++            epoch_authorized_voters,
+             bls_pubkey_to_rank_map: _,
+         } = self;
+         let EpochStakes {
+@@ -345,7 +345,7 @@ impl VersionedEpochStakes {
+             })?;
+             vote_accounts_hash_map.insert(entry.vote_pubkey, (entry.delegated_stake, vote_account.clone()));
+         }
+-        let (total_stake, node_id_to_vote_accounts, epoch_authorized_voters) =
++        let (total_stake, mut node_id_to_vote_accounts, _) =
+             Self::parse_epoch_vote_accounts(&vote_accounts_hash_map, leader_schedule_epoch);
+         if total_stake != snapshot.total_stake {
+             return Err(format!(
+@@ -353,6 +353,16 @@ impl VersionedEpochStakes {
+                 snapshot.total_stake
+             ));
+         }
++        // The identity mapping of the manifest is a historical input the on-chain snapshot holds too: the identity of every
++        // vote account and the stake of every identity. A manifest that says something else is refused rather than corrected.
++        for accounts in node_id_to_vote_accounts.values_mut() {
++            accounts.vote_accounts.sort_unstable();
++        }
++        if !same_identity_stakes(&manifest_node_id_to_vote_accounts, &node_id_to_vote_accounts) {
++            return Err(format!(
++                "the identity stakes of the manifest of epoch {leader_schedule_epoch} disagree with the on-chain snapshot of epoch {snapshot_epoch}: manifest {manifest_node_id_to_vote_accounts:?}, account {node_id_to_vote_accounts:?}"
++            ));
++        }
+         let bls_pubkey_to_rank_map: Arc<OnceLock<Arc<BLSPubkeyToRankMap>>> = Arc::default();
+         if let Ok(map) = BLSPubkeyToRankMap::try_new(&vote_accounts_hash_map) {
+             // The stored indices were checked against the canonical map when the account was parsed.
+@@ -368,7 +378,8 @@ impl VersionedEpochStakes {
+             },
+             total_stake,
+             node_id_to_vote_accounts: Arc::new(node_id_to_vote_accounts),
+-            epoch_authorized_voters: Arc::new(epoch_authorized_voters),
++            // The authorized voters are not in the on-chain snapshot; the manifest keeps them as they are.
++            epoch_authorized_voters,
+             bls_pubkey_to_rank_map,
+         })
+     }
+@@ -536,6 +547,27 @@ impl VersionedEpochStakes {
+     }
+ }
+ 
++/// Whether two identity mappings say the same thing: the same identities, the same stake for each, and the same vote accounts of
++/// each, in any order (the order of a `NodeVoteAccounts` list is the order of a hash map iteration and means nothing).
++fn same_identity_stakes(a: &NodeIdToVoteAccounts, b: &NodeIdToVoteAccounts) -> bool {
++    if a.len() != b.len() {
++        return false;
++    }
++    a.iter().all(|(node_pubkey, a)| {
++        let Some(b) = b.get(node_pubkey) else {
++            return false;
++        };
++        if a.total_stake != b.total_stake {
++            return false;
++        }
++        let mut a_votes = a.vote_accounts.clone();
++        let mut b_votes = b.vote_accounts.clone();
++        a_votes.sort_unstable();
++        b_votes.sort_unstable();
++        a_votes == b_votes
++    })
++}
++
+ /// The current version of epoch stakes
+ #[derive(Clone, Debug, Default)]
+ #[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
+@@ -547,6 +579,11 @@ pub struct EpochStakes {
+ }
+ 
+ impl EpochStakes {
++    /// The epoch whose boundary these stakes were taken at.
++    pub(crate) fn epoch(&self) -> Epoch {
++        self.epoch
++    }
++
+     pub fn vote_accounts(&self) -> &VoteAccounts {
+         &self.vote_accounts
+     }
+diff --git a/stakes-tests/tests/round2.rs b/stakes-tests/tests/round2.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cbe4bba82a1f270ddac1f0e36f6996a88465109f
+--- /dev/null
++++ b/stakes-tests/tests/round2.rs
+@@ -0,0 +1,215 @@
++// Copyright 2026 The rattlesnake Authors
++// SPDX-License-Identifier: Apache-2.0
++
++//! The four cases of the second round, one test each: what a snapshot must be refused for, and the one case where a missing
++//! account is right.
++
++use {
++    solana_runtime::{
++        bank::{Bank, SlotLeader},
++        epoch_stakes::VersionedEpochStakes,
++    },
++    stakes_tests::*,
++    std::sync::Arc,
++};
++
++fn two_validators() -> Vec<ValidatorSetup> {
++    vec![
++        ValidatorSetup::seeded(0, 300 * LAMPORTS_PER_SOL),
++        ValidatorSetup::seeded(1, 100 * LAMPORTS_PER_SOL),
++    ]
++}
++
++/// A chain with a block in every epoch, the feature on since genesis, in the middle of epoch 9.
++fn chain_in_the_middle_of_epoch_9() -> Chain {
++    let genesis = test_genesis(two_validators(), true, true, Switch::AtGenesis);
++    let mut chain = Chain::new(&genesis);
++    chain.advance_to_epoch(9);
++    chain.advance_to(chain.bank.slot() + 4);
++    assert_eq!(chain.bank.epoch(), 9);
++    // Every epoch published its snapshot; at epoch 9 the window is 2..=9 and epochs 0 and 1 are closed.
++    for epoch in 0..=9u64 {
++        assert_eq!(
++            published(&chain.bank, epoch).is_some(),
++            epoch >= 2,
++            "epoch {epoch}"
++        );
++    }
++    chain
++}
++
++/// 1. An epoch that is still within retention and published its snapshot, whose account is missing from the snapshot, is refused.
++#[test]
++fn a_missing_account_of_an_epoch_that_published_is_refused() {
++    // The control: the chain as it is loads.
++    let chain = chain_in_the_middle_of_epoch_9();
++    assert!(snapshot_and_load(&chain.bank, &chain.genesis_config, |_| {}).is_ok());
++
++    for missing in [2u64, 4] {
++        let chain = chain_in_the_middle_of_epoch_9();
++        let error = snapshot_and_load(&chain.bank, &chain.genesis_config, |bank| {
++            remove_epoch_stakes_account(bank, missing)
++        })
++        .err()
++        .unwrap_or_else(|| panic!("a snapshot without the account of epoch {missing} must be refused"));
++        assert!(
++            error.contains(&format!("epoch {missing} published its snapshot")) && error.contains("no epoch stakes account"),
++            "{error}"
++        );
++    }
++    // The same for the last epoch of the window and for one that has no epoch stakes in the snapshot any more.
++    for missing in [9u64, 5] {
++        let chain = chain_in_the_middle_of_epoch_9();
++        assert!(
++            snapshot_and_load(&chain.bank, &chain.genesis_config, |bank| {
++                remove_epoch_stakes_account(bank, missing)
++            })
++            .is_err(),
++            "a snapshot without the account of epoch {missing} must be refused"
++        );
++    }
++}
++
++/// 2. Money in an account of the system program at the address of an epoch that published is not a published snapshot.
++#[test]
++fn a_placeholder_where_an_epoch_published_is_refused() {
++    let chain = chain_in_the_middle_of_epoch_9();
++    let error = snapshot_and_load(&chain.bank, &chain.genesis_config, |bank| {
++        replace_epoch_stakes_account_with_placeholder(bank, 3)
++    })
++    .err()
++    .unwrap_or_else(|| "the snapshot loaded".to_string());
++    assert!(error.contains("epoch 3 published its snapshot"), "{error}");
++
++    // The same at an address of an epoch that is retained and published, with money on it that no one published over.
++    let chain = chain_in_the_middle_of_epoch_9();
++    assert!(
++        snapshot_and_load(&chain.bank, &chain.genesis_config, |bank| {
++            replace_epoch_stakes_account_with_placeholder(bank, 9)
++        })
++        .is_err()
++    );
++}
++
++/// The snapshot's own epoch stakes for the consensus epoch `consensus_epoch`, with the total stake of one identity moved by one
++/// lamport, as a snapshot whose manifest has been changed would carry.
++fn with_a_corrupt_identity_stake(mut chain: Chain, consensus_epoch: u64) -> (Arc<Bank>, solana_genesis_config::GenesisConfig) {
++    let genesis_config = chain.genesis_config.clone();
++    let mut bank = chain.bank.clone();
++    drop(chain);
++    let bank_mut = Arc::get_mut(&mut bank).expect("the bank of the chain is ours alone");
++    let stakes = bank_mut
++        .epoch_stakes(consensus_epoch)
++        .unwrap_or_else(|| panic!("the snapshot carries the epoch stakes of epoch {consensus_epoch}"))
++        .clone();
++    let VersionedEpochStakes::Current {
++        stakes,
++        total_stake,
++        node_id_to_vote_accounts,
++        epoch_authorized_voters,
++        bls_pubkey_to_rank_map,
++    } = stakes;
++    let mut node_id_to_vote_accounts = (*node_id_to_vote_accounts).clone();
++    let accounts = node_id_to_vote_accounts
++        .values_mut()
++        .next()
++        .expect("at least one validator identity");
++    accounts.total_stake += 1;
++    bank_mut.set_epoch_stakes_for_test(
++        consensus_epoch,
++        VersionedEpochStakes::Current {
++            stakes,
++            total_stake,
++            node_id_to_vote_accounts: Arc::new(node_id_to_vote_accounts),
++            epoch_authorized_voters,
++            bls_pubkey_to_rank_map,
++        },
++    );
++    (bank, genesis_config)
++}
++
++/// 3. The manifest's own identity stakes say something else than the published account of the same epoch: refused, not corrected.
++#[test]
++fn a_manifest_that_disagrees_about_an_identity_is_refused() {
++    for snapshot_epoch in [9u64, 10] {
++        let genesis = test_genesis(two_validators(), true, true, Switch::AtGenesis);
++        let mut chain = Chain::new(&genesis);
++        chain.advance_to_epoch(snapshot_epoch);
++        chain.advance_to(chain.bank.slot() + 4);
++        // The epoch stakes of the snapshot epoch serve the consensus epoch after it, and the snapshot carries the ones of the
++        // epochs before too.
++        for consensus_epoch in [snapshot_epoch + 1, snapshot_epoch - 3] {
++            let chain = Chain::new(&genesis);
++            let mut chain = chain;
++            chain.advance_to_epoch(snapshot_epoch);
++            chain.advance_to(chain.bank.slot() + 4);
++            let (bank, genesis_config) = with_a_corrupt_identity_stake(chain, consensus_epoch);
++            let error = snapshot_and_load(&bank, &genesis_config, |_| {})
++                .err()
++                .unwrap_or_else(|| {
++                    panic!(
++                        "a snapshot of epoch {snapshot_epoch} whose manifest of epoch {consensus_epoch} names another stake of an \
++                         identity must be refused"
++                    )
++                });
++            assert!(
++                error.contains("identity stakes") || error.contains("refused"),
++                "{error}"
++            );
++        }
++    }
++}
++
++/// 4. A chain set forward by a warp over epochs without blocks has no snapshots for them, and the snapshot of such a chain loads.
++#[test]
++fn a_warp_over_epochs_without_blocks_loads() {
++    let genesis = test_genesis(two_validators(), true, true, Switch::AtGenesis);
++    let mut chain = Chain::new(&genesis);
++    chain.advance_to_epoch(2);
++    let parent = chain.bank.clone();
++    let slot = chain.genesis_config.epoch_schedule.get_first_slot_in_epoch(6);
++    let warp = Bank::warp_from_parent(parent, SlotLeader::default(), slot);
++    let mut chain = Chain {
++        bank: Arc::new(warp),
++        genesis_config: chain.genesis_config.clone(),
++        mint: chain.mint.insecure_clone(),
++    };
++    chain.advance_to(slot + 6);
++    assert_eq!(chain.bank.epoch(), 6);
++    // The accounts of epoch 2 and of epoch 6 are there, epochs 3 to 5 had no blocks at all.
++    assert!(published(&chain.bank, 2).is_some());
++    assert!(published(&chain.bank, 6).is_some());
++    for skipped in 3..6u64 {
++        assert!(published(&chain.bank, skipped).is_none(), "epoch {skipped}");
++    }
++
++    let restored = snapshot_and_load(&chain.bank, &chain.genesis_config, |_| {})
++        .expect("the snapshot of a chain that jumped over epochs must load");
++    assert_eq!(restored.slot(), chain.bank.slot());
++    assert_eq!(restored.hash(), chain.bank.hash());
++    assert!(published(&restored, 2).is_some());
++    assert!(published(&restored, 6).is_some());
++    for skipped in 3..6u64 {
++        assert!(published(&restored, skipped).is_none(), "epoch {skipped}");
++    }
++
++    // The same chain without the feature loads as it always did.
++    let genesis = test_genesis(two_validators(), true, true, Switch::Off);
++    let mut chain = Chain::new(&genesis);
++    chain.advance_to_epoch(2);
++    let parent = chain.bank.clone();
++    let slot = chain.genesis_config.epoch_schedule.get_first_slot_in_epoch(6);
++    let warp = Bank::warp_from_parent(parent, SlotLeader::default(), slot);
++    let mut chain = Chain {
++        bank: Arc::new(warp),
++        genesis_config: chain.genesis_config.clone(),
++        mint: chain.mint.insecure_clone(),
++    };
++    chain.advance_to(slot + 6);
++    assert!(!feature_active(&chain.bank));
++    let restored = snapshot_and_load(&chain.bank, &chain.genesis_config, |_| {}).unwrap();
++    assert_eq!(restored.hash(), chain.bank.hash());
++    for epoch in 0..7u64 {
++        assert!(published(&restored, epoch).is_none());
++    }
++}
+diff --git a/stakes-tests/tests/snapshots.rs b/stakes-tests/tests/snapshots.rs
+index 6ca2fcca17bb0bb2c62e41332e0b54dfbfc3ae43..eaa44723df61f159a57d03cacf0e08415053db12 100644
+--- a/stakes-tests/tests/snapshots.rs
++++ b/stakes-tests/tests/snapshots.rs
+@@ -60,7 +60,12 @@ fn epoch_stakes_summary(bank: &Bank, epoch: u64) -> Option<String> {
+     let mut node_stakes: Vec<_> = stakes
+         .node_id_to_vote_accounts()
+         .iter()
+-        .map(|(node, accounts)| (*node, accounts.total_stake, accounts.vote_accounts.clone()))
++        .map(|(node, accounts)| {
++            // The order of the vote accounts of one identity is the order of a hash map iteration and means nothing.
++            let mut vote_accounts = accounts.vote_accounts.clone();
++            vote_accounts.sort_unstable();
++            (*node, accounts.total_stake, vote_accounts)
++        })
+         .collect();
+     node_stakes.sort_by_key(|entry| entry.0.to_bytes());
+     let mut voters: Vec<_> = stakes

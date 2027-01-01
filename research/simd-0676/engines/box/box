@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Copyright 2026 The rattlesnake Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# box NAME 'COMMAND' : runs a command in the sealed box NAME, the folder BOXES/box-NAME. Inside it is /work, and every command starts there.
+#
+# The command has no network and sees no process outside. Of its files it sees only its own folder, and read only the system's programs and
+# settings (/usr, /etc), the vendored crates and the compilers: no home folder, no other box, no drives.
+#
+#   BOXES=DIR   where the boxes are (default: this folder). Every command is written to BOXES/box-NAME.log
+#   VENDOR=DIR  the crates, seen as /work/vendor (default BOXES/vendor, or BOXES/vendor-NAME if it's there)
+#   RUST=DIR    the Rust compiler, seen as /rust (default: what rustc --print sysroot says)
+#   SBF=DIR     Solana's platform tools, seen as /sbf (default: none)
+# Needs Linux with user namespaces that everybody may use, and no root.
+set -euo pipefail
+[ $# = 2 ] || { sed -n '/^# box NAME/,/^set /s/^# \{0,1\}//p' "$0"; exit 2; }
+B=${BOXES:-$(cd "$(dirname "$0")" && pwd)}; D=$B/box-$1; [ -d "$D" ] || { echo "no box $1"; exit 1; }
+case "$(realpath "$D")" in /tmp/*) echo "a box can't be below /tmp: the new file system is put together there"; exit 1;; esac
+printf '%s\t%s\n' "$(date -Is)" "${2//$'\n'/ ; }" >> "$B/box-$1.log"
+V=${VENDOR:-$B/vendor}; [ ! -d "$B/vendor-$1" ] || V=$B/vendor-$1   # a box can have its own set of crates
+export BOX_D=$D BOX_C=$2 BOX_V=$V BOX_R=${RUST:-$(rustc --print sysroot)} BOX_S=${SBF:-}
+exec unshare -Urmpn --fork --kill-child bash -c '
+set -e; R=/tmp; mount -t tmpfs -o size=8g tmpfs $R; cd $R
+mkdir -p usr etc proc dev tmp work rust sbf var home root run
+mount --rbind /usr usr; mount -o remount,ro,bind usr; mount --rbind /etc etc; mount -o remount,ro,bind etc 2>/dev/null || true
+for x in bin sbin lib lib64; do ln -s usr/$x $x; done
+mount -t proc proc proc
+for x in null zero random urandom full; do touch dev/$x; mount --bind /dev/$x dev/$x; done; ln -s /proc/self/fd dev/fd; mkdir dev/shm; mount -t tmpfs tmpfs dev/shm
+mount --bind "$BOX_D" work; mkdir -p work/vendor work/home; mount --bind "$BOX_V" work/vendor; mount -o remount,ro,bind work/vendor
+mount --bind "$BOX_R" rust; mount -o remount,ro,bind rust
+[ -z "$BOX_S" ] || { mount --bind "$BOX_S" sbf; mount -o remount,ro,bind sbf; }
+exec env -i HOME=/work/home CARGO_HOME=/work/home/.cargo TERM=dumb LANG=C.UTF-8 PATH=/rust/bin:/usr/local/bin:/usr/bin:/bin USER=builder BOX_C="$BOX_C" CARGO_BUILD_JOBS=12 CARGO_NET_OFFLINE=true \
+  /usr/bin/prlimit --core=1:1 /usr/sbin/chroot $R /bin/bash -c "cd /work; eval \"\$BOX_C\""
+'

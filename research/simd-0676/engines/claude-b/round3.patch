@@ -1,0 +1,349 @@
+diff --git a/rattlesnake/bank/src/main.rs b/rattlesnake/bank/src/main.rs
+index 66ab6e856a0768712f182a31a25de64faf1282b2..1b514a6fc9869d3d40e67768f85b1d52ffd5a9df 100644
+--- a/rattlesnake/bank/src/main.rs
++++ b/rattlesnake/bank/src/main.rs
+@@ -446,7 +446,7 @@ fn main(){
+     let (mut pack,known)=window::state();
+     let mut blocks=window::blocks();
+     let (genesis,genesis_account)=cert();
+-    let (mut f,epochs)=window::parent();
++    let (mut f,mut epochs)=window::parent();
+     let epoch=window::get().epoch;
+     let mut features=FeatureSet::default();
+     let mut unknown=vec![];
+@@ -494,6 +494,9 @@ fn main(){
+     let lack:BTreeSet<Pubkey>=blocks.values().flat_map(|b|b.tx.iter()).flat_map(|(tx,m)|expected(tx,m)).filter(|k|!known.contains(k)&&!accounts.contains_key(k)).collect();
+     judge::KNOWN.set(known).unwrap();
+     assert!(lack.is_empty(),"{} accounts were not collected, first {:?}",lack.len(),lack.iter().take(5).collect::<Vec<_>>());
++    // on-chain epoch stakes (SIMD-0676): once they are active, the manifest and the accounts have to say the same, and none may be missing
++    solana_runtime::epoch_stakes_account::rebuild_epoch_stakes(P,&f.epoch_schedule,&mut epochs,|k|accounts.get(k).cloned())
++        .unwrap_or_else(|e|panic!("the parent state can't be used: {e}"));
+     judge::spoil(&mut blocks,&mut accounts);
+     let cache=prior::restored();
+     assert_eq!(cache.roots().len(),300);
+diff --git a/rattlesnake/patch/solana-runtime/src/serde_snapshot.rs b/rattlesnake/patch/solana-runtime/src/serde_snapshot.rs
+index d8504d2bf2d2d0f1f1af4da3044d1b2172f8358d..e613c6393cbb22b9414154bb49b704a0ce983c89 100644
+--- a/rattlesnake/patch/solana-runtime/src/serde_snapshot.rs
++++ b/rattlesnake/patch/solana-runtime/src/serde_snapshot.rs
+@@ -780,22 +780,23 @@ pub(crate) fn reconstruct_bank_from_fields(
+     let runtime_config = Arc::new(runtime_config.clone());
+     let mut epoch_stakes = epoch_stakes_handle.join().expect("calculate epoch stakes");
+ 
+-    // Accounts are missing on purpose if only some of the slots are loaded
+-    if limit_load_slot_count_from_snapshot.is_none() {
+-        let ancestors = Ancestors::from(vec![(bank_fields.slot, BankId::FIRST)]);
+-        epoch_stakes_account::rebuild_epoch_stakes(
+-            bank_fields.slot,
+-            &bank_fields.epoch_schedule,
+-            &mut epoch_stakes,
+-            |pubkey| {
+-                let (account, _slot) = bank_rc
+-                    .accounts
+-                    .load_do_not_populate_read_cache(&ancestors, pubkey)?;
+-                Some(account)
+-            },
+-        )
+-        .map_err(|error| SnapshotError::Io(io::Error::other(error)))?;
+-    }
++    // SIMD-0676: also with `limit_load_slot_count_from_snapshot`. A published account that isn't
++    // there is an error, whatever the reason, and with a limit nothing else would notice it: hash
++    // and capitalization aren't compared then. Intact snapshots lose nothing. A limit drops the
++    // newest slots first, and without the slot history of the newest one no bank is made anyway
++    let ancestors = Ancestors::from(vec![(bank_fields.slot, BankId::FIRST)]);
++    epoch_stakes_account::rebuild_epoch_stakes(
++        bank_fields.slot,
++        &bank_fields.epoch_schedule,
++        &mut epoch_stakes,
++        |pubkey| {
++            let (account, _slot) = bank_rc
++                .accounts
++                .load_do_not_populate_read_cache(&ancestors, pubkey)?;
++            Some(account)
++        },
++    )
++    .map_err(|error| SnapshotError::Io(io::Error::other(error)))?;
+ 
+     let bank = Bank::new_from_snapshot(
+         bank_rc,
+diff --git a/stakes-tests/src/lib.rs b/stakes-tests/src/lib.rs
+index c50eb426214a117a7989fa20e016dd6d42bf3b8e..062ca02af5297662af85ddbf5b342f3b42a3d5fb 100644
+--- a/stakes-tests/src/lib.rs
++++ b/stakes-tests/src/lib.rs
+@@ -12,6 +12,7 @@ pub mod model;
+ use {
+     agave_feature_set::FEATURE_NAMES,
+     agave_snapshots::{
++        SnapshotArchiveKind, SnapshotKind,
+         snapshot_archive_info::{FullSnapshotArchiveInfo, IncrementalSnapshotArchiveInfo},
+         snapshot_config::SnapshotConfig,
+     },
+@@ -34,7 +35,9 @@ use {
+         bank_forks::BankForks,
+         genesis_utils::{activate_alpenglow_at_genesis, activate_feature, create_genesis_config_with_leader_ex_no_features},
+         runtime_config::RuntimeConfig,
+-        snapshot_bank_utils::{bank_from_snapshot_archives, bank_to_full_snapshot_archive, bank_to_incremental_snapshot_archive},
++        snapshot_bank_utils::{bank_from_snapshot_archives, bank_from_snapshot_dir, bank_to_full_snapshot_archive, bank_to_incremental_snapshot_archive},
++        snapshot_package::SnapshotPackage,
++        snapshot_utils::{BankSnapshotInfo, mark_bank_snapshot_as_loadable, serialize_snapshot},
+     },
+     solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+     solana_sdk_ids::{stake, system_program, sysvar, vote},
+@@ -585,6 +588,26 @@ impl Chain {
+         full: &FullSnapshotArchiveInfo,
+         incremental: Option<&IncrementalSnapshotArchiveInfo>,
+         change: impl FnOnce(&mut Bank),
++    ) -> Result<Chain, String> {
++        self.load_archives(config, full, incremental, None, change)
++    }
++    /// The same with the option that only loads so many slots, the oldest ones. It also turns off the comparison of hash and capitalization.
++    pub fn load_limited(
++        &self,
++        config: &SnapshotConfig,
++        full: &FullSnapshotArchiveInfo,
++        incremental: Option<&IncrementalSnapshotArchiveInfo>,
++        limit: usize,
++    ) -> Result<Chain, String> {
++        self.load_archives(config, full, incremental, Some(limit), |_| {})
++    }
++    fn load_archives(
++        &self,
++        config: &SnapshotConfig,
++        full: &FullSnapshotArchiveInfo,
++        incremental: Option<&IncrementalSnapshotArchiveInfo>,
++        limit: Option<usize>,
++        change: impl FnOnce(&mut Bank),
+     ) -> Result<Chain, String> {
+         let dir = folder();
+         let accounts = dir.path().join("accounts");
+@@ -602,13 +625,68 @@ impl Chain {
+                 &RuntimeConfig::default(),
+                 None,
+                 Some(*self.bank.leader()),
++                limit,
++                false,
++                solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
+                 None,
++                Arc::default(),
++            )
++        };
++        self.started(dir, load, change)
++    }
++    /// A validator that stops after this block and starts again from the folder it has left, without an archive. Both use the same files, so this
++    /// chain can't go on.
++    pub fn load_folder(&mut self, limit: Option<usize>) -> Result<Chain, String> {
++        self.end();
++        Bank::calculate_and_set_block_id_for_dcou(&self.bank);
++        let bank = &self.bank;
++        bank.squash();
++        bank.rehash();
++        bank.force_flush_accounts_cache();
++        let dir = folder();
++        let package = SnapshotPackage::new(
++            SnapshotKind::Archive(SnapshotArchiveKind::Full),
++            bank,
++            bank.get_snapshot_storages(None),
++            bank.status_cache.read().unwrap().root_slot_deltas(),
++        );
++        let guard = one_at_a_time();
++        let info = serialize_snapshot(
++            dir.path(),
++            SnapshotConfig::default().snapshot_version,
++            package.bank_snapshot_package,
++            &package.snapshot_storages,
++            true,
++            &package.startup_hints,
++            &Default::default(),
++        )
++        .unwrap();
++        drop(guard);
++        mark_bank_snapshot_as_loadable(&info.snapshot_dir).unwrap();
++        let info = BankSnapshotInfo::new_from_dir(dir.path(), bank.slot()).unwrap();
++        let load = || {
++            bank_from_snapshot_dir(
++                &bank.rc.accounts.accounts_db.paths,
++                &info,
++                &self.genesis,
++                &RuntimeConfig::default(),
++                None,
++                Some(*bank.leader()),
++                limit,
+                 false,
+                 solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
+                 None,
+                 Arc::default(),
+             )
+         };
++        self.started(dir, load, |_| {})
++    }
++    fn started(
++        &self,
++        dir: tempfile::TempDir,
++        load: impl FnOnce() -> agave_snapshots::Result<Bank>,
++        change: impl FnOnce(&mut Bank),
++    ) -> Result<Chain, String> {
+         let guard = one_at_a_time();
+         let mut bank = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+             .map_err(|panic| {
+diff --git a/stakes-tests/tests/ways.rs b/stakes-tests/tests/ways.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3713a9801cacdd1c30e096e46c6e845471b7b025
+--- /dev/null
++++ b/stakes-tests/tests/ways.rs
+@@ -0,0 +1,157 @@
++//! Every way to load a snapshot makes the same check of the published accounts: from an archive, with an incremental one, and from the folder of a
++//! validator that has stopped; each of them also with the option that only loads so many slots. This option turns off the comparison of hash and
++//! capitalization, so there this check is the only one that notices a missing account. The third round of the work: with the option it was left out.
++
++use {
++    agave_feature_set::{alpenglow, validator_admission_ticket},
++    solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
++    solana_pubkey::Pubkey,
++    stakes_tests::{model::address, *},
++};
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Way {
++    Archive,
++    Incremental,
++    Folder,
++}
++const WAYS: [Way; 3] = [Way::Archive, Way::Incremental, Way::Folder];
++
++/// A chain in the epoch `last`, its snapshot with `change`, and a validator that starts from it. `limit` gets the number of slots in the snapshot.
++fn load(start: &Start, last: u64, way: Way, limit: impl FnOnce(usize) -> Option<usize>, change: impl FnOnce(&Chain)) -> (Chain, Result<Chain, String>) {
++    let mut chain = Chain::new(start);
++    for epoch in 1..last {
++        chain.stride_to(epoch);
++    }
++    chain.next();
++    let base = (way == Way::Incremental).then(|| {
++        let (config, full) = chain.full();
++        (config, full, chain.slot())
++    });
++    chain.stride_to(last);
++    chain.next();
++    chain.checked = false;
++    change(&chain);
++    let loaded = match (way, base) {
++        (Way::Folder, _) => {
++            chain.close();
++            chain.bank.squash();
++            chain.bank.force_flush_accounts_cache();
++            let limit = limit(chain.bank.get_snapshot_storages(None).len());
++            chain.load_folder(limit)
++        }
++        (_, None) => {
++            let (config, full) = chain.full();
++            match limit(chain.bank.get_snapshot_storages(None).len()) {
++                None => chain.load(&config, &full, None),
++                Some(limit) => chain.load_limited(&config, &full, None, limit),
++            }
++        }
++        (_, Some((config, full, base))) => {
++            let incremental = chain.incremental_in(&config, base);
++            match limit(0) {
++                None => chain.load(&config, &full, Some(&incremental)),
++                Some(limit) => chain.load_limited(&config, &full, Some(&incremental), limit),
++            }
++        }
++    };
++    (chain, loaded)
++}
++fn refused(loaded: Result<Chain, String>, why: &str, what: &str) {
++    match loaded {
++        Ok(_) => panic!("{what}: loaded, in spite of: {why}"),
++        Err(e) => assert!(e.contains(why) && !e.starts_with("panic"), "{what}: {e}"),
++    }
++}
++/// no limit, and one that is higher than the number of slots
++const LIMITS: [Option<usize>; 2] = [None, Some(1_000)];
++
++/// A snapshot in order loads in all ways, and the validator makes the same blocks as the one that has been running.
++#[test]
++fn intact() {
++    for start in [Start::default(), Start::never()] {
++        for way in WAYS {
++            for limit in LIMITS {
++                let (mut chain, loaded) = load(&start, 9, way, |_| limit, |_| ());
++                let mut loaded = loaded.unwrap_or_else(|e| panic!("{way:?}, {limit:?}: {e}"));
++                assert_eq!((chain.slot(), chain.close()), (loaded.slot(), loaded.close()));
++                loaded.checked = true;
++                loaded.stride_to(11);
++                // the folder has the files of the first chain, which can't go on
++                if way != Way::Folder {
++                    chain.stride_to(11);
++                    assert_eq!(chain.close(), loaded.close(), "{way:?}, {limit:?}");
++                }
++            }
++        }
++    }
++}
++
++/// One of the eight accounts is missing, each of them once.
++#[test]
++fn missing() {
++    for way in WAYS {
++        for limit in LIMITS {
++            for epoch in 2..10 {
++                let gone = |chain: &Chain| {
++                    assert!(chain.account(&address(epoch)).lamports() > 0);
++                    chain.store(&address(epoch), &AccountSharedData::default());
++                };
++                let (_, loaded) = load(&Start::default(), 9, way, |_| limit, gone);
++                refused(loaded, &format!("the epoch stakes account of epoch {epoch}, {}, is missing", address(epoch)), &format!("{way:?}, {limit:?}"));
++            }
++        }
++    }
++}
++
++/// The first validator of a published account has more stake, and the sum fits to it.
++fn one_lamport_more(account: &mut AccountSharedData) {
++    for at in [16, 32 + 64] {
++        let field: &mut [u8; 8] = (&mut account.data_as_mut_slice()[at..at + 8]).try_into().unwrap();
++        *field = (u64::from_le_bytes(*field) + 1).to_le_bytes();
++    }
++}
++
++/// The other reasons to refuse a snapshot hold with the limit as well: another owner, damaged data, another stake than in the manifest, and the
++/// feature without what it depends on.
++#[test]
++fn other_damage() {
++    let with = |epoch: u64, change: fn(&mut AccountSharedData)| {
++        move |chain: &Chain| {
++            let mut account = chain.account(&address(epoch));
++            change(&mut account);
++            chain.store(&address(epoch), &account);
++        }
++    };
++    let without = |feature: Pubkey| move |chain: &Chain| chain.store(&feature, &AccountSharedData::default());
++    for way in WAYS {
++        for limit in LIMITS {
++            let what = format!("{way:?}, {limit:?}");
++            let check = |change: &dyn Fn(&Chain), why: &str| refused(load(&Start::default(), 9, way, |_| limit, change).1, why, &what);
++            check(&with(6, |a| a.set_owner(solana_sdk_ids::system_program::id())), "is missing");
++            check(&with(3, |a| a.data_as_mut_slice()[0] = 2), "version 2");
++            check(&with(9, |a| a.data_as_mut_slice()[16] ^= 1), "total stake");
++            check(&with(8, one_lamport_more), "but in the manifest");
++            check(&without(alpenglow::id()), "Alpenglow (SIMD-0326) is not");
++            check(&without(validator_admission_ticket::id()), "SIMD-0357) is not");
++        }
++    }
++}
++
++/// A limit that leaves out even one slot never gives a bank, with or without the feature: the newest slot goes first, and it has the slot history.
++/// So nobody who could load something before is refused now.
++#[test]
++fn limits_that_leave_something_out() {
++    for start in [Start::default(), Start::never()] {
++        let slots = std::cell::Cell::new(0);
++        let all = |n: usize| {
++            slots.set(n);
++            Some(n)
++        };
++        load(&start, 9, Way::Archive, all, |_| ()).1.unwrap_or_else(|e| panic!("{e}"));
++        assert!(slots.get() > 2);
++        for limit in 1..slots.get() {
++            assert!(load(&start, 9, Way::Archive, |_| Some(limit), |_| ()).1.is_err(), "{limit} of {} slots", slots.get());
++        }
++    }
++}

@@ -1,0 +1,210 @@
+diff --git a/rattlesnake/patch/agave-feature-set/src/lib.rs b/rattlesnake/patch/agave-feature-set/src/lib.rs
+index 3602b50..50ee1d3 100644
+--- a/rattlesnake/patch/agave-feature-set/src/lib.rs
++++ b/rattlesnake/patch/agave-feature-set/src/lib.rs
+@@ -80,6 +80,9 @@ pub struct FeatureSnapshot {
+     pub replace_ata_with_p_ata: bool,
+     pub increase_tx_v1_account_lock_limit: bool,
+     pub loaderv3_programdata_size_floor: bool,
++    pub loader_v3_unbound_instruction_data: bool,
++    pub loader_v3_allow_prefunded_programdata: bool,
++    pub loader_v3_remove_extend_program: bool,
+ }
+ 
+ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
+@@ -181,6 +184,11 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
+             replace_ata_with_p_ata: is_active(&replace_ata_with_p_ata::ID),
+             increase_tx_v1_account_lock_limit: is_active(&increase_tx_v1_account_lock_limit::ID),
+             loaderv3_programdata_size_floor: is_active(&loaderv3_programdata_size_floor::ID),
++            loader_v3_unbound_instruction_data: is_active(&loader_v3_unbound_instruction_data::ID),
++            loader_v3_allow_prefunded_programdata: is_active(
++                &loader_v3_allow_prefunded_programdata::ID,
++            ),
++            loader_v3_remove_extend_program: is_active(&loader_v3_remove_extend_program::ID),
+         }
+     }
+ }
+@@ -339,6 +347,9 @@ impl FeatureSet {
+             pass_input_metadata_in_vm_r3_r5: snapshot.pass_input_metadata_in_vm_r3_r5,
+             secp256r1_syscall_enabled: snapshot.secp256r1_syscall_enabled,
+             loaderv3_programdata_size_floor: snapshot.loaderv3_programdata_size_floor,
++            loader_v3_unbound_instruction_data: snapshot.loader_v3_unbound_instruction_data,
++            loader_v3_allow_prefunded_programdata: snapshot.loader_v3_allow_prefunded_programdata,
++            loader_v3_remove_extend_program: snapshot.loader_v3_remove_extend_program,
+         }
+     }
+ }
+@@ -1583,6 +1594,18 @@ pub mod loaderv3_programdata_size_floor {
+     solana_pubkey::declare_id!("8whkDenELnfwYLirBc4Wb4H2Z1z5K7tiykpdxJS7cWg1");
+ }
+ 
++pub mod loader_v3_unbound_instruction_data {
++    solana_pubkey::declare_id!("4HTm1B9tzg93rPyNdTBuaYXGE23zKuLQgaKKXbjYG3rf");
++}
++
++pub mod loader_v3_allow_prefunded_programdata {
++    solana_pubkey::declare_id!("Dv7YVfbXb3FLm5s4nK2KgU1V39D5tCPU8QGLVfn1L599");
++}
++
++pub mod loader_v3_remove_extend_program {
++    solana_pubkey::declare_id!("646WmqJeuJ8HTPyt7dZ6nVsYPGm2ZtF7gC6K9WWdFtMY");
++}
++
+ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
+     [
+         (secp256k1_program_enabled::id(), "secp256k1 program"),
+@@ -2713,6 +2736,18 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
+             loaderv3_programdata_size_floor::id(),
+             "Apply a minimum loaded data size to loader-v3 ProgramData accounts",
+         ),
++        (
++            loader_v3_unbound_instruction_data::id(),
++            "SIMD-0648: Unbound LoaderV3 instruction data",
++        ),
++        (
++            loader_v3_allow_prefunded_programdata::id(),
++            "SIMD-0684: Loader V3: Allow prefunded ProgramData",
++        ),
++        (
++            loader_v3_remove_extend_program::id(),
++            "SIMD-0685: Loader V3: Remove ExtendProgram",
++        ),
+         /*************** ADD NEW FEATURES HERE ***************/
+         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/
+     ]
+diff --git a/rattlesnake/patch/solana-bpf-loader-program/src/lib.rs b/rattlesnake/patch/solana-bpf-loader-program/src/lib.rs
+index e64a47c..30fc75b 100644
+--- a/rattlesnake/patch/solana-bpf-loader-program/src/lib.rs
++++ b/rattlesnake/patch/solana-bpf-loader-program/src/lib.rs
+@@ -46,7 +46,10 @@ const WRITE_INSTRUCTION_TAG: [u8; 4] = 1u32.to_le_bytes();
+ #[cfg_attr(feature = "svm-internal", qualifiers(pub))]
+ const WRITE_INSTRUCTION_HEADER_LEN: usize = 16;
+ 
+-fn parse_write_instruction(instruction_data: &[u8]) -> Result<(u32, &[u8]), InstructionError> {
++fn parse_write_instruction(
++    instruction_data: &[u8],
++    unbound_instruction_data: bool,
++) -> Result<(u32, &[u8]), InstructionError> {
+     #[derive(SchemaRead)]
+     struct WriteInstruction<'a> {
+         tag: u32,
+@@ -62,7 +65,13 @@ fn parse_write_instruction(instruction_data: &[u8]) -> Result<(u32, &[u8]), Inst
+         return Err(InstructionError::InvalidInstructionData);
+     }
+ 
+-    if WRITE_INSTRUCTION_HEADER_LEN.saturating_add(bytes.len()) > solana_packet::PACKET_DATA_SIZE {
++    // Before SIMD-0648 a `Write` could not take more than PACKET_DATA_SIZE bytes. After SIMD-0648
++    // the loader has no limit of its own. Either way the payload is borrowed from the instruction
++    // data, so a wrong length fails to parse and never allocates anything.
++    if !unbound_instruction_data
++        && WRITE_INSTRUCTION_HEADER_LEN.saturating_add(bytes.len())
++            > solana_packet::PACKET_DATA_SIZE
++    {
+         return Err(InstructionError::InvalidInstructionData);
+     }
+ 
+@@ -187,6 +196,8 @@ fn process_loader_upgradeable_instruction(
+             bytes: Vec::new(),
+         }
+     } else {
++        // No other instruction has a field of variable length, so the bound of this config is out of
++        // reach here, before and after SIMD-0648; bytes behind the instruction are ignored.
+         wincode::config::deserialize(instruction_data, PACKET_DATA_WINCODE_CONFIG)
+             .map_err(|_| InstructionError::InvalidInstructionData)?
+     };
+@@ -208,8 +219,12 @@ fn process_loader_upgradeable_instruction(
+             })?;
+         }
+         UpgradeableLoaderInstruction::Write { .. } => {
+-            let (offset, payload) =
+-                parse_write_instruction(instruction_data)?;
++            let (offset, payload) = parse_write_instruction(
++                instruction_data,
++                invoke_context
++                    .get_feature_set()
++                    .loader_v3_unbound_instruction_data,
++            )?;
+             instruction_context.check_number_of_instruction_accounts(2)?;
+             let buffer = instruction_context.try_borrow_instruction_account(0)?;
+ 
+@@ -333,13 +348,34 @@ fn process_loader_upgradeable_instruction(
+             }
+ 
+             let owner_id = *program_id;
+-            let mut instruction = system_instruction::create_account(
+-                &payer_key,
+-                &programdata_key,
+-                1.max(rent.minimum_balance(programdata_len)),
+-                programdata_len as u64,
+-                program_id,
+-            );
++            let required_lamports = 1.max(rent.minimum_balance(programdata_len));
++            let mut instruction = if invoke_context
++                .get_feature_set()
++                .loader_v3_allow_prefunded_programdata
++            {
++                // SIMD-0684: the ProgramData account may have lamports already, the payer only adds
++                // what is missing. This is the balance right before the CPI, so it includes the
++                // lamports of the buffer if the payer is the ProgramData account itself.
++                let programdata_lamports = instruction_context
++                    .try_borrow_instruction_account(1)?
++                    .get_lamports();
++                let top_up_lamports = required_lamports.saturating_sub(programdata_lamports);
++                // Without a top-up the payer is no part of the CPI and does not have to sign.
++                system_instruction::create_account_allow_prefund(
++                    &programdata_key,
++                    (top_up_lamports > 0).then_some((&payer_key, top_up_lamports)),
++                    programdata_len as u64,
++                    program_id,
++                )
++            } else {
++                system_instruction::create_account(
++                    &payer_key,
++                    &programdata_key,
++                    required_lamports,
++                    programdata_len as u64,
++                    program_id,
++                )
++            };
+ 
+             // pass an extra account to avoid the overly strict UnbalancedInstruction error
+             instruction
+@@ -846,6 +882,14 @@ fn process_loader_upgradeable_instruction(
+             }
+         }
+         UpgradeableLoaderInstruction::ExtendProgram { additional_bytes } => {
++            // SIMD-0685: the instruction is retired, nothing about it is looked at any more.
++            if invoke_context
++                .get_feature_set()
++                .loader_v3_remove_extend_program
++            {
++                return Err(InstructionError::InvalidInstructionData);
++            }
++
+             common_extend_program(invoke_context, additional_bytes, false)?;
+         }
+     }
+diff --git a/rattlesnake/patch/solana-svm-feature-set/src/lib.rs b/rattlesnake/patch/solana-svm-feature-set/src/lib.rs
+index 514248f..a9238b3 100644
+--- a/rattlesnake/patch/solana-svm-feature-set/src/lib.rs
++++ b/rattlesnake/patch/solana-svm-feature-set/src/lib.rs
+@@ -47,6 +47,9 @@ pub struct SVMFeatureSet {
+     pub pass_input_metadata_in_vm_r3_r5: bool,
+     pub secp256r1_syscall_enabled: bool,
+     pub loaderv3_programdata_size_floor: bool,
++    pub loader_v3_unbound_instruction_data: bool,
++    pub loader_v3_allow_prefunded_programdata: bool,
++    pub loader_v3_remove_extend_program: bool,
+ }
+ 
+ impl SVMFeatureSet {
+@@ -98,6 +101,9 @@ impl SVMFeatureSet {
+             pass_input_metadata_in_vm_r3_r5: true,
+             secp256r1_syscall_enabled: true,
+             loaderv3_programdata_size_floor: true,
++            loader_v3_unbound_instruction_data: true,
++            loader_v3_allow_prefunded_programdata: true,
++            loader_v3_remove_extend_program: true,
+         }
+     }
+ }

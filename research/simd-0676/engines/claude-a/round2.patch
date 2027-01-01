@@ -1,0 +1,264 @@
+diff --git a/rattlesnake/patch/solana-runtime/src/bank.rs b/rattlesnake/patch/solana-runtime/src/bank.rs
+index 1169b71423f835b9aee8669a4df32925f4f50f5c..1b6fca5fed101644937bcc383bc0d371656e8f62 100644
+--- a/rattlesnake/patch/solana-runtime/src/bank.rs
++++ b/rattlesnake/patch/solana-runtime/src/bank.rs
+@@ -1374,7 +1374,7 @@ impl Bank {
+             }
+             // SIMD-0676: these stakes were taken at the start of epoch 0 and serve epoch 1. That epoch 0 uses the
+             // same ones is only written in the genesis, not on the chain.
+-            bank.update_on_chain_epoch_stakes(None);
++            bank.update_on_chain_epoch_stakes();
+             bank.update_stake_history(None);
+         }
+         bank.update_clock(None);
+@@ -1970,7 +1970,7 @@ impl Bank {
+             Some(filtered_distribution_vote_accounts),
+         ));
+         // SIMD-0676: before anybody is paid, so that a payment to one of these addresses meets the new state.
+-        self.update_on_chain_epoch_stakes(Some(parent_epoch));
++        self.update_on_chain_epoch_stakes();
+ 
+         // Distribute rewards commission to vote accounts and cache stake rewards
+         // for partitioned distribution in the upcoming slots.
+diff --git a/rattlesnake/patch/solana-runtime/src/bank/on_chain_epoch_stakes.rs b/rattlesnake/patch/solana-runtime/src/bank/on_chain_epoch_stakes.rs
+index e2971e5d7870bef478e6dc2243532a2bca2b7de9..cb3162b1d97c3824c7bab1191c5cda45b6defe36 100644
+--- a/rattlesnake/patch/solana-runtime/src/bank/on_chain_epoch_stakes.rs
++++ b/rattlesnake/patch/solana-runtime/src/bank/on_chain_epoch_stakes.rs
+@@ -481,21 +481,18 @@ impl Bank {
+     }
+ 
+     /// Publishes the stakes of this epoch and closes the accounts that are too old now. For the first bank of an
+-    /// epoch, after `bank.epoch_stakes` has the stakes of the next epoch and before anybody is paid. `parent_epoch`
+-    /// is None for the genesis bank.
++    /// epoch, after `bank.epoch_stakes` has the stakes of the next epoch and before anybody is paid.
+     ///
+     /// Panics if the chain has activated the feature without its prerequisites. The proposal wants such a chain to
+     /// be refused, not to go on without the accounts.
+-    pub(super) fn update_on_chain_epoch_stakes(&self, parent_epoch: Option<Epoch>) {
++    pub(super) fn update_on_chain_epoch_stakes(&self) {
+         let Some(first) = self.first_on_chain_epoch_stakes() else {
+             return;
+         };
+         check_prerequisites(&self.epoch_schedule, |id| self.feature_set.is_active(id))
+             .unwrap_or_else(|err| panic!("slot {}: {err}", self.slot()));
+         self.publish_epoch_stakes();
+-        if let Some(parent_epoch) = parent_epoch {
+-            self.close_expired_epoch_stakes(first, parent_epoch);
+-        }
++        self.close_expired_epoch_stakes(first);
+     }
+ 
+     fn publish_epoch_stakes(&self) {
+@@ -542,13 +539,15 @@ impl Bank {
+         );
+     }
+ 
+-    /// The start of `parent_epoch`, or an earlier one, has closed everything below the range that was retained then.
+-    /// So only that range can have accounts which are too old now, no matter how many epochs had no block.
+-    fn close_expired_epoch_stakes(&self, first: Epoch, parent_epoch: Epoch) {
+-        let oldest = *retained_epochs(first, self.epoch()).start();
+-        for epoch in retained_epochs(first, parent_epoch).take_while(|epoch| *epoch < oldest) {
++    /// Closes every account of the owner below the range that is retained now. All epochs are looked at, each time, and
++    /// nothing is concluded from earlier blocks: a genesis can have such accounts for epochs without blocks or before
++    /// the activation, and a snapshot can have one that should have been closed already. What is closed depends on
++    /// the state alone, so a validator that has just started closes the same ones as all others. For 1,000 epochs
++    /// this takes less than 10 ms.
++    fn close_expired_epoch_stakes(&self, first: Epoch) {
++        for epoch in 0..*retained_epochs(first, self.epoch()).start() {
+             let address = epoch_stakes_address(epoch);
+-            // An epoch without blocks has published nothing. What is there then belongs to somebody else.
++            // The owner says whether it is an epoch stakes account. All others are somebody's ordinary accounts.
+             if self
+                 .get_account_do_not_populate_read_cache(&address)
+                 .is_some_and(|account| account.owner() == &EPOCH_STAKES_OWNER)
+@@ -614,17 +613,19 @@ pub(crate) fn restore_from_accounts(
+             || stake_history.iter().any(|item| item.epoch == taken)
+             // Not `is_some()`: a warp leaves stakes for its own epoch, and those were taken in it.
+             || manifest.is_some_and(|manifest| manifest.stakes().epoch() == taken);
+-        let account = match load(&epoch_stakes_address(taken)) {
+-            Some(account) if account.owner() == &EPOCH_STAKES_OWNER => account,
+-            Some(account) if has_published => {
+-                return Err(Error::WrongOwner {
+-                    epoch: taken,
+-                    owner: *account.owner(),
+-                });
+-            }
+-            None if has_published => return Err(Error::MissingAccount(taken)),
+-            _ => continue,
+-        };
++        if !has_published {
++            // No snapshot was taken, so whatever is at the address is none. A genesis can have put an account of the
++            // owner there; it is closed when its epoch has expired.
++            continue;
++        }
++        let account =
++            load(&epoch_stakes_address(taken)).ok_or(Error::MissingAccount(taken))?;
++        if account.owner() != &EPOCH_STAKES_OWNER {
++            return Err(Error::WrongOwner {
++                epoch: taken,
++                owner: *account.owner(),
++            });
++        }
+         let (data, rank_map) = EpochStakesData::deserialize(account.data(), taken).map_err(
+             |reason| Error::Malformed {
+                 epoch: taken,
+diff --git a/stakes-tests/src/chain.rs b/stakes-tests/src/chain.rs
+index e7be7b52fabda3401a4777436ba794558cbc2937..7384e31ac5a5325be0e52cd4814137f59466da1c 100644
+--- a/stakes-tests/src/chain.rs
++++ b/stakes-tests/src/chain.rs
+@@ -422,7 +422,7 @@ impl Chain {
+         let data = text::data(epoch, &rows);
+ 
+         // every address that this chain could have touched, and some that it must not
+-        for snapshot in parent.epoch().saturating_sub(10)..epoch + 10 {
++        for snapshot in 0..epoch + 10 {
+             let address = text::address(snapshot);
+             let (before, after) = (parent.get_account(&address), bank.get_account(&address));
+             let name = format!("{name}: account of epoch {snapshot}");
+@@ -440,7 +440,7 @@ impl Chain {
+             if snapshot == epoch {
+                 let after = after.unwrap_or_else(|| panic!("{name} is missing"));
+                 self.check_account(&bank, &after, &data, before.map_or(0, |account| account.lamports()));
+-            } else if was_ours && first <= snapshot && snapshot < epoch && !text::is_retained(first, epoch, snapshot) {
++            } else if was_ours && snapshot < epoch && !text::is_retained(first, epoch, snapshot) {
+                 // The commissions come after the closure: then it is an account of the system, and all of it is commission.
+                 let is_gone = after.as_ref().is_none_or(|after| is_collector().is_some() && is_plain(Some(after.clone()), after.lamports()));
+                 assert!(is_gone, "{name} is still there: {after:?}");
+@@ -472,6 +472,9 @@ impl Chain {
+             if account.data().iter().all(|byte| *byte == 0) {
+                 continue; // somebody has made an account of his own with this owner
+             }
++            if self.genesis.accounts.get(&address).is_some_and(|given| AccountSharedData::from(given.clone()) == account) {
++                continue; // from the genesis, and nobody has changed it; `check_start` knows when it has to go
++            }
+             let epoch = u64::from_le_bytes(account.data()[8..16].try_into().unwrap());
+             assert_eq!(address, text::address(epoch));
+             let first = self.first.expect("nothing is published without the feature");
+diff --git a/stakes-tests/tests/epochs.rs b/stakes-tests/tests/epochs.rs
+index e40c66cc5bd18596c93af685b3c9064ccf70e265..12d558f49d045ed2f48ea33e20abd2d0c32b3aff 100644
+--- a/stakes-tests/tests/epochs.rs
++++ b/stakes-tests/tests/epochs.rs
+@@ -251,6 +251,59 @@ fn something_else_is_at_the_address() {
+     assert!(chain.account(&key("foreign", 0)) == Some(AccountSharedData::new(SOL, 64, &text::owner())));
+ }
+ 
++/// An account of the owner that only the genesis can have made
++fn from_the_genesis(lamports: u64, space: usize) -> AccountSharedData {
++    AccountSharedData::new(lamports, space, &text::owner())
++}
++/// Accounts of the owner at the addresses of epochs without blocks. "Every expired epoch stakes account" is closed, and whose account it is says
++/// the owner: it doesn't matter between which two blocks its epoch was skipped.
++#[test]
++fn owner_accounts_of_skipped_epochs() {
++    // the epochs with blocks, and the one at whose start the account of epoch 3 has to go: the first one from 11 on
++    for (epochs, end) in [
++        (vec![2, 10, 11], 11),
++        (vec![1, 2, 12, 13, 14], 12),
++        (vec![2, 4, 5, 20], 20),
++        (vec![1, 2, 10, 30], 30),
++        (vec![11, 12], 11),
++        (vec![100, 101], 100),
++    ] {
++        for (lamports, space) in [(3 * SOL, 32), (1, 0), (SOL, 5_000)] {
++            let mut setup = Setup::usual(true);
++            setup.accounts = vec![(address(3), from_the_genesis(lamports, space))];
++            let mut chain = Chain::new(&setup);
++            for epoch in &epochs {
++                let burned = chain.burned;
++                chain.start(*epoch, 0);
++                let there = chain.account(&address(3));
++                if *epoch < end {
++                    assert!(there == Some(from_the_genesis(lamports, space)), "{epochs:?}: epoch {epoch}");
++                } else {
++                    assert!(there.is_none(), "{epochs:?}: still there in epoch {epoch}");
++                }
++                assert!(*epoch != end || chain.burned >= burned + lamports);
++            }
++        }
++    }
++}
++/// The same for epochs before the activation: nothing below the range is left after the first start of an epoch with the feature.
++#[test]
++fn owner_accounts_from_before_the_activation() {
++    for (before, first) in [(4, 5), (4, 30), (29, 30)] {
++        let mut setup = Setup::usual(false);
++        setup.accounts = [0, 1, 3, 4, 5, 6, 29, 30, 31].map(|epoch| (address(epoch), from_the_genesis(SOL + epoch, 32))).to_vec();
++        let mut chain = Chain::new(&setup);
++        chain.walk_to(before);
++        assert_eq!(chain.published(), [0, 1, 3, 4, 5, 6, 29, 30, 31].into_iter().filter(|epoch| *epoch < before + 20).collect::<Vec<_>>());
++        chain.order(&text::feature());
++        chain.start(first, 0);
++        assert_eq!(chain.first, Some(first));
++        let later = [5, 6, 29, 30, 31].into_iter().filter(|epoch| *epoch > first && *epoch < first + 20);
++        assert_eq!(chain.published(), [first].into_iter().chain(later).collect::<Vec<_>>());
++        chain.walk_to(first + 9);
++    }
++}
++
+ /// Who is in the signer set, by hand
+ #[test]
+ fn signer_indices() {
+diff --git a/stakes-tests/tests/snapshots.rs b/stakes-tests/tests/snapshots.rs
+index 94536e03481a7cbba98fe86f456e6631847a386c..80d61fc0ccc55be633e27abfa52dcf2357928a6f 100644
+--- a/stakes-tests/tests/snapshots.rs
++++ b/stakes-tests/tests/snapshots.rs
+@@ -645,6 +645,59 @@ fn outside_the_range() {
+     reload(&mut chain).unwrap();
+ }
+ 
++/// The published account of epoch 1 is still there in epoch 10. It can be in a snapshot, and the next start of an epoch closes it.
++#[test]
++fn owner_accounts_that_have_expired() {
++    let mut chain = Chain::new(&Setup::usual(true));
++    chain.walk_to(1);
++    let old = chain.account(&address(1)).unwrap();
++    chain.walk_to(10);
++    assert_eq!(chain.published(), (3..=10).collect::<Vec<_>>());
++    chain.go_to(chain.slot() + 3);
++    chain.store_and_count(&address(1), &old);
++    let loaded = reload(&mut chain).unwrap();
++    assert!(loaded.get_account(&address(1)) == Some(old));
++    for jump in [1, 2, 7, 30] {
++        let (mut chain, mut other) = (chain.fork(), chain.fork().resume(reload(&mut chain).unwrap()));
++        for chain in [&mut chain, &mut other] {
++            chain.start(10 + jump, 0);
++            assert_eq!(chain.account(&address(1)), None, "a jump over {jump}");
++            chain.end();
++        }
++        same_bank(&chain.bank, &other.bank);
++    }
++    go_on(&mut chain, loaded, 9);
++}
++/// Accounts of the owner from the genesis at epochs without blocks, while these are in the range: nothing was published there, so there is nothing
++/// to check, and the chain can be loaded again at any time.
++#[test]
++fn owner_accounts_of_skipped_epochs() {
++    for epochs in [vec![1, 2, 4, 5], vec![2, 10, 11], vec![1, 2, 12, 13], vec![5, 6, 7, 8]] {
++        let mut setup = Setup::usual(true);
++        let skipped: Vec<u64> = (1..*epochs.last().unwrap()).filter(|epoch| !epochs.contains(epoch)).collect();
++        setup.accounts = skipped
++            .iter()
++            .map(|epoch| {
++                let mut account = AccountSharedData::new(3 * SOL, [32, 0, 280][*epoch as usize % 3], &text::owner());
++                account.data_as_mut_slice().fill((*epoch % 2) as u8);
++                (address(*epoch), account)
++            })
++            .collect();
++        let mut chain = Chain::new(&setup);
++        for epoch in &epochs {
++            chain.start(*epoch, 0);
++        }
++        for _ in 0..3 {
++            let loaded = reload(&mut chain).unwrap_or_else(|err| panic!("{epochs:?}, in epoch {}: {err}", chain.epoch()));
++            go_on(&mut chain.fork(), loaded, 1);
++            chain.walk_to(chain.epoch() + 1);
++        }
++        let loaded = reload(&mut chain).unwrap();
++        go_on(&mut chain, loaded, 9);
++        assert_eq!(chain.published(), (chain.epoch() - 7..=chain.epoch()).collect::<Vec<_>>());
++    }
++}
++
+ /// `ledger-tool create-snapshot --minimized` throws away everything that a few slots don't need.
+ #[test]
+ fn minimized() {

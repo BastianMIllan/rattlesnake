@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Copyright 2026 The rattlesnake Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# boxs NAME 'COMMAND' : like box, but stricter, for an AI of another company. Standard input goes to the command.
+#
+# It shuts out what box does, and the old file system isn't only hidden but taken away, with all rights that could bring it back. The command doesn't see the PC's name, the
+# names of its users, or the rest of /etc.
+#
+# BOXES, VENDOR, RUST and SBF as in box.
+set -euo pipefail
+[ $# = 2 ] || { sed -n '/^# boxs NAME/,/^set /s/^# \{0,1\}//p' "$0"; exit 2; }
+B=${BOXES:-$(cd "$(dirname "$0")" && pwd)}; D=$B/box-$1; [ -d "$D" ] || { echo "no box $1"; exit 1; }
+case "$(realpath "$D")" in /tmp/*) echo "a box can't be below /tmp: the new file system is put together there"; exit 1;; esac
+printf '%s\t%s\n' "$(date -Is)" "${2//$'\n'/ ; }" >> "$B/box-$1.log"
+export BOX_D=$D BOX_C=$2 BOX_V=${VENDOR:-$B/vendor} BOX_R=${RUST:-$(rustc --print sysroot)} BOX_S=${SBF:-}
+exec unshare -Urmpnui --fork --kill-child bash -c '
+set -e; hostname box; R=/tmp; mount -t tmpfs -o size=8g tmpfs $R; cd $R
+mkdir -p usr etc proc dev tmp work rust sbf var home root run old; chmod 1777 tmp
+mount --rbind /usr usr; mount -o remount,ro,bind usr; [ ! -d usr/lib/wsl ] || mount -t tmpfs tmpfs usr/lib/wsl
+cp -dR /etc/alternatives /etc/ld.so.cache /etc/ld.so.conf /etc/ld.so.conf.d etc/; echo "root:x:0:0:root:/work/home:/bin/bash" > etc/passwd; echo "root:x:0:" > etc/group; echo "127.0.0.1 localhost" > etc/hosts
+for x in bin sbin lib lib64; do ln -s usr/$x $x; done
+mount -t proc proc proc
+for x in null zero random urandom full; do touch dev/$x; mount --bind /dev/$x dev/$x; done; ln -s /proc/self/fd dev/fd; mkdir dev/shm; mount -t tmpfs tmpfs dev/shm
+mkdir -p "$BOX_D/vendor" "$BOX_D/home"; mount --bind "$BOX_D" work; mount --bind "$BOX_V" work/vendor; mount -o remount,ro,bind work/vendor
+mount --bind "$BOX_R" rust; mount -o remount,ro,bind rust
+[ -z "$BOX_S" ] || { mount --bind "$BOX_S" sbf; mount -o remount,ro,bind sbf; }
+pivot_root . old; cd /; umount -l /old; rmdir /old
+exec env -i HOME=/work/home CARGO_HOME=/work/home/.cargo TERM=dumb LANG=C.UTF-8 PATH=/rust/bin:/usr/local/bin:/usr/bin:/bin USER=builder BOX_C="$BOX_C" CARGO_BUILD_JOBS=6 CARGO_NET_OFFLINE=true \
+  /usr/bin/setpriv --no-new-privs --bounding-set=-all --inh-caps=-all /usr/bin/prlimit --core=1:1 /bin/bash -c "cd /work; eval \"\$BOX_C\""
+'

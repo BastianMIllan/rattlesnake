@@ -1,0 +1,125 @@
+diff --git a/rattlesnake/patch/solana-bpf-loader-program/src/lib.rs b/rattlesnake/patch/solana-bpf-loader-program/src/lib.rs
+index 30fc75b..c9df066 100644
+--- a/rattlesnake/patch/solana-bpf-loader-program/src/lib.rs
++++ b/rattlesnake/patch/solana-bpf-loader-program/src/lib.rs
+@@ -887,6 +887,9 @@ fn process_loader_upgradeable_instruction(
+                 .get_feature_set()
+                 .loader_v3_remove_extend_program
+             {
++                if solana_program_runtime::cpi::choice(16) {
++                    ic_logger_msg!(log_collector, "ExtendProgram has been disabled");
++                }
+                 return Err(InstructionError::InvalidInstructionData);
+             }
+ 
+diff --git a/rattlesnake/patch/solana-program-runtime/src/cpi.rs b/rattlesnake/patch/solana-program-runtime/src/cpi.rs
+index 75b6f47..d5fa7a2 100644
+--- a/rattlesnake/patch/solana-program-runtime/src/cpi.rs
++++ b/rattlesnake/patch/solana-program-runtime/src/cpi.rs
+@@ -934,13 +934,34 @@ pub fn translate_instruction_v2(
+     })
+ }
+ 
++/// Only in the test copy `choices`: which of Anza's choices are switched on, CHOICES=1 to 31.
++///  1  SIMD-0670: a program of the oldest loader gets `UnalignedPointer`, whatever it hands over
++///  2  SIMD-0670: the instruction is read once before the 946 units are charged
++///  4  SIMD-0670: the list of accounts may not lie in the input area (`InvalidPointer`)
++///  8  SIMD-0670: a key that the caller has overwritten in its memory isn't found (`MissingAccount`)
++/// 16  SIMD-0685: the log line "ExtendProgram has been disabled"
++pub fn choice(bit: u32) -> bool {
++    static X: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
++        std::env::var("CHOICES")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(0)
++    });
++    *X & bit != 0
++}
++
+ /// SIMD-0670: like `translate_accounts_common`, but there are no account infos to search in. Each account
+ /// of the next instruction is read where it was serialized for the caller.
+ pub fn translate_accounts_v2<'a>(
++    list_addr: u64,
++    list_len: u64,
+     invoke_context: &InvokeContext,
+ ) -> Result<Vec<TranslatedAccount<'a>>, Error> {
+     let check_aligned = invoke_context.get_check_aligned();
+     let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
++    if choice(4) && list_addr.saturating_add(list_len.saturating_mul(4)) >= ebpf::MM_INPUT_START {
++        return Err(CpiError::InvalidPointer.into());
++    }
+     let cpi_bytes_per_unit = invoke_context.get_execution_cost().cpi_bytes_per_unit;
+     let transaction_context = &invoke_context.transaction_context;
+     let next_instruction_context = transaction_context.get_next_instruction_context()?;
+@@ -966,6 +987,13 @@ pub fn translate_accounts_v2<'a>(
+         .unwrap()
+         .accounts_metadata;
+ 
++    let mut keys = Vec::new();
++    if choice(8) {
++        for a in translate_slice::<CpiAccount>(memory_mapping, list_addr, list_len, check_aligned)? {
++            let m = accounts_metadata.get(a.account_index as usize).ok_or(InstructionError::MissingAccount)?;
++            keys.push(translate_type::<Pubkey>(memory_mapping, m.vm_key_addr, check_aligned)?);
++        }
++    }
+     let mut accounts = Vec::with_capacity(next_instruction_accounts.len());
+     for (instruction_account_index, instruction_account) in
+         next_instruction_accounts.iter().enumerate()
+@@ -994,6 +1022,13 @@ pub fn translate_accounts_v2<'a>(
+         let serialized_metadata = accounts_metadata
+             .get(index_in_caller as usize)
+             .ok_or(InstructionError::MissingAccount)?;
++        if choice(8) {
++            let key = transaction_context.get_key_of_account_at_index(instruction_account.index_in_transaction)?;
++            if !keys.contains(&key) {
++                ic_msg!(invoke_context, "Instruction references an unknown account {}", key);
++                return Err(Box::new(InstructionError::MissingAccount));
++            }
++        }
+         let caller_account = CallerAccount::from_serialized_account(
+             invoke_context,
+             memory_mapping,
+diff --git a/rattlesnake/patch/solana-syscalls/src/cpi.rs b/rattlesnake/patch/solana-syscalls/src/cpi.rs
+index 6fbe4cf..9b23aee 100644
+--- a/rattlesnake/patch/solana-syscalls/src/cpi.rs
++++ b/rattlesnake/patch/solana-syscalls/src/cpi.rs
+@@ -103,11 +103,23 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallInvokeSignedV2
+         _arg4: u64,
+         _arg5: u64,
+     ) -> Result<u64, Error> {
++        use solana_program_runtime::cpi::choice;
++        let check_aligned = invoke_context.get_check_aligned();
++        if choice(1) && !check_aligned {
++            return Err(MemoryTranslationError::UnalignedPointer.into());
++        }
++        let mut list = (0, 0);
++        if choice(2) {
++            let ix = translate_type::<[u64; 5]>(invoke_context.memory_contexts.memory_mapping()?, instruction_addr, check_aligned)?;
++            list = (ix[1], ix[2]);
++        } else if choice(12) {
++            if let Ok(ix) = translate_type::<[u64; 5]>(invoke_context.memory_contexts.memory_mapping()?, instruction_addr, check_aligned) { list = (ix[1], ix[2]); }
++        }
+         cpi_common::<Self>(
+             invoke_context,
+             instruction_addr,
+-            0, // there is no slice of account infos
+-            0,
++            list.0,
++            list.1,
+             signers_seeds_addr,
+             signers_seeds_len,
+         )
+@@ -125,10 +137,10 @@ impl SyscallInvokeSigned for SyscallInvokeSignedV2 {
+     }
+ 
+     fn translate_accounts<'a>(
+-        _account_infos_addr: u64,
+-        _account_infos_len: u64,
++        account_infos_addr: u64,
++        account_infos_len: u64,
+         invoke_context: &InvokeContext,
+     ) -> Result<Vec<TranslatedAccount<'a>>, Error> {
+-        translate_accounts_v2(invoke_context)
++        translate_accounts_v2(account_infos_addr, account_infos_len, invoke_context)
+     }
+ }

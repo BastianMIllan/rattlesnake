@@ -1,0 +1,171 @@
+diff --git a/rattlesnake/patch/solana-runtime/src/bank/on_chain_epoch_stakes.rs b/rattlesnake/patch/solana-runtime/src/bank/on_chain_epoch_stakes.rs
+index fe708a74c96b5069e08f47577fc423bf70371789..b522c096410a0c96d1541aefb1d920ea40242d0b 100644
+--- a/rattlesnake/patch/solana-runtime/src/bank/on_chain_epoch_stakes.rs
++++ b/rattlesnake/patch/solana-runtime/src/bank/on_chain_epoch_stakes.rs
+@@ -495,6 +495,12 @@ impl Bank {
+         self.close_expired_epoch_stakes(first);
+     }
+ 
++    /// The start of this epoch a second time. It has to change nothing. No chain does this, only a test.
++    #[cfg(feature = "dev-context-only-utils")]
++    pub fn repeat_on_chain_epoch_stakes_for_tests(&self) {
++        self.update_on_chain_epoch_stakes();
++    }
++
+     fn publish_epoch_stakes(&self) {
+         let epoch = self.epoch();
+         // With the schedule that the prerequisites demand, the leader schedule epoch is always the next one. It is
+@@ -513,17 +519,14 @@ impl Bank {
+         let entries = data.entries.len();
+         let data = data.serialize();
+ 
++        // Whatever somebody has sent here stays. Only what is missing for the rent is new money. That holds for every
++        // account that is there, also for one from a genesis that looks as if it were published: this is the first
++        // block of the epoch, so nobody has published it. A repetition would change nothing by itself: the stakes are
++        // the same, and the balance is enough, because the rent changes only at the start of an epoch.
+         let address = epoch_stakes_address(epoch);
+-        let existing = self.get_account_do_not_populate_read_cache(&address);
+-        if existing
+-            .as_ref()
+-            .is_some_and(|account| account.owner() == &EPOCH_STAKES_OWNER && account.data() == data)
+-        {
+-            // Published already: neither the data nor the balance change.
+-            return;
+-        }
+-        // Whatever somebody has sent here stays. Only what is missing for the rent is new money.
+-        let mut account = existing.unwrap_or_default();
++        let mut account = self
++            .get_account_do_not_populate_read_cache(&address)
++            .unwrap_or_default();
+         account.set_lamports(
+             account
+                 .lamports()
+diff --git a/stakes-tests/tests/epochs.rs b/stakes-tests/tests/epochs.rs
+index 12d558f49d045ed2f48ea33e20abd2d0c32b3aff..74850aeeff5183e70b4c8718d58281669cca7d30 100644
+--- a/stakes-tests/tests/epochs.rs
++++ b/stakes-tests/tests/epochs.rs
+@@ -7,7 +7,7 @@ use {
+     solana_pubkey::Pubkey,
+     solana_system_interface::program as system_program,
+     stakes_tests::{
+-        chain::{Chain, EPOCH, Robot, SOL, Setup, Validator, bls, identity, is_plain, key, same_stakes, stake_account},
++        chain::{Chain, EPOCH, Robot, SOL, Setup, Validator, bls, identity, is_plain, key, reload, same_stakes, stake_account},
+         text::{self, NO_INDEX, address},
+     },
+     std::collections::BTreeMap,
+@@ -304,6 +304,115 @@ fn owner_accounts_from_before_the_activation() {
+     }
+ }
+ 
++/// The genesis has `account` at the address of this epoch, and its data are the very bytes that the chain publishes there. `walk` brings a chain to
++/// the start of the epoch.
++fn with_the_right_data(setup: &Setup, epoch: u64, account: &AccountSharedData, walk: impl Fn(&mut Chain)) -> (Setup, AccountSharedData) {
++    let with = |account: &AccountSharedData| Setup { accounts: vec![(address(epoch), account.clone())], ..setup.clone() };
++    // The data don't change what a chain does, the lamports might: so they are there already when the bytes are made.
++    let mut chain = Chain::new(&with(account));
++    walk(&mut chain);
++    let mut account = account.clone();
++    account.set_data_from_slice(chain.account(&address(epoch)).unwrap().data());
++    (with(&account), account)
++}
++/// Nobody has published it, whatever it looks like. So it gets what every account gets at its publication: what is missing for the rent, and the owner.
++#[test]
++fn the_right_data_from_the_genesis() {
++    let rent = (128 + 32 + 5 * 248) * 6_960;
++    for epoch in [0, 1, 3] {
++        for (owner, executable) in [(text::owner(), false), (text::owner(), true), (key("program", 0), false)] {
++            for lamports in [1, 5, 890_880, rent - 1, rent, rent + 1, 3 * SOL] {
++                let mut account = AccountSharedData::new(lamports, 0, &owner);
++                account.set_executable(executable);
++                let (setup, account) = with_the_right_data(&Setup::usual(true), epoch, &account, |chain| chain.walk_to(epoch));
++                let mut chain = Chain::new(&setup);
++                if epoch > 0 {
++                    chain.walk_to(epoch - 1);
++                    assert!(chain.account(&address(epoch)) == Some(account.clone()));
++                    chain.walk_to(epoch);
++                }
++                let published = chain.account(&address(epoch)).unwrap();
++                assert!(published.data() == account.data(), "the test has made the wrong bytes");
++                let name = format!("epoch {epoch}, {lamports} lamports, owner {owner}, executable {executable}");
++                assert_eq!((published.lamports(), published.owner(), published.executable()), (rent.max(lamports), &text::owner(), false), "{name}");
++                chain.walk_to(epoch + 7);
++                assert!(chain.account(&address(epoch)) == Some(published), "{name}");
++                let burned = chain.burned;
++                chain.walk_to(epoch + 8);
++                assert_eq!((chain.account(&address(epoch)), chain.burned - burned), (None, rent.max(lamports)), "{name}");
++            }
++        }
++    }
++}
++/// The same, and the rent changes at the same start of an epoch: the minimum is the new one. An account of an epoch before keeps its balance.
++#[test]
++fn the_right_data_and_another_rent() {
++    use agave_feature_set::{set_lamports_per_byte_to_696 as low, set_lamports_per_byte_to_6960 as high};
++    let bytes = 128 + 32 + 5 * 248;
++    let setup = Setup { without: vec![low::id(), high::id()], ..Setup::usual(true) };
++    // epochs 0 and 1 with 6,960 lamports for a byte, 2 and 3 with 696, and from 4 on with 6,960 again
++    let walk = |chain: &mut Chain, epoch: u64| {
++        while chain.epoch() < epoch {
++            match chain.epoch() {
++                1 => chain.order(&low::id()),
++                3 => chain.order(&high::id()),
++                _ => {}
++            }
++            chain.start(chain.epoch() + 1, 0);
++        }
++    };
++    for (epoch, rent) in [(1, 6_960), (2, 696), (3, 696), (4, 6_960), (5, 6_960)] {
++        for lamports in [5, bytes * 696 - 1, bytes * 696, bytes * 6_960 - 1, bytes * 6_960, SOL] {
++            let account = AccountSharedData::new(lamports, 0, &text::owner());
++            let (setup, account) = with_the_right_data(&setup, epoch, &account, |chain| walk(chain, epoch));
++            let mut chain = Chain::new(&setup);
++            walk(&mut chain, epoch);
++            assert_eq!(chain.bank.rent_collector().rent.lamports_per_byte, rent);
++            let published = chain.account(&address(epoch)).unwrap();
++            assert!(published.data() == account.data(), "the test has made the wrong bytes");
++            assert_eq!(published.lamports(), lamports.max(bytes * rent), "epoch {epoch}, {lamports} lamports");
++            walk(&mut chain, 7);
++            assert!(chain.account(&address(epoch)) == Some(published));
++        }
++    }
++}
++/// "Repeating publication for an already-published epoch leaves both its data and balance unchanged."
++#[test]
++fn repetition() {
++    // two chains that do the same, but only the first one repeats
++    let [mut chain, mut other] = [(); 2].map(|_| Chain::new(&Setup::usual(true)));
++    for chain in [&chain, &other] {
++        chain.store_and_count(&address(3), &in_system(7 * SOL));
++    }
++    let repeat = |chain: &Chain| {
++        let (accounts, capitalization) = (chain.accounts(), chain.bank.capitalization());
++        (0..3).for_each(|_| chain.bank.repeat_on_chain_epoch_stakes_for_tests());
++        assert!(chain.accounts() == accounts && chain.bank.capitalization() == capitalization, "slot {}", chain.slot());
++    };
++    repeat(&chain);
++    for epoch in 1..=12 {
++        chain.start(epoch, epoch % 3);
++        other.start(epoch, epoch % 3);
++        repeat(&chain);
++        // somebody pays into it, and a validator gets other numbers: the snapshot stays what it was
++        for chain in [&mut chain, &mut other] {
++            chain.go_to(chain.slot() + 3);
++            chain.transfer(&address(epoch), SOL + epoch).unwrap();
++            chain.change_vote(&Validator::new(1, 0).vote, |state| state.inflation_rewards_commission_bps = epoch as u16);
++        }
++        repeat(&chain);
++        chain.go_to(chain.slot() + 2);
++        other.go_to(other.slot() + 2);
++        repeat(&chain);
++        chain.end();
++        other.end();
++        assert_eq!(chain.bank.hash(), other.bank.hash());
++        let mut loaded = chain.resume(reload(&mut chain.fork()).unwrap());
++        loaded.go_to(loaded.slot() + 1);
++        repeat(&loaded);
++    }
++}
++
+ /// Who is in the signer set, by hand
+ #[test]
+ fn signer_indices() {

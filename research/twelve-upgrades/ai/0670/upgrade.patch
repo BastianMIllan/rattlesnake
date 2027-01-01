@@ -1,0 +1,417 @@
+diff --git a/rattlesnake/patch/agave-feature-set/src/lib.rs b/rattlesnake/patch/agave-feature-set/src/lib.rs
+index 66a9658..566e0e7 100644
+--- a/rattlesnake/patch/agave-feature-set/src/lib.rs
++++ b/rattlesnake/patch/agave-feature-set/src/lib.rs
+@@ -83,6 +83,7 @@ pub struct FeatureSnapshot {
+     pub replace_ata_with_p_ata: bool,
+     pub increase_tx_v1_account_lock_limit: bool,
+     pub loaderv3_programdata_size_floor: bool,
++    pub enable_invoke_signed_v2_syscall: bool,
+ }
+ 
+ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
+@@ -189,6 +190,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
+             replace_ata_with_p_ata: is_active(&replace_ata_with_p_ata::ID),
+             increase_tx_v1_account_lock_limit: is_active(&increase_tx_v1_account_lock_limit::ID),
+             loaderv3_programdata_size_floor: is_active(&loaderv3_programdata_size_floor::ID),
++            enable_invoke_signed_v2_syscall: is_active(&enable_invoke_signed_v2_syscall::ID),
+         }
+     }
+ }
+@@ -350,6 +352,7 @@ impl FeatureSet {
+             loader_v3_allow_prefunded_programdata: snapshot.loader_v3_allow_prefunded_programdata,
+             loader_v3_remove_extend_program: snapshot.loader_v3_remove_extend_program,
+             loaderv3_programdata_size_floor: snapshot.loaderv3_programdata_size_floor,
++            enable_invoke_signed_v2_syscall: snapshot.enable_invoke_signed_v2_syscall,
+         }
+     }
+ }
+@@ -1606,6 +1609,10 @@ pub mod loaderv3_programdata_size_floor {
+     solana_pubkey::declare_id!("8whkDenELnfwYLirBc4Wb4H2Z1z5K7tiykpdxJS7cWg1");
+ }
+ 
++pub mod enable_invoke_signed_v2_syscall {
++    solana_pubkey::declare_id!("GzNCNwQRTZdmHuhgfQ7PYFYX57Sd6Y2is1f5JeDDJTeZ");
++}
++
+ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
+     [
+         (secp256k1_program_enabled::id(), "secp256k1 program"),
+@@ -2748,6 +2755,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
+             loaderv3_programdata_size_floor::id(),
+             "Apply a minimum loaded data size to loader-v3 ProgramData accounts",
+         ),
++        (
++            enable_invoke_signed_v2_syscall::id(),
++            "SIMD-0670: ABIv1 invoke signed V2 syscall",
++        ),
+         /*************** ADD NEW FEATURES HERE ***************/
+         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/
+     ]
+diff --git a/rattlesnake/patch/solana-program-runtime/src/cpi.rs b/rattlesnake/patch/solana-program-runtime/src/cpi.rs
+index e506749..75b6f47 100644
+--- a/rattlesnake/patch/solana-program-runtime/src/cpi.rs
++++ b/rattlesnake/patch/solana-program-runtime/src/cpi.rs
+@@ -102,6 +102,35 @@ struct SolAccountInfo {
+     pub executable: bool,
+ }
+ 
++/// `CpiInstruction` of SIMD-0670
++#[derive(Debug)]
++#[repr(C)]
++struct CpiInstruction {
++    pub program_id_addr: u64,
++    pub accounts_addr: u64,
++    pub accounts_len: u64,
++    pub data_addr: u64,
++    pub data_len: u64,
++}
++
++/// `CpiAccount` of SIMD-0670. Every pattern of bits is a valid value of this type; the two flags are
++/// checked in `translate_instruction_v2`.
++#[derive(Debug)]
++#[repr(C)]
++struct CpiAccount {
++    /// index of the account in the current instruction
++    pub account_index: u16,
++    pub is_writable: u8,
++    pub is_signer: u8,
++}
++
++const _: () = {
++    assert!(size_of::<CpiInstruction>() == 40);
++    assert!(size_of::<CpiAccount>() == 4 && align_of::<CpiAccount>() == 2);
++    assert!(mem::offset_of!(CpiAccount, is_writable) == 2);
++    assert!(mem::offset_of!(CpiAccount, is_signer) == 3);
++};
++
+ mod stable {
+     /// Stable BPF representation of Rust [`solana_account_info::AccountInfo`].
+     #[derive(Debug)]
+@@ -542,6 +571,62 @@ impl<'a> CallerAccount<'a> {
+             ref_to_len_in_vm,
+         })
+     }
++
++    // Create a CallerAccount for an account of the current instruction, from the place where that account
++    // was serialized for the caller (SIMD-0670).
++    //
++    // An AccountInfo holds pointers to exactly these places (check_account_info_pointer) and a length of
++    // its own. Without an AccountInfo, the length is the one in the serialized parameters: it is where a
++    // program writes the new length of an account, and where update_caller_account writes it after a CPI.
++    fn from_serialized_account(
++        invoke_context: &InvokeContext,
++        memory_mapping: &MemoryMapping,
++        check_aligned: bool,
++        account_metadata: &crate::memory_context::SerializedAccountMetadata,
++    ) -> Result<CallerAccount<'a>, Error> {
++        use crate::memory::translate_type_mut_for_cpi;
++
++        let feature_set = invoke_context.get_feature_set();
++        let lamports = translate_type_mut_for_cpi::<u64>(
++            memory_mapping,
++            account_metadata.vm_lamports_addr,
++            check_aligned,
++        )?;
++        let owner = translate_type_mut_for_cpi::<Pubkey>(
++            memory_mapping,
++            account_metadata.vm_owner_addr,
++            check_aligned,
++        )?;
++        let ref_to_len_in_vm = translate_type_mut_for_cpi::<u64>(
++            memory_mapping,
++            account_metadata
++                .vm_data_addr
++                .saturating_sub(std::mem::size_of::<u64>() as u64),
++            check_aligned,
++        )?;
++        // SAFETY: as for the other two calls: the address and the original length come from the runtime itself,
++        // and the length that the program can choose is checked in there.
++        let serialized_data = unsafe {
++            CallerAccount::get_serialized_data(
++                memory_mapping,
++                check_aligned,
++                account_metadata.vm_data_addr,
++                account_metadata.original_data_len,
++                *ref_to_len_in_vm as usize,
++                feature_set.virtual_address_space_adjustments,
++                feature_set.account_data_direct_mapping,
++            )?
++        };
++
++        Ok(CallerAccount {
++            lamports,
++            owner,
++            original_data_len: account_metadata.original_data_len,
++            serialized_data,
++            vm_data_addr: account_metadata.vm_data_addr,
++            ref_to_len_in_vm,
++        })
++    }
+ }
+ 
+ /// Implemented by language specific data structure translators
+@@ -789,6 +874,149 @@ pub fn translate_accounts_c<'a>(
+     )?
+ }
+ 
++/// SIMD-0670: like `translate_instruction_c`, but an account is named by its index in the current
++/// instruction instead of a pointer to its key.
++pub fn translate_instruction_v2(
++    addr: u64,
++    invoke_context: &InvokeContext,
++) -> Result<Instruction, Error> {
++    let check_aligned = invoke_context.get_check_aligned();
++    let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
++    let ix = translate_type::<CpiInstruction>(memory_mapping, addr, check_aligned)?;
++
++    let program_id = translate_type::<Pubkey>(memory_mapping, ix.program_id_addr, check_aligned)?;
++    let cpi_accounts = translate_slice::<CpiAccount>(
++        memory_mapping,
++        ix.accounts_addr,
++        ix.accounts_len,
++        check_aligned,
++    )?;
++    let data = translate_slice::<u8>(memory_mapping, ix.data_addr, ix.data_len, check_aligned)?;
++
++    check_instruction_size(cpi_accounts.len(), data.len())?;
++
++    let cpi_bytes_per_unit = invoke_context.get_execution_cost().cpi_bytes_per_unit;
++    let data_translation_cost = (data.len() as u64)
++        .checked_div(cpi_bytes_per_unit)
++        .unwrap_or(u64::MAX);
++
++    // The charge stays at 34 bytes per account (32 for pubkey, 1 for is_signer, 1 for is_writable),
++    // although a CpiAccount has only 4.
++    let account_meta_translation_cost =
++        (cpi_accounts.len().saturating_mul(size_of::<AccountMeta>()) as u64)
++            .checked_div(cpi_bytes_per_unit)
++            .unwrap_or(u64::MAX);
++
++    invoke_context
++        .consume_checked(data_translation_cost.saturating_add(account_meta_translation_cost))?;
++
++    let instruction_context = invoke_context
++        .transaction_context
++        .get_current_instruction_context()?;
++    let mut accounts = Vec::with_capacity(cpi_accounts.len());
++    for cpi_account in cpi_accounts {
++        if cpi_account.is_signer > 1 || cpi_account.is_writable > 1 {
++            return Err(Box::new(InstructionError::InvalidArgument));
++        }
++        // MissingAccount if the current instruction has no account with this index
++        let pubkey = instruction_context.get_key_of_instruction_account(cpi_account.account_index)?;
++        accounts.push(AccountMeta {
++            pubkey: *pubkey,
++            is_signer: cpi_account.is_signer == 1,
++            is_writable: cpi_account.is_writable == 1,
++        });
++    }
++
++    Ok(Instruction {
++        accounts,
++        data: data.to_vec(),
++        program_id: *program_id,
++    })
++}
++
++/// SIMD-0670: like `translate_accounts_common`, but there are no account infos to search in. Each account
++/// of the next instruction is read where it was serialized for the caller.
++pub fn translate_accounts_v2<'a>(
++    invoke_context: &InvokeContext,
++) -> Result<Vec<TranslatedAccount<'a>>, Error> {
++    let check_aligned = invoke_context.get_check_aligned();
++    let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
++    let cpi_bytes_per_unit = invoke_context.get_execution_cost().cpi_bytes_per_unit;
++    let transaction_context = &invoke_context.transaction_context;
++    let next_instruction_context = transaction_context.get_next_instruction_context()?;
++    let next_instruction_accounts = next_instruction_context.instruction_accounts();
++    let instruction_context = transaction_context.get_current_instruction_context()?;
++
++    // The charge for the account information that the runtime reads. The other two calls take it per
++    // account info; here each CpiAccount stands for its account info, too.
++    let account_infos_bytes = next_instruction_accounts
++        .len()
++        .saturating_mul(ACCOUNT_INFO_BYTE_SIZE);
++    invoke_context.consume_checked(
++        (account_infos_bytes as u64)
++            .checked_div(cpi_bytes_per_unit)
++            .unwrap_or(u64::MAX),
++    )?;
++
++    // unwrapping here is fine: we're in a syscall and the method below fails
++    // only outside syscalls
++    let accounts_metadata = &invoke_context
++        .memory_contexts
++        .memory_context_abi_v1()
++        .unwrap()
++        .accounts_metadata;
++
++    let mut accounts = Vec::with_capacity(next_instruction_accounts.len());
++    for (instruction_account_index, instruction_account) in
++        next_instruction_accounts.iter().enumerate()
++    {
++        if next_instruction_context
++            .is_instruction_account_duplicate(instruction_account_index as IndexOfAccount)?
++            .is_some()
++        {
++            continue; // Skip duplicate account
++        }
++
++        let index_in_caller = instruction_context
++            .get_index_of_account_in_instruction(instruction_account.index_in_transaction)?;
++        let callee_account = instruction_context.try_borrow_instruction_account(index_in_caller)?;
++
++        #[expect(deprecated)]
++        if callee_account.is_executable() {
++            // Use the known account
++            let amount = (callee_account.get_data().len() as u64)
++                .checked_div(cpi_bytes_per_unit)
++                .unwrap_or(u64::MAX);
++            invoke_context.consume_checked(amount)?;
++            continue;
++        }
++
++        let serialized_metadata = accounts_metadata
++            .get(index_in_caller as usize)
++            .ok_or(InstructionError::MissingAccount)?;
++        let caller_account = CallerAccount::from_serialized_account(
++            invoke_context,
++            memory_mapping,
++            check_aligned,
++            serialized_metadata,
++        )?;
++
++        let amount = (*caller_account.ref_to_len_in_vm)
++            .checked_div(cpi_bytes_per_unit)
++            .unwrap_or(u64::MAX);
++        invoke_context.consume_checked(amount)?;
++
++        accounts.push(TranslatedAccount {
++            index_in_caller,
++            caller_account,
++            update_caller_account_region: true, // overwritten in `cpi_common` via `update_callee_acccount()`
++            update_caller_account_info: instruction_account.is_writable(),
++        });
++    }
++
++    Ok(accounts)
++}
++
+ #[path = "cross_cpi.rs"]
+ mod cross_cpi;
+ 
+diff --git a/rattlesnake/patch/solana-svm-feature-set/src/lib.rs b/rattlesnake/patch/solana-svm-feature-set/src/lib.rs
+index dd24467..57d642c 100644
+--- a/rattlesnake/patch/solana-svm-feature-set/src/lib.rs
++++ b/rattlesnake/patch/solana-svm-feature-set/src/lib.rs
+@@ -50,6 +50,7 @@ pub struct SVMFeatureSet {
+     pub loader_v3_allow_prefunded_programdata: bool,
+     pub loader_v3_remove_extend_program: bool,
+     pub loaderv3_programdata_size_floor: bool,
++    pub enable_invoke_signed_v2_syscall: bool,
+ }
+ 
+ impl SVMFeatureSet {
+@@ -104,6 +105,7 @@ impl SVMFeatureSet {
+             loader_v3_allow_prefunded_programdata: true,
+             loader_v3_remove_extend_program: true,
+             loaderv3_programdata_size_floor: true,
++            enable_invoke_signed_v2_syscall: true,
+         }
+     }
+ }
+diff --git a/rattlesnake/patch/solana-syscalls/src/cpi.rs b/rattlesnake/patch/solana-syscalls/src/cpi.rs
+index 6a7deeb..6fbe4cf 100644
+--- a/rattlesnake/patch/solana-syscalls/src/cpi.rs
++++ b/rattlesnake/patch/solana-syscalls/src/cpi.rs
+@@ -3,7 +3,8 @@ use {
+     solana_instruction::Instruction,
+     solana_program_runtime::cpi::{
+         SyscallInvokeSigned, TranslatedAccount, cpi_common, translate_accounts_c,
+-        translate_accounts_rust, translate_instruction_c, translate_instruction_rust,
++        translate_accounts_rust, translate_accounts_v2, translate_instruction_c,
++        translate_instruction_rust, translate_instruction_v2,
+     },
+ };
+ 
+@@ -88,3 +89,46 @@ impl SyscallInvokeSigned for SyscallInvokeSignedC {
+         translate_accounts_c(account_infos_addr, account_infos_len, invoke_context)
+     }
+ }
++
++/// Cross-program invocation whose accounts are indices into the current instruction (SIMD-0670).
++/// It takes three arguments; the registers of the fourth and the fifth are not looked at.
++pub struct SyscallInvokeSignedV2 {}
++impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallInvokeSignedV2 {
++    type Error = Error;
++    fn rust(
++        invoke_context: &mut InvokeContext<'_, '_>,
++        instruction_addr: u64,
++        signers_seeds_addr: u64,
++        signers_seeds_len: u64,
++        _arg4: u64,
++        _arg5: u64,
++    ) -> Result<u64, Error> {
++        cpi_common::<Self>(
++            invoke_context,
++            instruction_addr,
++            0, // there is no slice of account infos
++            0,
++            signers_seeds_addr,
++            signers_seeds_len,
++        )
++    }
++}
++
++impl SyscallInvokeSigned for SyscallInvokeSignedV2 {
++    // `LAYOUT` stays 0: the lean plan (RSX_CROSS) knows the two older layouts only, so this call always
++    // takes the stock code. The results are the same.
++    fn translate_instruction(
++        addr: u64,
++        invoke_context: &InvokeContext,
++    ) -> Result<Instruction, Error> {
++        translate_instruction_v2(addr, invoke_context)
++    }
++
++    fn translate_accounts<'a>(
++        _account_infos_addr: u64,
++        _account_infos_len: u64,
++        invoke_context: &InvokeContext,
++    ) -> Result<Vec<TranslatedAccount<'a>>, Error> {
++        translate_accounts_v2(invoke_context)
++    }
++}
+diff --git a/rattlesnake/patch/solana-syscalls/src/lib.rs b/rattlesnake/patch/solana-syscalls/src/lib.rs
+index 0872f3c..cf6cd9c 100644
+--- a/rattlesnake/patch/solana-syscalls/src/lib.rs
++++ b/rattlesnake/patch/solana-syscalls/src/lib.rs
+@@ -1,6 +1,6 @@
+ #![cfg(feature = "agave-unstable-api")]
+ pub use self::{
+-    cpi::{SyscallInvokeSignedC, SyscallInvokeSignedRust},
++    cpi::{SyscallInvokeSignedC, SyscallInvokeSignedRust, SyscallInvokeSignedV2},
+     logging::{
+         SyscallLog, SyscallLogBpfComputeUnits, SyscallLogData, SyscallLogPubkey, SyscallLogU64,
+     },
+@@ -330,6 +330,7 @@ pub fn create_program_runtime_environment(
+         feature_set.remaining_compute_units_syscall_enabled;
+     let get_sysvar_syscall_enabled = feature_set.get_sysvar_syscall_enabled;
+     let enable_get_epoch_stake_syscall = feature_set.enable_get_epoch_stake_syscall;
++    let enable_invoke_signed_v2_syscall = feature_set.enable_invoke_signed_v2_syscall;
+     let min_sbpf_version =
+         if !feature_set.disable_sbpf_v0_execution || feature_set.reenable_sbpf_v0_execution {
+             SBPFVersion::V0
+@@ -451,6 +452,12 @@ pub fn create_program_runtime_environment(
+     // Cross-program invocation
+     SyscallInvokeSignedC::register(&mut result, "sol_invoke_signed_c")?;
+     SyscallInvokeSignedRust::register(&mut result, "sol_invoke_signed_rust")?;
++    register_feature_gated_function!(
++        result,
++        enable_invoke_signed_v2_syscall,
++        "sol_invoke_signed_v2",
++        SyscallInvokeSignedV2
++    )?;
+ 
+     // Memory allocator
+     register_feature_gated_function!(
